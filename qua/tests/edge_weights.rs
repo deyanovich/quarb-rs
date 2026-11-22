@@ -333,6 +333,16 @@ fn the_braces_stack_and_a_rule_folds_the_legs() {
         q("/stations/*[::id = 1](->stage){1;}{;120_parasang} | ::name"),
         "Susa\nEcbatana"
     );
+    // a budget brace alone admits the start, and its guard reads the
+    // walk there as at every later arrival (0.73.0 refused the read)
+    assert_eq!(
+        q("/stations/*[::id = 1](->stage){;120_parasang}[$steps = 2] | ::name"),
+        "Ecbatana"
+    );
+    assert_eq!(
+        q("/stations/*[::id = 1](->stage){;120_parasang}[$steps = 0] | ::name"),
+        "Sardis"
+    );
     // two budgets: the total is the last brace's, the costs every brace's
     assert_eq!(
         q("/stations/*[::id = 1](->stage){;120_parasang}{;30_d} | ::name"),

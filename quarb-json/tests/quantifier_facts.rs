@@ -107,6 +107,33 @@ fn the_start_under_a_floor_of_zero_reads_zero() {
     );
 }
 
+/// The guard of a walk that admits no repetition is asked of the
+/// start as of every later arrival: round zero and no step there.
+/// 0.73.0 asked it before the start's round was set and refused the
+/// read ("none encloses it here") under `*`, `{;n}` and `{0;n}`,
+/// where a floor of one answered and where 0.72's `[$-:steps = 1]`
+/// had answered.
+#[test]
+fn the_guard_reads_the_start_under_a_floor_of_zero() {
+    assert_eq!(rows("/a(/*){;2}[$steps = 1] | :name"), [r#""b""#]);
+    assert_eq!(rows("/a(/*){0;2}[$steps = 1] | :name"), [r#""b""#]);
+    assert_eq!(rows("/a(/*)*[$steps = 2] | :name"), [r#""c""#]);
+    // the start itself: round zero, no step, no total
+    assert_eq!(rows("/a(/*){;2}[$iter = 0] | :name"), [r#""a""#]);
+    assert_eq!(rows("/a(/*){;2}[$steps = 0] | :name"), [r#""a""#]);
+    assert_eq!(
+        rows("/a(/*){;2}[$steps >= 0] | :name"),
+        [r#""a""#, r#""b""#, r#""c""#]
+    );
+    // the guard and the test after the pipe read the same facts
+    assert_eq!(
+        rows("/a(/*){;2}[$steps = 1] | :name"),
+        rows("/a(/*){;2} | [$steps = 1] | :name")
+    );
+    // a floor of one, as it was
+    assert_eq!(rows("/a(/*){1;2}[$steps = 1] | :name"), [r#""b""#]);
+}
+
 /// A group nested in a group has facts of its own: inside it `$iter`
 /// and `$steps` are its own and `$iter2`, `$steps2` the outer
 /// walk's; where the outer repetition ends they are the outer

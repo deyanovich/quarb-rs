@@ -1222,11 +1222,17 @@ pub(crate) fn expand_group(
     };
     let mut matches: Vec<(GPath, usize)> = Vec::new();
     // the start under a floor of zero: no repetition made, round
-    // zero (ruling 2026-11-21: `$iter` = 0 there)
-    if count_quant.min == 0 && admits(&anchor) {
+    // zero (ruling 2026-11-21: `$iter` = 0 there). The guard is
+    // asked of the start as it stands in the walk, its round set:
+    // asked of the anchor it found no walk around its read, and
+    // `(/*){;2}[$steps = 1]` was refused where a floor of one
+    // answers (0.73.0; `[$-:steps = 1]` there answered in 0.72).
+    if count_quant.min == 0 {
         let mut start = anchor.clone();
         at_round(&mut start, base, 0);
-        matches.push((start, 0));
+        if admits(&start) {
+            matches.push((start, 0));
+        }
     }
     // The lightest walks under a budget (spec: The budget
     // quantifier, the proximal reach): the survivors of LEAST total,
