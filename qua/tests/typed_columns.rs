@@ -137,7 +137,7 @@ fn a_declared_column_is_fixed_and_an_undeclared_one_widens() {
     // a row selection keeps the declarations; `values` keeps the
     // columns and their types; `type` is the effective type either way
     assert_eq!(
-        one(&format!("{d} | $.t | [1..1] | header")),
+        one(&format!("{d} | $.t[1..1] | header")),
         "@(:name<*; text>; :age<int>)"
     );
     assert_eq!(
@@ -156,9 +156,7 @@ fn a_trait_as_the_body_of_map_redeclares() {
         "@(:name<*; text>; :age<float>)"
     );
     assert_eq!(
-        one(&format!(
-            "= {T} | map(<float>; --to=:age) | :age | [1] | type"
-        )),
+        one(&format!("= {T} | map(<float>; --to=:age) | :age[1] | type")),
         "float"
     );
     assert_eq!(
@@ -194,14 +192,12 @@ fn a_typed_structured_projector_casts_what_it_reads() {
     );
     assert_eq!(
         one(&format!(
-            "= {T} | .t | $.t:@(:age<float>) | [1] | [2] | type"
+            "= {T} | .t | $.t:@(:age<float>)[1] | $_[2] | type"
         )),
         "float"
     );
     assert_eq!(
-        one(&format!(
-            "= {T} | .t | $.t:%(:age<float>) | :age | [1] | type"
-        )),
+        one(&format!("= {T} | .t | $.t:%(:age<float>) | :age[1] | type")),
         "float"
     );
     let e = refuse(&format!("= {T} | .t | $.t:@(:name<int>)"));

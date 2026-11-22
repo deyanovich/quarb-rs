@@ -145,7 +145,7 @@ fn numpy_functions_over_the_stream() {
         run("/v/* | :: @| np:cumsum @| @").unwrap(),
         vec!["1", "3", "6", "10", "20"]
     );
-    assert_eq!(run("/v/* | :: @| np:cumsum | [2]").unwrap(), vec!["3"]);
+    assert_eq!(run("/v/* | :: @| np:cumsum[2]").unwrap(), vec!["3"]);
     // a list literal on the pipe is the sample itself
     assert_eq!(
         run("= @(-1; 1) @| np:log @| @").unwrap(),
@@ -208,8 +208,7 @@ fn pandas_frames_chain_and_export() {
     // by the statistic.
     // (describe's index is the statistic: the first column of the
     // table coming back, so the column reading keys rows by it)
-    let out =
-        run(r#"/rows/* | %(::book; ::x; ::y) @| pd:describe | pd:round(2) | [2] | :x"#).unwrap();
+    let out = run(r#"/rows/* | %(::book; ::x; ::y) @| pd:describe | pd:round(2)[2] | :x"#).unwrap();
     assert_eq!(out, vec!["3.75"]);
     let out = run(r#"/rows/* | %(::book; ::x; ::y) @| pd:describe | pd:round(2) | keys"#).unwrap();
     assert_eq!(out, vec![r#"@("index"; "x"; "y")"#]);

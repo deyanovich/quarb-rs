@@ -156,14 +156,17 @@ pub struct Branch {
     pub projection: Option<Projection>,
     /// Where the branch starts navigating (see [`Anchor`]).
     pub anchor: Anchor,
-    /// The fields read after the projection (`::head:year`: the
-    /// name and whether it was quoted), where the branch stands in a
-    /// union whose branches do not all read the same ones: each
-    /// branch's closing projection takes its own chain (spec: the
-    /// field of a record). Where every branch reads the same chain,
-    /// and for a branch alone, the parser reads it over the pipe
-    /// (`| :year`) and this is empty.
-    pub fields: Vec<(String, bool)>,
+    /// What is read on the projected value after the projection: a
+    /// field (`::head:year`) or brackets (`::tags[1]`, ruling
+    /// 2026-11-21: "value mode => predicate/indexing works on the
+    /// list value"), each the command the same read is over a pipe
+    /// (`| :year`, `| $_[1]`). Kept here where the branch stands in
+    /// a union whose branches do not all read the same chain: each
+    /// branch's closing projection takes its own (spec: the field of
+    /// a record). Where every branch reads the same chain, and for a
+    /// branch alone, the parser reads it over the pipe and this is
+    /// empty.
+    pub fields: Vec<Command>,
 }
 
 impl Branch {
@@ -414,6 +417,113 @@ pub enum Command {
         min: usize,
         max: Option<usize>,
     },
+}
+
+/// What a quantifier knows of the read it encloses (rulings
+/// 2026-11-21: "How about $iter?", "$iter for the innermost
+/// iteration counter … and all outer ones named in order $iter2,
+/// $iter3", "move $steps, $total, $costs off the edge", "Let's use
+/// @total"). The iteration is a quantified walk's or a quantified
+/// push's; the other three are a walk's alone. A `$` word is one
+/// value and the `@` word a list: the totals under every brace are
+/// `@total`. None takes a unit of its own: the unit trait converts
+/// the one total as it converts any held value (`$total<_h>`), and
+/// a unit in the list's brackets keeps the total of its dimension
+/// (`@total[<_h>]`). Until 0.73 a walk's four were read off the
+/// edge accessor (`$-:round`, `$-:steps`, `$-:total`, `$-:costs`),
+/// and a push had no counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkFact {
+    /// `$iter`: the repetition being made, one for the first; zero
+    /// at the start of a walk that admits no repetition.
+    Iter,
+    /// `$steps`: the steps the walk has taken.
+    Steps,
+    /// `$total`: under a budget, the weight folded so far.
+    Total,
+    /// `@total`: the total under every brace, in brace order.
+    Totals,
+}
+
+impl WalkFact {
+    /// The word after the sigil.
+    pub fn word(self) -> &'static str {
+        match self {
+            WalkFact::Iter => "iter",
+            WalkFact::Steps => "steps",
+            WalkFact::Total | WalkFact::Totals => "total",
+        }
+    }
+
+    /// The sigil: `$` for a fact that is one value, `@` for the list.
+    pub fn sigil(self) -> char {
+        match self {
+            WalkFact::Totals => '@',
+            _ => '$',
+        }
+    }
+
+    /// The spelling at a level: `$iter`, `$iter2`, `@total`.
+    pub fn spelling(self, level: usize) -> String {
+        match level {
+            0 | 1 => format!("{}{}", self.sigil(), self.word()),
+            n => format!("{}{}{n}", self.sigil(), self.word()),
+        }
+    }
+
+    /// What a name after `$` spells: the fact and its level. The
+    /// word alone is level one; the word and a number from two that
+    /// level. `Err` holds the refusal for a word that is one of the
+    /// three with a number that is none (`$iter1`, `$iter0`,
+    /// `$iter02`); `Ok(None)` any other name.
+    pub fn of_name(name: &str) -> Result<Option<(WalkFact, usize)>, String> {
+        for fact in [WalkFact::Iter, WalkFact::Steps, WalkFact::Total] {
+            if let Some(level) = Self::level_of(name, fact)? {
+                return Ok(Some((fact, level)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What a name after `@` spells: the list of the totals at a
+    /// level, `@total` the nearest quantifier's and `@total2` the
+    /// one around it. `Err` holds the refusal for a number that is
+    /// none; `Ok(None)` any other name.
+    pub fn list_of_name(name: &str) -> Result<Option<usize>, String> {
+        Self::level_of(name, WalkFact::Totals)
+    }
+
+    /// The level a name gives a fact: the fact's word alone is one,
+    /// the word and a number from two that number.
+    fn level_of(name: &str, fact: WalkFact) -> Result<Option<usize>, String> {
+        let Some(rest) = name.strip_prefix(fact.word()) else {
+            return Ok(None);
+        };
+        if !rest.chars().all(|c| c.is_ascii_digit()) {
+            return Ok(None);
+        }
+        if rest.is_empty() {
+            return Ok(Some(1));
+        }
+        match rest.parse::<usize>() {
+            Ok(n) if n >= 2 && !rest.starts_with('0') => Ok(Some(n)),
+            _ => Err(format!(
+                "'{s}{name}': the nearest quantifier is '{s}{w}', the one around it \
+                 '{s}{w}2', and so on outward",
+                s = fact.sigil(),
+                w = fact.word()
+            )),
+        }
+    }
+
+    /// The edge fact that spelled this until 0.73, after `$-:`.
+    pub fn retired_key(self) -> &'static str {
+        match self {
+            WalkFact::Iter => "round",
+            WalkFact::Totals => "costs",
+            other => other.word(),
+        }
+    }
 }
 
 /// A row literal's key as `record_row` carries it: the text, and
@@ -709,6 +819,12 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     }
     if matches!(op, Operand::Ordinal) {
         return Some("ordinal");
+    }
+    if let Operand::WalkFact { fact, .. } = op {
+        return Some(fact.word());
+    }
+    if matches!(op, Operand::StepsTaken) {
+        return Some("STEPS");
     }
     if let Operand::Edge { projection } | Operand::Edges { projection } = op {
         return Some(match projection {
@@ -1058,6 +1174,12 @@ pub enum IndexSpec {
     /// indexed, an integer the position, a list of integers the
     /// position list; any other value a condition, judged once.
     Expr(Box<Operand>),
+    /// `v[<_h>]` — the items of a list that are quantities of the
+    /// unit's dimension, each as it is written (ruling 2026-11-21:
+    /// "@total[<_h>]"): a condition that names no item, so the
+    /// number a count brace holds is never kept. The unit's word
+    /// without its underscore.
+    Unit(String),
     /// `t[:A > 0]`, `v[$_ > 2]`, `t[nulls = 0]` — a condition on the
     /// rows of a table or the items of a list (spec: Indexing a
     /// Value, draft 166), each judged as the topic, as `| [cond]`
@@ -1323,11 +1445,26 @@ pub enum Operand {
         rows: IndexSpec,
         cols: Option<IndexSpec>,
     },
-    /// `$ordinal` / `$ord` — the capsa's 1-based position in the
+    /// `$ordinal` / `$ORD` — the capsa's 1-based position in the
     /// current context. Ephemeral order (it changes with every
     /// sort, filter, and group), unlike the stable tree fact
     /// `:index`.
     Ordinal,
+    /// `$iter`, `$steps`, `$total`, `@total` — a fact of a
+    /// quantifier that encloses the read (rulings 2026-11-21; see
+    /// [`WalkFact`]). `level` counts the enclosing quantifiers from
+    /// the nearest, one for the innermost: `$iter` is level one,
+    /// `$iter2` the quantifier around it, a walk or a quantified
+    /// push alike.
+    WalkFact { fact: WalkFact, level: usize },
+    /// `$STEPS` — the steps the thread has taken since the query
+    /// began (ruling 2026-11-21): every step one, a deep step too,
+    /// a quantified walk's steps with them, across pipes and into a
+    /// subcontext's body; 0 before any step; refused after an
+    /// aggregation, where a thread stands for many paths. A global
+    /// of the language, in capitals as `$ORD` is; the walk's own
+    /// count is `$steps`.
+    StepsTaken,
     /// `$name` — a fragment parameter, legal only inside a `def`
     /// body; expansion replaces it with the invocation's argument
     /// form. Never reaches the executor.
@@ -1394,10 +1531,12 @@ pub enum Operand {
     /// `(expr | f @| g ...)` — an operand with a pipe tail. Command
     /// semantics mirror the pipeline exactly: each value rides a
     /// pseudo-capsa (the enclosing node and register, the value as
-    /// topic) through the ordinary command machinery. `@|` treats a
-    /// single list value as a context of its elements. Pushes and
-    /// subcontexts refuse (a pipe inside an expression transforms a
-    /// value; pushes belong to real capsae).
+    /// topic) through the ordinary command machinery. `@|` aggregates
+    /// the threads it is handed, a list held in one thread being one
+    /// thread as at the top level (ruling 2026-11-22; the spread
+    /// `| ...` opens it). Pushes and subcontexts refuse (a pipe
+    /// inside an expression transforms a value; pushes belong to
+    /// real capsae).
     Piped {
         expr: Box<Operand>,
         commands: Vec<Command>,
@@ -1496,6 +1635,14 @@ pub enum ArithOp {
     Add,
     /// `-`
     Sub,
+    /// `-.` — the monus, truncated subtraction (ruling 2026-11-21):
+    /// `a -. b` is `a - b` where that is zero or more, and zero where
+    /// it would be negative, a quantity's zero in its unit; null
+    /// where a side is null, as arithmetic has it. Spaced on both
+    /// sides like `-`, at its precedence. A position computed with
+    /// it stops at the edge: `@_[$ORD -. 2]` is position 0, null, in
+    /// the first two threads.
+    Monus,
     /// `*`
     Mul,
     /// `div` — always a float.
@@ -1517,6 +1664,7 @@ impl ArithOp {
         match self {
             ArithOp::Add => "+",
             ArithOp::Sub => "-",
+            ArithOp::Monus => "-.",
             ArithOp::Mul => "*",
             ArithOp::Div => "div",
             ArithOp::IDiv => "idiv",
@@ -1576,6 +1724,12 @@ pub enum CmpOp {
     Within,
     /// `>>=` — the mirror: the left value contains the right.
     Encloses,
+    /// `!<<=` — the negation of `<<=` as one operator (ruling
+    /// 2026-11-21), as `!=` stands beside `=`: true wherever the
+    /// containment is false, a null on either side among those cases.
+    NotWithin,
+    /// `!>>=` — the negation of `>>=`.
+    NotEncloses,
 }
 
 /// One `<...>` trait filter. Alternatives inside it are ORed; a

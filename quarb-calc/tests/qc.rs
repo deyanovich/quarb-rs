@@ -251,3 +251,25 @@ fn the_quantifier_bound_option_reaches_the_calculator() {
     ]);
     assert!(!ok && e.contains("exceeds the quantifier bound (2)"), "{e}");
 }
+
+/// The root word `version` (ruling 2026-11-21): the calculator names
+/// itself and says what it has. Built alone, as its wheel is, it
+/// has no adapter and says `adapters: none (the calculator)`. In a
+/// run of the whole workspace cargo unifies qua's features, this
+/// `qc` is built with the adapters, and `version` says so: the
+/// word reports the build, which is its point. So each line is held
+/// to what this build of qua reports (the test links the library
+/// the program links), and not to one build's answer.
+#[test]
+fn version_names_the_calculator() {
+    let (ok, out) = qc(&["version"]);
+    assert!(ok, "{out}");
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines[0], format!("qc {}", env!("CARGO_PKG_VERSION")));
+    let has = qua::compiled_in();
+    assert!(has.iter().any(|(what, _)| *what == "adapters"), "{has:?}");
+    for (what, has) in has {
+        let line = format!("{what}: {has}");
+        assert!(lines.contains(&line.as_str()), "{line} is not in:\n{out}");
+    }
+}

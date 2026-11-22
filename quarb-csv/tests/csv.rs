@@ -218,14 +218,14 @@ fn group_members() {
     assert!(e.to_string().contains("ranks a context"), "{e}");
 }
 
-/// `$ordinal` / `$ord` — the capsa's 1-based position in the
+/// `$ordinal` / `$ORD` — the capsa's 1-based position in the
 /// current context: ephemeral order, unlike the tree fact
 /// `:index`.
 #[test]
 fn ordinal() {
     // a computed rank column after a sort
     assert_eq!(
-        values("/row @| sort_by(::age) | %($ord; ::name)"),
+        values("/row @| sort_by(::age) | %($ORD; ::name)"),
         vec![
             "%(ordinal = 1; name = \"Bo\")",
             "%(ordinal = 2; name = \"Ada\")",
@@ -235,17 +235,17 @@ fn ordinal() {
     );
     // positional sampling in a per-capsa filter
     assert_eq!(
-        values("/row | [$ord mod 2 = 1] | ::name"),
+        values("/row | [$ORD mod 2 = 1] | ::name"),
         vec!["Ada", "Cy"]
     );
     // the ordinal is the position in the context at that command:
     // after a filter, survivors renumber
     assert_eq!(
-        values("/row | [::dept = \"eng\"] | $ord + 0"),
+        values("/row | [::dept = \"eng\"] | $ORD + 0"),
         vec!["1", "2"]
     );
     // outside a capsa context (navigation predicates) it is null
-    assert_eq!(values("/row[$ord = 1] @| count"), vec!["0"]);
+    assert_eq!(values("/row[$ORD = 1] @| count"), vec!["0"]);
 }
 
 /// `@| window(span[, key])` — each capsa gains its neighbors at
@@ -385,7 +385,7 @@ fn macros_end_to_end() {
     );
     // a computed splice parameterizes a filter at expansion time
     assert_eq!(
-        values(r#"macro &odd($n): ^ | "| [\$ord mod ${$n} = 1]"; /row | &odd(2) | ::name"#),
+        values(r#"macro &odd($n): ^ | "| [\$ORD mod ${$n} = 1]"; /row | &odd(2) | ::name"#),
         vec!["Ada", "Cy"]
     );
 }

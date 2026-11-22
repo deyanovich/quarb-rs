@@ -2,13 +2,16 @@
 requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
-# The PyPI face of the qua crate itself: `pip install quarb-full`
-# ships this crate's binary — the complete CLI, every adapter —
-# prebuilt, under its own name. The base `quarb` package installs
-# a text-format-subset `qua`; installing quarb-full replaces it
-# with the full one (last install wins; `pip install
-# --force-reinstall quarb-full` restores it after a quarb
-# upgrade).
+# `pip install quarb-full`: the complete qua CLI, every adapter and
+# the Python command libraries, prebuilt. `qua` is a console script
+# and the engine an extension module of the Python it is installed
+# into (ruling 2026-11-21; until 0.73 the wheel carried the native
+# program, which did not start where the interpreter's shared
+# library is not on the loader's path: a fresh Debian or Ubuntu, a
+# uv-managed Python, a conda environment). The base `quarb` package
+# installs a text-format-subset `qua`; installing quarb-full
+# replaces it with the full one (last install wins; `pip install
+# --force-reinstall quarb-full` restores it after a quarb upgrade).
 [project]
 name = "quarb-full"
 dynamic = ["version"]
@@ -25,7 +28,7 @@ dependencies = [
     "pymorphy3",
     "pymorphy3-dicts-ru",
 ]
-readme = "README-pypi.md"
+readme = "README.md"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
 authors = [
@@ -40,15 +43,18 @@ classifiers = [
     "Topic :: Utilities",
 ]
 
+[project.scripts]
+qua = "quarb_full:main"
+
 [project.urls]
 Homepage = "https://quarb.org/"
 Adapters = "https://quarb.org/adapters.html"
 Repository = "https://gitlab.com/quarb/engine"
 
 [tool.maturin]
-bindings = "bin"
+# An extension module on the stable ABI (pyo3's abi3-py38): one
+# wheel per platform serves every CPython the project allows.
+features = ["extension-module", "python-libs"]
+python-source = "python"
+module-name = "quarb_full._qua"
 strip = true
-# The Python command libraries embed the interpreter (pyo3), so the
-# wheel is built per CPython version and tagged for it; maturin does
-# that for a bin crate depending on pyo3.
-features = ["python-libs"]

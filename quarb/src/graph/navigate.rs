@@ -12,6 +12,10 @@ use crate::syntax::ast::End;
 pub(crate) struct GraphExt {
     /// The position: the node the thread stands on.
     pub(crate) node: NodeId,
+    /// The steps the thread has taken since the query began
+    /// (`$STEPS`, ruling 2026-11-21); `None` after an aggregation,
+    /// where it stands for many paths.
+    pub(crate) steps: Option<usize>,
     /// The correlation witness that admitted this thread (one node
     /// per trace context; null for an outer context no tuple
     /// admitted), for `$*k` in pipeline commands.
@@ -27,7 +31,7 @@ pub(crate) struct GraphExt {
     pub(crate) unplaced: bool,
     /// The walk that ended here (spec: Edge facts): set at a
     /// quantified group's exit, read by the one command after it
-    /// (`$-:round`, `$-:steps`, `$-:total`), cleared when that
+    /// (`$iter`, `$steps`, `$total`, `@total`), cleared when that
     /// command has run.
     pub(crate) walk: Option<WalkFacts>,
     /// The thread's lineage for `@| threads` (spec: The Pipeline,
@@ -39,9 +43,15 @@ pub(crate) struct GraphExt {
 /// round in which it was crossed, the steps the walk had taken
 /// through it, and under a budget the weight summed so far — the
 /// base value, and the magnitude and unit as the budget wrote them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct WalkFacts {
-    pub(crate) round: usize,
+    /// The rounds of the nest of groups, outermost first: the last
+    /// is this walk's own (`$iter`), the one before it the group
+    /// around it (`$iter2`).
+    pub(crate) rounds: Vec<usize>,
+    /// The steps the path had taken where each walk of the nest
+    /// began, beside its round.
+    pub(crate) starts: Vec<usize>,
     pub(crate) hops: usize,
     /// (base value, base unit, written magnitude, written unit)
     pub(crate) total: Option<(f64, String, f64, String)>,
@@ -55,24 +65,53 @@ pub(crate) struct WalkFacts {
     pub(crate) trail: u64,
 }
 
-impl WalkFacts {
-    /// The fact a glued core key names on the edge accessor:
-    /// `$-:round`, `$-:steps`, `$-:total` (null outside a budget).
-    pub(crate) fn fact(&self, key: &str) -> Option<Value> {
-        match key {
-            "round" => Some(Value::Int(self.round as i64)),
-            "steps" => Some(Value::Int(self.hops as i64)),
-            "total" => Some(match &self.total {
+/// The rounds are no part of a walk's identity: one sequence of
+/// edges is one walk however a nested group divides it into
+/// repetitions.
+impl PartialEq for WalkFacts {
+    fn eq(&self, other: &Self) -> bool {
+        self.hops == other.hops
+            && self.total == other.total
+            && self.costs == other.costs
+            && self.trail == other.trail
+    }
+}
+
+impl crate::thread::WalkLevels for WalkFacts {
+    fn rounds(&self) -> &[usize] {
+        &self.rounds
+    }
+    fn steps_at(&self, level: usize) -> usize {
+        self.hops
+            .saturating_sub(self.starts.get(level).copied().unwrap_or(0))
+    }
+    /// `$iter`, `$steps`, `$total` (null outside a budget, and at
+    /// the start under a rule that has no zero), `@total`. Until
+    /// 0.73 they were read off the edge: `$-:round`, `$-:steps`,
+    /// `$-:total`, `$-:costs`.
+    fn fact(&self, fact: crate::syntax::ast::WalkFact) -> Value {
+        use crate::syntax::ast::WalkFact;
+        match fact {
+            WalkFact::Iter => Value::Int(self.rounds.last().copied().unwrap_or(0) as i64),
+            WalkFact::Steps => {
+                Value::Int(self.steps_at(self.rounds.len().saturating_sub(1)) as i64)
+            }
+            WalkFact::Total => match &self.total {
                 Some((value, base, mag, unit)) => Value::Quantity {
                     value: *value,
                     base: base.clone(),
                     written: Some((*mag, unit.clone())),
                 },
                 None => Value::Null,
-            }),
-            "costs" => Some(Value::list(self.costs.clone())),
-            _ => None,
+            },
+            WalkFact::Totals => Value::list(self.costs.clone()),
         }
+    }
+    fn same(&self, other: &Self) -> bool {
+        self.rounds == other.rounds
+            && self.starts == other.starts
+            && self.hops == other.hops
+            && self.trail == other.trail
     }
 }
 
@@ -93,8 +132,17 @@ impl crate::thread::Attachment for GraphExt {
         let facts = self.walk.as_ref()?;
         self.arrived.first().map(|e| (e, facts))
     }
+    fn walk_facts(&self) -> Option<&WalkFacts> {
+        self.walk.as_ref()
+    }
     fn end_walk(&mut self) {
         self.walk = None;
+    }
+    fn steps_taken(&self) -> Option<usize> {
+        self.steps
+    }
+    fn lose_path(&mut self) {
+        self.steps = None;
     }
     fn crossing(&self) -> Option<&EdgeCtx> {
         self.arrived.first()
@@ -130,6 +178,7 @@ impl crate::thread::Attachment for GraphExt {
     fn bare(&self) -> GraphExt {
         GraphExt {
             unplaced: self.unplaced,
+            steps: self.steps,
             ..GraphExt::at(self.node)
         }
     }
@@ -144,6 +193,9 @@ impl GraphExt {
     pub(crate) fn at(node: NodeId) -> GraphExt {
         GraphExt {
             node,
+            // the count of the thread in whose evaluation this one
+            // is made: a subcontext's body, a state of a navigation
+            steps: crate::pipeline::steps_base(),
             bindings: Vec::new(),
             arrived: Vec::new(),
             unplaced: false,
@@ -157,6 +209,8 @@ impl GraphExt {
         GraphExt {
             unplaced: true,
             walk: None,
+            // a reduction's thread stands for many paths
+            steps: None,
             ..GraphExt::at(root)
         }
     }

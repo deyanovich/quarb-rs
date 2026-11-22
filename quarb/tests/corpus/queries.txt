@@ -2576,10 +2576,10 @@ sentences/ru.desm
 /airports/* @| nodes | dim
 /airports/*[::region = "Oceania"] @| edges(->*; --weight=min) @| csv
 /airports/LJU(->*)+?::code
-/airports/LJU(->*)+[::region = "Oceania"]? | %(::code; flights = $-:steps)
-/airports/LJU(->*)+[::region = "South America"]? | %(::code; flights = $-:steps)
+/airports/LJU(->*)+[::region = "Oceania"]? | %(::code; flights = $steps)
+/airports/LJU(->*)+[::region = "South America"]? | %(::code; flights = $steps)
 /airports/LJU(->* .(::code))+[::code = "PPT"]? | @. | join(" > ")
-/airports/LJU(->* .(::code)){;3}[::code = "SIN"] | %(route = (@. | join(" > ")); flights = $-:steps) @| top(5; -:flights)
+/airports/LJU(->* .(::code)){;3}[::code = "SIN"] | %(route = (@. | join(" > ")); flights = $steps) @| top(5; -:flights)
 /airports/LJU(->* .(::code)){3}[::code = "SIN"] | @. | join(" > ") | [$_ *= "DXB"]
 /airports/*[!<-*{;2}[::code = "LJU"]]::code
 /airports/LJU(->*){3} @| collapse @| count
@@ -3150,47 +3150,47 @@ nodes=5000
 /airports/LJU(->*){;150_EUR} @| collapse | ::code
 /airports/LJU(->*){1_km;1_h} @| collapse | ::code
 /huts/*[::name = "Valley Inn"] | --trail | %(to = $-:target::name; weights = $-:weights)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){rise:*_m}[::name = "Far Valley"] | %(route = (@. | join(" > ")); up = $-:total) @| top(4; -:up)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); down = $-:total)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){max:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); step = $-:total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){rise:*_m}[::name = "Far Valley"] | %(route = (@. | join(" > ")); up = $total) @| top(4; -:up)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); down = $total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){max:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); step = $total)
 /huts/*[::name = "Summit Bivouac"](--trail .(::name)){rise:;0_m}[::name = "Valley Inn"] | %(route = (@. | join(" > ")))
-/huts/*[::name = "Summit Bivouac"](--trail .(::name)){fall:*_m}[::name = "Valley Inn"] | %(route = (@. | join(" > ")); down = $-:total) @| top(6; -:down)
-/huts/*[::name = "Summit Bivouac"](--trail .(::name)){min:*_m}[::name = "Valley Inn"]! | %(route = (@. | join(" > ")); steepest = $-:total)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){;6_h}{rise:;900_m}[::name = "Far Valley"] | %(route = (@. | join(" > ")); costs = $-:costs)
+/huts/*[::name = "Summit Bivouac"](--trail .(::name)){fall:*_m}[::name = "Valley Inn"] | %(route = (@. | join(" > ")); down = $total) @| top(6; -:down)
+/huts/*[::name = "Summit Bivouac"](--trail .(::name)){min:*_m}[::name = "Valley Inn"]! | %(route = (@. | join(" > ")); steepest = $total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){;6_h}{rise:;900_m}[::name = "Far Valley"] | %(route = (@. | join(" > ")); costs = @total)
 /ports/*[::name = "Devonport"]->leg | %(to = $-:target::name; weights = $-:weights)
 /ports/*[::name = "Devonport"](->leg){;365_d} | ::name
-/ports/*[::name = "Devonport"](->leg){;365_d}! | %(::name; days = $-:total)
-/ports/*[::name = "Devonport"](->leg){*_d}[::name = "Sydney"] | %(legs = $-:steps; days = $-:total)
-/ports/*[::name = "Devonport"](->leg){max:*_d}[::name = "Falmouth"] | %(longest = $-:total)
-/ports/*[::name = "Montevideo"](<-leg){*_d}[::name = "Devonport"] | $-:total
-/ports/*[::name = "Montevideo"](<-leg){abs:*_d}[::name = "Devonport"] | %(days = $-:total)
-/ports/*[::name = "Devonport"](->leg){*_nmi}{*_d}[::name = "Falmouth"] | %(costs = $-:costs; pace = round(($-:costs | first) div ($-:costs | last); 1))
-/airports/LJU(->* .(::code)){*_min}[::code = "SIN"]? | %(route = (@. | join(" > ")); t = $-:total)
-/airports/LJU(->* .(::code)){*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); fare = $-:total)
-/airports/LJU(->* .(::code)){;15_h}[::code = "SIN"] | %(route = (@. | join(" > ")); t = $-:total) @| top(2; -:t)
-/airports/LJU(->* .(::code)){*_min}[::code = "PPT"]? | %(route = (@. | join(" > ")); t = $-:total)
-/airports/LJU(->* .(::code)){*_EUR}[::code = "PPT"]? | %(route = (@. | join(" > ")); fare = $-:total)
-/airports/LJU(->* .(::code)){;15_h}[::code = "SIN"]! | %(route = (@. | join(" > ")); t = $-:total)
+/ports/*[::name = "Devonport"](->leg){;365_d}! | %(::name; days = $total)
+/ports/*[::name = "Devonport"](->leg){*_d}[::name = "Sydney"] | %(legs = $steps; days = $total)
+/ports/*[::name = "Devonport"](->leg){max:*_d}[::name = "Falmouth"] | %(longest = $total)
+/ports/*[::name = "Montevideo"](<-leg){*_d}[::name = "Devonport"] | $total
+/ports/*[::name = "Montevideo"](<-leg){abs:*_d}[::name = "Devonport"] | %(days = $total)
+/ports/*[::name = "Devonport"](->leg){*_nmi}{*_d}[::name = "Falmouth"] | %(costs = @total; pace = round((@total | first) div (@total | last); 1))
+/airports/LJU(->* .(::code)){*_min}[::code = "SIN"]? | %(route = (@. | join(" > ")); t = $total)
+/airports/LJU(->* .(::code)){*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); fare = $total)
+/airports/LJU(->* .(::code)){;15_h}[::code = "SIN"] | %(route = (@. | join(" > ")); t = $total) @| top(2; -:t)
+/airports/LJU(->* .(::code)){*_min}[::code = "PPT"]? | %(route = (@. | join(" > ")); t = $total)
+/airports/LJU(->* .(::code)){*_EUR}[::code = "PPT"]? | %(route = (@. | join(" > ")); fare = $total)
+/airports/LJU(->* .(::code)){;15_h}[::code = "SIN"]! | %(route = (@. | join(" > ")); t = $total)
 /towns/*[::name = "Casterbridge"] | --road | %(to = $-:target::name; weights = $-:weights)
-/towns/*[::name = "Casterbridge"](--road .(::name)){*_km}[::name = "Anglebury"]? | %(route = (@. | join(" > ")); km = $-:total)
-/towns/*[::name = "Casterbridge"](--road .(::name)){min:*_t}[::name = "Anglebury"] | %(route = (@. | join(" > ")); load = $-:total) @| sort_by(:route)
-/towns/*[::name = "Casterbridge"](--road .(::name)){min:*_t}[::name = "Anglebury"]! | %(route = (@. | join(" > ")); load = $-:total)
-/towns/*[::name = "Casterbridge"](--road .(::name)){min:30_t;}[::name = "Anglebury"] | %(route = (@. | join(" > ")); load = $-:total)
-/towns/*[::name = "Casterbridge"](--road .(::name)){min:30_t;}{*_km}[::name = "Anglebury"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->*){1;}{;1500_km} | %(::code; costs = $-:costs)
+/towns/*[::name = "Casterbridge"](--road .(::name)){*_km}[::name = "Anglebury"]? | %(route = (@. | join(" > ")); km = $total)
+/towns/*[::name = "Casterbridge"](--road .(::name)){min:*_t}[::name = "Anglebury"] | %(route = (@. | join(" > ")); load = $total) @| sort_by(:route)
+/towns/*[::name = "Casterbridge"](--road .(::name)){min:*_t}[::name = "Anglebury"]! | %(route = (@. | join(" > ")); load = $total)
+/towns/*[::name = "Casterbridge"](--road .(::name)){min:30_t;}[::name = "Anglebury"] | %(route = (@. | join(" > ")); load = $total)
+/towns/*[::name = "Casterbridge"](--road .(::name)){min:30_t;}{*_km}[::name = "Anglebury"]? | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->*){1;}{;1500_km} | %(::code; costs = @total)
 /airports/LJU(->*)+{;1500_km} | ::code
-/airports/LJU(->* .(::code)){;15_h}{;1000_EUR}[::code = "SIN"] | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;15_h}{;1000_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $-:total; costs = $-:costs)
-/airports/LJU(->* .(::code)){;1000_EUR}{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $-:total; costs = $-:costs)
+/airports/LJU(->* .(::code)){;15_h}{;1000_EUR}[::code = "SIN"] | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;15_h}{;1000_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $total; costs = @total)
+/airports/LJU(->* .(::code)){;1000_EUR}{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $total; costs = @total)
 /airports/LJU(->*){;3_h}{;90_min} | ::code
 /airports/LJU(->*){;10_h} @| count
 /airports/LJU(->*){;10_h} @| collapse @| count
 /airports/LJU(->*){;10_h}[::region != "Europe"] @| collapse | ::code
-/airports/LJU(->*){;15_h}[::code = "SIN"] | %(flights = $-:steps; t = $-:total)
+/airports/LJU(->*){;15_h}[::code = "SIN"] | %(flights = $steps; t = $total)
 /airports/LJU(->*){;1000_km} @| collapse | ::code
 /airports/LJU(->*){;3_h} @| collapse | ::code
 /airports/LJU(->*){;1000_EUR}[::code = "SIN"] @| count
-/airports/LJU(->*){;300_EUR} | %(::code; fare = $-:total)
+/airports/LJU(->*){;300_EUR} | %(::code; fare = $total)
 //*<type> @| top(5; :n-children) | %(:name; :n-children)
 //'w:tbl' @| count
 /airports/* @| count
@@ -3200,10 +3200,10 @@ nodes=5000
 /airports/DXB->(!swissair) | %(to = ::code; carrier = $-)
 /airports/KEF(->*|<-*) @| collapse | ::code
 /airports/* | %(::code; reach = ((->*){;2} @| collapse @| count)) @| top(3; :reach)
-/airports/LJU(->*)+[::code = "PPT"]? | $-:steps @| unique
+/airports/LJU(->*)+[::code = "PPT"]? | $steps @| unique
 /airports/LJU(->* .(::code))+[::code = "PPT"]? | @. | join(" > ") @| first
-/airports/LJU(->* .(::code)){;20_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); t = $-:total)
-/airports/LJU(->* .(::code)){;1200_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); fare = $-:total)
+/airports/LJU(->* .(::code)){;20_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); t = $total)
+/airports/LJU(->* .(::code)){;1200_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); fare = $total)
 /airports/*[::region = "Oceania"] @| edges(->*) | dim
 /airports/*[::region = "Oceania"] @| edges(->*) | :code
 /orders/*[/payload/customer/geo/city:: = 'Lyon'] @| count
@@ -3320,7 +3320,7 @@ $SHOP
 //paragraph | :: | words @| %(total = count; unique = unique @| count)
 //paragraph | :: | lower | words @| frequencies(5)
 //paragraph | :: | lower | words @| u:sort @| u:uniq(-c) @| u:sort(-rn) @| [1..5] | trim
-//paragraph | %(n = $ord; w = (:: | words @| count)) @| u:jq(".w"; -c) @| u:sort(-rn) @| u:head(-n=3)
+//paragraph | %(n = $ORD; w = (:: | words @| count)) @| u:jq(".w"; -c) @| u:sort(-rn) @| u:head(-n=3)
 //paragraph | :: | lower | words | .total@(count) @| u:sort @| u:uniq(-c) @| u:sort(-rn) @| [1..3] | %(line = ($_ | trim); total = $.total)
 //paragraph | :: | lower | words @| my:longest
 //paragraph | :: | words @| u:sort(-u) @| count
@@ -3423,9 +3423,9 @@ bytes=30MB
 //paragraph | :: | lower | words @| %(total = count; unique = unique @| count)
 //paragraph | :: | lower | words @| u:sort(-u) @| count
 /huts/*[::name = "Valley Inn"](--trail){;6_h} @| collapse | ::name
-/huts/*[::name = "Valley Inn"](--trail .(::name)){;6_h}[::name = "Far Valley"] | %(route = (@. | join(" > ")); hours = $-:total)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); hours = $-:total)
-/huts/*[::name = "Valley Inn"](--trail){;6_h}! | %(::name; hours = $-:total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){;6_h}[::name = "Far Valley"] | %(route = (@. | join(" > ")); hours = $total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); hours = $total)
+/huts/*[::name = "Valley Inn"](--trail){;6_h}! | %(::name; hours = $total)
 //page[::title = "Pride and Prejudice (1817)/Chapter 1"]->link<page>::title
 //page @| top(4; ::in-degree) | %(::title; ::in-degree; ::out-degree)
 //page[::title = "Author:Jane Austen"]->link<page>::title
@@ -3484,7 +3484,7 @@ bytes=30MB
 /teams/0/members/* | (::level = "staff" ? ::name : null)
 /albums/*[1920..1940 >>= ::year]::title
 /teams/*/members/*[::langs >>= "Go"]::name
-/teams/*::name | %(i = $ord; name = $_)
+/teams/*::name | %(i = $ORD; name = $_)
 /albums/*::year | $_ - min(@_)
 /teams/*::name | #_ @| [1]
 /teams/*::name | #_:topic @| [1]
@@ -3735,10 +3735,10 @@ def (=lvl)(_l): /teams/*/members/*[::level = _l]; (=lvl)("junior")::name
 /teams/0/members/0 | "${::name}"
 /teams/0/members/0 | '${::name}'
 = 'say "hi"'
-/airports/LJU(->*){;150_EUR} | %(::code; fare = $-:total)
+/airports/LJU(->*){;150_EUR} | %(::code; fare = $total)
 /airports/LJU(->*){max:;2_h} @| collapse | ::code
-/airports/LJU(->*){max:;2_h}[::code = "MAD"] | %(hops = $-:steps; longest = $-:total)
-/airports/LJU(->*){;3_h}{*_km}[::code = "AMS"]? | %(::code; km = $-:total; costs = $-:costs)
+/airports/LJU(->*){max:;2_h}[::code = "MAD"] | %(hops = $steps; longest = $total)
+/airports/LJU(->*){;3_h}{*_km}[::code = "AMS"]? | %(::code; km = $total; costs = @total)
 /huts/*[::name = "Valley Inn"](--trail){rise:;900_m} @| collapse | ::name
 /airports/LJU(->*){;1_kg} | ::code
 /airports/LJU(->*){200_min;3_h} @| count
@@ -3844,24 +3844,24 @@ man
 /row[3] | ::local | datetime | offset(::tz) | offset
 = 0 | datetime
 = 1872-10-20T16:30 | offset(+19)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){1;}?{*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}!{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){1;}!{*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){;8_h}{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/huts/*[::name = "Valley Inn"](--trail .(::name)){;7_h}{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = $-:costs)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){1;}?{*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){*_h}!{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){1;}!{*_h}?{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){;8_h}{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
+/huts/*[::name = "Valley Inn"](--trail .(::name)){;7_h}{fall:*_m}[::name = "Far Valley"]? | %(route = (@. | join(" > ")); costs = @total)
 /huts/*[::name = "Valley Inn"](--trail){*_h}?{fall:*_m}[::name = "Far Valley"] | ::name
 /huts/*[::name = "Valley Inn"](--trail){*_h}?{fall:*_m}?[::name = "Far Valley"] | ::name
-/airports/*[::region = "Europe"] | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $-:total) @| unique
-/airports/* | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $-:total) @| count
-/airports/* | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $-:total) @| unique @| count
-/airports/LJU(->* .(::code)){;1000_EUR}?{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $-:total; costs = $-:costs)
+/airports/*[::region = "Europe"] | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $total) @| unique
+/airports/* | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $total) @| count
+/airports/* | .a(::code) | (->*){*_min}[::code = "SIN"]? | %(from = $.a; t = $total) @| unique @| count
+/airports/LJU(->* .(::code)){;1000_EUR}?{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); total = $total; costs = @total)
 //*[::doc == (/deprecated/i)] | %(:name; ::start-line)
-/airports/LJU(->* .(::code)){;3}{;16_h}{*_EUR}[::code = "SIN"] | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;3}{;16_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;3}{*_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;2}{;16_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;3}{*_EUR}{;16_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
+/airports/LJU(->* .(::code)){;3}{;16_h}{*_EUR}[::code = "SIN"] | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;3}{;16_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;3}{*_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;2}{;16_h}{*_EUR}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;3}{*_EUR}{;16_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)
 /orders/17/payload/customer/geo::city
 /orders/17/payload//* @| count
 /orders/*/payload | :props | ... @| unique
@@ -3925,7 +3925,7 @@ man
 //paragraph:: | lower | words @| %(total = count; unique = unique @| count)
 //paragraph:: | lower | words @| u:sort(-u) @| count
 //paragraph:: | sentences @| count
-/huts/*[::name = "Valley Inn"](--trail){;6_h}! | %(::name; hours = $-:total) @| unique
+/huts/*[::name = "Valley Inn"](--trail){;6_h}! | %(::name; hours = $total) @| unique
 /teams/1:::type
 /teams/1:::length
 /teams/1/members/1/name:::type
@@ -4048,6 +4048,6 @@ def &up: | upper; /teams/1/members/*::name | &up
 /teams/1/members/1 | .n(::name) | .(::level) | (.n)
 /teams/1/members/1 | "${::name}"
 /teams/1/members/1 | '${::name}'
-/airports/LJU(->*){max:;2_h}[::code = "MAD"] | %(steps = $-:steps; longest = $-:total)
-/airports/LJU(->* .(::code)){;1000_EUR}{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
-/airports/LJU(->* .(::code)){;1000_EUR}?{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = $-:costs)
+/airports/LJU(->*){max:;2_h}[::code = "MAD"] | %(steps = $steps; longest = $total)
+/airports/LJU(->* .(::code)){;1000_EUR}{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)
+/airports/LJU(->* .(::code)){;1000_EUR}?{;15_h}[::code = "SIN"]? | %(route = (@. | join(" > ")); costs = @total)

@@ -14,14 +14,18 @@ The Python command libraries come along: `np:`, `pd:`, `sp:`,
 `sklearn:` and `morph:` (numpy, pandas, scipy, scikit-learn,
 pymorphy3) are linked in, and the packages they wrap are
 dependencies of this wheel, so one `pip install` gives a `qua`
-that runs them in a stateless call, no notebook, no script. The
-binary embeds the CPython it was built for (the wheel is tagged
-per version) and finds the packages where pip put them: in the
-same environment as the wheel, or in an active virtualenv.
+that runs them in a stateless call, no notebook, no script.
+
+`qua` is a console script, and the engine is an extension module
+of the Python the wheel is installed into. So the command runs
+wherever that Python runs (a virtual environment, uv, conda, a
+distribution's own Python), the libraries import the packages of
+that same installation, and one wheel per platform serves every
+Python from 3.9 on. The command is also `python -m quarb_full`.
 
 Part of [Quarb](https://quarb.org), a query language for
 *arbors* — tree-spanned graphs. This package ships the full
-reference CLI as a prebuilt binary: PostgreSQL, MySQL, DuckDB,
+reference CLI prebuilt: PostgreSQL, MySQL, DuckDB,
 BigQuery, MongoDB, Neo4j, Firebase/Firestore/Datastore,
 Kubernetes, GitHub, GitLab, IMAP/Maildir, object stores, git,
 the filesystem, composition and mounts — the [full adapter

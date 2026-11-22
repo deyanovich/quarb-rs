@@ -48,16 +48,16 @@ fn a_selection_of_rows_keeps_the_columns_types() {
     let (h, _, _) = qua(&d, "/row @| # | header");
     assert_eq!(h, TEXT);
     for q in [
-        "/row @| # | [:Note != \"a\"] | header",
-        "/row @| # | [..2] | header",
-        "/row @| # | sort_by(:Age) | [..2] | header",
+        "/row @| #[:Note != \"a\"] | header",
+        "/row @| #[..2] | header",
+        "/row @| # | sort_by(:Age)[..2] | header",
         "/row @| # | top(2; :Age) | header",
         "/row @| # | bottom(1; :Age) | header",
         "/row @| # | unique_by(:Note) | header",
         "/row @| # | min_by(:Age) | header",
         "/row @| # | max_by(:Age) | header",
         "/row @| # | last(2) | header",
-        "/row @| # | sort_by($_:Age) | [..2] | header",
+        "/row @| # | sort_by($_:Age)[..2] | header",
         "/row @| # | top(2; $_:Age) | header",
     ] {
         let (h, e, ok) = qua(&d, q);
@@ -65,7 +65,7 @@ fn a_selection_of_rows_keeps_the_columns_types() {
         assert_eq!(h, TEXT, "{q}");
     }
     // the digit strings stay text once the word's row is gone
-    let (out, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | :Note");
+    let (out, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | :Note");
     assert_eq!(out, "@(\"1\"; \"2\"; null)");
     let (out, _, _) = qua(&d, "/row @| # | top(2; :Age) | :Note");
     assert_eq!(out, "@(\"2\"; null)");
@@ -76,18 +76,15 @@ fn a_selection_of_rows_keeps_the_columns_types() {
 #[test]
 fn autocast_re_types_from_the_cells_present() {
     let d = fixture();
-    let (h, e, ok) = qua(&d, "/row @| # | [:Note != \"a\"] | autocast | header");
+    let (h, e, ok) = qua(&d, "/row @| #[:Note != \"a\"] | autocast | header");
     assert!(ok, "{e}");
     assert_eq!(h, "@(:Name<*; text>; :Age<*; int>; :Note<*; int>)");
-    let (out, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | autocast | :Note");
+    let (out, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | autocast | :Note");
     assert_eq!(out, "@(1; 2; null)");
     // the named columns alone
-    let (h, _, _) = qua(
-        &d,
-        "/row @| # | [:Note != \"a\"] | autocast(:Note) | header",
-    );
+    let (h, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | autocast(:Note) | header");
     assert_eq!(h, "@(:Name<*; text>; :Age<*; int>; :Note<*; int>)");
-    let (h, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | autocast(:Age) | header");
+    let (h, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | autocast(:Age) | header");
     assert_eq!(h, TEXT);
     // nothing to narrow: the same table
     let (h, _, _) = qua(&d, "/row @| # | autocast | header");
@@ -95,22 +92,22 @@ fn autocast_re_types_from_the_cells_present() {
     // a declared column stays as declared, and is refused when named
     let (h, e, ok) = qua(
         &d,
-        "/row @| # | [:Note != \"a\"] | #(:Note<text>; :Age) | autocast | header",
+        "/row @| #[:Note != \"a\"] | #(:Note<text>; :Age) | autocast | header",
     );
     assert!(ok, "{e}");
     assert_eq!(h, "@(:Note<text>; :Age<*; int>)");
     let (h, e, ok) = qua(
         &d,
-        "/row @| # | [:Note != \"a\"] | #(:Note<text>; :Age) | autocast(:Note) | header",
+        "/row @| #[:Note != \"a\"] | #(:Note<text>; :Age) | autocast(:Note) | header",
     );
     assert!(ok, "{e}");
     assert_eq!(h, "@(:Note<text>; :Age<*; int>)");
     // the named form of the undeclaring map, on the undeclared columns
-    let (a, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | autocast(:Note)");
-    let (b, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | map(<*>; --to=:Note)");
+    let (a, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | autocast(:Note)");
+    let (b, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | map(<*>; --to=:Note)");
     assert_eq!(a, b);
-    let (a, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | autocast");
-    let (b, _, _) = qua(&d, "/row @| # | [:Note != \"a\"] | map(<*>)");
+    let (a, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | autocast");
+    let (b, _, _) = qua(&d, "/row @| #[:Note != \"a\"] | map(<*>)");
     assert_eq!(a, b);
     // the refusals
     let (_, e, ok) = qua(&d, "/row @| # | autocast(:Nope)");

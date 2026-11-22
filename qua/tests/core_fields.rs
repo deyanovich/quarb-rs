@@ -69,10 +69,10 @@ fn the_inspection_fields_list_the_three_ladders_as_projections() {
 
 #[test]
 fn a_projector_prints_as_written_and_coerces_to_its_key() {
-    assert_eq!(rows("/a:props | [1] | type"), ["projector"]);
+    assert_eq!(rows("/a:props[1] | type"), ["projector"]);
     assert_eq!(rows("/a:props | join(\", \")"), ["title, year"]);
-    assert_eq!(rows("/a:props | [1] | ($_ = \"title\")"), ["true"]);
-    assert_eq!(rows("/a:props | [1] | upper"), ["TITLE"]);
+    assert_eq!(rows("/a:props[1] | ($_ = \"title\")"), ["true"]);
+    assert_eq!(rows("/a:props[1] | upper"), ["TITLE"]);
     // the list pasted after the node reads what it names
     assert_eq!(rows("/a | @(::title; ::year)"), [r#"@("Iliad"; -750)"#]);
 }
@@ -136,6 +136,54 @@ fn an_unknown_core_field_is_refused_naming_the_core_fields() {
     // the known ones stay
     assert_eq!(rows("/a:name"), ["a"]);
     assert_eq!(rows("/a:index"), ["1"]);
+}
+
+/// A projector after the pipe reads its items on the node the thread
+/// stands at (ruling 2026-11-21): a one-colon item that is no core
+/// field is refused there too, in a record and in a table, alone or
+/// beside other items. It answered null in silence (`%(title =
+/// null)`) where `| :title` and `%(t = :title)` refused; the
+/// property is `::title`.
+#[test]
+fn an_unknown_core_field_is_refused_in_a_projector_over_a_node() {
+    for q in [
+        "/a | %(:title)",
+        "/a | %(:title; t = :title)",
+        "/a | %(x = 1; :title)",
+        "/a | %(:name; :title)",
+        "/a | #(:title)",
+    ] {
+        let e = refuse(q);
+        assert!(
+            e.contains("':title' is no core field") && e.contains("a property is '::title'"),
+            "{q}: {e}"
+        );
+    }
+    let e = refuse("/* | %(:zzz; ::title)");
+    assert!(e.contains("':zzz' is no core field"), "{e}");
+    // the core fields and the properties read as they did
+    assert_eq!(
+        rows("/a | %(:name; ::title)"),
+        [r#"%(name = "a"; title = "Iliad")"#]
+    );
+    assert_eq!(
+        rows("/* | %(:name; :index)"),
+        [r#"%(name = "a"; index = 1)"#, r#"%(name = "b"; index = 2)"#]
+    );
+    assert_eq!(
+        rows("/a | %(:name) ++ %(n = 2)"),
+        [r#"%(name = "a"; n = 2)"#]
+    );
+    // a value topic is no node: the position's core field, an
+    // unknown key null, as the plain read answers there
+    assert_eq!(rows("/a::title | %(:name)"), [r#"%(name = "a")"#]);
+    assert_eq!(rows("/a::title | %(:zzz)"), ["%(zzz = null)"]);
+    // a record topic: its field, a miss null
+    assert_eq!(
+        rows("/a | %(::title; ::year) | %(:title)"),
+        [r#"%(title = "Iliad")"#]
+    );
+    assert_eq!(rows("/a | %(::title; ::year) | %(:zzz)"), ["%(zzz = null)"]);
 }
 
 #[test]

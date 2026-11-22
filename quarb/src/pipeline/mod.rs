@@ -82,6 +82,7 @@ impl<X: Attachment> Thread<X> {
         outer: Option<&'a Scope<'a, X>>,
     ) -> Scope<'a, X> {
         Scope {
+            whole: false,
             prov: Some(&self.prov),
             register: &self.register,
             members: &self.members,
@@ -99,7 +100,7 @@ impl<X: Attachment> Thread<X> {
                 .walk_exit()
                 .map(|(e, _)| e)
                 .or_else(|| self.ext.crossing()),
-            walk: self.ext.walk_exit().map(|(_, w)| w),
+            walk: self.ext.walk_facts(),
             witness: None,
             peers,
             outer,
@@ -124,6 +125,15 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// node, as `:field` reads every member's record; empty on an
     /// ordinary capsa.
     pub(crate) members: &'a [Thread<X>],
+    /// The scope of a body fed its context as a whole (after `@|`,
+    /// an aggregate push's body): `members` are the context's
+    /// threads, the partition's under a selector, borrowed, and the
+    /// seed thread itself holds none. In it a bare projection is the
+    /// list of the members' properties, as `@@_::prop` is; a path
+    /// with steps starts from every member's node; and a reducer's
+    /// `--of=` or a key is read on each member (ruling 2026-11-20).
+    /// A window's thread holds its members itself and is not this.
+    pub(crate) whole: bool,
     /// The command's input context (`@*`), where one exists — the
     /// snapshot rule: a command is the transition, so "the context"
     /// during its evaluation is what it received.
@@ -143,9 +153,9 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// The move being evaluated, before it is the thread's state (the
     /// graph: the edge a step is crossing).
     pub(crate) crossing: Option<&'a X::Crossing>,
-    /// The walk the crossing belongs to, where one does (a group's
-    /// predicate or push, the one command after a group): its facts
-    /// for `$-:round`, `$-:steps`, `$-:total`.
+    /// The walk in scope, where one is (a group's guard or push, the
+    /// one command after a group): its facts for `$iter`, `$steps`,
+    /// `$total`, `@total`.
     pub(crate) walk: Option<&'a X::Walk>,
     /// The witness under trial, where a correlation search evaluates
     /// a candidate binding; `None` reads the thread's own.
@@ -162,9 +172,47 @@ impl<'a, X: Attachment> Clone for Scope<'a, X> {
 impl<'a, X: Attachment> Copy for Scope<'a, X> {}
 
 impl<'a, X: Attachment> Scope<'a, X> {
+    /// The walks in scope, the nearest first: this scope's, then
+    /// those of the scopes around it. A scope derived from another
+    /// may hold a copy of its walk; the copy is one walk.
+    pub(crate) fn walks(self) -> Vec<&'a X::Walk> {
+        use crate::thread::WalkLevels;
+        let mut out: Vec<&'a X::Walk> = Vec::new();
+        let mut take = |w: Option<&'a X::Walk>| {
+            if let Some(w) = w
+                && !out.last().is_some_and(|last| last.same(w))
+            {
+                out.push(w);
+            }
+        };
+        take(self.walk);
+        let mut around = self.outer;
+        while let Some(scope) = around {
+            take(scope.walk);
+            around = scope.outer;
+        }
+        out
+    }
+
+    /// The number of quantified groups whose walks are in scope: a
+    /// walk under a nest of two groups counts two.
+    pub(crate) fn walk_levels(self) -> usize {
+        use crate::thread::WalkLevels;
+        self.walks().iter().map(|w| w.rounds().len()).sum()
+    }
+
+    /// This scope as the one a body fed `members` as a whole is read
+    /// in ([`Scope::whole`]).
+    pub(crate) fn whole_of(mut self, members: &'a [Thread<X>]) -> Scope<'a, X> {
+        self.members = members;
+        self.whole = true;
+        self
+    }
+
     /// The empty scope at an attachment: no thread exists yet.
     pub(crate) fn at(ext: &'a X) -> Scope<'a, X> {
         Scope {
+            whole: false,
             prov: None,
             register: &[],
             members: &[],

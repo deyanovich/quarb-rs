@@ -56,7 +56,7 @@ fn a_list_fills_an_operand_as_a_list_literal() {
     assert_eq!(
         exp("macro &one-of($col; @vals): q(| [$col <<= ${/vals/*}]); \
              /row | &one-of(::genre, \"epic\", \"tragedy\") | ::title"),
-        "/row | [::genre <<= @(\"epic\"; \"tragedy\")] | ::title"
+        "/row @| [::genre <<= @(\"epic\"; \"tragedy\")] | ::title"
     );
 }
 
@@ -64,8 +64,8 @@ fn a_list_fills_an_operand_as_a_list_literal() {
 fn a_literal_expansion_computes_once() {
     // a number computed from parameters stands as a literal node
     assert_eq!(
-        exp("macro &every($pct): q([$ord mod ${100 idiv $pct} = 1]); /row&every(25)::title"),
-        "/row[$ord mod 4 = 1]::title"
+        exp("macro &every($pct): q([$ORD mod ${100 idiv $pct} = 1]); /row&every(25)::title"),
+        "/row[$ORD mod 4 = 1]::title"
     );
     // a text answered through an expansion is a string literal
     assert_eq!(

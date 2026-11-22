@@ -168,3 +168,49 @@ fn recalls_resolve_to_expr_push_sites() {
     };
     assert_eq!(resolved, vec![Value::Str("a".to_string())]);
 }
+
+/// `++?` on a reflected node (ruling 2026-11-21: "yes, ++? takes a
+/// node, go ahead"): a property the node's kind allows is written
+/// where the node does not carry it and left as the node has it where
+/// it does; a property the kind does not know is refused naming the
+/// kind, as under `++` and `++!`. Until 0.73 a node on the left of
+/// `++?` was refused ("a node takes '++!' or '++'").
+#[test]
+fn the_keeping_concatenation_fills_what_a_node_lacks() {
+    let a = QueryArbor::parse("/a(/b)+(/c){1;5}").unwrap();
+    let forms = |q: &str| -> Vec<String> {
+        match quarb::run(q, &a).unwrap_or_else(|e| panic!("{q}: {e}")) {
+            QueryResult::Values(vs) => vs.iter().map(Value::to_quarb).collect(),
+            QueryResult::Nodes(_) => panic!("{q}: expected values"),
+        }
+    };
+    let refused = |q: &str| quarb::run(q, &a).unwrap_err().to_string();
+    // the unbounded group is bounded, the written bound stays
+    assert_eq!(
+        forms("//group | $_ ++? %(max = 3)"),
+        ["q((/b){1;3})", "q((/c){1;5})"]
+    );
+    // beside it: `++!` overwrites both, `++` refuses the carried one
+    assert_eq!(
+        forms("//group | $_ ++! %(max = 3)"),
+        ["q((/b){1;3})", "q((/c){1;3})"]
+    );
+    assert_eq!(
+        refused("//group | $_ ++ %(max = 3)"),
+        "refused: ++: a group node carries 'max' already; '++!' overwrites it"
+    );
+    // a property every node of the kind carries is never changed
+    assert_eq!(
+        forms("//step | $_ ++? %(axis = \"//\")"),
+        ["q(/a)", "q(/b)", "q(/c)"]
+    );
+    assert_eq!(
+        forms("//group | $_ ++? %(max = 3; min = 0)"),
+        ["q((/b){1;3})", "q((/c){1;5})"]
+    );
+    // a property the kind does not know
+    assert_eq!(
+        refused("//step | $_ ++? %(nope = 1)"),
+        "refused: ++?: a step node has no property 'nope'"
+    );
+}

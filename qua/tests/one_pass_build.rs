@@ -176,7 +176,7 @@ fn the_autoindex_switch_is_the_piped_command() {
         "@(:ix<*; int>; :Name<*; text>; :Age<*; int>; :Fare<*; float>; :Note<*; text>)"
     );
     assert_eq!(
-        ok(&d, &["/row @| #(--autoindex) | [[2]]", "u.csv"]),
+        ok(&d, &["/row @| #(--autoindex)[[2]]", "u.csv"]),
         "%(ix = 2; Name = \"Cumings\"; Age = null; Fare = 71.5; Note = \"y\")"
     );
     // never beside -i, in either form
@@ -198,7 +198,7 @@ fn melt_keeps_the_named_ids_on_a_plain_table() {
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(:id)",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(:id)",
                 "order.csv"
             ]
         ),
@@ -208,7 +208,7 @@ fn melt_keeps_the_named_ids_on_a_plain_table() {
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(:id; :shelf)",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(:id; :shelf)",
                 "order.csv"
             ]
         ),
@@ -219,14 +219,14 @@ fn melt_keeps_the_named_ids_on_a_plain_table() {
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(id)",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(id)",
                 "order.csv"
             ]
         ),
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(:id)",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(:id)",
                 "order.csv"
             ]
         )
@@ -235,14 +235,14 @@ fn melt_keeps_the_named_ids_on_a_plain_table() {
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(@(id; shelf))",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(@(id; shelf))",
                 "order.csv"
             ]
         ),
         ok(
             &d,
             &[
-                "/row @| # | [..2] | #(:id; :year; :shelf) | melt(:id; :shelf)",
+                "/row @| #[..2] | #(:id; :year; :shelf) | melt(:id; :shelf)",
                 "order.csv"
             ]
         )
@@ -482,7 +482,7 @@ fn a_projector_over_a_column_the_table_lacks_is_refused() {
     let d = fixture();
     for q in [
         "= %(a = @(1; 2; 3); b = @(\"x\"; \"y\"; \"z\")) | # | #(:zz; :a)",
-        "= %(a = @(1; 2; 3); b = @(\"x\"; \"y\"; \"z\")) | # | [..2] | #(:zz; :a)",
+        "= %(a = @(1; 2; 3); b = @(\"x\"; \"y\"; \"z\")) | #[..2] | #(:zz; :a)",
         "= %(a = @(1; 2; 3); b = @(\"x\"; \"y\"; \"z\")) | # | max_by(:a) | #(:zz; :a)",
     ] {
         let (_, e, good) = qua(&d, &[q, "u.csv"]);

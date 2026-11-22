@@ -68,7 +68,7 @@ fn a_table_is_a_tabula_in_every_substrate_and_reads_as_a_table() {
         "@(\"name\"; \"role\"; \"age\")\n"
     );
     assert_eq!(
-        ok(&["//*<tabula> | # | [2]", &text_md]),
+        ok(&["//*<tabula> | #[2]", &text_md]),
         "%(name = \"Bob\"; role = null; age = 29)\n"
     );
     assert_eq!(
@@ -80,7 +80,7 @@ fn a_table_is_a_tabula_in_every_substrate_and_reads_as_a_table() {
     // types as numbers (a mixed one stays text)
     assert_eq!(ok(&["//*<tabula> @| count", &html_s]), "2\n");
     assert_eq!(
-        ok(&["//*<tabula>[1] | # | [2]", &html_s]),
+        ok(&["//*<tabula>[1] | #[2]", &html_s]),
         "%(name = \"Bob\"; role = \"29\"; age = 29)\n"
     );
     assert_eq!(ok(&["//*<tabula>[1] | # | dim", &html_s]), "@(2; 3)\n");
@@ -90,12 +90,12 @@ fn a_table_is_a_tabula_in_every_substrate_and_reads_as_a_table() {
         "#(@(1; 2);\n  @(3; 4))\n"
     );
     assert_eq!(
-        ok(&["//*<tabula>[2] | # | transpose | [1]", &html_s]),
+        ok(&["//*<tabula>[2] | # | transpose[1]", &html_s]),
         "@(1; 3)\n"
     );
     // XML: TEI's table, its label row the header, an empty cell null
     assert_eq!(
-        ok(&["//*<tabula> | # | [2]", &xml_s]),
+        ok(&["//*<tabula> | #[2]", &xml_s]),
         "%(name = \"Bob\"; age = null)\n"
     );
     // not a table: refused with the pointer

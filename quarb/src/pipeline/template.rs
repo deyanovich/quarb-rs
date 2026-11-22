@@ -518,6 +518,23 @@ impl Filler {
     /// An operand with its holes filled: a literal expansion — one
     /// value as its literal, several as a list literal, a reached
     /// form as the operand it is.
+    /// One index of a value's bracket: the expression of a computed
+    /// position, the condition, each item of a list of them.
+    fn index_spec(&mut self, spec: &mut crate::syntax::ast::IndexSpec) {
+        use crate::syntax::ast::IndexSpec;
+        match spec {
+            IndexSpec::Expr(o) => self.operand(o),
+            IndexSpec::Cond(p) => self.pred(p),
+            IndexSpec::List(items) | IndexSpec::Coords(items) => {
+                for i in items {
+                    self.index_spec(i);
+                }
+            }
+            IndexSpec::At(_) | IndexSpec::Range(_, _) | IndexSpec::Name(_) | IndexSpec::Unit(_) => {
+            }
+        }
+    }
+
     fn operand(&mut self, o: &mut Operand) {
         if let Operand::Hole(hole) = o {
             let hole = hole.clone();
@@ -646,7 +663,16 @@ impl Filler {
                     self.operand(s);
                 }
             }
-            Operand::Index { base, .. } => self.operand(base),
+            // (a value's bracket is filled as the piped one was: with
+            // the piped positions retired, `q(v[${$_}])` is where a
+            // template computes an index)
+            Operand::Index { base, rows, cols } => {
+                self.operand(base);
+                self.index_spec(rows);
+                if let Some(cols) = cols {
+                    self.index_spec(cols);
+                }
+            }
             Operand::Piped { expr, commands } => {
                 self.operand(expr);
                 self.commands(commands);

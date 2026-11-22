@@ -47,12 +47,12 @@ fn a_read_of_a_missing_column_is_refused() {
         "%(a = :nosuch)",
         "@(:nosuch)",
         ".t | $.t:nosuch",
-        // the row predicate, the bare tests among them: a table's
-        // columns are known
-        r#"[:nosuch = "x"]"#,
-        "[:nosuch]",
-        "[!:nosuch]",
-        "[:floor > 3 && :nosuch > 1]",
+        // the row condition, written on the table, the bare tests
+        // among them: a table's columns are known
+        r#"$_[:nosuch = "x"]"#,
+        "$_[:nosuch]",
+        "$_[!:nosuch]",
+        "$_[:floor > 3 && :nosuch > 1]",
         // the keyed commands
         "sort_by(:nosuch)",
         "unique_by(:nosuch)",
@@ -92,7 +92,7 @@ fn a_read_of_a_missing_column_is_refused() {
         assert!(e.contains(&format!("melt: {NO_COLUMN}")), "{tail}: {e}");
     }
     // an indexed table, read and filtered
-    for tail in [":nosuch", "[:nosuch > 1]"] {
+    for tail in [":nosuch", "$_[:nosuch > 1]"] {
         let e = refused(&format!("{T} | #(-i=:name) | {tail}"));
         assert!(e.contains(NO_COLUMN), "{tail}: {e}");
     }
@@ -102,7 +102,7 @@ fn a_read_of_a_missing_column_is_refused() {
 fn the_columns_a_table_has_answer_as_before() {
     assert_eq!(one(&format!("{T} | :name")), r#"@("Ada"; "Bob"; "Cy")"#);
     assert_eq!(
-        one(&format!("{T} | [:floor > 3] | :name")),
+        one(&format!("{T} | $_[:floor > 3] | :name")),
         r#"@("Bob"; "Cy")"#
     );
     assert_eq!(
@@ -126,7 +126,7 @@ fn the_columns_a_table_has_answer_as_before() {
     );
     // a pipe tail in the predicate reads its own topic, not the row
     assert_eq!(
-        one(&format!(r#"{T} | [(:name | upper) = "ADA"] | :floor"#)),
+        one(&format!(r#"{T} | $_[(:name | upper) = "ADA"] | :floor"#)),
         "@(3)"
     );
 }
@@ -138,7 +138,7 @@ fn the_columns_a_table_has_answer_as_before() {
 /// column with it.
 #[test]
 fn two_colons_on_a_row_point_at_the_column() {
-    let e = refused(&format!("{T} | [::floor > 3]"));
+    let e = refused(&format!("{T} | $_[::floor > 3]"));
     assert!(
         e.contains("'::floor' reads a property of the thread's node")
             && e.contains("the row's column is ':floor'"),
@@ -146,11 +146,71 @@ fn two_colons_on_a_row_point_at_the_column() {
     );
     // the root has `limit`: each row's cell against the node's property
     assert_eq!(
-        one(&format!("{T} | [:floor > ::limit] | :name")),
+        one(&format!("{T} | $_[:floor > ::limit] | :name")),
         r#"@("Bob"; "Cy")"#
     );
     // a name that is no column is a property read like any other
-    assert_eq!(one(&format!("{T} | [::nosuch > 3]")), "#(@(name; floor))");
+    assert_eq!(one(&format!("{T} | $_[::nosuch > 3]")), "#(@(name; floor))");
+}
+
+/// The same holds wherever a row is read (ruling 2026-11-21): an
+/// item of a table projector, a sort key and the other keyed
+/// commands, `map`'s body, the head of a pipe inside the predicate,
+/// after either pipe. They answered a column of nulls, or the table
+/// as it was, in silence.
+#[test]
+fn two_colons_on_a_row_are_refused_wherever_the_row_stands() {
+    for q in [
+        format!("{T} | #(::floor)"),
+        format!("{T} | #(:name; ::floor)"),
+        format!("{T} | #(:name; f = ::floor * 2)"),
+        format!("{T} | sort_by(::floor)"),
+        format!("{T} | unique_by(::floor)"),
+        format!("{T} | min_by(::floor)"),
+        format!("{T} | max_by(::floor)"),
+        format!("{T} | map(::floor)"),
+        format!("{T} | $_[(::floor | abs) > 3]"),
+        format!("{T} @| sort_by(::floor)"),
+    ] {
+        let e = refused(&q);
+        assert!(
+            e.contains("'::floor' reads a property of the thread's node")
+                && e.contains("the row's column is ':floor'"),
+            "{q}: {e}"
+        );
+    }
+}
+
+/// What the refusal leaves alone. The root has `limit`: a node that
+/// has the property answers it on every row. A name that is no
+/// column is a property read like any other. And the table as a
+/// whole is no row: two colons after it read the node the thread
+/// stands at, null here (ruling 2026-10-22), alone and in a record.
+#[test]
+fn two_colons_off_the_rows_read_the_node() {
+    assert_eq!(
+        one(&format!("{T} | #(:name; l = ::limit)")),
+        r#"#(@(name; l); %("Ada"; 3); %("Bob"; 3); %("Cy"; 3))"#
+    );
+    assert_eq!(
+        one(&format!("{T} | #(::limit)")),
+        "#(@(limit); %(3); %(3); %(3))"
+    );
+    assert_eq!(
+        one(&format!("{T} | sort_by(::limit)")),
+        r#"#(@(name; floor); %("Ada"; 3); %("Bob"; 5); %("Cy"; 4))"#
+    );
+    assert_eq!(
+        one(&format!("{T} | #(::nosuch)")),
+        "#(@(nosuch); %(null); %(null); %(null))"
+    );
+    assert_eq!(one(&format!("{T} | ::floor")), "null");
+    assert_eq!(one(&format!("{T} | %(::floor)")), "%(floor = null)");
+    // a path nested in an item reads its own nodes, not the row
+    assert_eq!(
+        one(&format!("{T} | #(:name; n = (^/w/*[:: = 1] @| count))")),
+        r#"#(@(name; n); %("Ada"; 1); %("Bob"; 1); %("Cy"; 1))"#
+    );
 }
 
 /// On a table without a header the columns are positions.
@@ -158,8 +218,8 @@ fn two_colons_on_a_row_point_at_the_column() {
 fn a_header_less_table_names_its_positions() {
     let t = "= @(@(1; 2); @(3; 4)) | #";
     assert_eq!(one(&format!("{t} | :1")), "@(1; 3)");
-    assert_eq!(one(&format!("{t} | [:1 = 3]")), "#(@(3; 4))");
-    for tail in [":x", "[:x = 1]"] {
+    assert_eq!(one(&format!("{t} | $_[:1 = 3]")), "#(@(3; 4))");
+    for tail in [":x", "$_[:x = 1]"] {
         let e = refused(&format!("{t} | {tail}"));
         assert!(
             e.contains(
@@ -178,7 +238,7 @@ fn a_header_less_table_names_its_positions() {
 fn a_record_s_missing_field_stays_null() {
     assert_eq!(one("= %(a = 1) | :nosuch"), "null");
     assert!(values("= @(%(a = 1); %(a = 2)) | [:nosuch = 1]").is_empty());
-    assert_eq!(one(&format!("{T} | [1] | :nosuch")), "null");
+    assert_eq!(one(&format!("{T} | $_[1] | :nosuch")), "null");
     assert_eq!(one(&format!("{T} | first | :nosuch")), "null");
     assert_eq!(
         values(&format!("{T} | @ | ... | :nosuch")),

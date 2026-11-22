@@ -150,8 +150,9 @@ fn arrived_edges_round_trip() {
 #[test]
 fn context_and_piped_round_trip() {
     for q in [
-        "/a | .p((::x div (@@_::x @| sum) * 100 | round))",
-        "/a | %(::n; all = (@@_:name @| sort @| join(\", \")))",
+        "/a | .p((::x div (@@_::x | sum) * 100 | round))",
+        "/a | %(::n; all = (@@_:name | sort | join(\", \")))",
+        "/a | %(::n; all = (/b:name @| sort @| join(\", \")))",
         "/a[@_ = null]",
     ] {
         assert_eq!(canon(q), q, "not a fixpoint: {q}");
@@ -546,7 +547,7 @@ fn regex_literal_canonicalizes() {
     assert_eq!(canon("/u[::name == /p/q::re]"), "/u[::name == /p/q::re]");
     assert_eq!(
         canon("/u | .re(1) | [::name !== $.re]"),
-        "/u | .re(1) | [::name !== $.re]"
+        "/u | .re(1) @| [::name !== $.re]"
     );
     // the value-match arms take the literal too
     assert_eq!(
@@ -598,7 +599,7 @@ fn record_field_colon_canonicalizes() {
     assert_eq!(canon("/a | %+:year"), "/a | %+:year");
     assert_eq!(
         canon("/a | [%+:year .maior. 2000]"),
-        "/a | [%+:year > 2000]"
+        "/a @| [%+:year > 2000]"
     );
     // a node has properties, not fields
     // Draft 157: the single colon on a node is the core rung.

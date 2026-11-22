@@ -98,12 +98,12 @@ fn the_aggregate_push_files_once_on_every_capsa_and_passes_the_context_on() {
     );
     // A second body sees the same stream and the regula just filed.
     assert_eq!(
-        values("/w/* | :: | .total@(count) | .unique@(unique @| count) @| %."),
+        values("/w/* | :: | .total@(count) | .unique@(unique | count) @| %."),
         vec!["%(total = 6; unique = 3)"]
     );
     assert_eq!(
         values(
-            "/w/* | :: | .total@(count) | .share@(unique @| count | ($_ div $.total)) @| $.share"
+            "/w/* | :: | .total@(count) | .share@(unique | count | ($_ div $.total)) @| $.share"
         ),
         vec!["0.5"]
     );
@@ -120,22 +120,22 @@ fn the_aggregate_push_files_once_on_every_capsa_and_passes_the_context_on() {
 #[test]
 fn the_aggregate_record_builds_from_the_context_as_a_whole() {
     assert_eq!(
-        values("/w/* | :: @| %(total = count; unique = unique @| count)"),
+        values("/w/* | :: @| %(total = count; unique = unique | count)"),
         vec!["%(total = 6; unique = 3)"]
     );
     // Parentheses around a field body are optional.
     assert_eq!(
-        values("/w/* | :: @| %(total = count; unique = (unique @| count))"),
+        values("/w/* | :: @| %(total = count; unique = (unique | count))"),
         vec!["%(total = 6; unique = 3)"]
     );
     // The enriched form opens with the shared named regulae.
     assert_eq!(
-        values("/w/* | :: | .total@(count) @| %%(unique = unique @| count)"),
+        values("/w/* | :: | .total@(count) @| %%(unique = unique | count)"),
         vec!["%(total = 6; unique = 3)"]
     );
     // The field bodies may read the register every capsa shares.
     assert_eq!(
-        values("/w/* | :: | .total@(count) @| %(share = unique @| count | ($_ div $.total))"),
+        values("/w/* | :: | .total@(count) @| %(share = unique | count | ($_ div $.total))"),
         vec!["%(share = 0.5)"]
     );
 }

@@ -4,7 +4,7 @@ engine.
 
 History is the language's own reuse mechanism, not a bolted-on cell
 store: line 3 is the fragment ``&3``, continued through the pipe
-(``&3 | /name::``, ``&3 | [pred]``, ``&3 @| count``). A standalone
+(``&3 | /name::``, ``&3 @| [pred]``, ``&3 @| count``). A standalone
 ``&N#`` replays a line's captured output (the frozen footprint); in
 this pure-Python front end the source is materialized once, so
 ``&N``, ``&N!`` and ``&N#`` coincide for a fixed document.

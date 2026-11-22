@@ -132,6 +132,11 @@ pub enum Token {
     Within,
     /// `>>=` — the containment comparison, encloses.
     Encloses,
+    /// `!<<=` — the negated containment, not within (ruling
+    /// 2026-11-21).
+    NotWithin,
+    /// `!>>=` — the negated containment, does not enclose.
+    NotEncloses,
     /// `==` — the pattern comparison: a regex literal, a pattern
     /// literal, or a path evaluated as a dynamic pattern.
     MatchEq,
@@ -525,6 +530,8 @@ impl Token {
             Token::Ge => spelled(">="),
             Token::Within => spelled("<<="),
             Token::Encloses => spelled(">>="),
+            Token::NotWithin => spelled("!<<="),
+            Token::NotEncloses => spelled("!>>="),
             Token::MatchEq => spelled("=="),
             Token::NotMatchEq => spelled("!=="),
             Token::Contains => spelled("*="),
@@ -1024,8 +1031,10 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
         let glued = !spaced;
         // an operator right after an opening parenthesis opens a
         // command (`map(= null)`, `map(> 0 ? …)`, `(?? 0)`): nothing
-        // before it to be spaced from
-        let opens = i > 0 && chars[i - 1] == '(';
+        // before it to be spaced from; right after an opening bracket
+        // it opens the short comparison (`[> 10]`, `[!= null]`,
+        // ruling 2026-11-21)
+        let opens = i > 0 && matches!(chars[i - 1], '(' | '[');
         spaced = false;
         match c {
             // `<+02:00>`, `<+2>`, `<-5>` — the offset trait's word
@@ -1531,6 +1540,27 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 binary("!=", glued && !opens, at(i + 2))?;
                 tokens.push(Token::Ne);
                 i += 2;
+            }
+            // `!<<=` / `!>>=` — the negated containments (ruling
+            // 2026-11-21: "a !>>= b should be supported, it's a
+            // natural variant of !(a >>= b) however long that operator
+            // is"), each one operator, as `!=` stands beside `=`
+            '!' if matches!(at(i + 1), Some('<' | '>'))
+                && at(i + 2) == at(i + 1)
+                && at(i + 3) == Some('=') =>
+            {
+                let within = at(i + 1) == Some('<');
+                binary(
+                    if within { "!<<=" } else { "!>>=" },
+                    glued && !opens,
+                    at(i + 4),
+                )?;
+                tokens.push(if within {
+                    Token::NotWithin
+                } else {
+                    Token::NotEncloses
+                });
+                i += 4;
             }
             '!' if at(i + 1) == Some('~') => {
                 return Err(QuarbError::lex(

@@ -75,11 +75,11 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
     );
     // a list value on the pipe and glued
     assert_eq!(
-        names("/rows/* | ::name @| @ | [1; 3]"),
+        names("/rows/* | ::name @| @[1; 3]"),
         ["@(\"Iliad\"; \"Hamlet\")"]
     );
     assert_eq!(
-        names("/rows/* | ::name @| @ | [@(3; 1)]"),
+        names("/rows/* | ::name @| @[@(3; 1)]"),
         ["@(\"Iliad\"; \"Hamlet\")"]
     );
     assert_eq!(
@@ -98,11 +98,19 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
     // stay the cell, and a list form in either coordinate selects
     let t = "/rows/* | %(::name; ::pages) @| #";
     let two = "#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Hamlet\"; 342))";
-    assert_eq!(names(&format!("{t} | [1; 3]")), [two]);
+    // (a position list piped onto the table is retired, ruling
+    // 2026-11-21: on the value it is written as the list of positions)
+    let e = run(&format!("{t} | [1; 3]")).unwrap_err().to_string();
+    assert!(
+        e.contains("'| [1; 3]' is retired")
+            && e.contains("'#[@(1; 3)]'")
+            && e.contains("'@| [1; 3]'"),
+        "{e}"
+    );
     // three written coordinates on a table are refused: it has two
     let e = run(&format!("{t} | $_[1; 2; 3]")).unwrap_err().to_string();
     assert!(e.contains("two coordinates"), "{e}");
-    assert_eq!(names(&format!("{t} | [@(3; 1)]")), [two]);
+    assert_eq!(names(&format!("{t} | $_[@(3; 1)]")), [two]);
     assert_eq!(names(&format!("{t} | $_[@(1; 3)]")), [two]);
     assert_eq!(names(&format!("{t} | $_[2; 1]")), ["Emma"]);
     assert_eq!(names(&format!("{t} | $_[@(1; 3); 2]")), ["@(683; 342)"]);
@@ -118,7 +126,7 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
     // was: null keeps no row (a name no push made refuses at parse
     // time, ruling 2026-11-04, so the null is pushed)
     assert_eq!(
-        names(&format!("{t} | .nope(null) | [$.nope]")),
+        names(&format!("{t} | .nope(null) | $_[$.nope]")),
         ["#(@(name; pages))"]
     );
 }

@@ -1022,7 +1022,7 @@ fn context_accessor_and_inline_pipes() {
     let t = MockTree::sample();
     // Bare @_ reads the peers' topics; projected, their nodes.
     assert_eq!(
-        vals("//*.rs:name | .all((@_ @| join(\", \"))) | $.all", &t),
+        vals("//*.rs:name | .all((@_ | join(\", \"))) | $.all", &t),
         vec![
             Value::Str("x.rs, z.rs, w.rs".into()),
             Value::Str("x.rs, z.rs, w.rs".into()),
@@ -1032,19 +1032,34 @@ fn context_accessor_and_inline_pipes() {
     // The snapshot rule: a filter's own predicate reads the
     // command's INPUT (all three), not the shrinking output.
     assert_eq!(
-        vals("//*.rs | [(@@_:name @| count) = 3] @| count", &t),
+        vals("//*.rs | [(@@_:name | count) = 3] @| count", &t),
         vec![Value::Int(3)]
     );
     // Inline | mirrors per-capsa semantics (list reduction);
-    // inline @| explodes a lone list into a context.
+    // inline @| aggregates the threads it is handed, a list held
+    // in one thread being one thread as at the top level (ruling
+    // 2026-11-22).
     assert_eq!(
         vals("/a/x.rs | .n(((@@_:name | count))) | $.n", &t),
         vec![Value::Int(1)]
     );
-    // Capsa-preserving aggregates ride the inline pipe too.
+    assert_eq!(
+        vals("//*.rs | .v(@@_:name) | .n((($.v @| count))) | $.n", &t)[0],
+        Value::Int(1)
+    );
+    // Where the text itself writes the list, the command is refused
+    // when the query is parsed (ruling 2026-11-22, the guard).
+    assert!(
+        parse(&lex("//*.rs | .n(((@@_:name @| count))) | $.n").unwrap())
+            .unwrap_err()
+            .to_string()
+            .contains("'(@@_:name @| count)': a list written there is one thread")
+    );
+    // Capsa-preserving aggregates ride the inline pipe over the
+    // threads the spread hands them.
     assert_eq!(
         vals(
-            "//*.rs | .top((@@_:name @| sort @| [1..2] @| join(\"-\"))) | $.top",
+            "//*.rs | .top((@@_:name | ... @| sort @| [1..2] @| join(\"-\"))) | $.top",
             &t
         )[0],
         Value::Str("w.rs-x.rs".into())
@@ -1149,7 +1164,7 @@ fn iteration_pipe() {
     // @_ inside a map reads the ELEMENT context: self-normalize
     assert_eq!(
         vals(
-            "//a->e->e @| collapse | .(@-::qty) | $. $| (($_ * 100 div (@_ @| sum) | round)) | json",
+            "//a->e->e @| collapse | .(@-::qty) | $. $| (($_ * 100 div (@_ | sum) | round)) | json",
             &t
         ),
         vec![Value::Str("[71, 29]".into())]
@@ -1370,7 +1385,7 @@ fn every_walk_is_its_own_thread() {
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        show("//a(->e){;100_km}[:name = \"deep\"] | $-:total"),
+        show("//a(->e){;100_km}[:name = \"deep\"] | $total"),
         vec!["16_km", "3_km"]
     );
     assert_eq!(
@@ -1388,20 +1403,20 @@ fn every_walk_is_its_own_thread() {
     // the proximal reach is the one per-node selection: the least
     // total under a budget
     assert_eq!(
-        show("//a(->e){;100_km}[:name = \"deep\"]? | $-:total"),
+        show("//a(->e){;100_km}[:name = \"deep\"]? | $total"),
         vec!["3_km"]
     );
     // x.rs at round 1 (4 km) and again at round 3 by y, deep (6 km)
     assert_eq!(
-        show("//a(->e){;100_km}[:name = \"x.rs\"] | $-:total"),
+        show("//a(->e){;100_km}[:name = \"x.rs\"] | $total"),
         vec!["4_km", "6_km"]
     );
     assert_eq!(
-        show("//a(->e){;100_km}[:name = \"x.rs\"] | $-:steps"),
+        show("//a(->e){;100_km}[:name = \"x.rs\"] | $steps"),
         vec!["1", "3"]
     );
     assert_eq!(
-        show("//a(->e){1;3}[:name = \"x.rs\"] | $-:steps"),
+        show("//a(->e){1;3}[:name = \"x.rs\"] | $steps"),
         vec!["1", "3"]
     );
     // a step from two threads to one node is two threads, as a join's
@@ -1703,7 +1718,7 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
     // The total, read by the one command after the group, in the
     // budget's unit; the steps and the round beside it.
     assert_eq!(
-        vals("//a(->e){;100_km}[:name = \"deep\"]? | $-:total", &t),
+        vals("//a(->e){;100_km}[:name = \"deep\"]? | $total", &t),
         vec![Value::Quantity {
             value: 3000.0,
             base: "m".into(),
@@ -1711,16 +1726,70 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
         }]
     );
     assert_eq!(
-        vals("//a(->e){;100_km}[:name = \"deep\"]? | $-:steps", &t),
+        vals("//a(->e){;100_km}[:name = \"deep\"]? | $steps", &t),
         vec![Value::Int(2)]
     );
-    // One command only: the next one sees no edge.
+    // No fact takes a unit of its own (rulings 2026-11-21). The
+    // unit trait converts the one total, as it converts any value
+    // the query holds, and is null on another dimension; on the
+    // list it converts each item; a unit in the list's brackets
+    // keeps the total of that dimension, as it is written.
+    let deep = |fact: &str| format!("//a(->e){{;100_km}}[:name = \"deep\"]? | {fact}");
+    let metres = |magnitude: f64, unit: &str| Value::Quantity {
+        value: 3000.0,
+        base: "m".into(),
+        written: Some((magnitude, unit.into())),
+    };
+    assert_eq!(vals(&deep("$total<_km>"), &t), vec![metres(3.0, "km")]);
+    assert_eq!(vals(&deep("$total<_m>"), &t), vec![metres(3000.0, "m")]);
+    assert_eq!(vals(&deep("$total<_h>"), &t), vec![Value::Null]);
     assert_eq!(
-        vals(
-            "//a(->e){;100_km}[:name = \"deep\"]? | $-:steps | $-:steps",
-            &t
-        ),
-        vec![Value::Null]
+        vals(&deep("@total"), &t),
+        vec![Value::list(vec![metres(3.0, "km")])]
+    );
+    assert_eq!(
+        vals(&deep("@total<_m>"), &t),
+        vec![Value::list(vec![metres(3000.0, "m")])]
+    );
+    assert_eq!(
+        vals(&deep("@total<_h>"), &t),
+        vec![Value::list(vec![Value::Null])]
+    );
+    assert_eq!(
+        vals(&deep("@total[<_m>]"), &t),
+        vec![Value::list(vec![metres(3.0, "km")])]
+    );
+    assert_eq!(vals(&deep("@total[<_m>][1]"), &t), vec![metres(3.0, "km")]);
+    assert_eq!(vals(&deep("@total[<_h>]"), &t), vec![Value::list(vec![])]);
+    // a count brace's number is no quantity: never kept, and null
+    // under the trait
+    let counted = "//a(->e){2}{;100_km}? | ";
+    assert_eq!(
+        vals(&format!("{counted}@total"), &t),
+        vec![Value::list(vec![Value::Int(2), metres(3.0, "km")])]
+    );
+    assert_eq!(
+        vals(&format!("{counted}@total<_m>"), &t),
+        vec![Value::list(vec![Value::Null, metres(3000.0, "m")])]
+    );
+    assert_eq!(
+        vals(&format!("{counted}@total[<_km>]"), &t),
+        vec![Value::list(vec![metres(3.0, "km")])]
+    );
+    // the suffix of the first builds of this bundle is no word
+    let e = parse(&lex(&deep("$total_km")).unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("after '$' in an operand"), "{e}");
+    // One command only: the next one stands past the walk, and the
+    // read is refused when the query is parsed (ruling 2026-11-21; it
+    // read null until 0.73).
+    let e = parse(&lex("//a(->e){;100_km}[:name = \"deep\"]? | $steps | $steps").unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("'$steps' reads a quantifier around it, and none encloses it here"),
+        "{e}"
     );
     // An edge without the weight is not crossed: a time budget sees
     // only a→y (2 h); y→deep carries no time.
@@ -1762,19 +1831,22 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
     // The facts on a counted walk: steps and the round, no total —
     // one thread per walk, deep by x and by y.
     assert_eq!(
-        vals("//a(->e){2}[:name = \"deep\"] | $-:round", &t),
+        vals("//a(->e){2}[:name = \"deep\"] | $iter", &t),
         vec![Value::Int(2), Value::Int(2)]
     );
     assert_eq!(
-        vals("//a(->e){2} | $-:total", &t),
+        vals("//a(->e){2} | $total", &t),
         vec![Value::Null, Value::Null]
     );
     // Inside the group's predicate the facts read too.
-    assert_eq!(run("//a(->e)+[$-:steps = 2]", &t), vec![6, 6]);
-    // Outside any group the facts are null.
-    assert_eq!(
-        vals("//a->e | $-:steps", &t),
-        vec![Value::Null, Value::Null]
+    assert_eq!(run("//a(->e)+[$steps = 2]", &t), vec![6, 6]);
+    // Outside any group there is no walk to read: refused at parse.
+    let e = parse(&lex("//a->e | $steps").unwrap())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("'$steps' reads a quantifier around it, and none encloses it here"),
+        "{e}"
     );
     // The fact was `:hops` until 0.67 (the term hop was renamed step,
     // ruling 2026-11-17): the old name is refused with the new.
@@ -1782,7 +1854,7 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("'$-:hops' is retired: the steps a walk took are '$-:steps'"),
+        e.contains("'$-:hops' is retired: the steps a walk took are '$steps'"),
         "{e}"
     );
     // The canonical text keeps the budget as written.
@@ -2144,7 +2216,7 @@ fn fused_group_count_matches_the_two_commands() {
     let fused = vals("//* | .d(:depth) @|{.d} count", &t);
     // The unfused route: the group's list topic, counted inside
     // an operand, so no `| count` command follows the group.
-    let unfused = vals("//* | .d(:depth) @|{.d} %(n = (@@_ @| count)) | :n", &t);
+    let unfused = vals("//* | .d(:depth) @|{.d} %(n = (@@_ | count)) | :n", &t);
     assert_eq!(fused, unfused);
     assert!(fused.len() > 1);
     assert_eq!(
@@ -2159,13 +2231,13 @@ fn fused_group_count_matches_the_two_commands() {
     );
     // The count then feeding a record with the recalled key.
     let recs = vals("//* | .d(:depth) @|{.d} count | %($.d; n = $_)", &t);
-    let refs = vals("//* | .d(:depth) @|{.d} %($.d; n = (@@_ @| count))", &t);
+    let refs = vals("//* | .d(:depth) @|{.d} %($.d; n = (@@_ | count))", &t);
     assert_eq!(recs, refs);
     // A filter on the count keeps the fused capsae's registers.
     assert_eq!(
         vals("//* | .d(:depth) @|{.d} count | [$_ > 1] | $.d", &t),
         vals(
-            "//* | .d(:depth) @|{.d} %(d = $.d; n = (@@_ @| count)) | [:n > 1] | :d",
+            "//* | .d(:depth) @|{.d} %(d = $.d; n = (@@_ | count)) | [:n > 1] | :d",
             &t
         )
     );
@@ -2230,12 +2302,23 @@ fn positional_and_filter_commands() {
     // per-capsa filter: each capsa tested against its node
     assert_eq!(run("//* | [:is-leaf]", &t), vec![2, 3, 5, 7]);
     assert_eq!(run("//*.rs @| sort_by(:name) | [:depth > 2]", &t), vec![7]);
-    // `| [1]` parses (it is a row of a table, spec: The Table Kind)
-    // and refuses at the run on anything else, pointing at `@| [n]`
-    assert!(parse(&lex("//* | [1]").unwrap()).is_ok());
-    assert!(parse(&lex("//* @| [:is-leaf]").unwrap()).is_err());
-    // ...and the inline `@|` enforces the same discipline
-    assert!(parse(&lex("//a | ((::x @| [:is-leaf] @| count))").unwrap()).is_err());
+    // a position piped onto the topic is retired (ruling 2026-11-21:
+    // after a pipe a bracket is a condition on the thread): refused
+    // at the parse, naming the spelling without the pipe and `@| [n]`
+    let retired = parse(&lex("//* | [1]").unwrap()).unwrap_err().to_string();
+    assert!(
+        retired.contains("'| [1]' is retired")
+            && retired.contains("'$_[1]'")
+            && retired.contains("'@| [1]'"),
+        "{retired}"
+    );
+    assert!(parse(&lex("//* | $_[1]").unwrap()).is_ok());
+    // `@| [cond]` is the thread filter in its canonical form (ruling
+    // 2026-11-21); it was refused in favour of the plain pipe's
+    assert_eq!(run("//* @| [:is-leaf]", &t), vec![2, 3, 5, 7]);
+    assert!(parse(&lex("//a | ((::x @| [:is-leaf] @| count))").unwrap()).is_ok());
+    // a fold has no group for a condition to answer for
+    assert!(parse(&lex("//* | .d(:depth) @|{.d} [:is-leaf]").unwrap()).is_err());
     assert!(parse(&lex("//a | ((::x @| bogus))").unwrap()).is_err());
 }
 
@@ -2247,16 +2330,16 @@ fn positional_and_filter_commands() {
 fn context_snapshot_in_cond_and_agg_keys() {
     let t = MockTree::sample();
     assert_eq!(
-        vals("//*.rs | ((@_ @| count) > 2 ? \"many\" : \"few\")", &t),
+        vals("//*.rs | ((@_ | count) > 2 ? \"many\" : \"few\")", &t),
         vec![
             Value::Str("many".into()),
             Value::Str("many".into()),
             Value::Str("many".into()),
         ]
     );
-    // Keys (@_ @| count) - $ord = 2, 1, 0 — the minimum is the
+    // Keys (@_ | count) - $ORD = 2, 1, 0 — the minimum is the
     // third file; with `@_` null every capsa would drop.
-    assert_eq!(run("//*.rs @| min_by((@_ @| count) - $ord)", &t), vec![7]);
+    assert_eq!(run("//*.rs @| min_by((@_ | count) - $ORD)", &t), vec![7]);
 }
 
 #[test]
@@ -3751,14 +3834,14 @@ fn edge_ends_are_node_operands() {
     );
     assert_eq!(
         vals(
-            &format!("{pair} | .:l(:name) @| edges(->ref) | [:source:.l = :target:.l] | dim"),
+            &format!("{pair} | .:l(:name) @| edges(->ref)[:source:.l = :target:.l] | dim"),
             &t
         ),
         vec![Value::list(vec![Value::Int(0), Value::Int(4)])]
     );
     assert_eq!(
         vals(
-            &format!("{pair} | .:l(\"same\") @| edges(->ref) | [:source:.l = :target:.l] | dim"),
+            &format!("{pair} | .:l(\"same\") @| edges(->ref)[:source:.l = :target:.l] | dim"),
             &t
         ),
         vec![Value::list(vec![Value::Int(1), Value::Int(4)])]
@@ -3766,7 +3849,7 @@ fn edge_ends_are_node_operands() {
     // A node operand of any other kind than a reference names no
     // node; a plain value cannot carry a read.
     assert!(parse(&lex("/a | $-::x:.r").unwrap()).is_err());
-    assert!(parse(&lex("/a | $-:round:.r").unwrap()).is_err());
+    assert!(parse(&lex("/a | $iter:.r").unwrap()).is_err());
     assert_eq!(
         vals("/a/x.rs | ->ref | %(n = :name) | :n:.l", &t),
         vec![Value::Null]

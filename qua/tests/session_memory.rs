@@ -63,10 +63,7 @@ fn a_session_push_files_a_value_the_session_reads_back() {
     assert_eq!(s.one("= %,"), "%(a = 41; ns = @(1; 2; 3))");
     assert_eq!(s.one("= 7 | ,a | %, | :a"), "7");
     // a quarq filed is recalled with the splice; the rounded read
-    assert_eq!(
-        s.one("= q(* 101.2) | ,g | @(1; 2) | map(&$,g) | [2]"),
-        "202.4"
-    );
+    assert_eq!(s.one("= q(* 101.2) | ,g | @(1; 2) | map(&$,g)[2]"), "202.4");
     assert_eq!(s.one("= (,a) + 1"), "8");
     // a table filed keeps its index, and the register memory is apart
     assert_eq!(

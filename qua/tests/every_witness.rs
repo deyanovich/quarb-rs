@@ -224,10 +224,10 @@ fn a_witness_read_among_several_is_told() {
     // the anti-join's question: its answer is the same whichever
     // candidate was, and it is no read
     for q in [
-        format!("/owners/* <=>? {ON} | [!$$1] | ::team"),
-        format!("/owners/* <=> {ON} | [$$1] | ::team"),
-        format!("/owners/* <=>? {ON} | [!$$1 || ::team = \"core\"] | ::team"),
-        format!("/owners/* <=>? {ON} | [!(!$$1)] | ::team"),
+        format!("/owners/* <=>? {ON} @| [!$$1] | ::team"),
+        format!("/owners/* <=> {ON} @| [$$1] | ::team"),
+        format!("/owners/* <=>? {ON} @| [!$$1 || ::team = \"core\"] | ::team"),
+        format!("/owners/* <=>? {ON} @| [!(!$$1)] | ::team"),
     ] {
         let (_, diagnostics) = outcome(&q);
         assert!(diagnostics.is_empty(), "{q}: {diagnostics:?}");
@@ -238,7 +238,7 @@ fn a_witness_read_among_several_is_told() {
     );
     // a property of the slot tested for null is a read: another
     // candidate's could differ
-    let (_, diagnostics) = outcome(&format!("/owners/* <=>? {ON} | [!$$1::val] | ::team"));
+    let (_, diagnostics) = outcome(&format!("/owners/* <=>? {ON} @| [!$$1::val] | ::team"));
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     // a later entry's ON reading the witness is a read of it
     let (_, diagnostics) = outcome(&format!(

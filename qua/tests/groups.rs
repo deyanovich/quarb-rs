@@ -24,7 +24,7 @@ fn values(q: &str) -> Vec<String> {
 #[test]
 fn a_property_reads_every_member() {
     assert_eq!(
-        values(r#"/rows/* | .b(::book) @|{.b} %(b = $.b; words = (@@_::word @| join(" ")))"#),
+        values(r#"/rows/* | .b(::book) @|{.b} %(b = $.b; words = (@@_::word | join(" ")))"#),
         [
             "%(b = \"mark\"; words = \"The beginning of\")",
             "%(b = \"luke\"; words = \"Since\")"
@@ -35,9 +35,7 @@ fn a_property_reads_every_member() {
         ["The, beginning, of", "Since"]
     );
     assert_eq!(
-        values(
-            r#"/rows/* | .b(::book) @|{.b} %(n = (@@_ @| count); ws = (@@_::word @| join("+")))"#
-        ),
+        values(r#"/rows/* | .b(::book) @|{.b} %(n = (@@_ | count); ws = (@@_::word | join("+")))"#),
         [
             "%(n = 3; ws = \"The+beginning+of\")",
             "%(n = 1; ws = \"Since\")"
@@ -48,7 +46,7 @@ fn a_property_reads_every_member() {
 fn a_record_field_still_reads_every_member() {
     assert_eq!(
         values(
-            r#"/rows/* | %(b = ::book; w = ::word) | .b($_:b) @|{.b} %(b = $.b; ws = (@_:w @| join(" ")))"#
+            r#"/rows/* | %(b = ::book; w = ::word) | .b($_:b) @|{.b} %(b = $.b; ws = (@_:w | join(" ")))"#
         ),
         [
             "%(b = \"mark\"; ws = \"The beginning of\")",
@@ -64,13 +62,13 @@ fn a_record_field_still_reads_every_member() {
 fn a_computed_push_keeps_every_value() {
     assert_eq!(
         values(
-            r#"/rows/*[::book = "luke"] | ::word | .s(($_ | lower | ngrams(1))) | %(n = ($.s @| count))"#
+            r#"/rows/*[::book = "luke"] | ::word | .s(($_ | lower | ngrams(1))) | %(n = ($.s | count))"#
         ),
         ["%(n = 1)"]
     );
     assert_eq!(
         values(
-            r#"/rows/* | ::word @| join(" ") | .s(($_ | lower | ngrams(2))) | %(n = ($.s @| count); first = ($.s @| first))"#
+            r#"/rows/* | ::word @| join(" ") | .s(($_ | lower | ngrams(2))) | %(n = ($.s | count); first = ($.s | first))"#
         ),
         ["%(n = 3; first = \"the beginning\")"]
     );
@@ -135,7 +133,7 @@ fn a_record_field_keeps_every_value() {
 fn an_operand_pipe_keeps_the_group_keys() {
     assert_eq!(
         values(
-            r#"/rows/* | .b(::book) @|{.b} %(b = $.b; n = (@@_ @| count)) @| top(1; :n) | %(top = :b)"#
+            r#"/rows/* | .b(::book) @|{.b} %(b = $.b; n = (@@_ | count)) @| top(1; :n) | %(top = :b)"#
         ),
         ["%(top = \"mark\")"]
     );

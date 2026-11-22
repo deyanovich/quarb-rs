@@ -70,16 +70,14 @@ fn projector_items_evaluate_per_row() {
     assert_eq!(
         ok(
             &d,
-            &format!("{T} | $_:#(:Sex; short = (:Sex = \"male\" ? \"M\" : \"F\")) | [..2]")
+            &format!("{T} | $_:#(:Sex; short = (:Sex = \"male\" ? \"M\" : \"F\"))[..2]")
         ),
         "#(@(Sex; short);\n  %(\"male\"; \"M\");\n  %(\"female\"; \"F\"))"
     );
     assert_eq!(
         ok(
             &d,
-            &format!(
-                "{T} | $_:#(:Age; over30 = (:Age > 30); z = (:Age - ($_:Age | mean))) | [..2]"
-            )
+            &format!("{T} | $_:#(:Age; over30 = (:Age > 30); z = (:Age - ($_:Age | mean)))[..2]")
         ),
         "#(@(Age; over30; z);\n  %(22; false; -8.25);\n  %(38; true; 7.75))"
     );
@@ -87,13 +85,13 @@ fn projector_items_evaluate_per_row() {
     assert_eq!(
         ok(
             &d,
-            &format!("{T} | $_:#(:Sex; head = (:Sex | split(\"a\") | [1])) | [..2]")
+            &format!("{T} | $_:#(:Sex; head = (:Sex | split(\"a\")[1])) | $_[..2]")
         ),
         "#(@(Sex; head);\n  %(\"male\"; \"m\");\n  %(\"female\"; \"fem\"))"
     );
     // the stage form, a rename first: the projector all the same
     assert_eq!(
-        ok(&d, &format!("{T} | #(S = :Sex; :Age) | [..2]")),
+        ok(&d, &format!("{T} | #(S = :Sex; :Age)[..2]")),
         "#(@(S; Age);\n  %(\"male\"; 22);\n  %(\"female\"; 38))"
     );
     // a column the row lacks is no column
@@ -111,23 +109,23 @@ fn projector_items_evaluate_per_row() {
 fn the_rest_item() {
     let d = fixture();
     assert_eq!(
-        ok(&d, &format!("{T} | $_:#(:*; over30 = (:Age > 30)) | [..1]")),
+        ok(&d, &format!("{T} | $_:#(:*; over30 = (:Age > 30))[..1]")),
         "#(@(Sex; Class; Age; Fare; over30);\n  %(\"male\"; 1; 22; 7.25; false))"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | $_:#(S = :Sex; :*) | [..1]")),
+        ok(&d, &format!("{T} | $_:#(S = :Sex; :*)[..1]")),
         "#(@(S; Class; Age; Fare);\n  %(\"male\"; 1; 22; 7.25))"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | $_:#(:*; Age = (:Age * 2)) | [..1]")),
+        ok(&d, &format!("{T} | $_:#(:*; Age = (:Age * 2))[..1]")),
         "#(@(Sex; Class; Fare; Age);\n  %(\"male\"; 1; 7.25; 44))"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | $_:#(:Age; :*) | [..1]")),
+        ok(&d, &format!("{T} | $_:#(:Age; :*)[..1]")),
         "#(@(Age; Sex; Class; Fare);\n  %(22; \"male\"; 1; 7.25))"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | #(:*; :Age) | [..1]")),
+        ok(&d, &format!("{T} | #(:*; :Age)[..1]")),
         "#(@(Sex; Class; Fare; Age);\n  %(\"male\"; 1; 7.25; 22))"
     );
     assert_eq!(
@@ -155,25 +153,31 @@ fn map_reads_the_row_and_appends() {
     assert_eq!(
         ok(
             &d,
-            &format!("{T} | [..2] | map((:Age > 30); --to=:Age) | $_:Age")
+            &format!("{T} | $_[..2] | map((:Age > 30); --to=:Age) | $_:Age")
         ),
         "@(false; true)"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | [..2] | map((:Age > 30); --to=:over30)")),
+        ok(
+            &d,
+            &format!("{T} | $_[..2] | map((:Age > 30); --to=:over30)")
+        ),
         "#(@(Sex; Class; Age; Fare; over30);\n  %(\"male\"; 1; 22; 7.25; false);\n  %(\"female\"; 1; 38; 71.5; true))"
     );
     assert_eq!(
         ok(
             &d,
-            &format!("{T} | [..2] | map((:Fare div :Age) | round(2); --to=:Fare) | $_:Fare")
+            &format!("{T} | $_[..2] | map((:Fare div :Age) | round(2); --to=:Fare) | $_:Fare")
         ),
         "@(0.33; 1.88)"
     );
-    let e = err(&d, &format!("{T} | [..1] | map((:index <= 2); --to=:Sex)"));
+    let e = err(
+        &d,
+        &format!("{T} | $_[..1] | map((:index <= 2); --to=:Sex)"),
+    );
     assert!(e.contains("no column 'index'"), "{e}");
     assert_eq!(
-        ok(&d, &format!("{T} | map(lower; --to=:::keys) | [..1]")),
+        ok(&d, &format!("{T} | map(lower; --to=:::keys)[..1]")),
         "#(@(sex; class; age; fare);\n  %(\"male\"; 1; 22; 7.25))"
     );
     assert_eq!(
@@ -200,12 +204,9 @@ fn map_reads_the_row_and_appends() {
 #[test]
 fn a_record_takes_positions() {
     let d = fixture();
-    assert_eq!(
-        ok(&d, "= %(a = 1; b = 2; c = 3) | [..2]"),
-        "%(a = 1; b = 2)"
-    );
-    assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3) | [2]"), "2");
-    assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3) | [-1]"), "3");
+    assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3)[..2]"), "%(a = 1; b = 2)");
+    assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3)[2]"), "2");
+    assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3)[-1]"), "3");
     assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3) | first"), "1");
     assert_eq!(ok(&d, "= %(a = 1; b = 2; c = 3) | last"), "3");
     assert_eq!(
@@ -227,7 +228,7 @@ fn a_record_takes_positions() {
         ok(&d, "/row/*[::Age = 22] | %(a = ::Age; b = 2) @| last"),
         "%(a = 22; b = 2)"
     );
-    assert_eq!(ok(&d, &format!("{T} | $_:Age | [..2]")), "@(22; 38)");
+    assert_eq!(ok(&d, &format!("{T} | $_:Age[..2]")), "@(22; 38)");
 }
 
 /// In value position a comparison distributes over a list on either
@@ -253,7 +254,7 @@ fn comparisons_distribute_and_reduce() {
     assert!(e.contains("differ in length, 2 against 3"), "{e}");
     // a predicate: any
     assert_eq!(ok(&d, "/row/*[::Age = @(22; 35)] @| count"), "2");
-    assert_eq!(ok(&d, &format!("{T} | [:Age > @(30; 40)] | count")), "2");
+    assert_eq!(ok(&d, &format!("{T} | $_[:Age > @(30; 40)] | count")), "2");
     // the reducers
     assert_eq!(ok(&d, "= (@(22; 38; 26) > 35) | any"), "true");
     assert_eq!(ok(&d, "= (@(22; 38; 26) > 35) | all"), "false");

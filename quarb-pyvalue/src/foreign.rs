@@ -154,6 +154,19 @@ def _columns(o):
     raise TypeError(f"{_kind(o)} has no column reading")
 "#;
 
+static HOSTED: OnceLock<()> = OnceLock::new();
+
+/// Say that the interpreter is the host's own: the engine is a
+/// module that interpreter loaded (the `quarb-full` wheel's `qua`),
+/// not a program that embeds one. Its path is the installation's
+/// already, so nothing is added to it: neither an active
+/// virtualenv's packages, which are another installation's there,
+/// nor the prefix of the running program, which is the
+/// interpreter's.
+pub fn interpreter_is_the_hosts() {
+    HOSTED.set(()).ok();
+}
+
 /// The site-packages the embedded interpreter would miss: an
 /// active virtualenv's (`VIRTUAL_ENV`), and the prefix the running
 /// binary was installed under (a wheel's `bin/qua` beside its
@@ -162,7 +175,7 @@ def _columns(o):
 /// count too.
 pub(crate) fn extend_sys_path(py: Python<'_>) -> PyResult<()> {
     static DONE: OnceLock<()> = OnceLock::new();
-    if DONE.get().is_some() {
+    if DONE.get().is_some() || HOSTED.get().is_some() {
         return Ok(());
     }
     DONE.set(()).ok();

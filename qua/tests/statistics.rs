@@ -212,3 +212,104 @@ fn distance_dispersion_and_agreement() {
         ["0.0", ""]
     );
 }
+
+/// A bare association in a body reads the body's context, as `count`
+/// does there (ruling 2026-11-22: "(a) as you recommend, in 0.73"):
+/// both operands are its keys, as the inventory writes it,
+/// `corr{stream}(a; b)`. Until 0.73 the call form took the first key
+/// for a topic to ride, the command was left one key, and the field
+/// answered null without a word, through a spelling the parser
+/// refuses when it is written out.
+#[test]
+fn a_bare_association_in_a_body_reads_its_context() {
+    // a record's field after the aggregation pipe, the piped
+    // spelling beside it
+    close(&floats("/p/* @| %(r = corr(::x; ::y)) | :r"), &[1.0]);
+    close(&floats("/p/* @| %(r = ($_ | corr(::x; ::y))) | :r"), &[1.0]);
+    close(
+        &floats("/p/* @| %(r = spearman(::x; ::y); n = count) | :r"),
+        &[1.0],
+    );
+    close(&floats("/p/* @| (corr(::x; ::y))"), &[1.0]);
+    // per partition under a fold: a rises, b falls
+    close(
+        &floats("/g/* | .k(::k) @|{.k} %(r = corr(::x; ::y)) | :r"),
+        &[1.0, -1.0],
+    );
+    // an aggregate push's body, and records with their fields as keys
+    close(&floats("/p/* | .r@(corr(::x; ::y)) @| $.r"), &[1.0]);
+    close(
+        &floats("/p/* | %(x = ::x; y = ::y) @| %(r = cosine(:x; :y)) | :r"),
+        &[1.0],
+    );
+    // it is the piped form, and prints as it
+    assert_eq!(
+        quarb::expand("/p/* @| %(r = corr(::x; ::y))", &quarb::Defs::default()).unwrap(),
+        "/p/* @| %(r = ($_ | corr(::x; ::y)))"
+    );
+    // the keys are held to what the piped command takes
+    let e = quarb::run("/p/* @| %(r = corr(::x))", &doc()).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("corr needs two value-expression keys"),
+        "{e}"
+    );
+    // on one thread it pairs one read with one read, which is no
+    // association: null, as `| corr(::x; ::y)` is there
+    assert_eq!(
+        values("/p/* | %(r = corr(::x; ::y)) @| [1]"),
+        ["%(r = null)"]
+    );
+}
+
+/// An association after the aggregation pipe that pairs nothing
+/// because its reads are lists says so, as the numeric reducers do
+/// over a stream of lists (ruling 2026-11-22: "1. refuse, as you
+/// recommend"): at the top level over list values, and in a body fed
+/// its context, where the one thread reads its members' list. There
+/// the pairing took each key's first member's value, one pair for the
+/// whole partition, and answered null without a word. What pairs a
+/// number keeps its answer; texts and a single pair stay null.
+#[test]
+fn an_association_whose_reads_are_lists_says_so() {
+    let refused = |q: &str| quarb::run(q, &doc()).unwrap_err().to_string();
+    // list values at the top level
+    let e =
+        refused("= @(%(a = @(1; 2); b = @(3; 4)); %(a = @(5); b = @(6))) | ... @| corr(:a; :b)");
+    assert!(
+        e.contains("corr: the reads are lists, not numbers")
+            && e.contains("'| corr(a; b)' pairs the items each thread holds")
+            && e.contains("'| ... @| corr(a; b)' the items as threads"),
+        "{e}"
+    );
+    // a body fed its context, under a fold and without one
+    let e = refused("/g/* | .k(::k) @|{.k} %(r = ($_ @| corr(::x; ::y)))");
+    assert!(e.contains("corr: the reads are lists, not numbers"), "{e}");
+    let e = refused("/p/* @| %(r = ($_ @| spearman(::x; ::y)))");
+    assert!(
+        e.contains("spearman: the reads are lists, not numbers"),
+        "{e}"
+    );
+    // the two spellings it points at
+    close(
+        &floats("/g/* | .k(::k) @|{.k} %(r = ($_ | corr(::x; ::y))) | :r"),
+        &[1.0, -1.0],
+    );
+    close(&floats("/p/* @| (@@_ | ... @| corr(::x; ::y))"), &[1.0]);
+    // a thread whose read is a list is skipped beside threads that
+    // read numbers
+    close(
+        &floats(
+            "= @(%(a = @(1; 2); b = @(3; 4)); %(a = 5; b = 6); %(a = 6; b = 8); %(a = 7; b = 9)) \
+             | ... @| corr(:a; :b)",
+        ),
+        &[0.9819805060619659],
+    );
+    // no list, no refusal: a text, or one pair, is null as before
+    let null = |q: &str| match quarb::run(q, &doc()).unwrap() {
+        QueryResult::Values(vs) => vs.len() == 1 && matches!(vs[0], Value::Null),
+        _ => false,
+    };
+    assert!(null(r#"/p/* | %(x = ::x; y = "t") @| corr(:x; :y)"#));
+    assert!(null("/p/*[1] @| corr(::x; ::y)"));
+}

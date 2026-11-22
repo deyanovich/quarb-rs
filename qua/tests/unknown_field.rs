@@ -130,19 +130,19 @@ fn a_field_some_record_has_is_quiet() {
 #[test]
 fn a_predicate_reads_the_field() {
     let list = "= @(%(a = 1); %(b = 2); %(a = 3; c = 4)) | ...";
-    let (values, diagnostics) = outcome(&format!("{list} | [:c]"));
+    let (values, diagnostics) = outcome(&format!("{list} @| [:c]"));
     assert_eq!(values, ["%(a = 3; c = 4)"]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let (values, diagnostics) = outcome(&format!("{list} | [!:c]"));
+    let (values, diagnostics) = outcome(&format!("{list} @| [!:c]"));
     assert_eq!(values, ["%(a = 1)", "%(b = 2)"]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let (values, diagnostics) = outcome(&format!("{list} | [:zz = 1]"));
+    let (values, diagnostics) = outcome(&format!("{list} @| [:zz = 1]"));
     assert!(values.is_empty(), "{values:?}");
     assert_eq!(diagnostics, [warning("zz", "a, b, c")]);
-    let (values, diagnostics) = outcome(&format!("{list} | [:zz]"));
+    let (values, diagnostics) = outcome(&format!("{list} @| [:zz]"));
     assert!(values.is_empty(), "{values:?}");
     assert_eq!(diagnostics, [warning("zz", "a, b, c")]);
-    let (values, diagnostics) = outcome(&format!("{list} | [!:zz]"));
+    let (values, diagnostics) = outcome(&format!("{list} @| [!:zz]"));
     assert_eq!(values.len(), 3);
     assert_eq!(diagnostics, [warning("zz", "a, b, c")]);
 }
@@ -175,7 +175,7 @@ fn many_fields_are_named_nearest_first() {
 /// warning names the row's fields.
 #[test]
 fn a_row_out_of_its_table_is_a_record() {
-    for tail in ["[1] | :nosuch", "first | :nosuch"] {
+    for tail in ["$_[1] | :nosuch", "first | :nosuch"] {
         let (values, diagnostics) = outcome(&format!("{T} | {tail}"));
         assert_eq!(values, ["null"], "{tail}");
         assert_eq!(diagnostics, [warning("nosuch", "name, floor")], "{tail}");

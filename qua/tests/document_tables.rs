@@ -125,7 +125,7 @@ fn the_table_reads_its_cells_as_text_and_keeps_the_footer_out() {
         r#"@("Piraeus"; "Koper"; "Rijeka"; "Bar")"#
     );
     assert_eq!(
-        ok(&d, &["//table[1] | # | [[\"Koper\"]]", "ports.html"]),
+        ok(&d, &["//table[1] | #[[\"Koper\"]]", "ports.html"]),
         r#"%(Port = "Koper"; "2022" = "1,017,788"; "2023" = null; Country = "Slovenia")"#
     );
     // numeric text sums where the column stayed text (a percent text

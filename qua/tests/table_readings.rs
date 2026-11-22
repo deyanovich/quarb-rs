@@ -110,7 +110,7 @@ fn pivot_goes_long_to_wide_and_melt_back() {
     );
     // A cell no record fills is null.
     assert_eq!(
-        one(r#"/long/*[::v != 4] | %(::book; ::measure; ::v) @| pivot | [2]"#),
+        one(r#"/long/*[::v != 4] | %(::book; ::measure; ::v) @| pivot | $_[2]"#),
         r#"%(book = "b"; mean = 3; semi = null)"#
     );
     // Two values on one cell refuse.
@@ -125,14 +125,14 @@ fn pivot_goes_long_to_wide_and_melt_back() {
     assert!(e.contains("two values for row 'a', column 'm'"), "{e}");
     // a predicate on the table value filters its rows, each tested
     // as the cursor record; the rows that hold answer as a table
-    assert_eq!(one("/rows/* @| # | [:x > 2] | dim"), "@(2; 3)");
-    assert_eq!(one("/rows/* @| # | [:x > 2] | :book"), r#"@("b"; "c")"#);
-    assert_eq!(one("/rows/* @| # | [:x > 200] | dim"), "@(0; 3)");
+    assert_eq!(one("/rows/* @| #[:x > 2] | dim"), "@(2; 3)");
+    assert_eq!(one("/rows/* @| #[:x > 2] | :book"), r#"@("b"; "c")"#);
+    assert_eq!(one("/rows/* @| #[:x > 200] | dim"), "@(0; 3)");
     assert_eq!(
-        one(r#"/rows/* @| # | [:book = "a" || :y = 6] | :x"#),
+        one(r#"/rows/* @| #[:book = "a" || :y = 6] | :x"#),
         "@(1; 5)"
     );
-    assert_eq!(one("= #(%(1; 2); %(3; 4)) | [:1 > 2] | @"), "@(3; 4)");
+    assert_eq!(one("= #(%(1; 2); %(3; 4))[:1 > 2] | @"), "@(@(3; 4))");
     // melt on the table value: the long table itself, the ids
     // then `variable` and `value`
     assert_eq!(
@@ -273,13 +273,16 @@ fn the_table_literal_its_laws_and_its_readings() {
     // the ruled access: a row by position, a slice as a table,
     // `rows`/`columns` as the sigils, `header`, `dim`, the array
     // face's columns keyed by position and read with `:2`
-    assert_eq!(one(&format!("{t} | [2]")), r#"%(name = "Allen"; age = 35)"#);
     assert_eq!(
-        one(&format!("{t} | [-1]")),
+        one(&format!("{t} | $_[2]")),
         r#"%(name = "Allen"; age = 35)"#
     );
     assert_eq!(
-        one(&format!("{t} | [..1]")),
+        one(&format!("{t} | $_[-1]")),
+        r#"%(name = "Allen"; age = 35)"#
+    );
+    assert_eq!(
+        one(&format!("{t} | $_[..1]")),
         "#(@(name; age);\n  %(\"Braund\"; 22))"
     );
     assert_eq!(
@@ -309,20 +312,23 @@ fn the_table_literal_its_laws_and_its_readings() {
         ),
         "{e}"
     );
-    assert_eq!(one("= #(%(1; 2); %(3; 4)) | [1]"), "@(1; 2)");
-    assert!(refuse("= 5 | [2]").contains("whole-context"));
+    assert_eq!(one("= #(%(1; 2); %(3; 4))[1]"), "@(1; 2)");
+    // a position piped onto the topic is retired (ruling 2026-11-21),
+    // whatever the topic holds
+    assert!(refuse("= 5 | [2]").contains("'| [2]' is retired"));
+    assert!(refuse("= 5[2]").contains("a number has no index"));
     // over nodes, each contributes the record of its properties
     assert_eq!(
         one("/rows/* @| # | header"),
         "@(:book<*; text>; :x<*; int>; :y<*; int>)"
     );
     assert_eq!(one("/rows/* @| # | dim"), "@(3; 3)");
-    assert_eq!(one("/rows/* @| # | [2]"), r#"%(book = "b"; x = 3; y = 4)"#);
+    assert_eq!(one("/rows/* @| #[2]"), r#"%(book = "b"; x = 3; y = 4)"#);
     // on a list value, `| [n]` is the item and `| [a..b]` the sublist
-    assert_eq!(one("= #(%(1; 2); %(3; 4)) | [2] | [1]"), "3");
-    assert_eq!(one("= @(5; 6; 7) | [-1]"), "7");
-    assert_eq!(one("= @(5; 6; 7) | [2..]"), "@(6; 7)");
-    assert_eq!(one("= @(5; 6; 7) | [..2]"), "@(5; 6)");
+    assert_eq!(one("= #(%(1; 2); %(3; 4))[2] | $_[1]"), "3");
+    assert_eq!(one("= @(5; 6; 7)[-1]"), "7");
+    assert_eq!(one("= @(5; 6; 7)[2..]"), "@(6; 7)");
+    assert_eq!(one("= @(5; 6; 7)[..2]"), "@(5; 6)");
     // value indexing: brackets glued to a value expression
     let t3 = r#"#(@(name; age); %("Braund"; 22); %("Allen"; 35); %("Heikkinen"; 26))"#;
     assert_eq!(one("= @(1; 2; 3)[2]"), "2");
@@ -491,14 +497,14 @@ fn the_record_array_is_a_list_of_records() {
         r#"[{"a": 1, "b": 2}, {"a": 3, "b": 4}]"#
     );
     assert_eq!(
-        one(r#"= @%(@(a; b); %(1; 2); %(3; 4)) | [2]"#),
+        one(r#"= @%(@(a; b); %(1; 2); %(3; 4))[2]"#),
         r#"%(a = 3; b = 4)"#
     );
     assert_eq!(
         one(r#"= @%(@(a; b); %(1; 2); %(3; 4)) | # | dim"#),
         "@(2; 2)"
     );
-    assert_eq!(one(r#"= 0 | @%(@(a); %(1); %(2)) | [1]"#), r#"%(a = 1)"#);
+    assert_eq!(one(r#"= 0 | @%(@(a); %(1); %(2))[1]"#), r#"%(a = 1)"#);
     // the header is required; more positional values than names refuse
     let e = run(r#"= @%(%(1; 2))"#).unwrap_err().to_string();
     assert!(e.contains("header"), "{e}");
@@ -586,7 +592,7 @@ fn the_header_is_typed_and_a_declared_header_casts() {
         one(&format!("{t} | header")),
         "@(:name<*; text>; :age<*; int>)"
     );
-    assert_eq!(one(&format!("{t} | header | [2]")), ":age<*; int>");
+    assert_eq!(one(&format!("{t} | header[2]")), ":age<*; int>");
     assert_eq!(one(&format!("{t} | keys")), r#"@("name"; "age")"#);
     assert_eq!(one(&format!("{t} | type")), r#"@("text"; "int")"#);
     // a list of records: the union, typed over the records
@@ -690,7 +696,7 @@ fn the_header_is_typed_and_a_declared_header_casts() {
         "@(:age<float>)"
     );
     assert_eq!(
-        one(&format!("{t} | .t | $.t:@(:age<float>) | [1] | [1] | type")),
+        one(&format!("{t} | .t | $.t:@(:age<float>)[1] | $_[1] | type")),
         "float"
     );
 }

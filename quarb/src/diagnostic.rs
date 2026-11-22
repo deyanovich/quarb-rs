@@ -330,6 +330,41 @@ codes! {
     /// no numeric reading under `sqrt`, a boolean under `round`): each
     /// answered null; one warning per command, counting them.
     NOT_NUMERIC,
+    /// Warning: a unit trait on a value the query holds (`$.d<_h>`)
+    /// met values that are no quantity (a bare number, text, a
+    /// boolean): it only converts there (ruling 2026-11-21, the split
+    /// by position), so each answered null; one warning per spelling,
+    /// counting them and naming the spelling that reads them. Quiet
+    /// on null and on a quantity of another dimension.
+    NOT_A_QUANTITY,
+    /// Info: a spelling accepted beside its canonical form was read,
+    /// a condition after the plain pipe (`| [cond]`, canonical `@|
+    /// [cond]`, ruling 2026-11-21); once per spelling, naming the
+    /// canonical form.
+    CANONICAL_FORM,
+    /// Warning: a reducer of numbers, `min`, `max` or an association
+    /// met lists beside the values it takes and skipped them, the
+    /// answer being that of the rest (ruling 2026-11-22: "cover the
+    /// warning as well"); one warning per command, counting them and
+    /// showing the first. Where nothing is taken the command is
+    /// refused instead.
+    LISTS_SKIPPED,
+    /// Warning: inside a parenthesized pipeline a command of the
+    /// aggregation pipe was handed one thread whose topic is a list
+    /// (ruling 2026-11-22: "yes inside parentheses"). It reads the
+    /// thread, where until 0.73 the list was opened into its items
+    /// first; one warning per command, counting the times and showing
+    /// the first list. Quiet where the command refuses the list
+    /// itself (`sum`), and at the top level, where a list in one
+    /// thread was always one thread.
+    LONE_LIST,
+    /// Warning: a stage that reads a value (a value command, an
+    /// operator at the head of a stage, a reducer of values) met
+    /// threads standing on a node with nothing projected: each
+    /// answered null, or false to a comparison (ruling 2026-11-21);
+    /// one warning per stage, counting them, naming the first node
+    /// and the projection to write before it.
+    NOT_A_VALUE,
     /// Warning: a step names a label that the surface its source
     /// declares lacks (a table's keys); the labels there are named. A
     /// source that declares nothing raises nothing (ruling 2026-11-10).

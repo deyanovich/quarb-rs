@@ -230,7 +230,7 @@ fn stage_record(i: usize, p: &PStep, staged: bool) -> qt::Stage {
             r.projectionkind = Some(kind.into());
         }
         PKind::Command(st) => match st {
-            Command::Filter(e) => {
+            Command::Filter(e) | Command::Select(Predicate::Expr(e)) => {
                 r.kind = "filter".into();
                 r.predicate = Some(unparse::pred_expr(e));
             }
@@ -692,7 +692,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
     fn command(&mut self, at: i64, prev: &[Th], st: &Command) -> Result<Vec<Th>> {
         let trace = Correlation::default();
         match st {
-            Command::Filter(_) => {
+            Command::Filter(_) | Command::Select(Predicate::Expr(_)) => {
                 let mut next = Vec::new();
                 for (i, th) in prev.iter().enumerate() {
                     let Some(u) = th.node else {

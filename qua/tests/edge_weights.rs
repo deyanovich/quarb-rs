@@ -343,15 +343,15 @@ fn the_braces_stack_and_a_rule_folds_the_legs() {
         "Sardis\nSusa"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){;120_parasang}{;10_d} | $-:total"),
-        "null\n3_d"
+        q("/stations/*[::id = 1](->stage){;120_parasang}{;10_d} | $total"),
+        "0_d\n3_d"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){1;}{;120_parasang} | $-:costs"),
+        q("/stations/*[::id = 1](->stage){1;}{;120_parasang} | @total"),
         "@(1; 18_parasang)\n@(2; 112.5_parasang)"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){1;} | $-:costs"),
+        q("/stations/*[::id = 1](->stage){1;} | @total"),
         "@(1)\n@(2)"
     );
     // max and min fold the extreme leg
@@ -363,18 +363,20 @@ fn the_braces_stack_and_a_rule_folds_the_legs() {
         q("/stations/*[::id = 1](->stage){max:;10_d} | ::name"),
         "Sardis\nSusa"
     );
+    // at the start no leg is taken: a sum stands at zero there, an
+    // extreme has no value yet (ruling 2026-11-21)
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){min:;10_d} | $-:costs"),
-        "null\n@(3_d)\n@(3_d)"
+        q("/stations/*[::id = 1](->stage){min:;10_d} | @total"),
+        "@(null)\n@(3_d)\n@(3_d)"
     );
     // a zero floor — the boundless idiom — keeps the written unit's
     // factor: days, not seconds labelled days
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){min:0_d;} | $-:total"),
+        q("/stations/*[::id = 1](->stage){min:0_d;} | $total"),
         "null\n3_d\n3_d"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){max:0_parasang;} | $-:total"),
+        q("/stations/*[::id = 1](->stage){max:0_parasang;} | $total"),
         "null\n18_parasang\n94.5_parasang"
     );
     // the refusals
@@ -431,8 +433,8 @@ fn a_signed_weight_takes_a_rule() {
         "Ecbatana\nSusa\nSardis"
     );
     assert_eq!(
-        q("/stations/*[::id = 3](<-stage){abs:;60_h} | $-:costs"),
-        "null\n@(48_h)"
+        q("/stations/*[::id = 3](<-stage){abs:;60_h} | @total"),
+        "@(0_h)\n@(48_h)"
     );
     // forward, max bounds the longest leg where the sum bounds the walk
     assert_eq!(
@@ -543,8 +545,8 @@ fn a_typed_clause_reads_a_bare_number_in_its_unit() {
         "Sardis\nSusa"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){;10_scene} | $-:total"),
-        "null\n2_scene\n7_scene"
+        q("/stations/*[::id = 1](->stage){;10_scene} | $total"),
+        "0_scene\n2_scene\n7_scene"
     );
     // the unit is built in or declared; the column holds numbers
     for (name, clause, expect) in [
@@ -602,17 +604,17 @@ fn a_typed_potential_reads_a_bare_number_in_its_unit() {
     );
     // rise and fall over the two legs: +450, then −200
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){rise:;1000_m} | $-:costs"),
-        "null\n@(450_m)\n@(450_m)"
+        q("/stations/*[::id = 1](->stage){rise:;1000_m} | @total"),
+        "@(0_m)\n@(450_m)\n@(450_m)"
     );
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){fall:;1000_m} | $-:costs"),
-        "null\n@(0_m)\n@(200_m)"
+        q("/stations/*[::id = 1](->stage){fall:;1000_m} | @total"),
+        "@(0_m)\n@(0_m)\n@(200_m)"
     );
     // the cost prints in the brace's written unit
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){rise:;1_km} | $-:total"),
-        "null\n0.45_km\n0.45_km"
+        q("/stations/*[::id = 1](->stage){rise:;1_km} | $total"),
+        "0_km\n0.45_km\n0.45_km"
     );
     // a bare number without a type is no potential, never a time
     for (name, stmt, expect) in [
@@ -688,12 +690,12 @@ fn a_star_unit_brace_names_the_dimension_and_an_absent_floor_is_no_bound() {
     let q = |query: &str| ok(&d, &[&m[..], &[query, "roads.db"]].concat());
     // every walk, its cost in the unit the brace writes
     assert_eq!(
-        r("/stations/*[::id = 1](->stage){*_parasang} | $-:total"),
-        "null\n18_parasang\n112.5_parasang"
+        r("/stations/*[::id = 1](->stage){*_parasang} | $total"),
+        "0_parasang\n18_parasang\n112.5_parasang"
     );
     assert_eq!(
-        r("/stations/*[::id = 1](->stage){*_km} | $-:total"),
-        "null\n99.9_km\n624.375_km"
+        r("/stations/*[::id = 1](->stage){*_km} | $total"),
+        "0_km\n99.9_km\n624.375_km"
     );
     assert_eq!(
         r("/stations/*[::id = 1](->stage){*_d} | ::name"),
@@ -701,13 +703,29 @@ fn a_star_unit_brace_names_the_dimension_and_an_absent_floor_is_no_bound() {
     );
     // a rule takes the star unit: the extreme leg, signed
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){min:*_m} | $-:total"),
+        q("/stations/*[::id = 1](->stage){min:*_m} | $total"),
         "null\n450_m\n-200_m"
     );
     // the braces stack with a star unit among them
     assert_eq!(
-        q("/stations/*[::id = 1](->stage){1;}{*_d}{min:*_m} | $-:costs"),
+        q("/stations/*[::id = 1](->stage){1;}{*_d}{min:*_m} | @total"),
         "@(1; 3_d; 450_m)\n@(2; 21.9_d; -200_m)"
+    );
+    // a unit in the list's brackets keeps the total of that
+    // dimension, as it is written; under the unit trait the list
+    // converts item by item, the count brace's number null
+    // (rulings 2026-11-21)
+    assert_eq!(
+        q("/stations/*[::id = 1](->stage){1;}{*_d}{min:*_m} | @total[<_h>]"),
+        "@(3_d)\n@(21.9_d)"
+    );
+    assert_eq!(
+        q("/stations/*[::id = 1](->stage){1;}{*_d}{min:*_m} | @total[<_m>][1]"),
+        "450_m\n-200_m"
+    );
+    assert_eq!(
+        q("/stations/*[::id = 1](->stage){1;}{*_d}{min:*_m} | @total<_d>"),
+        "@(null; 3_d; null)\n@(null; 21.9_d; null)"
     );
     // an absent floor is no bound: the descent passes it
     assert_eq!(
@@ -839,8 +857,8 @@ fn a_typed_clause_on_a_quantity_column_checks_the_dimension_and_shows_its_unit()
     );
     // a total prints in the brace's unit, as before
     assert_eq!(
-        q("shown", "/stations/*[::id = 1](->stage){;30_d} | $-:total"),
-        "null\n3_d\n21.9_d"
+        q("shown", "/stations/*[::id = 1](->stage){;30_d} | $total"),
+        "0_d\n3_d\n21.9_d"
     );
     // the cells' own unit as the type changes nothing
     model(

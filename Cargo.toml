@@ -71,6 +71,7 @@ members = [
     "quarb-calc",
     "quai",
     "quarb-py",
+    "quarb-full-py",
     "quarb-pyvalue",
     "quarb-lib-graph",
     "quarb-lib-morph",
@@ -109,7 +110,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.72.0"
+version = "0.73.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["Bojan Durickovic <dev@deyanovich.org>"]

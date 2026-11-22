@@ -239,11 +239,12 @@ impl QueryArbor {
         if let Some(p) = &b.projection {
             self.walk_projection(p, id);
         }
-        // the branch's own chain of fields: each a `field` (or a
-        // `value-meta`) of the topic, as the same read is over a pipe
-        for f in &b.fields {
-            if let Command::Expr(op) = crate::syntax::parser::field_of_topic(f.clone()) {
-                self.walk_operand(&op, id);
+        // the branch's own chain after its projection: each a `field`
+        // (or a `value-meta`) or an `index` of the topic, as the same
+        // read is over a pipe
+        for c in &b.fields {
+            if let Command::Expr(op) = c {
+                self.walk_operand(op, id);
             }
         }
     }
@@ -722,6 +723,7 @@ impl QueryArbor {
                 let spelling = match op {
                     crate::syntax::ast::ArithOp::Add => "+",
                     crate::syntax::ast::ArithOp::Sub => "-",
+                    crate::syntax::ast::ArithOp::Monus => "-.",
                     crate::syntax::ast::ArithOp::Mul => "*",
                     crate::syntax::ast::ArithOp::Div => "div",
                     crate::syntax::ast::ArithOp::IDiv => "idiv",
@@ -1049,6 +1051,24 @@ impl QueryArbor {
             Operand::Ordinal => {
                 self.intern(Some("ordinal"), Vec::new(), Some(parent));
             }
+            Operand::StepsTaken => {
+                self.intern(Some("steps"), Vec::new(), Some(parent));
+            }
+            // `$iter`, `$steps2`, …: a fact of an enclosing
+            // quantifier, by its word and its level (2026-11-21).
+            // The list, `@total`, is the plural kind `facts`, as
+            // `@_` is `topics` beside `topic`.
+            Operand::WalkFact { fact, level } => {
+                let props = vec![
+                    ("name".to_string(), Value::Str(fact.word().to_string())),
+                    ("level".to_string(), Value::Int(*level as i64)),
+                ];
+                let kind = match fact {
+                    crate::syntax::ast::WalkFact::Totals => "facts",
+                    _ => "fact",
+                };
+                self.intern(Some(kind), props, Some(parent));
+            }
             Operand::Capture(n) => {
                 self.intern(
                     Some("capture"),
@@ -1343,13 +1363,18 @@ impl QueryArbor {
                     Some(parent),
                 );
             }
+            // the thread filter is a `filter` whichever pipe it was
+            // written after: `@| [cond]` (canonical, a condition in
+            // select position) and `| [cond]` are one command to
+            // whatever reads the query's arbor, the bridges and the
+            // planner among them
+            Command::Select(Predicate::Expr(e)) | Command::Filter(e) => {
+                let id = self.intern(Some("filter"), Vec::new(), Some(parent));
+                self.walk_pred_expr(e, id);
+            }
             Command::Select(p) => {
                 let id = self.intern(Some("select"), Vec::new(), Some(parent));
                 self.walk_predicate(p, id);
-            }
-            Command::Filter(e) => {
-                let id = self.intern(Some("filter"), Vec::new(), Some(parent));
-                self.walk_pred_expr(e, id);
             }
             Command::Recall(r) => {
                 self.intern(
@@ -2096,6 +2121,8 @@ fn cmp_spelling(op: crate::syntax::ast::CmpOp) -> &'static str {
         CmpOp::Contains => "*=",
         CmpOp::Within => "<<=",
         CmpOp::Encloses => ">>=",
+        CmpOp::NotWithin => "!<<=",
+        CmpOp::NotEncloses => "!>>=",
     }
 }
 
@@ -2517,7 +2544,7 @@ mod tests {
     #[test]
     fn every_reflected_node_carries_its_form() {
         let arbor = QueryArbor::parse(
-            r#"/a/b<x>[::n > 1 && ::m *= "q"] | .k(::k) | ::k @|{.k} %(s = (@_ @| sum)) @| top(2; :s)"#,
+            r#"/a/b<x>[::n > 1 && ::m *= "q"] | .k(::k) | ::k @|{.k} %(s = (@_ | sum)) @| top(2; :s)"#,
         )
         .unwrap();
         let missing: Vec<String> = arbor

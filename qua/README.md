@@ -112,10 +112,13 @@ reading of a stream (records a frame, lists an array, values a
 sample); `| @` (`rows`) yields each row as the table has it, a
 record under a header or a list on the array face; `| %` (`columns`)
 a record of lists keyed by the header or by position (`1`, `2`, …,
-read with `:2`); `| [n]` a row and `| [a..b]` a slice; `| header`
-the names (null on the array face) and `| dim` the shape; `:age` a
-column. Brackets glued to a value expression index it: `v[2]` the
-item, `v[2..]` the sublist, `t[2]` the row, `t[2..3]` the rows,
+read with `:2`); `| header` the names (null on the array face) and
+`| dim` the shape; `:age` a column. Brackets read inside what
+stands before them, a value, a command's answer or a projection:
+`v[2]` the item, `v[2..]` the sublist, `t[2]` the row, `t[2..3]`
+the rows, `#[2]` the second row of the table just built,
+`::tags[1]` the first tag (after a pipe a bracket is a condition
+on the thread),
 `t[2; "age"]` or `t[2; 1]` the cell (`| cell(2; "age")` on the pipe),
 a range in either position a column slice, a row slice or a
 sub-table; `row-to-header` and `header-to-row` move the first row
@@ -131,13 +134,13 @@ records (as `@| pretty` was; `table` and `--table` stay accepted
 through 0.37), `| pretty` after a table value for the aligned grid,
 and on any value a pretty print, a record one field per line, a list
 one item per line; `| csv` after a table value serializes it as
-`| json` does. A table prints as its literal with the header and each row
-on a line of its own, so the output pastes back as the constructor,
-and it crosses into a library command as its rows, so the frame or
-the matrix is made of it:
+`| json` does. A table prints as its literal with the header and
+each row on a line of its own, so the output pastes back as the
+constructor, and it crosses into a library command as its rows, so
+the frame or the matrix is made of it:
 
 ```sh
-qua '= #(@(name; age); %("Braund"; 22); %("Allen"; 35)) | [2]'
+qua '= #(@(name; age); %("Braund"; 22); %("Allen"; 35))[2]'
 qua '/measures/* | %(::book; ::mean; ::semi) @| # @| sklearn:cluster.KMeans.fit_predict(3)' shelf.db
 qua '/measures/* | %(::book; ::mean; ::semi) @| # | header' shelf.db
 qua '/measures/* | %(::book; ::mean; ::semi) @| # @| csv' shelf.db

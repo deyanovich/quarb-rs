@@ -624,7 +624,7 @@ fn a_colon_in_a_sources_title_is_one_name() {
     // `stack`, which undoes it
     assert_eq!(
         v("| $_[2..2] | @"),
-        "%(k = \"y\"; a = %(p = 5; q = null); b = %(p = 6; q = null))"
+        "@(%(k = \"y\"; a = %(p = 5; q = null); b = %(p = 6; q = null)))"
     );
     assert_eq!(
         v(r#"| #(:k; :"a:p") | @"#),
@@ -645,11 +645,11 @@ fn a_colon_in_a_sources_title_is_one_name() {
     // name whatever it holds.
     assert_eq!(
         ok(&d, &["= #(@(bar:A; bar:B; baz); %(1; 2; 3)) | @"]),
-        "%(bar = %(A = 1; B = 2); baz = 3)"
+        "@(%(bar = %(A = 1; B = 2); baz = 3))"
     );
     assert_eq!(
         ok(&d, &[r#"= #(@("bar:A"; "bar:B"; baz); %(1; 2; 3)) | @"#]),
-        r#"%("bar:A" = 1; "bar:B" = 2; baz = 3)"#
+        r#"@(%("bar:A" = 1; "bar:B" = 2; baz = 3))"#
     );
     // The printed table reads back as it was: a levelled column as
     // its path, a segment that is no bare word quoted, a title with
@@ -778,18 +778,18 @@ fn the_proximal_marker_under_a_budget_keeps_the_lightest() {
     // two towns at the least fare: both, and no dearer one
     assert_eq!(q(r#"(->leg){*_EUR}[::code != "S"]? | ::code"#), "X\nB");
     assert_eq!(
-        q(r#"(->leg){*_EUR}[::code != "S"]? | $-:total"#),
+        q(r#"(->leg){*_EUR}[::code != "S"]? | $total"#),
         "10_EUR\n10_EUR"
     );
     // the start stands at zero, and is the lightest where the guard
     // admits it
     assert_eq!(q("(->leg){*_EUR}? | ::code"), "S");
     // one town named: its lightest walk, as before
-    assert_eq!(q(r#"(->leg){*_EUR}[::code = "T"]? | $-:total"#), "20_EUR");
+    assert_eq!(q(r#"(->leg){*_EUR}[::code = "T"]? | $total"#), "20_EUR");
     // two walks tie at the greatest (S > A > T and S > A > X > T):
     // the reach never merges, so both answer
     assert_eq!(
-        q(r#"(->leg){*_EUR}[::code = "T"]! | $-:total"#),
+        q(r#"(->leg){*_EUR}[::code = "T"]! | $total"#),
         "110_EUR\n110_EUR"
     );
 }
@@ -815,23 +815,17 @@ fn the_lightest_walk_honours_every_brace() {
     // the cheap way into X is too slow to go on to V; the dear way
     // fits, and was never tried
     assert_eq!(
-        q(r#"(->leg){;15_h}{*_EUR}[::code = "V"]? | $-:total"#),
+        q(r#"(->leg){;15_h}{*_EUR}[::code = "V"]? | $total"#),
         "105_EUR"
     );
     // a count brace: no walk of one step reaches T (it answered the
     // walk of two)
-    assert_eq!(q(r#"(->leg){;1}{*_EUR}[::code = "T"]? | $-:total"#), "");
+    assert_eq!(q(r#"(->leg){;1}{*_EUR}[::code = "T"]? | $total"#), "");
     // a floor: the walk into X under it is not the answer
-    assert_eq!(
-        q(r#"(->leg){15_EUR;}[::code = "X"]? | $-:total"#),
-        "100_EUR"
-    );
+    assert_eq!(q(r#"(->leg){15_EUR;}[::code = "X"]? | $total"#), "100_EUR");
     // `min:` falls along a walk: the least over the walks, by X > T
     // and by A > X > T alike, two walks and two answers
-    assert_eq!(
-        q(r#"(->leg){min:*_t}[::code = "T"]? | $-:total"#),
-        "1_t\n1_t"
-    );
+    assert_eq!(q(r#"(->leg){min:*_t}[::code = "T"]? | $total"#), "1_t\n1_t");
     // At the quantifier bound a walk that could have gone on to a
     // lighter survivor refuses (the search ended in silence); an
     // answer nothing cut could undercut stands.
@@ -847,7 +841,7 @@ fn the_lightest_walk_honours_every_brace() {
             ],
         )
     };
-    let (success, _, err) = bound(r#"(->leg){*_EUR}[::code = "T"]? | $-:total"#);
+    let (success, _, err) = bound(r#"(->leg){*_EUR}[::code = "T"]? | $total"#);
     assert!(!success);
     assert!(
         err.contains("the lightest walk would be silently incomplete"),
@@ -1074,7 +1068,7 @@ fn the_seven_rulings_on_tables_and_casts() {
          %(2013-01-02; \"B\"; \"y\"; 20))"
     );
     assert_eq!(
-        q(&format!("= {t} | melt(k) | :::index | [1]")),
+        q(&format!("= {t} | melt(k) | :::index[1]")),
         r#"%(date = 2013-01-01; variable = "A")"#
     );
 
@@ -1207,24 +1201,26 @@ fn a_nested_predicate_reads_the_outer_threads_captures() {
 /// ruling of 2026-11-10). One target per thread, over a directed
 /// link walked back and under a cost function too. Where two walks
 /// from one start tie, both answer (the reach never merges): from A
-/// the leg to T and the way by X are 60 EUR each, two rows.
+/// the leg to T and the way by X are 60 EUR each, two rows. The
+/// target reaches itself in no leg: a sum of zero there, and under
+/// `min:` no value (ruling 2026-11-21; null for both until 0.73).
 #[test]
 fn a_fork_then_a_reach_is_the_table_of_least_totals() {
     let d = legs("fork");
     let q = |query: &str| ok(&d, &["--model", "legs.model", query, "legs.json"]);
     assert_eq!(
-        q(r#"/towns/* | .t(::code) | (<-leg){*_EUR}[::code = "S"]? | %(to = $.t; d = $-:total)"#),
-        "%(to = \"S\"; d = null)\n%(to = \"X\"; d = 10_EUR)\n%(to = \"A\"; d = 50_EUR)\n\
+        q(r#"/towns/* | .t(::code) | (<-leg){*_EUR}[::code = "S"]? | %(to = $.t; d = $total)"#),
+        "%(to = \"S\"; d = 0_EUR)\n%(to = \"X\"; d = 10_EUR)\n%(to = \"A\"; d = 50_EUR)\n\
          %(to = \"T\"; d = 20_EUR)\n%(to = \"B\"; d = 10_EUR)\n%(to = \"V\"; d = 15_EUR)"
     );
     assert_eq!(
-        q(r#"/towns/* | .t(::code) | (->leg){*_EUR}[::code = "T"]? | %(from = $.t; d = $-:total)"#),
+        q(r#"/towns/* | .t(::code) | (->leg){*_EUR}[::code = "T"]? | %(from = $.t; d = $total)"#),
         "%(from = \"S\"; d = 20_EUR)\n%(from = \"X\"; d = 10_EUR)\n%(from = \"A\"; d = 60_EUR)\n\
-         %(from = \"A\"; d = 60_EUR)\n%(from = \"T\"; d = null)"
+         %(from = \"A\"; d = 60_EUR)\n%(from = \"T\"; d = 0_EUR)"
     );
     // the widest way to each, the least capacity along it
     assert_eq!(
-        q(r#"/towns/* | .t(::code) | (<-leg){min:*_t}[::code = "S"]! | %(to = $.t; d = $-:total)"#),
+        q(r#"/towns/* | .t(::code) | (<-leg){min:*_t}[::code = "S"]! | %(to = $.t; d = $total)"#),
         "%(to = \"S\"; d = null)\n%(to = \"X\"; d = 10_t)\n%(to = \"A\"; d = 5_t)\n\
          %(to = \"T\"; d = 5_t)\n%(to = \"B\"; d = 3_t)\n%(to = \"V\"; d = 4_t)"
     );
@@ -1485,7 +1481,7 @@ fn the_lightest_reach_answers_every_tied_walk() {
     // a recorded route under one brace: the search, the one walk
     assert_eq!(
         q(
-            r#"/towns/*[::code = "S"](->leg .(::code)){*_EUR}[::code = "T"]? | %(route = (@. | join(" > ")); t = $-:total)"#
+            r#"/towns/*[::code = "S"](->leg .(::code)){*_EUR}[::code = "T"]? | %(route = (@. | join(" > ")); t = $total)"#
         ),
         r#"%(route = "X > T"; t = 20_EUR)"#
     );
@@ -1500,7 +1496,7 @@ fn the_lightest_reach_answers_every_tied_walk() {
     )
     .unwrap();
     let tie = |query: &str| ok(&d, &["--model", "legs.model", query, "tie.json"]);
-    let route = r#"| %(route = (@. | join(" > ")); t = $-:total)"#;
+    let route = r#"| %(route = (@. | join(" > ")); t = $total)"#;
     let both = "%(route = \"P > T\"; t = 2_h)\n%(route = \"Q > T\"; t = 2_h)";
     // under two braces (the exact walk) and under one (the search by
     // total), the same two routes
@@ -1714,7 +1710,7 @@ fn a_header_with_levels_reads_nested() {
             &d,
             &["= @(1; 2; 3) | #(--header=@(:bar:@(:A<int>; :B<float>); :baz)) | @"]
         ),
-        "%(bar = %(A = 1; B = 2.0); baz = 3)"
+        "@(%(bar = %(A = 1; B = 2.0); baz = 3))"
     );
     // written, over a table: its columns chosen and cast, the
     // declarations read back as written
@@ -1813,7 +1809,7 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
     let from_s = |tail: &str| format!(r#"/towns/*[::code = "S"]{tail}"#);
     let q = |tail: &str| ok(&d, &["--model", "fork.model", &from_s(tail), "fork.json"]);
     let no = |tail: &str| refused(&d, &["--model", "fork.model", &from_s(tail), "fork.json"]);
-    let route = r#"| %(route = (@. | join(" > ")); c = $-:costs)"#;
+    let route = r#"| %(route = (@. | join(" > ")); c = @total)"#;
     let by_p = r#"%(route = "P > T"; c = @(2_EUR; 3_h))"#;
     let by_q = r#"%(route = "Q > T"; c = @(3_EUR; 3_h))"#;
 
@@ -1835,11 +1831,11 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
     // differ in a cost, two that print alike and read each its own
     // arriving edge
     assert_eq!(
-        q(r#"(->leg){;10_EUR}{*_h}[::code = "T"]? | %(::code; c = $-:costs)"#),
+        q(r#"(->leg){;10_EUR}{*_h}[::code = "T"]? | %(::code; c = @total)"#),
         "%(code = \"T\"; c = @(2_EUR; 3_h))\n%(code = \"T\"; c = @(3_EUR; 3_h))"
     );
     assert_eq!(
-        q(r#"(->leg){*_h}[::code = "T"]? | %(::code; t = $-:total)"#),
+        q(r#"(->leg){*_h}[::code = "T"]? | %(::code; t = $total)"#),
         "%(code = \"T\"; t = 3_h)\n%(code = \"T\"; t = 3_h)"
     );
     assert_eq!(
@@ -1848,7 +1844,7 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
     );
     // by round first: the rail in one, then the two walks by the legs
     assert_eq!(
-        q(r#"(->*){*_h}[::code = "T"]? | %(::code; via = $-; t = $-:total)"#),
+        q(r#"(->*){*_h}[::code = "T"]? | %(::code; via = $-; t = $total)"#),
         "%(code = \"T\"; via = \"rail\"; t = 3_h)\n%(code = \"T\"; via = \"leg\"; t = 3_h)\n\
          %(code = \"T\"; via = \"leg\"; t = 3_h)"
     );
@@ -1874,7 +1870,7 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
         by_q
     );
     // a count brace with a selector selects by the steps
-    let hops = r#"| %(route = (@. | join(" > ")); via = $-; h = $-:steps)"#;
+    let hops = r#"| %(route = (@. | join(" > ")); via = $-; h = $steps)"#;
     assert_eq!(
         q(&format!(
             r#"(->* .(::code)){{1;3}}?{{*_h}}[::code = "T"]? {hops}"#
@@ -2320,9 +2316,9 @@ fn the_navop_wildcard_hands_its_edges_over() {
     assert_eq!(q(r#"~leg[::code = "T"] | $-::id"#), "1\n2");
     assert_eq!(q(r#"~*[::code = "T"] | $-::fare"#), "9\n4");
     // and the lightest reach reads the cheaper leg
-    assert_eq!(q(r#"(--leg){*_EUR}[::code = "T"]? | $-:total"#), "4_EUR");
-    assert_eq!(q(r#"(~leg){*_EUR}[::code = "T"]? | $-:total"#), "4_EUR");
-    assert_eq!(q(r#"(~*){*_EUR}[::code = "T"]? | $-:total"#), "4_EUR");
+    assert_eq!(q(r#"(--leg){*_EUR}[::code = "T"]? | $total"#), "4_EUR");
+    assert_eq!(q(r#"(~leg){*_EUR}[::code = "T"]? | $total"#), "4_EUR");
+    assert_eq!(q(r#"(~*){*_EUR}[::code = "T"]? | $total"#), "4_EUR");
 }
 
 /// Five rows of the review's pipeline table, each a short fix.
@@ -2398,20 +2394,28 @@ fn five_rows_of_the_pipeline_review() {
 #[test]
 fn an_expansion_the_fill_does_not_reach_is_refused() {
     let d = fixture("unfilled");
-    for q in [
-        "= 2 | q(@(5;6;7)[${$_}]) | :unq",
-        "= 2 | q(#(@(a; b); %(${$_}; 9))) | :unq",
-    ] {
+    for q in ["= 2 | q(#(@(a; b); %(${$_}; 9))) | :unq"] {
         let e = refused(&d, &[q]);
         assert!(
             e.contains("expansion '${$_}' in a template stands where the template is not filled"),
             "{q}: {e}"
         );
     }
-    // where the fill reaches, it fills as before
+    // where the fill reaches, it fills: a value's bracket is filled
+    // now (it was among the places the fill did not reach, and the
+    // piped bracket was where a template computed an index; the
+    // piped position is retired, ruling 2026-11-21)
     assert_eq!(
-        ok(&d, &["= 2 | q(@(5; 6; 7) | [${$_}]) | :unq"]),
-        "@(5; 6; 7) | [2]"
+        ok(&d, &["= 2 | q(@(5;6;7)[${$_}]) | :unq"]),
+        "@(5; 6; 7)[2]"
+    );
+    assert_eq!(ok(&d, &["= 2 | q(@(5;6;7)[${$_}]) | .f | = 0 | &$.f"]), "6");
+    // a position a template brings to a piped bracket is the retired
+    // form, refused where the quarq is applied, as a variable's is
+    let e = refused(&d, &["= 2 | q(@(5; 6; 7) | [${$_}]) | .f | = 0 | &$.f"]);
+    assert!(
+        e.contains("'| [2]' holds a position here (2)") && e.contains("'$_[2]'"),
+        "{e}"
     );
     assert_eq!(ok(&d, &["= 2 | q($_ + ${$_}) | :unq"]), "$_ + 2");
 }

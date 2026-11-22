@@ -264,8 +264,19 @@ pub(crate) fn record_step(
         return;
     }
     let full = crate::syntax::unparse::command(command);
-    let stage = full.starts_with("@|");
-    let text = full.strip_prefix("| ").unwrap_or(&full).to_string();
+    // the thread filter is a step of each thread whichever pipe it is
+    // written after (`| [cond]`, canonical `@| [cond]`), never a
+    // paragraph of the whole context
+    let filter = matches!(
+        command,
+        Command::Filter(_) | Command::Select(crate::syntax::ast::Predicate::Expr(_))
+    );
+    let stage = full.starts_with("@|") && !filter;
+    let text = match filter {
+        true => full.strip_prefix("@| ").unwrap_or(&full),
+        false => full.strip_prefix("| ").unwrap_or(&full),
+    }
+    .to_string();
     if stage {
         let ordinal = with_run(|s| s.command);
         let members: Vec<Link> = inputs.iter().map(|e| e.trail.clone()).collect();

@@ -113,11 +113,11 @@ fn a_table_takes_rows_and_retypes() {
     assert!(refuse("= #(@(a; b); %(1; 2)) ++ #(@(b; c); %(3; 4))").contains("share 'b'"));
     assert_eq!(
         one("= #(@(a; b); %(1; 2)) ++! #(@(b; c); %(3; 4)) | @"),
-        "%(a = 1; b = 3; c = 4)"
+        "@(%(a = 1; b = 3; c = 4))"
     );
     assert_eq!(
         one("= #(@(a; b); %(1; 2)) ++ #(@(c); %(3)) | @"),
-        "%(a = 1; b = 2; c = 3)"
+        "@(%(a = 1; b = 2; c = 3))"
     );
     // a table row by row, columns by name on a frame
     assert_eq!(
@@ -331,7 +331,7 @@ fn the_question_mark_keeps_the_left() {
     // by position where there is no index
     assert_eq!(
         one("= #(@(a; b); %(1; 2)) ++? #(@(b; c); %(3; 4)) | @"),
-        "%(a = 1; b = 2; c = 4)"
+        "@(%(a = 1; b = 2; c = 4))"
     );
 
     // refused as `++!` is: a record on the right of a table, a list,

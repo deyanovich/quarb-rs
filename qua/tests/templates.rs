@@ -47,7 +47,7 @@ fn a_data_aware_macro_fills_an_expansion_from_the_data() {
              /row/* | &later-than-median!(::year) | ::title";
     assert_eq!(
         quarb::expand_with(q, &Defs::default(), &doc, &run).unwrap(),
-        "/row/* | [::year > 1815] | ::title"
+        "/row/* @| [::year > 1815] | ::title"
     );
     assert_eq!(
         values(q, &doc, &run),
@@ -91,7 +91,7 @@ fn an_expansion_freezes_the_clock_a_template_keeps_it_live() {
     let q = "macro &since($d): q(| [::time > ${now() - $d}]); /events/* | &since(24_h) | ::what";
     assert_eq!(
         quarb::expand_with(q, &Defs::default(), &doc, &run).unwrap(),
-        "/events/* | [::time > 2026-02-28T12:00:00Z] | ::what"
+        "/events/* @| [::time > 2026-02-28T12:00:00Z] | ::what"
     );
     assert_eq!(values(q, &doc, &run), ["deploy", "alert", "alert"]);
 }

@@ -111,8 +111,8 @@ fn nulls_counts_the_null_fields() {
     assert_eq!(one("%(a = 1; b = null; c = null) | nulls"), "2");
     const T: &str = "#(@(a; b); %(1; null); %(null; null); %(1; 2))";
     assert_eq!(one(&format!("{T} | nulls")), "@(1; 2; 0)");
-    assert_eq!(one(&format!("{T} | [nulls = 0] | dim")), "@(1; 2)");
-    assert_eq!(one(&format!("{T} | [nulls < 2] | dim")), "@(2; 2)");
+    assert_eq!(one(&format!("{T} | $_[nulls = 0] | dim")), "@(1; 2)");
+    assert_eq!(one(&format!("{T} | $_[nulls < 2] | dim")), "@(2; 2)");
     assert_eq!(
         one("@(%(a = 1; b = null); %(a = 1; b = 2)) @| nulls"),
         "@(1; 0)"
@@ -212,7 +212,7 @@ fn the_header_has_a_name_and_transpose_exchanges_it_with_the_index() {
         one("@(1; 2) | #(--header=@(:a; :b); --name=column) | :::name"),
         "null"
     );
-    assert_eq!(one(&format!("{T} | [:a > 0] | :::name")), "letters");
+    assert_eq!(one(&format!("{T} | $_[:a > 0] | :::name")), "letters");
     // transpose: the header's name becomes the new index column's,
     // `column` where it has none; the index column's name the header's
     assert_eq!(
@@ -276,10 +276,15 @@ fn brackets_glued_to_a_value_take_a_condition() {
     // the canonical text keeps the condition in the brackets
     let q = quarb::Query::parse("= @(1; 5; 3) | $_[$_ > 2]", &doc()).unwrap();
     assert!(q.canonical().contains("$_[$_ > 2]"), "{}", q.canonical());
-    // two tables compare item by item: `t[cond]` and `t | [cond]` agree
-    assert_eq!(
-        one(&format!("{T} | ($_[:A > 1]) = ($_ | [:A > 1])")),
-        "true"
+    // the rows are filtered by the bracket written on the table; the
+    // condition piped onto it is retired (ruling 2026-11-21: after a
+    // pipe a bracket is a condition on the thread), refused with the
+    // spelling without the pipe
+    let piped = refuse(&format!("{T} | [:A > 1]"));
+    assert!(
+        piped.contains("'[:A > 1]' piped onto a table is retired")
+            && piped.contains("'$_[:A > 1]'"),
+        "{piped}"
     );
 }
 
@@ -320,7 +325,7 @@ fn a_record_of_columns_builds_the_table() {
         one(&format!("{R} | # | header")),
         "@(:A<*; float>; :B<*; instant>; :C<float>; :D<int>; :E<*; text>; :F<*; text>)"
     );
-    assert_eq!(one(&format!("{R} | # | [2] | :E")), "train");
+    assert_eq!(one(&format!("{R} | #[2] | :E")), "train");
     assert_eq!(one("%(a = 1; b = 2) | # | dim"), "@(1; 2)");
     let e = refuse("%(a = @(1; 2); b = @(1; 2; 3)) | #");
     assert!(e.contains("'a' holds 2 values, 'b' holds 3"), "{e}");

@@ -148,7 +148,7 @@ fn the_grouped_reduction() {
     );
     // the composite key
     assert_eq!(
-        ok(&d, &format!("{T} | mean(--by=(:Sex; :Class)) | [..2]")),
+        ok(&d, &format!("{T} | mean(--by=(:Sex; :Class))[..2]")),
         "#(@(Sex; Class; Age_mean; Fare_mean);\n  %(\"male\"; 1; 22.0; 7.25);\n  %(\"female\"; 1; 38.0; 71.5))"
     );
     // the answer is indexed by the key: a column reads as a record
@@ -379,7 +379,7 @@ fn indexed_tables_under_an_operator_and_unstack() {
         "%(male = 48.0; female = 73.0)"
     );
     assert_eq!(
-        ok(&d, &format!("{T} | #(-i=:Sex) | ($_ + $_) | [..1]")),
+        ok(&d, &format!("{T} | #(-i=:Sex) | ($_ + $_)[..1]")),
         "#(@(Sex; Class; Age; Fare);\n  %(\"male\"; 2; 44; 14.5))"
     );
     assert_eq!(
@@ -490,7 +490,7 @@ fn count_under_by_and_its_flags() {
 fn autoindex_labels_the_rows() {
     let d = fixture();
     assert_eq!(
-        ok(&d, &format!("{T} | $_:#(:Sex; :Age) | [..2] | autoindex")),
+        ok(&d, &format!("{T} | $_:#(:Sex; :Age)[..2] | autoindex")),
         "#(@(ix; Sex; Age);\n  %(1; \"male\"; 22);\n  %(2; \"female\"; 38))"
     );
     assert_eq!(
@@ -520,10 +520,7 @@ fn autoindex_labels_the_rows() {
     );
     // the new index is first; an index the table had stays a column
     assert_eq!(
-        ok(
-            &d,
-            &format!("{T} | #(-i=:Sex) | autoindex(--start=0) | [[1]]")
-        ),
+        ok(&d, &format!("{T} | #(-i=:Sex) | autoindex(--start=0)[[1]]")),
         "%(ix = 1; Sex = \"female\"; Class = 1; Age = 38; Fare = 71.5)"
     );
     let e = err(&d, &format!("{T} | autoindex(--start=1_m)"));

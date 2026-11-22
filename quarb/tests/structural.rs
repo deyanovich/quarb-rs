@@ -118,7 +118,7 @@ fn a_quarq_argument_mounts_as_its_content() {
 #[test]
 fn structural_answers_are_checked_by_kind() {
     // structure and text do not mix
-    let e = err("macro &mix(@c): /c/* | ($ord = 1 ? q(| count) : \"| upper\"); /row | &mix(1, 2)");
+    let e = err("macro &mix(@c): /c/* | ($ORD = 1 ? q(| count) : \"| upper\"); /row | &mix(1, 2)");
     assert!(e.contains("structure or text, not both"), "{e}");
     // a pipeline answered at a path position
     let e = err("macro &p: q(| count); &p | ::x");

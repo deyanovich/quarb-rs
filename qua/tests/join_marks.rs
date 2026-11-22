@@ -160,7 +160,7 @@ fn the_outer_join_files_no_mark_where_it_binds_none() {
         ]
     );
     // the anti-join asks the name
-    let (rows, told) = outcome(&format!("{q} | [!$$.al] | $$.t::title"));
+    let (rows, told) = outcome(&format!("{q} @| [!$$.al] | $$.t::title"));
     assert_eq!(
         rows,
         [
@@ -228,7 +228,7 @@ fn the_plain_join_tells_of_the_mark_it_chose() {
     assert!(told[0].contains("SEVERAL_WITNESSES ($$1)"), "{told:?}");
     // the bare test of the mark is the join filtering: no read
     let (rows, told) =
-        outcome("/albums/* .al <=> /tracks/*[::album_id = $$.al::id] .t | [$$.t] | $$.al::title");
+        outcome("/albums/* .al <=> /tracks/*[::album_id = $$.al::id] .t @| [$$.t] | $$.al::title");
     assert_eq!(rows.len(), 4);
     assert!(told.is_empty(), "{told:?}");
     // a read of the node side by position reads every marked witness

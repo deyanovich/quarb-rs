@@ -111,7 +111,7 @@ fn a_range_yields_its_integers_one_at_a_time() {
     assert_eq!(one("= @(1..(4 + 1)..2)"), "@(1; 3; 5)");
     assert_eq!(one("= 1..5 @| sum"), "15");
     // inside index brackets a range is still the slice
-    assert_eq!(one("= @(10; 20; 30; 40) | [2..3]"), "@(20; 30)");
+    assert_eq!(one("= @(10; 20; 30; 40)[2..3]"), "@(20; 30)");
     // the refusals: a zero step, a bound that is no integer; the string is written quoted
     assert!(refuse("= @(1..5..0)").contains("not zero"));
     assert!(refuse(r#"= @(1..("a"))"#).contains("integer"));

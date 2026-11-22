@@ -257,6 +257,20 @@ pub(crate) struct RunState {
     /// refused ([`missing_row_column`]); the flag is whether the
     /// table has a header (else its columns are positions).
     pub(crate) row_headers: Vec<(Vec<String>, bool)>,
+    /// The quantifiers at work that no scope carries, innermost last
+    /// ([`QFrame`]): a quantified push making a round, a step inside
+    /// a quantified group being tried.
+    pub(crate) quantifiers: Vec<QFrame>,
+    /// The step counts of the threads in whose evaluation others
+    /// are being made, innermost last ([`with_steps_base`]): what a
+    /// thread made there starts from (`$STEPS`).
+    pub(crate) steps_base: Vec<Option<usize>>,
+    /// The step counts of the nodes an operand's path reached, where
+    /// one is being gathered ([`gather_operand_steps`]): an operand
+    /// answers nodes, and its threads are made from them afterwards.
+    /// Kept by node: a descent notes every node it reaches, and a
+    /// search of a list for each made a long one quadratic.
+    pub(crate) operand_steps: Vec<std::collections::HashMap<u64, usize>>,
     /// The prefix the pipeline keeps right after the one branch's
     /// last step (`@| [..n]`, `@| [n]`, `@| first(n)`), computed once
     /// per top-level query (ruling 2026-11-05: a slice right after the
@@ -274,7 +288,7 @@ pub(crate) struct RunState {
     /// command runs; `None` outside a fold, where a reducing command
     /// stands for the one group there is. Read through
     /// [`group_ordinal`] when a reducing command builds its seed's
-    /// scope, never by `$ord` itself, and set aside for the span of
+    /// scope, never by `$ORD` itself, and set aside for the span of
     /// a nested pipeline ([`fresh_group`]), whose own commands
     /// reduce their own context.
     pub(crate) fold_ordinal: Option<usize>,
@@ -341,7 +355,7 @@ thread_local! {
 /// The ordinal of the group the reducing command now running stands
 /// for (spec: the fold by a regula; ruling 2026-11-10): the group's
 /// place in the fold's order under a fold, 1 where the command
-/// reduces the whole context. What `$ord` reads in a reducing
+/// reduces the whole context. What `$ORD` reads in a reducing
 /// command, in every position alike: the seed's scope carries it.
 pub(crate) fn group_ordinal() -> usize {
     with_run(|s| s.fold_ordinal).unwrap_or(1)
@@ -401,6 +415,10 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
             cells: false,
             cells_next: false,
             untaken: Vec::new(),
+            unconverted: Vec::new(),
+            unprojected: Vec::new(),
+            skipped_lists: Vec::new(),
+            lone_lists: Vec::new(),
             surfaced: Default::default(),
             presence: 0,
             tested: Vec::new(),
@@ -572,6 +590,144 @@ pub(crate) fn missing_row_column(record: &crate::value::Record, name: &str) -> O
             && columns.iter().zip(record.iter()).all(|(c, (k, _))| c == k))
         .then(|| crate::value::no_column(name, columns, *headed))
     })
+}
+
+/// Whether `name` is a column of the row being read: the row in
+/// reach (a table projector's item, `map`'s body over a table), or
+/// `topic` where it is a row of the table whose rows stand as the
+/// topic's record (a row predicate, a sort key, a keyed command's
+/// key). A property read written there (`::name`) asks the thread's
+/// node, not the row.
+pub(crate) fn row_column(topic: Option<&Value>, name: &str) -> bool {
+    with_run(|s| {
+        if let Some(Some(Value::Record(row))) = s.row_in_reach.last()
+            && row.get(name).is_some()
+        {
+            return true;
+        }
+        match (topic, s.row_headers.last()) {
+            (Some(Value::Record(r)), Some((columns, _))) => {
+                columns.len() == r.len()
+                    && columns.iter().zip(r.iter()).all(|(c, (k, _))| c == k)
+                    && r.get(name).is_some()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// The refusal of a property read on a row (`::name` where the row
+/// has a column `name` and the thread's node no such property): the
+/// cell was meant, the one-colon read (rulings 2026-11-11, the row
+/// predicate, and 2026-11-21, every other row read).
+pub(crate) fn property_read_on_a_row(name: &str) -> String {
+    format!(
+        "'::{name}' reads a property of the thread's node, which has none of that name: the \
+         row's column is ':{name}'"
+    )
+}
+
+/// Run `f` while threads are made in the evaluation of one that has
+/// taken `steps` steps (`$STEPS`, ruling 2026-11-21): a navigation
+/// from it, a step of that navigation being tried (the count with
+/// the step), a subcontext's body. What is made there starts from
+/// the count, so it goes on across pipes and into a body.
+pub(crate) fn with_steps_base<R>(steps: Option<usize>, f: impl FnOnce() -> R) -> R {
+    with_run(|s| s.steps_base.push(steps));
+    let out = f();
+    with_run(|s| {
+        s.steps_base.pop();
+    });
+    out
+}
+
+/// Run `f`, an operand's navigation, and answer beside its result
+/// the step count of every node it reached (`$STEPS` in the
+/// operand's pipe): the fewest, where two routes reach one node.
+pub(crate) fn gather_operand_steps<R>(
+    f: impl FnOnce() -> R,
+) -> (R, std::collections::HashMap<u64, usize>) {
+    with_run(|s| s.operand_steps.push(Default::default()));
+    let out = f();
+    let counts = with_run(|s| s.operand_steps.pop()).unwrap_or_default();
+    (out, counts)
+}
+
+/// Note that an operand's path reached the node `node` in `steps`
+/// steps, where a count is being gathered.
+pub(crate) fn note_operand_steps(node: u64, steps: Option<usize>) {
+    let Some(steps) = steps else { return };
+    with_run(|s| {
+        if let Some(counts) = s.operand_steps.last_mut() {
+            counts
+                .entry(node)
+                .and_modify(|least| *least = (*least).min(steps))
+                .or_insert(steps);
+        }
+    });
+}
+
+/// [`with_steps_base`] as a guard, for a place that is no closure: the
+/// base stands until the guard is dropped.
+pub(crate) struct SteppingBase;
+
+impl SteppingBase {
+    pub(crate) fn new(steps: Option<usize>) -> SteppingBase {
+        with_run(|s| s.steps_base.push(steps));
+        SteppingBase
+    }
+}
+
+impl Drop for SteppingBase {
+    fn drop(&mut self) {
+        with_run(|s| {
+            s.steps_base.pop();
+        });
+    }
+}
+
+/// The count a thread made now starts from: the innermost base, 0
+/// where none stands (the query's own start).
+pub(crate) fn steps_base() -> Option<usize> {
+    with_run(|s| s.steps_base.last().copied().unwrap_or(Some(0)))
+}
+
+/// A quantifier at work that no scope carries (rulings 2026-11-21:
+/// `$iter` and its numbered forms count the quantifiers around a
+/// read, a walk or a quantified push alike). A walk's facts ride a
+/// scope where a thread or a guard has one; these two have none.
+/// `enclosing` is the number of walk levels that were in scope when
+/// the frame began: those enclose it, and a walk met in scope
+/// beyond that number began inside it.
+#[derive(Clone, Debug)]
+pub(crate) enum QFrame {
+    /// A quantified push (`.v(body){3}`) making its `round`-th
+    /// round.
+    Push { round: usize, enclosing: usize },
+    /// A step inside a quantified group, being tried, its own
+    /// predicate in evaluation: the rounds of the nest of groups it
+    /// is in, outermost first, and beside each the steps that walk
+    /// will have taken with this one.
+    Step {
+        rounds: Vec<usize>,
+        steps: Vec<usize>,
+        enclosing: usize,
+    },
+}
+
+/// Run `f` under a quantifier at work.
+pub(crate) fn with_quantifier<R>(frame: QFrame, f: impl FnOnce() -> R) -> R {
+    with_run(|s| s.quantifiers.push(frame));
+    let out = f();
+    with_run(|s| {
+        s.quantifiers.pop();
+    });
+    out
+}
+
+/// The quantifiers at work, the innermost first.
+pub(crate) fn quantifiers() -> Vec<QFrame> {
+    with_run(|s| s.quantifiers.iter().rev().cloned().collect())
 }
 
 /// Run `f`, a navigation, with no row in reach: the predicates of a

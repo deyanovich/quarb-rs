@@ -353,7 +353,7 @@ fn a_quantified_group_after_a_pipe_walks_with_its_facts() {
         &[
             &m[..],
             &[
-                "/hops/*[::id = 1](::to_id-->)+ | %(h = $-:steps; n = ::name)",
+                "/hops/*[::id = 1](::to_id-->)+ | %(h = $steps; n = ::name)",
                 "net.db",
             ],
         ]
@@ -364,7 +364,7 @@ fn a_quantified_group_after_a_pipe_walks_with_its_facts() {
         &[
             &m[..],
             &[
-                "/hops/*[::id = 1] | (::to_id-->)+ | %(h = $-:steps; n = ::name)",
+                "/hops/*[::id = 1] | (::to_id-->)+ | %(h = $steps; n = ::name)",
                 "net.db",
             ],
         ]
@@ -398,7 +398,7 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     assert_eq!(
         ok(
             &d,
-            &["/books/* | .s(::shelf) @|{.s} %(i = $ord)", "books.json"]
+            &["/books/* | .s(::shelf) @|{.s} %(i = $ORD)", "books.json"]
         )
         .lines()
         .map(str::to_string)
@@ -410,7 +410,7 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     // aggregate push with a selector null.
     let numbers: Vec<String> = (1..=groups).map(|i| i.to_string()).collect();
     assert_eq!(
-        ok(&d, &["/books/* | .s(::shelf) @|{.s} ($ord)", "books.json"])
+        ok(&d, &["/books/* | .s(::shelf) @|{.s} ($ORD)", "books.json"])
             .lines()
             .map(str::to_string)
             .collect::<Vec<_>>(),
@@ -420,7 +420,7 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     assert_eq!(
         ok(
             &d,
-            &["/books/* | .s(::shelf) | .i@{.s}($ord) | $.i", "books.json"]
+            &["/books/* | .s(::shelf) | .i@{.s}($ORD) | $.i", "books.json"]
         ),
         "1\n1\n2"
     );
@@ -428,12 +428,12 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     // there is: 1, in the record, the bare expression and the
     // aggregate push alike. (The record answered null.)
     assert_eq!(
-        ok(&d, &["/books/* @| %(i = $ord)", "books.json"]),
+        ok(&d, &["/books/* @| %(i = $ORD)", "books.json"]),
         "%(i = 1)"
     );
-    assert_eq!(ok(&d, &["/books/* @| ($ord)", "books.json"]), "1");
+    assert_eq!(ok(&d, &["/books/* @| ($ORD)", "books.json"]), "1");
     assert_eq!(
-        ok(&d, &["/books/* | .i@($ord) | $.i", "books.json"]),
+        ok(&d, &["/books/* | .i@($ORD) | $.i", "books.json"]),
         "1\n1\n1"
     );
     // a nested pipeline is its own ground: its reducing command
@@ -442,14 +442,14 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
         ok(
             &d,
             &[
-                "/books/* | .s(::shelf) @|{.s} %(i = $ord; j = (@(7; 8; 9) @| %(k = $ord)))",
+                "/books/* | .s(::shelf) @|{.s} %(i = $ORD; j = (@(7; 8; 9) @| %(k = $ORD)))",
                 "books.json"
             ]
         ),
         "%(i = 1; j = %(k = 1))\n%(i = 2; j = %(k = 1))"
     );
     // the thread's own position is what a row-wise command reads
-    assert_eq!(ok(&d, &["/books/* | ($ord)", "books.json"]), "1\n2\n3");
+    assert_eq!(ok(&d, &["/books/* | ($ORD)", "books.json"]), "1\n2\n3");
 }
 
 #[test]

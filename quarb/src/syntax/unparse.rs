@@ -163,15 +163,13 @@ pub(crate) fn branch(b: &Branch) -> String {
     if let Some(p) = &b.projection {
         out.push_str(&projection(p));
     }
-    // the branch's own chain of fields after its projection
-    // (`::head:year`); a provenance shape (`:%provenance`) is
-    // written bare, a field's name quoted where it needs it
-    for (name, quoted) in &b.fields {
-        out.push(':');
-        if !quoted && name.starts_with(['%', '@']) {
-            out.push_str(name);
-        } else {
-            out.push_str(&name_text(name));
+    // the branch's own chain after its projection (`::head:year`,
+    // `::tags[1]`): each read of the topic, written on the
+    // projection without the topic's own spelling
+    for c in &b.fields {
+        if let Command::Expr(read) = c {
+            let text = operand(read);
+            out.push_str(text.strip_prefix("$_").unwrap_or(&text));
         }
     }
     // A final mark (or named push) prints with a trailing space
@@ -179,6 +177,49 @@ pub(crate) fn branch(b: &Branch) -> String {
     // spacing.
     out.truncate(out.trim_end().len());
     out
+}
+
+/// Whether the operand is a command applied to the thread with
+/// brackets (and the fields of what they read) written on it, the
+/// form `| transpose[1]` parses to.
+fn command_with_brackets(o: &Operand) -> bool {
+    let mut at = o;
+    let mut read = false;
+    loop {
+        at = match at {
+            Operand::Index { base, .. }
+            | Operand::LabelIndex { base, .. }
+            | Operand::Field { base, .. }
+            | Operand::ValueMeta { base, .. } => {
+                read = true;
+                spread_item(base).unwrap_or(base)
+            }
+            Operand::Piped { expr, commands } => {
+                return read
+                    && matches!(**expr, Operand::Seed)
+                    && matches!(commands.as_slice(), [Command::Func(_)]);
+            }
+            _ => return false,
+        };
+    }
+}
+
+/// The command a bracket is written on, where the parser stood its
+/// answer as the one item of a list (a command that always spreads,
+/// `words[1]`): the item, so the command prints as it was written.
+fn spread_item(o: &Operand) -> Option<&Operand> {
+    match o {
+        Operand::List(items) => match items.as_slice() {
+            [item @ Operand::Piped { commands, .. }]
+                if matches!(commands.last(), Some(Command::Func(call))
+                    if crate::syntax::man::always_spreads(&call.name)) =>
+            {
+                Some(item)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// `*//` is root-anchored by construction and spells its own
@@ -776,6 +817,8 @@ fn cmp(op: CmpOp) -> &'static str {
         CmpOp::Contains => "*=",
         CmpOp::Within => "<<=",
         CmpOp::Encloses => ">>=",
+        CmpOp::NotWithin => "!<<=",
+        CmpOp::NotEncloses => "!>>=",
     }
 }
 
@@ -1015,7 +1058,7 @@ fn operand_in(o: &Operand) -> String {
         },
         Operand::LabelIndex { base, labels } => format!(
             "{}[[{}]]",
-            held(base, POSTFIX),
+            held_body(spread_item(base).unwrap_or(base), POSTFIX),
             labels.iter().map(body_text).collect::<Vec<_>>().join("; ")
         ),
         // `:A<int>`; the bare trait body of `map` is the brackets alone
@@ -1057,9 +1100,13 @@ fn operand_in(o: &Operand) -> String {
                         items.iter().map(spec).collect::<Vec<_>>().join("; ")
                     }
                     crate::syntax::ast::IndexSpec::Expr(o) => operand(o),
+                    crate::syntax::ast::IndexSpec::Unit(u) => format!("<_{u}>"),
                     crate::syntax::ast::IndexSpec::Cond(e) => pred_expr(e),
                 }
             }
+            // (a spread answer the parser stood in a list prints as
+            // the command it was written on, `words[1]`)
+            let base = spread_item(base).unwrap_or(base);
             match cols {
                 Some(c) => format!("{}[{}; {}]", held_body(base, POSTFIX), spec(rows), spec(c)),
                 None => format!("{}[{}]", held_body(base, POSTFIX), spec(rows)),
@@ -1243,7 +1290,9 @@ fn operand_in(o: &Operand) -> String {
             operand(then),
             operand(other)
         ),
-        Operand::Ordinal => "$ord".to_string(),
+        Operand::Ordinal => "$ORD".to_string(),
+        Operand::WalkFact { fact, level } => fact.spelling(*level),
+        Operand::StepsTaken => "$STEPS".to_string(),
         Operand::Param(name) => format!("${name}"),
         Operand::Hole(h) => format!("${{{}}}", h.text),
         Operand::Capture(n) => format!("${n}"),
@@ -1388,7 +1437,7 @@ fn held_body(o: &Operand, min: u8) -> String {
 
 fn arith_precedence(op: ArithOp) -> u8 {
     match op {
-        ArithOp::Add | ArithOp::Sub => 1,
+        ArithOp::Add | ArithOp::Sub | ArithOp::Monus => 1,
         _ => 2,
     }
 }
@@ -1397,6 +1446,7 @@ fn arith(op: ArithOp) -> &'static str {
     match op {
         ArithOp::Add => "+",
         ArithOp::Sub => "-",
+        ArithOp::Monus => "-.",
         ArithOp::Mul => "*",
         ArithOp::Div => "div",
         ArithOp::IDiv => "idiv",
@@ -1517,8 +1567,9 @@ pub(crate) fn command(st: &Command) -> String {
         Command::Func(call) if call.name == "#" && !call.args.is_empty() => {
             format!("| {}", reshape_text(call))
         }
-        // `| [2]`, `| [2..4]`, `| [2; 4]`, `| [$.pos]` — the bracket
-        // command prints as its brackets.
+        // `| [$.pos]` — the bracket command prints as its brackets
+        // (the written positions `| [2]`, `| [2..4]` are retired and
+        // no longer parse to it).
         Command::Func(call) if call.name == "[]" => format!(
             "| [{}]",
             call.args
@@ -1601,6 +1652,11 @@ pub(crate) fn command(st: &Command) -> String {
         // never `| (0)`, which is the rounded register.
         Command::Expr(e) => {
             let text = operand(e);
+            // `| transpose[1]`, `| #[..3]` — a command with the
+            // brackets written on it stands bare, as it was written
+            if command_with_brackets(e) {
+                return format!("| {text}");
+            }
             // the stage projector on the topic, as the whole command,
             // prints bare
             if let Operand::Projected { base, .. } = e
@@ -1668,7 +1724,10 @@ pub(crate) fn command(st: &Command) -> String {
         }
         Command::AggRecall(r) => format!("@| {}", reg(r)),
         Command::Select(p) => format!("@| {}", predicate(p)),
-        Command::Filter(e) => format!("| [{}]", pred_expr(e)),
+        // the thread filter prints in its canonical form whichever
+        // pipe it was written after (ruling 2026-11-21: "make @| [...]
+        // the canonical form … and accept | [...] as well")
+        Command::Filter(e) => format!("@| [{}]", pred_expr(e)),
         Command::Recall(r) => format!("| {}", reg(r)),
         // `@|{.g} count` — the fold by a regula: the selector glued to
         // the pipe, the command as it prints after a bare `@|`
@@ -1794,7 +1853,13 @@ pub(crate) fn quarq_source(commands: &[crate::syntax::ast::Command]) -> String {
 fn headless(commands: &[crate::syntax::ast::Command]) -> String {
     let tail: Vec<String> = commands.iter().map(command).collect();
     let text = tail.join(" ");
-    text.trim_start_matches("| ").to_string()
+    // a body that opens with the thread filter stands on its bracket,
+    // `q([::level = "senior"] | ::name)`: the filter's pipe, which
+    // prints in its canonical form, is the body's own opening
+    match commands.first() {
+        Some(Command::Filter(_)) => text.strip_prefix("@| ").unwrap_or(&text).to_string(),
+        _ => text.trim_start_matches("| ").to_string(),
+    }
 }
 
 /// An operand standing as a whole body — a push's, a record
@@ -1956,11 +2021,11 @@ mod tests {
         // sibling step to the lexer.
         assert_eq!(
             assert_fixpoint("/a | %(fi = 1) | [:fi || :ss || :pp || :mp]"),
-            "/a | %(fi = 1) | [:fi || :ss || :pp || :mp]"
+            "/a | %(fi = 1) @| [:fi || :ss || :pp || :mp]"
         );
         assert_eq!(
             assert_fixpoint("/a | %(fi = 1) | [:pp && ( :fi || :ss)]"),
-            "/a | %(fi = 1) | [:pp && ( :fi || :ss)]"
+            "/a | %(fi = 1) @| [:pp && ( :fi || :ss)]"
         );
         assert_fixpoint("/a | %(fi = 1) | [!( :fi || :ss)]");
     }

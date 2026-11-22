@@ -179,14 +179,14 @@ fn a_budget_walks_the_stages() {
     assert_eq!(
         qua(
             &dir,
-            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]? | $-:total"
+            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]? | $total"
         ),
         ["90_parasang"]
     );
     assert_eq!(
         qua(
             &dir,
-            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]? | $-:steps"
+            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]? | $steps"
         ),
         ["1"]
     );
@@ -194,7 +194,7 @@ fn a_budget_walks_the_stages() {
     assert_eq!(
         qua(
             &dir,
-            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]! | $-:total"
+            "/stations/2(->stage){;200_parasang}[::name = \"Euphrates\"]! | $total"
         ),
         ["120_parasang"]
     );
@@ -202,7 +202,7 @@ fn a_budget_walks_the_stages() {
     assert_eq!(
         qua(
             &dir,
-            "/stations/2(->stage){;500_km}[::name = \"Euphrates\"]? | $-:total"
+            "/stations/2(->stage){;500_km}[::name = \"Euphrates\"]? | $total"
         ),
         ["499.5_km"]
     );

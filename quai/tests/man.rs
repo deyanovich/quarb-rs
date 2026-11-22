@@ -79,3 +79,24 @@ fn man_is_a_line_of_the_session() {
         "{out}{err}"
     );
 }
+
+/// The root word `version` (ruling 2026-11-21): from the shell and
+/// as a line of the session, with the colon or without; it is no
+/// query and takes no label.
+#[test]
+fn version_from_the_shell_and_as_a_line() {
+    let first = format!("quai {}", env!("CARGO_PKG_VERSION"));
+    let (out, err, ok) = quai(&["version"], "");
+    assert!(
+        ok && out.lines().next() == Some(first.as_str()),
+        "{out}{err}"
+    );
+    assert!(out.lines().any(|l| l == "adapters: all"), "{out}");
+    let (flag, _, _) = quai(&["--version"], "");
+    assert_eq!(flag.trim_end(), first);
+    let (out, err, ok) = quai(&[], "version\n:version\n= 1 + 1\n:history\n:quit\n");
+    assert!(ok, "{out}{err}");
+    assert_eq!(out.matches(first.as_str()).count(), 2, "{out}");
+    // the one query of the session is line 1
+    assert!(out.contains("def &1: = 1 + 1 ;"), "{out}");
+}

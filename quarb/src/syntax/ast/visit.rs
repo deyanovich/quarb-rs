@@ -331,6 +331,8 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         | Operand::Seed
         | Operand::NamedCaptures
         | Operand::Ordinal
+        | Operand::WalkFact { .. }
+        | Operand::StepsTaken
         | Operand::Param(_)
         | Operand::Capture(_)
         | Operand::Edge { .. }

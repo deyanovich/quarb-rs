@@ -860,6 +860,25 @@ pub fn apply_scalar(
     topic: Value,
     scale: &dyn Fn(&str) -> Option<(f64, String)>,
 ) -> Vec<Value> {
+    // `unit` and `unit(U)` read a list item by item, as `convert(U)`
+    // does (ruling 2026-11-21: "unit maps a list"): the unit text of
+    // each item, each item put in U. It answered null to a list in
+    // silence, the one quantity word that did. On a table the bare
+    // word still reads one unit per column, which is why the general
+    // broadcast below leaves `unit` out.
+    if call.name == "unit"
+        && let Value::List(items) = &topic
+    {
+        let one = |v: &Value| {
+            let mut out = apply_scalar_inner(call, v.clone(), scale);
+            match out.len() {
+                0 => Value::Null,
+                1 => out.pop().unwrap(),
+                _ => Value::list(out),
+            }
+        };
+        return vec![Value::list(items.iter().map(one).collect())];
+    }
     if crate::syntax::man::is_scalar_kind(&call.name)
         && !BROADCAST_EXEMPT.contains(&call.name.as_str())
     {
@@ -920,14 +939,7 @@ pub fn apply_scalar(
                 crate::value::ambient::record_untaken(
                     &call.name,
                     numeric_takes(&call.name),
-                    || {
-                        let shown = crate::value::held_text(&other);
-                        let shown = match shown.char_indices().nth(40) {
-                            Some((cut, _)) => format!("{}…", &shown[..cut]),
-                            None => shown,
-                        };
-                        format!("{} {shown}", kind_of(&other))
-                    },
+                    || shown(&other),
                 );
                 return vec![Value::Null];
             }
@@ -1033,7 +1045,7 @@ fn apply_scalar_inner(
                     },
                     "keys" => keys_reading(topic),
                     "values" => values_reading(topic),
-                    "@" | "rows" => rows_reading(topic),
+                    "@" | "rows" => list_view(topic),
                     "%" | "columns" => columns_reading(topic),
                     "#" => table_command(call, topic),
                     "flatten" => flatten_value(call, topic),
@@ -3372,6 +3384,33 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         "json" | "jsonl" | "kaiv" | "csv" | "table" | "pretty" => exported(input),
         _ => input,
     };
+    // Lists beside the values a reducer takes are skipped, the answer
+    // being that of the rest: said, where it was silent (ruling
+    // 2026-11-22: "cover the warning as well"). Where nothing is
+    // taken the arms below refuse instead.
+    let beside = match call.name.as_str() {
+        "sum" | "prod" | "mean" | "median" | "percentile" | "std" | "var"
+            if input.iter().any(|v| v.numeric().is_some()) =>
+        {
+            Some("the numbers")
+        }
+        "min" | "max" if input.iter().any(|v| has_reading(v, scale) && !is_nan(v)) => {
+            Some("the values it compares")
+        }
+        _ => None,
+    };
+    if let Some(beside) = beside {
+        let mut lists = input.iter().filter(|v| matches!(v, Value::List(_)));
+        if let Some(first) = lists.next() {
+            crate::value::ambient::record_skipped_lists(
+                &call.name,
+                beside,
+                false,
+                1 + lists.count(),
+                || first.to_quarb(),
+            );
+        }
+    }
     match call.name.as_str() {
         // What `run_for_rendering` leaves where a closing `@| csv` /
         // `@| pretty` stood: the rows themselves, for the tool to
@@ -3463,6 +3502,22 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
             crate::value::ambient::record_refusal(format!(
                 "{name}: the input holds lists, not numbers — '| {name}' reduces each list, \
                  '| ... @| {name}' reduces all their items"
+            ));
+            vec![Value::Null]
+        }
+        // The least and the greatest over lists and nothing they
+        // compare: refused as the numeric reducers are, where the
+        // answer was a null without a word (ruling 2026-11-22:
+        // "refuse min and max there as sum, mean and median are
+        // refused"). What they compare is a value with a reading, a
+        // number, an instant, a duration, a quantity.
+        name @ ("min" | "max")
+            if !input.iter().any(|v| has_reading(v, scale) && !is_nan(v))
+                && input.iter().any(|v| matches!(v, Value::List(_))) =>
+        {
+            crate::value::ambient::record_refusal(format!(
+                "{name}: the input holds lists, not values it compares — '| {name}' reduces \
+                 each list, '| ... @| {name}' reduces all their items"
             ));
             vec![Value::Null]
         }
@@ -6796,6 +6851,17 @@ pub(crate) fn type_of(v: &Value) -> Value {
     }
 }
 
+/// A value as a warning shows it: its kind and the value, cut at
+/// forty characters (`text "n/a"`, `a number 7`).
+pub(crate) fn shown(v: &Value) -> String {
+    let text = crate::value::held_text(v);
+    let text = match text.char_indices().nth(40) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text,
+    };
+    format!("{} {text}", kind_of(v))
+}
+
 pub(crate) fn kind_of(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -7275,6 +7341,9 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
                     items.iter().map(|v| vec![v.clone()]).collect(),
                 )));
             }
+            if items.iter().all(|v| matches!(v, Value::Table(_))) {
+                return bind_tables(&items);
+            }
             Err("a table reads a list of records (a frame), a list of lists (an array) or a list of values (a sample); the rows here are of mixed kinds".into())
         }
         other => Err(format!(
@@ -7603,6 +7672,20 @@ fn table_concat(t: &crate::Table, right: Value, clash: Clash) -> Result<Value, S
             .with_name(t.name.clone())
             .with_levels(t.levels),
     ))
+}
+
+/// Several tables read as one (`@| #` over threads that each hold a
+/// table, `@(t; u) | #`; rulings 2026-11-22: "Yes to all" and, of
+/// disjoint headers, "append the columns instead"): the fold of `++`
+/// over them and nothing beside it. One header appends rows, disjoint
+/// headers append columns, and headers that share a name without
+/// being the same are refused in `++`'s own words.
+fn bind_tables(items: &[Value]) -> Result<Value, String> {
+    let mut bound = items[0].clone();
+    for next in &items[1..] {
+        bound = concat(ConcatMode::Merge, bound, next.clone())?;
+    }
+    Ok(bound)
 }
 
 /// `t ++ u` with disjoint headers, or `t ++! u` with headers that
@@ -9284,7 +9367,7 @@ fn table_rows(t: &crate::Table, rows: &IndexSpec) -> Result<Option<Vec<usize>>, 
         IndexSpec::Name(n) => {
             return Err(format!("rows are indexed by position, not by name ('{n}')"));
         }
-        IndexSpec::Expr(_) | IndexSpec::Cond(_) => {
+        IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
             return Err(
                 "an index read from an expression is an integer or a list of integers".into(),
             );
@@ -9335,7 +9418,7 @@ fn table_columns(t: &crate::Table, spec: &IndexSpec) -> Result<Vec<usize>, Strin
             }
             Ok((0..width).filter(|j| keep[*j]).collect())
         }
-        IndexSpec::Expr(_) | IndexSpec::Cond(_) => {
+        IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
             Err("an index read from an expression is an integer or a list of integers".into())
         }
     }
@@ -9387,7 +9470,7 @@ pub(crate) fn index_mask(
                         "a list is indexed by position, not by name ('{n}')"
                     ));
                 }
-                IndexSpec::Expr(_) | IndexSpec::Cond(_) => {
+                IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
                     return Err(
                         "an index read from an expression is an integer or a list of integers"
                             .into(),
@@ -9413,7 +9496,7 @@ pub(crate) fn index_mask(
                     .position(|(k, _)| k == n)
                     .map(|p| vec![p])
                     .ok_or_else(|| format!("no field '{n}'"))?,
-                IndexSpec::Expr(_) | IndexSpec::Cond(_) => {
+                IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
                     return Err(
                         "an index read from an expression is an integer or a list of integers"
                             .into(),
@@ -9448,7 +9531,11 @@ fn listed_positions(spec: &IndexSpec, len: usize) -> Result<Vec<usize>, String> 
                     "positions are listed by number, not by name ('{n}')"
                 ));
             }
-            IndexSpec::List(_) | IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Coords(_) => {
+            IndexSpec::List(_)
+            | IndexSpec::Expr(_)
+            | IndexSpec::Cond(_)
+            | IndexSpec::Unit(_)
+            | IndexSpec::Coords(_) => {
                 return Err("a position list holds positions and ranges".into());
             }
         }
@@ -9490,6 +9577,16 @@ pub(crate) fn index_value(
     rows: &IndexSpec,
     cols: Option<&IndexSpec>,
 ) -> Result<Value, String> {
+    // A unit keeps a list's items of its dimension where it stands
+    // alone (the evaluator reads that form); with a second index it
+    // is none.
+    if matches!(rows, IndexSpec::Unit(_)) || matches!(cols, Some(IndexSpec::Unit(_))) {
+        return Err(
+            "a unit in a value's brackets stands alone ('v[<_h>]'): the items of that \
+             dimension; index what it keeps after it ('v[<_h>][1]')"
+                .into(),
+        );
+    }
     // An expression index is resolved by the evaluator before it
     // reaches here.
     if matches!(rows, IndexSpec::Expr(_) | IndexSpec::Cond(_)) {
@@ -9540,7 +9637,10 @@ pub(crate) fn index_value(
                 IndexSpec::Name(n) => Err(format!(
                     "a list is indexed by position, not by name ('{n}'); a record's field is ':{n}'"
                 )),
-                IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Coords(_) => {
+                IndexSpec::Expr(_)
+                | IndexSpec::Cond(_)
+                | IndexSpec::Unit(_)
+                | IndexSpec::Coords(_) => {
                     unreachable!("resolved above")
                 }
             }
@@ -9617,7 +9717,10 @@ pub(crate) fn index_value(
                     let chosen = listed_positions(rows, fields.len())?;
                     Ok(Value::Record(fields.pick(chosen)))
                 }
-                IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Coords(_) => {
+                IndexSpec::Expr(_)
+                | IndexSpec::Cond(_)
+                | IndexSpec::Unit(_)
+                | IndexSpec::Coords(_) => {
                     unreachable!("resolved above")
                 }
                 IndexSpec::At(n) => Ok(position(*n, fields.len())
@@ -9648,7 +9751,7 @@ pub(crate) fn index_value(
 pub(crate) fn table_rows_at(call: &FnCall, v: Value) -> Result<Value, String> {
     if !matches!(v, Value::Table(_) | Value::List(_) | Value::Record(_)) {
         return Err(
-            "positional selection is whole-context; write '@| [n]' / '@| [a..b]' (a plain '| [cond]' filters per capsa; on a table, a list or a record value, '| [n]' is the row, the item or the field)".into(),
+            "positional selection is whole-context; write '@| [n]' / '@| [a..b]' (inside a table, a list or a record value the bracket is written on it, '$_[n]')".into(),
         );
     }
     // one position or range, a position list (`| [2; 4; 5]`), or a
@@ -9732,6 +9835,23 @@ pub(crate) fn header_shift(call: &FnCall, v: Value) -> Result<Value, String> {
 /// The row reading (`| @`): a library value as its rows; a record
 /// whose fields are all lists as one record per position, the
 /// lists zipped; a list as itself.
+/// The list view of one value, `| @` and `| rows` (ruling 2026-11-22:
+/// "| @ and @| @ should always return a list"). A list is itself,
+/// whatever it holds and of one item too; a table, a record of
+/// columns and a library value are the list of their rows, of one
+/// row too; any other value is the list of that one value; null
+/// stays null. Until 0.73 a list of one item and a lone row came back
+/// bare, so the shape followed the data: `@(5) | @` was 5, and a list
+/// of one record was opened as that record and refused.
+pub(crate) fn list_view(v: Value) -> Result<Value, String> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        list @ Value::List(_) => Ok(list),
+        rows @ (Value::Table(_) | Value::Record(_) | Value::Foreign(_)) => rows_reading(rows),
+        other => Ok(Value::list(vec![other])),
+    }
+}
+
 pub(crate) fn rows_reading(v: Value) -> Result<Value, String> {
     match v {
         Value::Foreign(f) => f.rows(),

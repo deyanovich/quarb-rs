@@ -5,6 +5,40 @@
 use super::*;
 use crate::value::Table;
 
+/// A bare projection read in a body fed its context as a whole
+/// ([`Scope::whole`]; ruling 2026-11-20): the list of the members'
+/// properties, one item a member in the context's order, as
+/// `@@_::prop` answers it, with the members' origins. `None` for
+/// anything else: a path with steps (it starts from every member's
+/// node, [`operand_from`]), another anchor, a scope that is a
+/// thread's own. Until 0.73 such a read answered the first member's
+/// property alone, with no word: `/row @| (::Fare | sum)` was the
+/// first row's fare.
+fn whole_projection<A: AstAdapter>(
+    adapter: &A,
+    steps: &[PathElem],
+    anchor: &Anchor,
+    projection: Option<&Projection>,
+    scope: &Scope<'_, GraphExt>,
+) -> Option<(Value, Prov)> {
+    let p = projection?;
+    if !scope.whole || !steps.is_empty() || !matches!(anchor, Anchor::Current) {
+        return None;
+    }
+    let mut provs = Vec::with_capacity(scope.members.len());
+    let items: Vec<Value> = scope
+        .members
+        .iter()
+        .map(|m| {
+            let n = m.ext.node;
+            note(n.into());
+            provs.push(Prov::at(n.into(), command_now()));
+            project(adapter, n, p)
+        })
+        .collect();
+    Some((Value::list(items), Prov::list(provs)))
+}
+
 impl<A: AstAdapter> Host for A {
     type Ext = GraphExt;
     type Trace = Correlation;
@@ -96,6 +130,9 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> Vec<Value> {
+        if let Some((list, _)) = whole_projection(self, steps, anchor, projection, &scope) {
+            return vec![list];
+        }
         let nodes = rel_nodes(
             self,
             ext.node,
@@ -185,26 +222,42 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> Vec<(GraphExt, Option<Value>, Prov)> {
-        rel_nodes(
-            self,
-            ext.node,
-            steps,
-            anchor,
-            trace,
-            witness_of(&scope),
-            scope,
-            false,
-        )
-        .into_iter()
-        .map(|n| {
-            let topic = projection.map(|p| project(self, n, p));
-            (
-                self.restate(&scope, &GraphExt::at(n)),
-                topic,
-                Prov::at(n.into(), command_now()),
-            )
-        })
-        .collect()
+        // at the head of a body fed its context as a whole: one
+        // thread, the list its topic, so `(::n | sum)` sums it as
+        // `(:n | sum)` sums a field of the records
+        if let Some((list, prov)) = whole_projection(self, steps, anchor, projection, &scope) {
+            return vec![(self.restate(&scope, ext), Some(list), prov)];
+        }
+        // the operand's path goes on from the thread's count of
+        // steps, and each node it reaches carries its own (`$STEPS`
+        // in the operand's pipe)
+        let (nodes, counts) = crate::pipeline::gather_operand_steps(|| {
+            crate::pipeline::with_steps_base(ext.steps, || {
+                rel_nodes(
+                    self,
+                    ext.node,
+                    steps,
+                    anchor,
+                    trace,
+                    witness_of(&scope),
+                    scope,
+                    false,
+                )
+            })
+        });
+        nodes
+            .into_iter()
+            .map(|n| {
+                let topic = projection.map(|p| project(self, n, p));
+                let mut at = GraphExt::at(n);
+                at.steps = counts.get(&n.0).copied().or(ext.steps);
+                (
+                    self.restate(&scope, &at),
+                    topic,
+                    Prov::at(n.into(), command_now()),
+                )
+            })
+            .collect()
     }
     fn ctx(
         &self,
@@ -292,9 +345,10 @@ impl<A: AstAdapter> Host for A {
                 });
                 Value::list(set)
             }
-            Some(Projection::CoreMeta(key)) => {
-                scope.walk.and_then(|w| w.fact(key)).unwrap_or(Value::Null)
-            }
+            // the walk's facts are read by their own words since
+            // 0.73 (`$iter`, `$steps`, `$total`, `@total`), and the
+            // parser refuses them here
+            Some(Projection::CoreMeta(_)) => Value::Null,
             Some(_) => Value::Null,
         };
         vec![v]
@@ -353,6 +407,7 @@ impl<A: AstAdapter> Host for A {
     fn restate(&self, scope: &Scope<'_, GraphExt>, at: &GraphExt) -> GraphExt {
         GraphExt {
             node: at.node,
+            steps: at.steps,
             bindings: scope.ext.bindings.clone(),
             arrived: scope.ext.arrived.clone(),
             unplaced: at.unplaced,
@@ -379,7 +434,10 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         outer: Option<&Scope<'_, GraphExt>>,
     ) -> (Value, Prov) {
-        subcontext_traced(body, self, ext.node, trace, outer)
+        // the body continues its thread's count of steps (`$STEPS`)
+        crate::pipeline::with_steps_base(ext.steps, || {
+            subcontext_traced(body, self, ext.node, trace, outer)
+        })
     }
     fn navigate(
         &self,
@@ -399,6 +457,7 @@ impl<A: AstAdapter> Host for A {
             for from in anchor_nodes(self, &branch.anchor, c.ext.node, trace, &[], anchor_scope) {
                 // the thread's captures are in reach of the predicates
                 // on its way, as its regulae are
+                let _from = crate::pipeline::SteppingBase::new(c.ext.steps);
                 let walked =
                     crate::pipeline::with_enclosing_captures(&c.captures, &c.named, || {
                         navigate_paths(

@@ -25,7 +25,7 @@ by cell, except a cell is a path into your data.
 ```
 
 - `&N` re-runs line N; continue with a pipe (`&N | /key::`,
-  `&N | [pred]`, `&N @| count`).
+  `&N @| [pred]`, `&N @| count`).
 - `&N#` replays line N's output frozen, as it was when it ran.
 - `def &x: … ;` adds a named fragment; `:history`, `:reset`, `:help`,
   `:quit` are the commands.

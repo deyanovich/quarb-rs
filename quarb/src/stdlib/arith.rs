@@ -181,7 +181,7 @@ pub(crate) fn temporal_arith(
                      and gives a span by '-' from an instant",
                     match op {
                         ArithOp::Add => "the sum",
-                        ArithOp::Sub => "the difference",
+                        ArithOp::Sub | ArithOp::Monus => "the difference",
                         ArithOp::Mul => "the product",
                         ArithOp::Div | ArithOp::IDiv => "the quotient",
                         ArithOp::Mod => "the remainder",
@@ -303,7 +303,7 @@ pub(crate) fn quantital_arith(
     let plain = |a: f64, b: f64| -> Value {
         match op {
             ArithOp::Add => Value::Float(a + b),
-            ArithOp::Sub => Value::Float(a - b),
+            ArithOp::Sub | ArithOp::Monus => Value::Float(a - b),
             ArithOp::Mul => Value::Float(a * b),
             ArithOp::Div if b == 0.0 => Value::Null,
             ArithOp::Div => Value::Float(a / b),
@@ -560,6 +560,24 @@ pub(crate) fn quantital_arith(
 }
 
 pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) -> Value {
+    // the monus: the difference, and zero where it would be negative
+    // (a quantity's zero in its unit)
+    if op == ArithOp::Monus {
+        return match arith(ArithOp::Sub, left, right, scale) {
+            Value::Int(n) if n < 0 => Value::Int(0),
+            Value::Float(f) if f < 0.0 => Value::Float(0.0),
+            Value::Quantity {
+                value,
+                base,
+                written,
+            } if value < 0.0 => Value::Quantity {
+                value: 0.0,
+                base,
+                written: written.map(|(_, unit)| (0.0, unit)),
+            },
+            other => other,
+        };
+    }
     if let Some(v) = temporal_arith(op, left, right, scale) {
         return v;
     }
@@ -577,7 +595,7 @@ pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) 
                 .checked_add(b)
                 .map(Value::Int)
                 .unwrap_or_else(|| promoted(|x, y| x + y)),
-            ArithOp::Sub => a
+            ArithOp::Sub | ArithOp::Monus => a
                 .checked_sub(b)
                 .map(Value::Int)
                 .unwrap_or_else(|| promoted(|x, y| x - y)),
@@ -619,7 +637,7 @@ pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) 
     // prints them and read back (spec: the float values).
     match op {
         ArithOp::Add => Value::Float(a + b),
-        ArithOp::Sub => Value::Float(a - b),
+        ArithOp::Sub | ArithOp::Monus => Value::Float(a - b),
         ArithOp::Mul => Value::Float(a * b),
         ArithOp::IDiv | ArithOp::Mod if b == 0.0 => Value::Float(f64::NAN),
         ArithOp::Div => Value::Float(a / b),

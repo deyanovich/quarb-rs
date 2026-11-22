@@ -1424,7 +1424,9 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
             write!(q, "[{}]", inside.join(" && ")).unwrap();
         }
         if let Some(w) = after {
-            write!(q, " | [{}]", emit_cond(w, true, &scope, &mut notes)?).unwrap();
+            // (the thread filter in its canonical form, after the
+            // aggregation pipe)
+            write!(q, " @| [{}]", emit_cond(w, true, &scope, &mut notes)?).unwrap();
         }
     } else {
         write!(q, "/{}/*", quarb_key(&from_table)?).unwrap();
@@ -1509,7 +1511,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
             // its alias, or its function name) or the group key.
             let key_field = key_alias.as_deref().unwrap_or(&k.column);
             let cond = emit_having(h, a, col.as_ref(), &name, &k.column, key_field)?;
-            write!(q, " | [{cond}]").unwrap();
+            write!(q, " @| [{cond}]").unwrap();
         }
         write!(q, " | %.").unwrap();
         // ORDER BY / LIMIT after the grouped form: the sort key is

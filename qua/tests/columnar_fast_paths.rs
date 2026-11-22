@@ -83,8 +83,8 @@ fn the_column_paths_answer_as_the_record_path() {
             "/row @| # | unique(--of=$_:Note)",
         ),
         (
-            "/row @| #(-i=:Name) | sort_by(:::index) | [..2]",
-            "/row @| #(-i=:Name) | sort_by($_:Name) | [..2]",
+            "/row @| #(-i=:Name) | sort_by(:::index)[..2]",
+            "/row @| #(-i=:Name) | sort_by($_:Name)[..2]",
         ),
         (
             "/row @| #(-i=:Name) | top(1; :Fare)",

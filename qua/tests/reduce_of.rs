@@ -114,7 +114,7 @@ fn a_reducer_in_a_body_over_a_group_takes_the_members_together() {
     );
     // a navigation body still runs per member
     assert_eq!(
-        run("/rows/* | %(::k; ::x) | .k(::k) @|{.k} %(xs = ($_ | :x @| join(\",\")))").unwrap(),
+        run("/rows/* | %(::k; ::x) | .k(::k) @|{.k} %(xs = ($_ | :x | join(\",\")))").unwrap(),
         [r#"%(xs = "1,5")"#, r#"%(xs = "3")"#]
     );
 }
@@ -180,4 +180,165 @@ fn the_option_round_trips_through_unparse() {
         let again = quarb::Query::parse(&printed, &doc()).unwrap().canonical();
         assert_eq!(printed, again, "{q}");
     }
+}
+
+/// `min` and `max` over lists and nothing they compare are refused as
+/// the numeric reducers are (ruling 2026-11-22: "refuse min and max
+/// there as sum, mean and median are refused"); the answer was a null
+/// without a word.
+#[test]
+fn the_least_and_the_greatest_over_lists_say_so() {
+    let e = refuse("= @(@(1; 2; 3); @(10; 20)) | ... @| max");
+    assert!(
+        e.contains("max: the input holds lists, not values it compares")
+            && e.contains("'| max' reduces each list")
+            && e.contains("'| ... @| max' reduces all their items"),
+        "{e}"
+    );
+    let e = refuse("= @(@(1; 2); @(3)) | ... @| min");
+    assert!(e.contains("min: the input holds lists"), "{e}");
+    // the two spellings it points at
+    assert_eq!(
+        run("= @(@(1; 2; 3); @(10; 20)) | ... | max").unwrap(),
+        vec!["3", "20"]
+    );
+    assert_eq!(one("= @(@(1; 2; 3); @(10; 20)) | ... | ... @| max"), "20");
+    // a list among values still reduces the values
+    assert_eq!(one("= @(1; @(2); 3) | ... @| max"), "3");
+}
+
+/// In a body fed its context a read inside the body's parentheses is
+/// every member's, after either pipe (ruling 2026-11-22). The
+/// aggregation pipe meets one thread there, so its `--of=` read is the
+/// members' list and a numeric reducer refuses it; it answered from
+/// the first member's node alone. The plain pipe reduces the members.
+#[test]
+fn a_read_after_the_aggregation_pipe_in_a_body_is_every_members() {
+    // what the body itself reads, and the plain pipe's reduction
+    assert_eq!(
+        run("/rows/* | .k(::k) @|{.k} %(s = ($_ | sum(--of=::x)); x = ::x)").unwrap(),
+        ["%(s = 6; x = @(1; 5))", "%(s = 3; x = @(3))"]
+    );
+    assert_eq!(
+        run("/rows/* | .k(::k) @|{.k} %(m = ($_ | max(--of=::x)))").unwrap(),
+        ["%(m = 5)", "%(m = 3)"]
+    );
+    // the aggregation pipe: one thread, the read a list, refused
+    let e = refuse("/rows/* | .k(::k) @|{.k} %(s = ($_ @| sum(--of=::x)))");
+    assert!(e.contains("sum: the input holds lists, not numbers"), "{e}");
+    let e = refuse("/rows/* | .k(::k) @|{.k} %(m = ($_ @| max(--of=::x)))");
+    assert!(e.contains("max: the input holds lists"), "{e}");
+    let e = refuse("/rows/* @| %(s = ($_ @| sum(--of=::x)))");
+    assert!(e.contains("sum: the input holds lists"), "{e}");
+    // the spread hands it the members as threads
+    assert_eq!(
+        one("/rows/* @| %(s = (@@_ | ... @| sum(--of=::x)))"),
+        "%(s = 9)"
+    );
+}
+
+/// Lists beside the values a reducer or an association takes are
+/// skipped, the answer being that of the rest, and the run says so
+/// (LISTS_SKIPPED, ruling 2026-11-22: "cover the warning as well"):
+/// one warning per command when the run ends, with their count and
+/// the first of them. Where nothing is taken the command is refused
+/// instead, and nothing is said where no list is skipped.
+#[test]
+fn lists_skipped_beside_values_are_told_once_per_command() {
+    let doc = quarb_json::JsonAdapter::parse(
+        r#"{"rows":[{"k":"a","m":1,"y":2},{"k":"a","m":2,"y":4},{"k":"b","m":[4,5],"y":6},
+                    {"k":"b","m":[7],"y":8},{"k":"a","m":3,"y":7}]}"#,
+    )
+    .unwrap();
+    let outcome = |q: &str| {
+        let run = quarb::Run::ambient();
+        let out = quarb::Query::parse(q, &doc)
+            .unwrap_or_else(|e| panic!("{q}: {e}"))
+            .run(&doc, &run)
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        let values: Vec<String> = match out.result {
+            QueryResult::Values(vs) => vs.iter().map(Value::display_form).collect(),
+            QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{n:?}")).collect(),
+        };
+        let told: Vec<String> = out.diagnostics.iter().map(|d| d.to_string()).collect();
+        (values, told)
+    };
+    // a numeric reducer after the aggregation pipe: threads hold the lists
+    let (values, told) = outcome("/rows/*::m @| sum");
+    assert_eq!(values, ["6"]);
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(
+        told[0].starts_with("warning LISTS_SKIPPED")
+            && told[0].contains(
+                "sum: 2 values are lists (the first: @(4; 5)) and were skipped beside the numbers"
+            )
+            && told[0].contains("'| ... @| sum' where threads hold them")
+            && told[0].contains("'| flatten | sum' inside one list"),
+        "{told:?}"
+    );
+    // the least and the greatest
+    let (values, told) = outcome("/rows/*::m @| max");
+    assert_eq!(values, ["3"]);
+    assert!(
+        told.len() == 1
+            && told[0].contains("max: 2 values are lists")
+            && told[0].contains("skipped beside the values it compares"),
+        "{told:?}"
+    );
+    // a list inside the one list, on the plain pipe
+    let (values, told) = outcome("= @(1; @(2); 3) | sum");
+    assert_eq!(values, ["4"]);
+    assert!(
+        told.len() == 1 && told[0].contains("sum: 1 value is a list (@(2)) and was skipped"),
+        "{told:?}"
+    );
+    // the two spellings it names take every item, and nothing is told
+    assert_eq!(
+        outcome("= @(1; @(2); 3) | flatten | sum"),
+        (vec!["6".to_string()], vec![])
+    );
+    assert_eq!(
+        outcome("/rows/*::m | ... @| sum"),
+        (vec!["22".to_string()], vec![])
+    );
+    // an association: the threads whose read is a list
+    let (values, told) = outcome("/rows/* @| corr(::m; ::y) | round(4)");
+    assert_eq!(values, ["0.9934"]);
+    assert!(
+        told.len() == 1
+            && told[0].contains(
+                "corr: 2 threads read a list (the first: @(4; 5)) and were skipped beside the pairs"
+            ),
+        "{told:?}"
+    );
+    // one line for a command however many partitions it ran over,
+    // and one per command
+    let (values, told) = outcome("/rows/* | .k($ORD mod 2) @|{.k} sum(--of=::m)");
+    assert_eq!(values, ["4", "2"]);
+    assert!(
+        told.len() == 1 && told[0].contains("sum: 2 values are lists"),
+        "{told:?}"
+    );
+    let (values, told) = outcome(
+        "/rows/* | .k($ORD mod 2) @|{.k} %(s = ($_ | sum(--of=::m)); t = ($_ | max(--of=::m)))",
+    );
+    assert_eq!(values, ["%(s = 4; t = 3)", "%(s = 2; t = 2)"]);
+    assert_eq!(told.len(), 2, "{told:?}");
+    // nothing skipped, nothing told; `count` takes a list as a value
+    assert_eq!(
+        outcome("/rows/*::y @| sum"),
+        (vec!["27".to_string()], vec![])
+    );
+    assert_eq!(
+        outcome("/rows/*::m @| count"),
+        (vec!["5".to_string()], vec![])
+    );
+    // nothing taken: the refusal, and no warning beside it
+    let run = quarb::Run::ambient();
+    let e = quarb::Query::parse(r#"/rows/*[::k = "b"]::m @| sum"#, &doc)
+        .unwrap()
+        .run(&doc, &run)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sum: the input holds lists, not numbers"), "{e}");
 }

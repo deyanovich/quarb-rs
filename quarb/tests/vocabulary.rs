@@ -15,6 +15,9 @@ use std::collections::BTreeSet;
 
 /// Every construct the reflector can emit, at least once.
 const CORPUS: &[&str] = &[
+    // a quantifier's facts by their own words, the list of totals,
+    // the global step count and the monus (2026-11-21)
+    "/a((->e){2}[$iter2 > 0]){1;3}[$iter > 1] | %(i = $iter; s = $steps -. 1; t = $total; c = @total; g = $STEPS)",
     // a quarq template with an expansion (design paper: the quasiquote)
     "/row | .t(q(| %(${/cols/*}))) | %.",
     // descendant axis, traits, expr/index/range predicates, leaf
@@ -47,7 +50,7 @@ const CORPUS: &[&str] = &[
     // pushes (named + bare), computed columns (named + bare),
     // register recalls, topic, ordinal filter, positional selection
     "/x | .n(::a * ::b) | $.n | .named | . | .(::a + 1) \
-     | [$ord mod 2 = 1] @| [2..-1] @| [3]",
+     | [$ORD mod 2 = 1] @| [2..-1] @| [3]",
     "/x | .(1) | .(2) | $_ | @. | %. | %.* | $. | $.2",
     // v2 additive growth (2026-10-20, draft 163): the capsa counted
     // back on both faces, the cursor record, the context table, a
@@ -84,7 +87,7 @@ const CORPUS: &[&str] = &[
     // a named option (the csv delimiter) reflects as an option node
     "/row | ::fare @| csv(\";\"; fare)",
     // outer-scope operands (correlated subqueries)
-    "/row | .d(::dept) | .m(^/row[::dept = $.d][:index = $ord] | $$__::x | $$__/kid::y)",
+    "/row | .d(::dept) | .m(^/row[::dept = $.d][:index = $ORD] | $$__::x | $$__/kid::y)",
     // path patterns: grouping, alternation, nesting, + quantifier
     "//div(/ul/li|/ol/li|/dl(/dt|/dd))+",
     // dot wildcard, {m,n}, proximal suffix; a group in a predicate
@@ -102,9 +105,9 @@ const CORPUS: &[&str] = &[
     // the arrived-edges plural: bare and projected
     "/a->e | %(@-; @-::qty)",
     // the context operand and an inline pipe tail
-    "/a | .p((::x div (@@_::x @| sum) | round))",
+    "/a | .p((::x div (@@_::x | sum) | round))",
     // the context family: the topics, the positions, the tables
-    "/a/* | ::x | %(pct = $_ * 100 div sum(@_); who = @@_; n = (@_ @| count))",
+    "/a/* | ::x | %(pct = $_ * 100 div sum(@_); who = @@_; n = (@_ | count))",
     "/a/* | .k(::x) | .v(::x * 2) | #.*:k | ##.* | (*_) | ((*_))::x",
     // the conditional, chained
     "/a | %(::n; bin = (::x < 2 ? \"lo\" : ::x < 9 ? \"mid\" : \"hi\"))",
@@ -256,6 +259,13 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("expansion", &["form"]),
     ("expr", &["form"]),
     ("expr-push", &["form", "name"]),
+    // v4 additive growth: fact (2026-11-21, `$iter`, `$steps`,
+    // `$total`: a fact of a quantifier around the read, by its
+    // word and its level) and facts (`@total`, the list of the
+    // totals under every brace: the plural kind, as `topics`
+    // beside `topic`).
+    ("fact", &["form", "level", "name"]),
+    ("facts", &["form", "level", "name"]),
     ("field", &["form", "name"]),
     ("fields-push", &["form"]),
     ("filter", &["form"]),
@@ -375,6 +385,9 @@ const VOCABULARY: &[(&str, &[&str])] = &[
             "target",
         ],
     ),
+    // v4 additive growth: steps (2026-11-21, `$STEPS`, the steps a
+    // thread has taken since the query began).
+    ("steps", &["form"]),
     ("strict", &["form", "message"]),
     ("subcontext", &["form", "name"]),
     ("table", &["form"]),
@@ -470,7 +483,7 @@ fn spellings_are_locked() {
     );
     assert_eq!(
         collect("arith", "op"),
-        set(&["+", "-", "*", "div", "idiv", "mod"])
+        set(&["+", "-", "-.", "*", "div", "idiv", "mod"])
     );
     assert_eq!(
         collect("step", "matcher-kind"),

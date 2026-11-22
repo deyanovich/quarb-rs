@@ -128,7 +128,7 @@ fn context(text: &str, word_start: usize) -> Cx {
 }
 
 /// Register spellings offered after a bare `$`.
-const REGISTERS: &[&str] = &["$_", "$.", "$$", "$-", "$ord"];
+const REGISTERS: &[&str] = &["$_", "$.", "$$", "$-", "$ORD"];
 
 /// Syntax-tier completion: candidates from the text alone.
 pub fn complete(text: &str, cursor: usize) -> Vec<Candidate> {
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn dollar_offers_registers() {
         let c = complete("/x[::a = $", 10);
-        assert!(texts(&c).contains(&"$ord"));
+        assert!(texts(&c).contains(&"$ORD"));
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub(crate) fn eval_query(
 }
 
 /// [`eval_query`] with the invoking capsa's scope, when evaluating
-/// a subcontext body — what `$.name` / `$$_` / `$$ord` reach.
+/// a subcontext body — what `$.name` / `$$_` / `$$ORD` reach.
 pub(crate) fn eval_query_outer(
     query: &Query,
     adapter: &impl AstAdapter,
@@ -959,6 +959,7 @@ pub(crate) fn correlate_gate(
             // is what is being found): the empty witness in the
             // slot hides the driver's own bindings.
             let driver = Scope {
+                whole: false,
                 prov: Some(&c.prov),
                 register: &c.register,
                 members: &c.members,
@@ -1295,6 +1296,7 @@ pub(crate) fn bind_entries(
                 let mut register = driver.register.to_vec();
                 with_marks(adapter, &mut register, Some(cand), &marks[i]);
                 let marked = Scope {
+                    whole: false,
                     register: &register,
                     ..*driver
                 };
@@ -1397,19 +1399,13 @@ pub(crate) fn union_branches(
             }
         }
         // `/a::head:year || /b::title` — in a union each branch's
-        // closing projection takes its own chain of fields: read on
-        // this branch's threads as over a pipe (`| :year`), before
-        // the union is made, so the threads of another branch keep
-        // what they projected.
+        // closing projection takes its own chain of fields and
+        // brackets: read on this branch's threads as over a pipe
+        // (`| :year`, `| $_[1]`), before the union is made, so the
+        // threads of another branch keep what they projected.
         if !branch.fields.is_empty() {
-            let reads: Vec<Command> = branch
-                .fields
-                .iter()
-                .cloned()
-                .map(crate::syntax::parser::field_of_topic)
-                .collect();
             own = apply_commands(
-                &reads,
+                &branch.fields,
                 crate::syntax::parser::PipeMode::Value,
                 0,
                 false,
@@ -1435,7 +1431,7 @@ pub(crate) fn union_branches(
 /// climbed, descended or stepped sideways to it.
 pub(crate) type ArrivalKey = (
     Vec<(NodeId, String, NodeId, Option<NodeId>)>,
-    Option<(usize, usize, Option<u64>, u64)>,
+    Option<(usize, Option<u64>, u64)>,
 );
 
 pub(crate) fn arrival_key(ext: &GraphExt) -> ArrivalKey {
@@ -1446,14 +1442,13 @@ pub(crate) fn arrival_key(ext: &GraphExt) -> ArrivalKey {
             // the edge's row keeps two rows on one leg two threads
             .map(|e| (e.source, e.label.clone(), e.target, e.row))
             .collect(),
-        ext.walk.as_ref().map(|w| {
-            (
-                w.round,
-                w.hops,
-                w.total.as_ref().map(|(v, ..)| v.to_bits()),
-                w.trail,
-            )
-        }),
+        // the round is no part of it: one sequence of edges is one
+        // walk however a nested group divides it into repetitions
+        // (until 0.73 the round was the step count, and stood here
+        // beside it)
+        ext.walk
+            .as_ref()
+            .map(|w| (w.hops, w.total.as_ref().map(|(v, ..)| v.to_bits()), w.trail)),
     )
 }
 

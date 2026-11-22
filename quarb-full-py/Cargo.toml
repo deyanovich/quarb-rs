@@ -1,0 +1,41 @@
+[package]
+name = "quarb-full-py"
+# The PyPI release mirrors the engine release, same number.
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "The complete qua CLI as a module of the Python that runs it: what `pip install quarb-full` installs"
+readme = "README.md"
+# Not a crates.io publication target: this crate ships to PyPI via
+# maturin (see pyproject.toml), as quarb-py does.
+publish = false
+
+[lib]
+name = "_qua"
+crate-type = ["cdylib"]
+
+[dependencies]
+# qua's adapters come through this crate's default feature, so the
+# module's own code can be checked without them
+# (`cargo check -p quarb-full-py --no-default-features`).
+qua = { path = "../qua", version = "0.73.0", default-features = false }
+quarb-pyvalue = { path = "../quarb-pyvalue", version = "0.73.0" }
+pyo3 = { version = "0.28", features = ["abi3-py38"] }
+
+[features]
+default = ["adapters"]
+# Every source qua can open, as the wheel carries them.
+adapters = ["qua/adapters"]
+# The wheel build (maturin) links as an extension module; a
+# workspace build leaves the feature off so pyo3 can be unified with
+# the embedding libraries, which link libpython (as in quarb-py).
+extension-module = ["pyo3/extension-module"]
+# The Python command libraries and the python: kind, as the wheel
+# carries them. A feature of this crate and not a plain dependency
+# feature: a workspace build unifies features, and naming it here
+# outright would link the libraries into every `qua` the workspace
+# builds.
+python-libs = ["qua/python-libs"]

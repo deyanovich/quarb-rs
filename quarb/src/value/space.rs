@@ -1865,6 +1865,32 @@ pub(crate) fn unit_reading(v: Value, unit: &str) -> Value {
     }
 }
 
+/// A held value under a unit trait (ruling 2026-11-21, the split by
+/// position): the conversion alone. A quantity of the unit's
+/// dimension is written in the unit; anything else is null, a bare
+/// number and numeric text among it, which [`unit_reading`] mints
+/// where data is read; a list item by item. What is neither null
+/// nor a quantity is handed to `other` on its way to null, with
+/// whether it stood in a list: the warning's matter
+/// (NOT_A_QUANTITY). A quantity of another dimension is null in
+/// silence, as a null is.
+pub(crate) fn unit_conversion(v: &Value, unit: &str, other: &mut dyn FnMut(&Value, bool)) -> Value {
+    fn item(v: &Value, unit: &str, listed: bool, other: &mut dyn FnMut(&Value, bool)) -> Value {
+        match v {
+            Value::List(items) => {
+                Value::list(items.iter().map(|i| item(i, unit, true, other)).collect())
+            }
+            quantity @ Value::Quantity { .. } => cast_unit(quantity, unit).unwrap_or(Value::Null),
+            Value::Null => Value::Null,
+            kind => {
+                other(kind, listed);
+                Value::Null
+            }
+        }
+    }
+    item(v, unit, false, other)
+}
+
 /// A value's reading under an offset trait in value position (ruling
 /// 2026-11-10): [`cast_offset`] with null where the value is no
 /// instant, a list item by item, as [`unit_reading`] reads a column

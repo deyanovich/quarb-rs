@@ -9,6 +9,8 @@ pub mod highlight;
 pub mod lexer;
 pub mod man;
 pub mod parser;
+pub(crate) mod quantifiers;
 pub mod registry;
 pub mod signature;
 pub mod unparse;
+pub(crate) mod written_lists;

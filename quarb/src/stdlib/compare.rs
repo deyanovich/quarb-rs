@@ -108,6 +108,10 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
     match op {
         CmpOp::Within => return within(a, b, scale),
         CmpOp::Encloses => return within(b, a, scale),
+        // the negations, each one operator (ruling 2026-11-21): true
+        // wherever the containment is false, a null side among them
+        CmpOp::NotWithin => return !within(a, b, scale),
+        CmpOp::NotEncloses => return !within(b, a, scale),
         _ => {}
     }
     match (a, b) {
@@ -160,7 +164,9 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
             (Value::Null, _) | (_, Value::Null) => false,
             _ => a.to_string().contains(&b.to_string()),
         },
-        CmpOp::Within | CmpOp::Encloses => unreachable!("handled above"),
+        CmpOp::Within | CmpOp::Encloses | CmpOp::NotWithin | CmpOp::NotEncloses => {
+            unreachable!("handled above")
+        }
     }
 }
 

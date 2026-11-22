@@ -199,7 +199,7 @@ pub(crate) fn shift_command<H: Host>(
 /// it. `ANCHOR`, evaluated per capsa, cuts the context into runs of
 /// one value: each run is a chain that starts with its anchor as
 /// the point. Each topic becomes the expression's record with
-/// `when` (the period, or null) and `from` (the `$ord` of the capsa
+/// `when` (the period, or null) and `from` (the `$ORD` of the capsa
 /// whose result was the point, 0 for the anchor, null for a
 /// complete date or an unvalued one). Consumes any members.
 pub(crate) fn timeline_command<H: Host>(
@@ -1004,15 +1004,25 @@ pub(crate) fn zscore_command<H: Host>(
         .collect()
 }
 
+/// The capsae whose read of a key was a list, which is no number
+/// and pairs nothing: how many, and the first list.
+#[derive(Default)]
+struct ListReads {
+    count: usize,
+    first: Option<Value>,
+}
+
 /// The paired numeric readings of an association call's two
-/// expressions, one pair per capsa that reads on both sides.
-pub(crate) fn pair_readings<H: Host>(
+/// expressions, one pair per capsa that reads on both sides,
+/// noting the capsae a list read left unpaired.
+fn pair_readings_noting<H: Host>(
     call: &FnCall,
     caps: &[Thread<H::Ext>],
     host: &H,
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
+    lists: &mut ListReads,
 ) -> Vec<(f64, f64)> {
     let exprs: Vec<&Operand> = call
         .args
@@ -1028,10 +1038,24 @@ pub(crate) fn pair_readings<H: Host>(
     caps.iter()
         .enumerate()
         .filter_map(|(i, c)| {
+            // (a thread carrying its members reads their list, which is
+            // no number: its first member's value alone would pair for
+            // them all)
             let read = |e: &Operand| {
-                operand_scalar(host, &c.ext, e, trace, c.scope(Some(i + 1), peers, outer)).numeric()
+                crate::pipeline::operand::group_value(
+                    host,
+                    &c.ext,
+                    e,
+                    trace,
+                    c.scope(Some(i + 1), peers, outer),
+                )
             };
-            Some((read(exprs[0])?, read(exprs[1])?))
+            let (a, b) = (read(exprs[0]), read(exprs[1]));
+            if let Some(list) = [&a, &b].into_iter().find(|v| matches!(v, Value::List(_))) {
+                lists.count += 1;
+                lists.first.get_or_insert_with(|| list.clone());
+            }
+            Some((a.numeric()?, b.numeric()?))
         })
         .collect()
 }
@@ -1085,10 +1109,22 @@ pub(crate) fn associate_caps<H: Host>(
             &pair_values(call, caps, host, trace, outer, peers),
         )
     } else {
-        stdlib::associate(
-            &call.name,
-            &pair_readings(call, caps, host, trace, outer, peers),
-        )
+        let mut lists = ListReads::default();
+        let pairs = pair_readings_noting(call, caps, host, trace, outer, peers, &mut lists);
+        if !pairs.is_empty() {
+            skipped_beside_pairs(&call.name, &lists);
+        }
+        stdlib::associate(&call.name, &pairs)
+    }
+}
+
+/// The warning of the list reads an association skipped beside the
+/// pairs it made (LISTS_SKIPPED).
+fn skipped_beside_pairs(name: &str, lists: &ListReads) {
+    if let Some(first) = &lists.first {
+        crate::value::ambient::record_skipped_lists(name, "the pairs", true, lists.count, || {
+            first.to_quarb()
+        });
     }
 }
 
@@ -1102,7 +1138,29 @@ pub(crate) fn association_command<H: Host>(
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
-    let value = associate_caps(call, &caps, host, trace, outer, peers);
+    let value = if stdlib::agreement(&call.name) {
+        associate_caps(call, &caps, host, trace, outer, peers)
+    } else {
+        let mut lists = ListReads::default();
+        let pairs = pair_readings_noting(call, &caps, host, trace, outer, peers, &mut lists);
+        if !pairs.is_empty() {
+            // a thread whose read is a list is skipped beside threads
+            // that read numbers, as `sum` skips a list among numbers:
+            // said (LISTS_SKIPPED)
+            skipped_beside_pairs(&call.name, &lists);
+        } else if lists.count > 0 {
+            // Nothing paired and a key's read is a list: refused, as
+            // the numeric reducers refuse a stream of lists, where the
+            // answer was a null without a word (ruling 2026-11-22: "1.
+            // refuse, as you recommend").
+            let name = &call.name;
+            record_refusal(format!(
+                "{name}: the reads are lists, not numbers — '| {name}(a; b)' pairs the items \
+                 each thread holds, '| ... @| {name}(a; b)' the items as threads"
+            ));
+        }
+        stdlib::associate(&call.name, &pairs)
+    };
     let mut origins = Origins::default();
     for c in &caps {
         match &c.topic {

@@ -205,13 +205,14 @@ impl Form {
                 }]
             }
             Form::Arg(Arg::Lit(v)) | Form::Arg(Arg::Key(v)) => vec![Command::Expr(Operand::Lit(v))],
+            // a condition is the thread filter after either pipe, as
+            // the bracket written there is (ruling 2026-11-22)
             Form::Predicate(Predicate::Expr(e)) | Form::PredExpr(e) => {
-                if agg {
-                    return Err(
-                        "a predicate filters per capsa; it follows '|', not '@|'".to_string()
-                    );
-                }
-                vec![Command::Filter(e)]
+                vec![if agg {
+                    Command::Select(Predicate::Expr(e))
+                } else {
+                    Command::Filter(e)
+                }]
             }
             Form::Predicate(p) => vec![Command::Select(p)],
             other => {
@@ -427,12 +428,15 @@ impl Form {
         }
     }
 
-    /// The node copied with the named properties replaced (`++!`)
-    /// or added (`++`), children kept (design paper: the node
-    /// overwrite): the overwrite is the constructor
+    /// The node copied with the named properties replaced (`++!`),
+    /// added (`++`) or filled in (`++?`), children kept (design
+    /// paper: the node overwrite): the overwrite is the constructor
     /// `syntax:node(LIKE; …)` applied to the node itself. A property
     /// the kind does not know is refused naming the kind; `++`
-    /// refuses a property the node carries.
+    /// refuses a property the node carries, and `++?` leaves it as
+    /// the node has it, writing only what the node lacks (ruling
+    /// 2026-11-21: "yes, ++? takes a node"): a group's `max` where it
+    /// has no upper bound, a push's `name` where it is anonymous.
     pub(crate) fn rewrite(
         mut self,
         mode: ConcatMode,
@@ -442,13 +446,10 @@ impl Form {
         if mode == ConcatMode::Item {
             return Err("'+@+' appends one item to a list; a node takes '++!' or '++'".to_string());
         }
-        if mode == ConcatMode::Keep {
-            return Err(
-                "'++?' keeps the fields a record has, or the rows and columns a table has; a \
-                 node takes '++!' or '++'"
-                    .to_string(),
-            );
-        }
+        // `++?`: a property the node carries ends its arm before
+        // anything is written, by this mark
+        const KEPT: &str = "\u{0}kept";
+        let keep = mode == ConcatMode::Keep;
         let overwrite = mode == ConcatMode::Overwrite;
         let kind = self.node_kind();
         let text = |v: &Value| match v {
@@ -460,7 +461,9 @@ impl Form {
             other => Err(format!("'{}' is no count", other)),
         };
         let carries = |prop: &str, present: bool| -> Result<(), String> {
-            if present && !overwrite {
+            if present && keep {
+                Err(KEPT.to_string())
+            } else if present && !overwrite {
                 Err(format!(
                     "a {kind} node carries '{prop}' already; '++!' overwrites it"
                 ))
@@ -475,224 +478,235 @@ impl Form {
             let Some(prop) = name.as_deref() else {
                 return Err("every field of the overwrite names a property".to_string());
             };
-            match (&mut self, prop) {
-                (Form::Elem(PathElem::Step(Step { axis, .. })), "axis") => {
-                    carries(prop, true)?;
-                    *axis = axis_from_spelling(&text(value)?)?;
-                }
-                (Form::Elem(PathElem::Step(Step { matcher, .. })), "matcher") => {
-                    carries(prop, true)?;
-                    *matcher = crate::syntax::parser::matcher_for(&text(value)?, false)
-                        .map_err(|e| e.to_string())?;
-                }
-                (Form::Elem(PathElem::Step(Step { leaf, .. })), "leaf") => {
-                    carries(prop, true)?;
-                    *leaf = value.is_truthy();
-                }
-                (Form::Elem(PathElem::Group(Group { quant, .. })), "min") => {
-                    carries(prop, true)?;
-                    quant.min = int(value)?;
-                }
-                (Form::Elem(PathElem::Group(Group { quant, .. })), "max") => {
-                    carries(prop, quant.max.is_some())?;
-                    quant.max = match value {
-                        Value::Null => None,
-                        v => Some(int(v)?),
-                    };
-                }
-                (Form::Elem(PathElem::Mark(n)), "name")
-                | (Form::Elem(PathElem::Push { name: n, .. }), "name")
-                | (Form::Command(Command::Push(n)), "name")
-                | (Form::Command(Command::Subcontext { name: n, .. }), "name")
-                | (Form::Command(Command::ExprPush { name: n, .. }), "name")
-                | (Form::Command(Command::RecordPush { name: n, .. }), "name")
-                | (Form::Command(Command::AggPush { name: n, .. }), "name")
-                | (Form::Command(Command::Attach { name: n, .. }), "name") => {
-                    carries(prop, n.is_some())?;
-                    *n = Some(text(value)?);
-                }
-                (Form::Command(Command::SessionPush(n)), "name") => {
-                    carries(prop, true)?;
-                    *n = text(value)?;
-                }
-                (Form::Command(Command::Func(call)), "name")
-                | (Form::Command(Command::Agg(call)), "name") => {
-                    carries(prop, true)?;
-                    call.name = text(value)?;
-                }
-                (Form::Operand(Operand::Lit(v)), "value") | (Form::Arg(Arg::Lit(v)), "value") => {
-                    carries(prop, true)?;
-                    *v = value.clone();
-                }
-                (Form::Projection(Projection::Property(k)), "key") => {
-                    carries(prop, k.is_some())?;
-                    *k = Some(text(value)?);
-                }
-                (Form::Projection(Projection::CoreMeta(k)), "key")
-                | (Form::Projection(Projection::AdapterMeta(k)), "key") => {
-                    carries(prop, true)?;
-                    *k = text(value)?;
-                }
-                (Form::PredExpr(PredExpr::Compare(_, op, _)), "op") => {
-                    carries(prop, true)?;
-                    *op = cmp_from_spelling(&text(value)?)?;
-                }
-                // a trait block's alternatives: one name, or a list
-                (Form::Trait(t), "alts") => {
-                    carries(prop, !t.alts.is_empty())?;
-                    let items = match value {
-                        Value::List(items) => items.to_vec(),
-                        v => vec![v.clone()],
-                    };
-                    t.alts = items.iter().map(text).collect::<Result<Vec<_>, _>>()?;
-                    if t.alts.is_empty() {
-                        return Err("a trait block names at least one trait".to_string());
+            let written = (|| -> Result<(), String> {
+                match (&mut self, prop) {
+                    (Form::Elem(PathElem::Step(Step { axis, .. })), "axis") => {
+                        carries(prop, true)?;
+                        *axis = axis_from_spelling(&text(value)?)?;
                     }
-                }
-                (Form::PredExpr(PredExpr::Chain(_, ops)), "ops") => {
-                    carries(prop, !ops.is_empty())?;
-                    let items = match value {
-                        Value::List(items) => items.to_vec(),
-                        v => vec![v.clone()],
-                    };
-                    *ops = items
-                        .iter()
-                        .map(|v| cmp_from_spelling(&text(v)?))
-                        .collect::<Result<Vec<_>, _>>()?;
-                }
-                (Form::Elem(PathElem::Group(Group { reach, .. })), "reach") => {
-                    carries(prop, *reach != Reach::All)?;
-                    *reach = match text(value)?.as_str() {
-                        "" => Reach::All,
-                        "?" => Reach::Proximal,
-                        "!" => Reach::Distal,
-                        other => return Err(format!("'{other}' is no reach selector (? or !)")),
-                    };
-                }
-                // a predicate's position: its kind, the index, the range
-                (Form::Predicate(p), "kind") => {
-                    carries(prop, true)?;
-                    *p = match text(value)?.as_str() {
-                        "expr" => {
-                            Predicate::Expr(PredExpr::Truthy(Operand::Lit(Value::Bool(true))))
-                        }
-                        "index" => Predicate::Index(1),
-                        "range" => Predicate::Range(None, None),
-                        "positions" => Predicate::Positions(Vec::new()),
-                        "computed" => Predicate::Computed(Operand::Lit(Value::Null)),
-                        other => {
-                            return Err(format!(
-                                "'{other}' is no predicate kind (expr, index, range, positions, computed)"
-                            ));
-                        }
-                    };
-                }
-                (Form::Predicate(Predicate::Index(n)), "value") => {
-                    carries(prop, true)?;
-                    *n = match value {
-                        Value::Int(i) => *i,
-                        other => return Err(format!("'{other}' is no index")),
-                    };
-                }
-                (Form::Predicate(Predicate::Range(from, _)), "from") => {
-                    carries(prop, from.is_some())?;
-                    *from = match value {
-                        Value::Null => None,
-                        Value::Int(i) => Some(*i),
-                        other => return Err(format!("'{other}' is no position")),
-                    };
-                }
-                (Form::Predicate(Predicate::Range(_, to)), "to") => {
-                    carries(prop, to.is_some())?;
-                    *to = match value {
-                        Value::Null => None,
-                        Value::Int(i) => Some(*i),
-                        other => return Err(format!("'{other}' is no position")),
-                    };
-                }
-                // a projection's rung
-                (Form::Projection(p), "kind") => {
-                    carries(prop, true)?;
-                    let key = match p {
-                        Projection::Property(k) => k.clone().unwrap_or_default(),
-                        Projection::CoreMeta(k) | Projection::AdapterMeta(k) => k.clone(),
-                    };
-                    *p = match text(value)?.as_str() {
-                        "property" => {
-                            Projection::Property(if key.is_empty() { None } else { Some(key) })
-                        }
-                        "core" => Projection::CoreMeta(key),
-                        "adapter" => Projection::AdapterMeta(key),
-                        other => {
-                            return Err(format!(
-                                "'{other}' is no projection kind (property, core, adapter)"
-                            ));
-                        }
-                    };
-                }
-                (Form::Operand(Operand::Arith { op, .. }), "op") => {
-                    carries(prop, true)?;
-                    *op = match text(value)?.as_str() {
-                        "+" => ArithOp::Add,
-                        "-" => ArithOp::Sub,
-                        "*" => ArithOp::Mul,
-                        "/" => ArithOp::Div,
-                        "idiv" => ArithOp::IDiv,
-                        "mod" => ArithOp::Mod,
-                        other => {
-                            return Err(format!(
-                                "'{other}' is no arithmetic operator (+, -, *, /, idiv, mod)"
-                            ));
-                        }
-                    };
-                }
-                (Form::Operand(Operand::Concat { mode, .. }), "item") => {
-                    carries(prop, *mode == ConcatMode::Item)?;
-                    if value.is_truthy() {
-                        *mode = ConcatMode::Item;
+                    (Form::Elem(PathElem::Step(Step { matcher, .. })), "matcher") => {
+                        carries(prop, true)?;
+                        *matcher = crate::syntax::parser::matcher_for(&text(value)?, false)
+                            .map_err(|e| e.to_string())?;
                     }
-                }
-                (Form::Operand(Operand::Concat { mode, .. }), "overwrite") => {
-                    carries(prop, *mode == ConcatMode::Overwrite)?;
-                    if value.is_truthy() {
-                        *mode = ConcatMode::Overwrite;
+                    (Form::Elem(PathElem::Step(Step { leaf, .. })), "leaf") => {
+                        carries(prop, true)?;
+                        *leaf = value.is_truthy();
                     }
-                }
-                (Form::Operand(Operand::Concat { mode, .. }), "keep") => {
-                    carries(prop, *mode == ConcatMode::Keep)?;
-                    if value.is_truthy() {
-                        *mode = ConcatMode::Keep;
+                    (Form::Elem(PathElem::Group(Group { quant, .. })), "min") => {
+                        carries(prop, true)?;
+                        quant.min = int(value)?;
                     }
+                    (Form::Elem(PathElem::Group(Group { quant, .. })), "max") => {
+                        carries(prop, quant.max.is_some())?;
+                        quant.max = match value {
+                            Value::Null => None,
+                            v => Some(int(v)?),
+                        };
+                    }
+                    (Form::Elem(PathElem::Mark(n)), "name")
+                    | (Form::Elem(PathElem::Push { name: n, .. }), "name")
+                    | (Form::Command(Command::Push(n)), "name")
+                    | (Form::Command(Command::Subcontext { name: n, .. }), "name")
+                    | (Form::Command(Command::ExprPush { name: n, .. }), "name")
+                    | (Form::Command(Command::RecordPush { name: n, .. }), "name")
+                    | (Form::Command(Command::AggPush { name: n, .. }), "name")
+                    | (Form::Command(Command::Attach { name: n, .. }), "name") => {
+                        carries(prop, n.is_some())?;
+                        *n = Some(text(value)?);
+                    }
+                    (Form::Command(Command::SessionPush(n)), "name") => {
+                        carries(prop, true)?;
+                        *n = text(value)?;
+                    }
+                    (Form::Command(Command::Func(call)), "name")
+                    | (Form::Command(Command::Agg(call)), "name") => {
+                        carries(prop, true)?;
+                        call.name = text(value)?;
+                    }
+                    (Form::Operand(Operand::Lit(v)), "value")
+                    | (Form::Arg(Arg::Lit(v)), "value") => {
+                        carries(prop, true)?;
+                        *v = value.clone();
+                    }
+                    (Form::Projection(Projection::Property(k)), "key") => {
+                        carries(prop, k.is_some())?;
+                        *k = Some(text(value)?);
+                    }
+                    (Form::Projection(Projection::CoreMeta(k)), "key")
+                    | (Form::Projection(Projection::AdapterMeta(k)), "key") => {
+                        carries(prop, true)?;
+                        *k = text(value)?;
+                    }
+                    (Form::PredExpr(PredExpr::Compare(_, op, _)), "op") => {
+                        carries(prop, true)?;
+                        *op = cmp_from_spelling(&text(value)?)?;
+                    }
+                    // a trait block's alternatives: one name, or a list
+                    (Form::Trait(t), "alts") => {
+                        carries(prop, !t.alts.is_empty())?;
+                        let items = match value {
+                            Value::List(items) => items.to_vec(),
+                            v => vec![v.clone()],
+                        };
+                        t.alts = items.iter().map(text).collect::<Result<Vec<_>, _>>()?;
+                        if t.alts.is_empty() {
+                            return Err("a trait block names at least one trait".to_string());
+                        }
+                    }
+                    (Form::PredExpr(PredExpr::Chain(_, ops)), "ops") => {
+                        carries(prop, !ops.is_empty())?;
+                        let items = match value {
+                            Value::List(items) => items.to_vec(),
+                            v => vec![v.clone()],
+                        };
+                        *ops = items
+                            .iter()
+                            .map(|v| cmp_from_spelling(&text(v)?))
+                            .collect::<Result<Vec<_>, _>>()?;
+                    }
+                    (Form::Elem(PathElem::Group(Group { reach, .. })), "reach") => {
+                        carries(prop, *reach != Reach::All)?;
+                        *reach = match text(value)?.as_str() {
+                            "" => Reach::All,
+                            "?" => Reach::Proximal,
+                            "!" => Reach::Distal,
+                            other => {
+                                return Err(format!("'{other}' is no reach selector (? or !)"));
+                            }
+                        };
+                    }
+                    // a predicate's position: its kind, the index, the range
+                    (Form::Predicate(p), "kind") => {
+                        carries(prop, true)?;
+                        *p = match text(value)?.as_str() {
+                            "expr" => {
+                                Predicate::Expr(PredExpr::Truthy(Operand::Lit(Value::Bool(true))))
+                            }
+                            "index" => Predicate::Index(1),
+                            "range" => Predicate::Range(None, None),
+                            "positions" => Predicate::Positions(Vec::new()),
+                            "computed" => Predicate::Computed(Operand::Lit(Value::Null)),
+                            other => {
+                                return Err(format!(
+                                    "'{other}' is no predicate kind (expr, index, range, positions, computed)"
+                                ));
+                            }
+                        };
+                    }
+                    (Form::Predicate(Predicate::Index(n)), "value") => {
+                        carries(prop, true)?;
+                        *n = match value {
+                            Value::Int(i) => *i,
+                            other => return Err(format!("'{other}' is no index")),
+                        };
+                    }
+                    (Form::Predicate(Predicate::Range(from, _)), "from") => {
+                        carries(prop, from.is_some())?;
+                        *from = match value {
+                            Value::Null => None,
+                            Value::Int(i) => Some(*i),
+                            other => return Err(format!("'{other}' is no position")),
+                        };
+                    }
+                    (Form::Predicate(Predicate::Range(_, to)), "to") => {
+                        carries(prop, to.is_some())?;
+                        *to = match value {
+                            Value::Null => None,
+                            Value::Int(i) => Some(*i),
+                            other => return Err(format!("'{other}' is no position")),
+                        };
+                    }
+                    // a projection's rung
+                    (Form::Projection(p), "kind") => {
+                        carries(prop, true)?;
+                        let key = match p {
+                            Projection::Property(k) => k.clone().unwrap_or_default(),
+                            Projection::CoreMeta(k) | Projection::AdapterMeta(k) => k.clone(),
+                        };
+                        *p = match text(value)?.as_str() {
+                            "property" => {
+                                Projection::Property(if key.is_empty() { None } else { Some(key) })
+                            }
+                            "core" => Projection::CoreMeta(key),
+                            "adapter" => Projection::AdapterMeta(key),
+                            other => {
+                                return Err(format!(
+                                    "'{other}' is no projection kind (property, core, adapter)"
+                                ));
+                            }
+                        };
+                    }
+                    (Form::Operand(Operand::Arith { op, .. }), "op") => {
+                        carries(prop, true)?;
+                        *op = match text(value)?.as_str() {
+                            "+" => ArithOp::Add,
+                            "-" => ArithOp::Sub,
+                            "-." => ArithOp::Monus,
+                            "*" => ArithOp::Mul,
+                            "/" => ArithOp::Div,
+                            "idiv" => ArithOp::IDiv,
+                            "mod" => ArithOp::Mod,
+                            other => {
+                                return Err(format!(
+                                    "'{other}' is no arithmetic operator (+, -, -., *, /, idiv, mod)"
+                                ));
+                            }
+                        };
+                    }
+                    (Form::Operand(Operand::Concat { mode, .. }), "item") => {
+                        carries(prop, *mode == ConcatMode::Item)?;
+                        if value.is_truthy() {
+                            *mode = ConcatMode::Item;
+                        }
+                    }
+                    (Form::Operand(Operand::Concat { mode, .. }), "overwrite") => {
+                        carries(prop, *mode == ConcatMode::Overwrite)?;
+                        if value.is_truthy() {
+                            *mode = ConcatMode::Overwrite;
+                        }
+                    }
+                    (Form::Operand(Operand::Concat { mode, .. }), "keep") => {
+                        carries(prop, *mode == ConcatMode::Keep)?;
+                        if value.is_truthy() {
+                            *mode = ConcatMode::Keep;
+                        }
+                    }
+                    (Form::Command(Command::Recall(r)), "ref")
+                    | (Form::Command(Command::Splice(r)), "ref")
+                    | (Form::Command(Command::AggRecall(r)), "ref")
+                    | (Form::Operand(Operand::Recall(r)), "ref") => {
+                        carries(prop, true)?;
+                        *r = reg_from_spelling(&text(value)?)?;
+                    }
+                    (Form::Command(Command::Repeat { min, .. }), "min") => {
+                        carries(prop, true)?;
+                        *min = int(value)?;
+                    }
+                    (Form::Command(Command::Repeat { max, .. }), "max") => {
+                        carries(prop, max.is_some())?;
+                        *max = match value {
+                            Value::Null => None,
+                            v => Some(int(v)?),
+                        };
+                    }
+                    (Form::Operand(Operand::Field { name, .. }), "name") => {
+                        carries(prop, !name.is_empty())?;
+                        *name = text(value)?;
+                    }
+                    (Form::Command(Command::Func(call)), "lib")
+                    | (Form::Command(Command::Agg(call)), "lib") => {
+                        carries(prop, call.name.contains(':'))?;
+                        let bare = call.name.rsplit(':').next().unwrap_or("").to_string();
+                        call.name = format!("{}:{bare}", text(value)?);
+                    }
+                    _ => unknown(prop)?,
                 }
-                (Form::Command(Command::Recall(r)), "ref")
-                | (Form::Command(Command::Splice(r)), "ref")
-                | (Form::Command(Command::AggRecall(r)), "ref")
-                | (Form::Operand(Operand::Recall(r)), "ref") => {
-                    carries(prop, true)?;
-                    *r = reg_from_spelling(&text(value)?)?;
-                }
-                (Form::Command(Command::Repeat { min, .. }), "min") => {
-                    carries(prop, true)?;
-                    *min = int(value)?;
-                }
-                (Form::Command(Command::Repeat { max, .. }), "max") => {
-                    carries(prop, max.is_some())?;
-                    *max = match value {
-                        Value::Null => None,
-                        v => Some(int(v)?),
-                    };
-                }
-                (Form::Operand(Operand::Field { name, .. }), "name") => {
-                    carries(prop, !name.is_empty())?;
-                    *name = text(value)?;
-                }
-                (Form::Command(Command::Func(call)), "lib")
-                | (Form::Command(Command::Agg(call)), "lib") => {
-                    carries(prop, call.name.contains(':'))?;
-                    let bare = call.name.rsplit(':').next().unwrap_or("").to_string();
-                    call.name = format!("{}:{bare}", text(value)?);
-                }
-                _ => unknown(prop)?,
+                Ok(())
+            })();
+            match written {
+                Err(kept) if kept == KEPT => {}
+                other => other?,
             }
         }
         // a group whose range was rewritten is still a range (the
@@ -753,6 +767,8 @@ fn cmp_from_spelling(s: &str) -> Result<CmpOp, String> {
         "*=" => CmpOp::Contains,
         "<<=" => CmpOp::Within,
         ">>=" => CmpOp::Encloses,
+        "!<<=" => CmpOp::NotWithin,
+        "!>>=" => CmpOp::NotEncloses,
         other => return Err(format!("'{other}' is no comparison operator")),
     })
 }

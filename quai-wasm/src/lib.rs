@@ -398,6 +398,22 @@ fn envelope(
 /// ([`quarb::man::line`]): the page's lines under no label, or the
 /// door's message as the error; `None` for any other line.
 fn manual(line: &str) -> Option<String> {
+    // The build, for the root word `version`: this one reads what
+    // the page hands it, as text or as bytes.
+    quarb::man::set_build(quarb::man::Build {
+        name: "quai-wasm",
+        version: env!("CARGO_PKG_VERSION"),
+        commit: option_env!("QUARB_BUILD_COMMIT"),
+        has: vec![
+            (
+                "adapters",
+                "the text formats, SQLite, workbooks, archives, docx and odt, \
+                 from the page's text or bytes"
+                    .to_string(),
+            ),
+            ("Python libraries", "none".to_string()),
+        ],
+    });
     Some(match quarb::man::line(line)? {
         Ok(text) => envelope("", text.lines().map(String::from).collect(), None, None),
         Err(e) => envelope("", vec![], None, Some(e)),
@@ -1598,7 +1614,7 @@ mod tests {
         let mut s = QuaiSession::new("csv", csv, 1_753_500_000_000.0).unwrap();
         let r = read(s.replay_cell("/row @| count"));
         assert_eq!(r["label"], "&1", "{r}");
-        let r = read(s.replay_cell("/row @| # | [:shipz > 60]"));
+        let r = read(s.replay_cell("/row @| #[:shipz > 60]"));
         assert!(
             r["error"].as_str().unwrap().contains("no column 'shipz'"),
             "{r}"
@@ -1613,7 +1629,7 @@ mod tests {
         let r = read(s.replay_cell("/row @| count"));
         assert_eq!(r["label"], "&4", "{r}");
         // a line of the session that fails takes none
-        let r = read(s.run("/row @| # | [:shipz > 60]"));
+        let r = read(s.run("/row @| #[:shipz > 60]"));
         assert_eq!(r["label"], "", "{r}");
         let r = read(s.run("/row @| count"));
         assert_eq!(r["label"], "&5", "{r}");

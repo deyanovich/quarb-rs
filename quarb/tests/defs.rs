@@ -15,6 +15,15 @@ fn expansion() {
         exp("def &adults: /row[::Age >= 18]; &adults @| count"),
         "/row[::Age >= 18] @| count"
     );
+    // a parameter with a lower-case letter in it is open, capitals
+    // beside it or not
+    for name in ["maxN", "Total", "n", "totals"] {
+        assert_eq!(
+            exp(&format!("def &f(${name}): /row[::Age >= ${name}]; &f(18)")),
+            "/row[::Age >= 18]",
+            "{name}"
+        );
+    }
     // parameters substitute as forms (call-by-name)
     assert_eq!(
         exp("def &above($col, $min): /row[$col >= $min]; &above(::Fare, 500) | ::Name"),
@@ -29,7 +38,7 @@ fn expansion() {
     assert_eq!(
         exp("def &adults: /row[::Age >= 18]; \
              def &rich: &adults | [::Fare > 200]; &rich @| count"),
-        "/row[::Age >= 18] | [::Fare > 200] @| count"
+        "/row[::Age >= 18] @| [::Fare > 200] @| count"
     );
     // a fragment with a pipeline stands alone as a branch
     assert_eq!(
@@ -47,6 +56,43 @@ fn expansion_errors() {
     assert!(err("def &p: | upper; &p").contains("pipeline fragment"));
     assert!(err("def &p: | upper; /row @| &p").contains("invoked with '@|'"));
     assert!(err("def &f($x): /row[$x > 1]; &f(1, 2)").contains("takes 1 argument"));
+    // a parameter is never written in capitals: after `$` a name in
+    // capitals is the language's (ruling 2026-11-21), so a global
+    // that comes later breaks no definition
+    for name in ["N", "X2", "MAX_N", "ORD", "STEPS"] {
+        let e = err(&format!("def &f(${name}): /row[${name} > 1]; &f(1)"));
+        assert!(
+            e.contains(&format!("parameter name '${name}' is in capitals"))
+                && e.contains("the language's ('$ORD', '$STEPS')"),
+            "{name}: {e}"
+        );
+    }
+    // a walk's words are no parameters
+    for name in ["iter", "iter2", "steps", "total", "total3"] {
+        let e = err(&format!("def &f(${name}): /row[${name} > 1]; &f(1)"));
+        assert!(
+            e.contains("collides with a capsa-scope operand"),
+            "{name}: {e}"
+        );
+    }
+    // nor is a macro's rest parameter the list's word, `@total`
+    let e = err("macro &m(@total): /total/*; /row | &m(::a)");
+    assert!(
+        e.contains("parameter name 'total' collides with a capsa-scope operand"),
+        "{e}"
+    );
+    // `costs` is a name as any other (the list was `$costs` for a
+    // morning of 2026-11-21, and is `@total`), and so is a name
+    // that goes on after `total` (the unit suffix of the same
+    // morning is gone)
+    assert_eq!(
+        exp("def &f($costs): /row[::n > $costs]; &f(1)"),
+        "/row[::n > 1]"
+    );
+    assert_eq!(
+        exp("def &f($total_km): /row[::n > $total_km]; &f(1)"),
+        "/row[::n > 1]"
+    );
     // recursion is impossible: a def sees only earlier defs
     assert!(err("def &r: &r; /x").contains("unknown fragment '&r'"));
     // params are scoped to their def body
@@ -259,7 +305,7 @@ fn predicate_splice() {
     // ... and rides the plain pipe as a per-capsa filter
     assert_eq!(
         exp("def &vis: [!::style == (/none/)]; //div | &vis | ::id"),
-        "//div | [!(::style == (/none/))] | ::id"
+        "//div @| [!(::style == (/none/))] | ::id"
     );
     // as an operand it reads as a boolean
     assert_eq!(
@@ -309,7 +355,10 @@ fn path_splice_errors() {
     assert!(err("def &back: <--(::id); /row[&back]::").contains("reverse resolution"));
     // trailing-refinement refusals survive for pipeline-carrying
     // bodies, where refine-through-the-pipe is still the truth
-    assert!(err("def &s: /row | upper; &s[::x > 1]").contains("pipeline filter"));
+    assert!(
+        err("def &s: /row | upper; &s[::x > 1]")
+            .contains("refine it with the thread filter: '&name @| [cond]'")
+    );
     assert!(err("def &s: /row | upper; &s::name").contains("through the pipe"));
 }
 
@@ -367,10 +416,10 @@ fn macros() {
     // a computed splice: the hole's arithmetic runs at expansion
     assert_eq!(
         exp(
-            r#"macro &sample($pct): ^ | "| [\$ord mod ${100 idiv $pct} = 1]";
+            r#"macro &sample($pct): ^ | "| [\$ORD mod ${100 idiv $pct} = 1]";
              /row | &sample(25) @| count"#
         ),
-        "/row | [$ord mod 4 = 1] @| count"
+        "/row @| [$ORD mod 4 = 1] @| count"
     );
     // literal args bind by value; form args splice as their text
     assert_eq!(
@@ -497,7 +546,7 @@ fn unparse_fixpoint() {
         "/items/*[/price:: * /qty:: > 15]/name::",
         "/a || /b::x | upper @| join(\", \")",
         "/row | .Pclass(::Pclass) @|{.Pclass} top(2, ::Fare) | %($.Pclass; ::Name)",
-        "/row | .who | [$ord mod 2 = 1] | $.who",
+        "/row | .who | [$ORD mod 2 = 1] | $.who",
         "/row | .a(::x) | %. @| [2..-1]",
         "/row | .(::x) | .b(::y) | %%.",
         "/users/* | .total(/orders/*/amt:: @| sum) | $.total",
@@ -623,5 +672,50 @@ fn a_parameter_stands_where_the_form_it_binds_stands() {
     assert!(
         err("def &card($extra): | %(::title; $extra); /row | &card(::year + 1)")
             .contains("needs a name")
+    );
+}
+
+/// A predicate fragment after a pipe expands to its brackets written
+/// there (ruling 2026-11-22), and a bracket whose parameter is bound
+/// to a position is that position.
+#[test]
+fn a_predicate_fragment_after_a_pipe_expands_to_its_brackets() {
+    let err = |q: &str| expand(q, &Defs::default()).unwrap_err().to_string();
+    assert_eq!(
+        exp("def &vis: [::x > 1]; /row @| &vis | ::id"),
+        "/row @| [::x > 1] | ::id"
+    );
+    assert_eq!(
+        exp("def &two: [::x > 1][::y < 5]; /row @| &two"),
+        "/row @| [::x > 1 && ::y < 5]"
+    );
+    assert_eq!(
+        exp("def &two: [::x > 1][::y < 5]; /row | &two"),
+        "/row @| [::x > 1 && ::y < 5]"
+    );
+    assert_eq!(
+        exp("def &min($n): [::price > $n]; /row @| &min(10)"),
+        "/row @| [::price > 10]"
+    );
+    assert_eq!(exp("def &first: [1]; /row @| &first"), "/row @| [1]");
+    assert_eq!(
+        exp("def &upto($n): [..$n]; /row @| &upto(2)"),
+        "/row @| [..2]"
+    );
+    assert_eq!(exp("def &nth($n): [$n]; /row @| &nth(2)"), "/row @| [2]");
+    assert_eq!(exp("def &nth($n): [$n]; /row&nth(2)::"), "/row[2]::");
+    assert_eq!(
+        exp("macro &big($col): q([$col > 400]); /row @| &big(::pages)"),
+        "/row @| [::pages > 400]"
+    );
+    let e = err("def &first: [1]; /row | &first");
+    assert!(
+        e.contains("holds a position ('[1]'), and after '|' a bracket is a condition"),
+        "{e}"
+    );
+    let e = err("def &mix: [::x > 1][2]; /row @| &mix");
+    assert!(
+        e.contains("each selection is written after its own pipe, '@| [cond] @| [n]'"),
+        "{e}"
     );
 }

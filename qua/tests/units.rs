@@ -62,7 +62,7 @@ fn a_record_key_prints_bare_when_it_reads_bare() {
         assert_eq!(one(&format!("= {printed}")), printed, "{q} reads back");
     }
     // a typed key stays apart from the quoted text key
-    assert_eq!(one("= %(null = 1) | keys | [1] | type"), "null");
+    assert_eq!(one("= %(null = 1) | keys[1] | type"), "null");
 }
 
 fn refuse(q: &str) -> String {

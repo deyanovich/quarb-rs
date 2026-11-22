@@ -88,6 +88,49 @@ fn per_partition_the_body_runs_over_each_group_in_the_threads_order() {
     );
 }
 
+/// Spec, the aggregate push: a selector "feeds the body each
+/// partition of the regula as the fold partitions it", and inside the
+/// fold "the context operands are the partition's". Until 0.73 the
+/// push handed its body the whole context's members: the context's
+/// answer on every partition (found on the Titanic table, a fare's
+/// sum per class).
+#[test]
+fn per_partition_the_context_operands_are_the_partitions() {
+    // the members' property, per genre: the fold's answer on every
+    // member of the partition
+    assert_eq!(
+        rows("/books/* | .g(::genre) | .y@{.g}(@@_::year | sum) | %($.g; $.y)"),
+        [
+            "%(g = \"epic\"; y = -1475)",
+            "%(g = \"epic\"; y = -1475)",
+            "%(g = \"novel\"; y = 1815)",
+            "%(g = \"tragedy\"; y = 1603)"
+        ]
+    );
+    assert_eq!(
+        rows("/books/* | .g(::genre) @|{.g} %($.g; y = (@@_::year | sum))"),
+        [
+            "%(g = \"epic\"; y = -1475)",
+            "%(g = \"novel\"; y = 1815)",
+            "%(g = \"tragedy\"; y = 1603)"
+        ]
+    );
+    // the members and the topics counted: the partition's
+    assert_eq!(
+        rows("/books/* | .g(::genre) | .n@{.g}(@@_ | count) | $.n"),
+        ["2", "2", "1", "1"]
+    );
+    assert_eq!(
+        rows("/books/* | .g(::genre) | ::year | .n@{.g}(@_ | count) | $.n"),
+        ["2", "2", "1", "1"]
+    );
+    // with no selector the one partition is the context
+    assert_eq!(
+        rows("/books/* | .y@(@@_::year | sum) | $.y @| first"),
+        ["1943"]
+    );
+}
+
 #[test]
 fn the_aggregation_pipe_push_collapses_to_the_one_thread_the_pipe_answers() {
     // standing nowhere, its topic the list it was handed, the regula on it
@@ -107,7 +150,7 @@ fn the_aggregation_pipe_push_collapses_to_the_one_thread_the_pipe_answers() {
     // the spec's example: one thread after the first push, the second
     // push on the plain pipe over the list topic
     assert_eq!(
-        rows("/books/* | ::genre @| .total(count) | .unique(unique @| count) | %."),
+        rows("/books/* | ::genre @| .total(count) | .unique(unique | count) | %."),
         ["%(total = 4; unique = 3)"]
     );
     // a selector of a name no push made, as the fold refuses it
@@ -205,7 +248,7 @@ fn a_body_call_with_a_surplus_operand_reads_it_as_the_input() {
 fn a_nested_record_keeps_the_context_in_reach() {
     assert_eq!(
         rows(
-            "/books/* @| %(y = %(min = (@@_::year @| min); max = (@@_::year @| max)); n = (@@_ @| count))"
+            "/books/* @| %(y = %(min = (@@_::year | min); max = (@@_::year | max)); n = (@@_ | count))"
         ),
         ["%(y = %(min = -750; max = 1815); n = 4)"]
     );

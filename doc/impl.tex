@@ -1439,15 +1439,19 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{min\_by}/\texttt{max\_by}, \texttt{top}/\texttt{bottom};
     capsa-preserving, missing keys do not compete), whole-context
     positional selection, and per-capsa filters \\
-\texttt{| .k(::k) @|{.k} top(2, ::v)}, \texttt{\$ord}
+\texttt{| .k(::k) @|{.k} top(2, ::v)}, \texttt{\$ORD}
   & \live the fold by a regula (one partition per value of the
     pushed key, the command per partition; nothing is pushed on the
     folded thread, the folding regula stays where it was pushed and
     a reduction keeps it with what its inputs share, each member
     holding the group's value there, ruling 2026-11-10;
     \texttt{group} retired 2026-11-04),
-    \texttt{ungroup} for windows, and the \texttt{\$ordinal} operand
-    (position in the current context, scope-threaded into filters) \\
+    \texttt{ungroup} for windows, and the ordinal operand
+    (\texttt{\$ORD}, \texttt{\$ord} until 0.73: the position in the
+    current context, scope-threaded into filters; in a value's
+    brackets it may stand in arithmetic, \texttt{@\_[\$ORD - 1]},
+    which \texttt{position\_expr} reads as a position before any
+    other index form) \\
 \texttt{| \%.}, \texttt{qua q.quarb}
   & \live the register record view (named regs as a record: the
     row-wise table view, subsuming the planned \texttt{@.|}) and
@@ -1478,9 +1482,34 @@ root-anchored sequence of steps, each an axis followed by a name:
     (\texttt{Arg::Opt}, shell spelling, \texttt{-=} the void
     option; undeclared options refused against the registry's
     \texttt{options}); the aggregate push files once on every capsa
-    and passes the context on, \texttt{@| \%(\ldots)} and
+    and passes the context on (under a selector,
+    \texttt{.n@\{.g\}(\ldots)}, the body's scope holds the
+    partition's members as its peers, \texttt{Peers::new} of the
+    members, as \texttt{fold\_command} runs its command over them:
+    until 0.73 the body was handed the whole context's, and
+    \texttt{@@\_} in it read every thread), \texttt{@| \%(\ldots)} and
     \texttt{@| \%.} read the context as a whole, every reduction
     keeps the regulae its inputs share (\texttt{shared\_register});
+    a body fed its context as a whole reads every member (ruling
+    2026-11-20): the three value bodies (the aggregate push's, a
+    field of \texttt{@| \%(\ldots)}, \texttt{@| (expr)}) evaluate in
+    the seed's scope made whole (\texttt{Scope::whole\_of}: the
+    context's threads borrowed as \texttt{members}, the partition's
+    under a selector, the seed thread itself holding none), and in
+    such a scope a bare projection is one value, the list of the
+    members' properties (\texttt{whole\_projection} in the graph
+    host, for \texttt{rel} and \texttt{rel\_threads} alike: what
+    \texttt{@@\_::prop} answers, and what \texttt{:field} reads of
+    the members' records), a path with steps starts from every
+    member's node (\texttt{operand\_from}), and a command heading
+    the body that reads each member (\texttt{reads\_each\_member}: a
+    reducer under \texttt{--of=}, a keyed command, an association)
+    takes the members with the list, so its expression is read on
+    each member's own node; a window's thread holds its members
+    itself and reads as before. Until 0.73 all of these read the
+    seed's node, the first member's: \texttt{(::n | sum)} was the
+    first value and \texttt{sum(--of=::n)} in a body the first value
+    times the count;
     reflection kinds \texttt{cmd} (né \texttt{func}),
     \texttt{agg-push}, \texttt{agg-record}, \texttt{agg-recall},
     \texttt{seed}, \texttt{option} \\
@@ -1606,15 +1635,16 @@ root-anchored sequence of steps, each an axis followed by a name:
     and \texttt{\%}/\texttt{columns} (a record of lists, keyed by
     the header or by position), made by \texttt{\#} (the table
     reading of a stream, \texttt{stdlib::table\_reading}), a row by
-    \texttt{| [n]} and a slice by \texttt{| [a..b]} (the plain pipe's
-    positional bracket now parses and refuses at the run on anything
-    but a table), \texttt{header} and \texttt{dim} beside them, a
+    \texttt{\#[n]} and a slice by \texttt{\#[a..b]} (the bracket
+    written on the command, see the row on brackets below; the
+    piped \texttt{| [n]} is retired), \texttt{header} and
+    \texttt{dim} beside them, a
     column by the value accessor (\texttt{:2} lexes for the array
     face), printed on the result line with each row on its own line,
     exported by its rows, crossing into a library command as its
     rows; \texttt{Operand::Index} (\texttt{v[2]}, \texttt{t[2; "age"]},
-    ranges in either position; \texttt{stdlib::index\_value} behind it,
-    \texttt{| [n]} and \texttt{cell(i; j)}), \texttt{row-to-header} and
+    ranges in either position; \texttt{stdlib::index\_value} behind it
+    and behind \texttt{cell(i; j)}), \texttt{row-to-header} and
     \texttt{header-to-row}; \texttt{pretty} the renderer (a
     \texttt{rendering} registry spec: a closing aggregate the tool
     takes off, and a scalar command after a value;
@@ -1685,7 +1715,7 @@ root-anchored sequence of steps, each an axis followed by a name:
 \texttt{.c(\^{}/row[::k = \$\$.k] @| count)},
 \texttt{| \%(\$\$1/name::; /amt::)}
   & \live correlated subqueries: the capsa is shared, so
-    \texttt{\$.name}, \texttt{\$\_} and \texttt{\$ord} read the same
+    \texttt{\$.name}, \texttt{\$\_} and \texttt{\$ORD} read the same
     register inside a body; \texttt{\$\$\_\_} is the invoking
     position (\texttt{\$\$\_\_::prop}, \texttt{\$\$\_\_/child::x}),
     one query body out and no further, \texttt{\$\$\_} the position
@@ -2418,6 +2448,174 @@ root-anchored sequence of steps, each an axis followed by a name:
     node, topic, or \texttt{\%.} view changed) or at \texttt{n} /
     the quantifier bound. PageRank over quarb.org is one such push;
     the stored column matches to $2\times10^{-17}$ \\
+\texttt{\$iter}, \texttt{\$steps}, \texttt{\$total},
+\texttt{@total}, \texttt{\$iter2}, \texttt{@total[<\_h>]}
+  & \live a quantifier's facts, read by their own words (rulings
+    2026-11-21; until 0.73 a walk's were fields of the edge,
+    \texttt{\$-:round} and the rest, and a push had no counter):
+    \texttt{Operand::WalkFact} with its fact and its level. The
+    word alone names the nearest quantifier around the read, a
+    number the one that many out, a walk or a push alike; a push
+    has an iteration and no steps. A walk's facts ride its path:
+    \texttt{GPath::rounds} holds the nest's repetitions, outermost
+    first, and \texttt{GPath::starts} the steps taken when each
+    level began, so a level's steps are its own;
+    \texttt{WalkFacts} carries them on the thread
+    (\texttt{thread::WalkLevels}), and the repetition is no part
+    of a walk's identity (two threads that differ in it alone are
+    one arrival). Inside a step's own predicate and inside a
+    quantified push's body the reads come from a frame
+    (\texttt{run::QFrame}, \texttt{with\_quantifier}), and
+    \texttt{walk\_fact} in the pipeline's evaluator puts frames
+    and walks in their nesting order. A read that no quantifier
+    encloses is refused when the query is parsed
+    (\texttt{syntax/quantifiers.rs}, which looks at the text and
+    leaves a quarq's reads to the run). The totals under every
+    brace are a list, so their word stands under the list's
+    sigil, \texttt{@total} (\texttt{WalkFact::Totals}; read after
+    \texttt{@} by \texttt{WalkFact::list\_of\_name}, and after a
+    pipe by an arm of its own before the bare \texttt{@}); the
+    reflection gives it the plural kind, \texttt{facts} beside
+    \texttt{fact}. No fact takes a unit of its own. The unit
+    trait is split by position (the \texttt{Typed} arm of the
+    evaluator looks at what it wraps): where data is read, a
+    projection or a field, it declares, and a bare number is read
+    in the unit (\texttt{unit\_reading}); on a value the query
+    holds, a recall or a walk's fact, it only converts
+    (\texttt{unit\_conversion}), so \texttt{\$total<\_h>} is the
+    last brace's total in hours, null where that brace measures
+    another dimension, and \texttt{@total<\_h>} the list with
+    every other item null. What the trait meets there that is
+    neither null nor a quantity, a bare number or a text, answers
+    null and is tallied in the run's ambient
+    (\texttt{record\_unconverted}, as a numeric command's values
+    of another kind are): one warning per spelling when the run
+    ends, \texttt{NOT\_A\_QUANTITY}, with the count, the first
+    value and the spellings that read it. The trait right of
+    \texttt{=} (\texttt{Operand::InUnit}) takes the same split;
+    both arms pass through \texttt{under\_unit}. A walk's own
+    facts are told apart in \texttt{not\_a\_quantity}: the number
+    a count brace puts among the totals is no slip of the query's,
+    so \texttt{@total<\_u>} answers null for it and nothing is
+    tallied, while \texttt{\$steps} and \texttt{\$iter} are
+    counts and the warning says that a count carries no unit,
+    naming no spelling (\texttt{Unconverted::remedy} is then
+    \texttt{None}). The spelling it names elsewhere is
+    \texttt{| unit(U)} for a listed value too, since \texttt{unit}
+    reads a list item by item (\texttt{apply\_scalar}, ahead of the
+    broadcast it is exempt from: on a table the bare word reads one
+    unit per column). The total of one
+    dimension is the
+    list's item: a unit in a value's brackets,
+    \texttt{v[<\_h>]} (\texttt{IndexSpec::Unit}), keeps the items
+    of a list that are quantities of the unit's dimension, each as
+    it is written \\
+\texttt{\$STEPS}, \texttt{-.}
+  & \live the steps a thread has taken since the query began
+    (\texttt{Operand::StepsTaken}; \texttt{GraphExt::steps}, one
+    more per step, a deep step and a walk's steps among them,
+    across pipes and into a subcontext's body through
+    \texttt{with\_steps\_base}); refused after an aggregation or a
+    fold, where a thread stands for many paths
+    (\texttt{lose\_path}). The globals of the language are in
+    capitals (\texttt{\$ORD}, \texttt{\$STEPS}), so a parameter in
+    capitals is refused where it is declared
+    (\texttt{refuse\_capitals}) and an unknown one where it is
+    read. \texttt{-.} is the monus, the subtraction that stops at
+    zero (\texttt{ArithOp::Monus}) \\
+\texttt{cmd[i]}, \texttt{::p[i]}, \texttt{[> 10]},
+\texttt{!<<=}
+  & \live a bracket belongs to what stands before it unless a pipe
+    stands between, white space changing nothing (rulings
+    2026-11-21). \texttt{Parser::bracket\_on} reads one pair of
+    brackets on a value (the index, \texttt{Operand::Index}, or the
+    lookup by label, \texttt{Operand::LabelIndex}) and is the one
+    reader for every base; \texttt{takes\_brackets} admits every
+    operand but a path that projects nothing, so what a path
+    projects takes them (\texttt{::tags[1]}, in its parenthesis
+    too). After a path's projection at a query's head or in a
+    navigation command the reads are gathered by
+    \texttt{value\_reads} as commands over the pipe
+    (\texttt{| \$\_[1]}, beside \texttt{| :year} of the field
+    chain), and \texttt{Branch::fields} holds them, as commands,
+    where a union's branches differ. A command after a plain pipe
+    with brackets on it is one command
+    (\texttt{command\_brackets}): the index over
+    \texttt{Piped \{ Seed, [command] \}}, the command applied to the
+    thread as the pipe applies it. A command that always spreads
+    one value into several (\texttt{man::always\_spreads}: every
+    signature of its inventory row answers with the ellipsis) is
+    stood as the one item of a list literal by
+    \texttt{spread\_as\_list}, so its answer under a bracket is the
+    list of what it spread, of one item too. After \texttt{@|} the
+    bracket is taken on a command that answers one value
+    (\texttt{reduces\_to\_one\_value}, from the inventory's typed
+    column) as a second command reading the topic, and refused on
+    one that hands back threads, with the spellings that exist.
+    After a pipe a bracket is the thread's condition: the piped
+    positions and labels are refused in \texttt{pipe\_item} with the
+    spelling without the pipe (\texttt{Parser::before\_pipe} holds
+    what stands before it; a position list is respelled as the list
+    of positions, \texttt{v[@(2; 4)]}, since two coordinates on a
+    table are its cell), a position held in a variable, one a
+    template or a constructor built, and a condition over a table
+    topic at the run (\texttt{apply\_command},
+    \texttt{filter\_threads}). The thread filter's canonical
+    spelling stands after the aggregation pipe, beside the
+    selections by position: \texttt{@| [cond]} is
+    \texttt{Command::Select(Predicate::Expr)}, the plain pipe's
+    accepted \texttt{| [cond]} is \texttt{Command::Filter}; both
+    run \texttt{filter\_command}, both print \texttt{@| [cond]} and
+    both reflect and trace as the one \texttt{filter} (the bridges
+    and the pushdown planner read the query's arbor, and would not
+    have taken the canonical form for a filter otherwise; the SQL
+    bridge writes it), and the plain pipe's raises the info
+    \texttt{CANONICAL\_FORM}
+    once per spelling (\texttt{commands::accepted\_spelling}, called
+    by \texttt{apply\_commands} and by the inline pipe's loop, never
+    under the map pipe). A condition under a fold's selector is
+    refused. A template's expansion fills a value's bracket
+    (\texttt{Filler::index\_spec}): with the piped position gone it
+    is where a template computes an index. The rows
+    of a table under a condition are read by
+    \texttt{commands::rows\_that\_hold}, with the two refusals the
+    piped filter had (a column the table lacks, a property read
+    meant for a cell). The short comparison is
+    \texttt{Parser::short\_left}: a comparison whose left side is
+    not written takes the bracket's subject, known from
+    \texttt{short\_side} (a value after a pipe and on a value, a
+    node at a step, where it is refused naming the projection);
+    the lexer lets a comparison operator stand right after an
+    opening bracket. The negated containments \texttt{!<<=} and
+    \texttt{!>>=} are tokens and comparison operators of their own
+    (\texttt{CmpOp::NotWithin}, \texttt{NotEncloses}), the negation
+    of the whole containment in \texttt{operand::holds}. The node
+    overwrite takes \texttt{++?} (\texttt{Form::rewrite}): a
+    property the node carries ends its arm before anything is
+    written \\
+\texttt{NOT\_A\_VALUE}
+  & \live a stage that reads a value, on a thread standing on a
+    node with nothing projected (\texttt{commands::unprojected}: no
+    topic and a position), reads null: the run's ambient tallies it
+    (\texttt{record\_unprojected}, \texttt{Unprojected}) and warns
+    once per stage when the run ends, with the count, the first
+    node's path (\texttt{:name-path}) and the projection to write
+    before it. Three hooks: \texttt{func\_command}, for a command
+    that answers from a value and has no answer of its own to null
+    (\texttt{reads\_a\_value}, from the registry's layer and
+    \texttt{OnNull}) where it answered null or no thread, and for a
+    reducer of values after a plain pipe; \texttt{expr\_command\_at},
+    for a stage whose expression is headed by the topic
+    (\texttt{topic\_headed}: an arithmetic, a concatenation, a
+    comparison, the topic left out or written, which are one form),
+    a comparison answering false; \texttt{agg\_command}, for a
+    reducer of values (\texttt{reduces\_values}: one whose
+    inventory row takes a list of numbers, values or truth values),
+    keyed on what it takes since a join of four nulls is no null.
+    The bare command of a step's predicate reaches the first hook
+    through the seed's capsa. A command that reads the node itself
+    (the row record, the serializers, \texttt{count}) answers
+    something and is told nothing \\
 \bottomrule
 \end{xltabular}
 
@@ -3255,7 +3453,15 @@ nothing about encodings.
   \texttt{quai} prints it for a cell (\texttt{Refusal::told}, a
   context in front of the message). A failure that is no engine
   error (a missing file, input that does not parse, a session's
-  own refusal) has no code and prints as before.
+  own refusal) has no code and prints as before. An engine error
+  keeps its type on the way up for this to hold: a mount argument
+  the engine refuses (\texttt{Environment::parse\_mount}) is
+  returned as it is, with the site it is raised for
+  (\texttt{with\_site("mount")}: \texttt{error SYNTAX (mount):
+  parse error: \ldots}), where 0.72.0 formatted it into an
+  \texttt{anyhow} message and so printed the bare line; and
+  \texttt{quai}'s \texttt{main} tells an engine error that ends a
+  session before its first line as a cell's is told.
   \texttt{man CODE} prints the row and \texttt{man diagnostics
   [WORD]} lists the rows, of one family, severity or remedy. The
   planner's refusals are typed where they are made:
@@ -3440,6 +3646,115 @@ cargo run -p qua -- '//a::href' page.html
 \texttt{PATH} (default: the current directory) and prints each
 matching path on its own line, so it composes in shell pipelines
 alongside \texttt{sort}, \texttt{uniq}, and friends.
+
+
+\section{The Root Words}\label{sec:root-words}
+
+Two words are the tool's and not the language's: \texttt{man} and
+\texttt{version} (the second by the ruling of 2026-11-21). A query
+never opens with a bare word, so a root word is free as the first
+argument of a command (\texttt{qua man sort}, \texttt{qua version})
+and at the head of a session's line (\texttt{man sort},
+\texttt{version}, with the REPL's colon or without). The engine
+holds the line door, \texttt{quarb::man::line}: it answers a line
+that is a root word's and returns nothing for any other, so every
+host of a session takes both words through one call: quai's prompt,
+a notebook's cell, the browser session's envelope. The command-line
+programs read their first argument before clap sees it;
+\texttt{version} is taken only when it stands alone.
+
+\texttt{version} answers with the build the host named at its start
+(\texttt{man::set\_build}): the line \texttt{--version} prints, the
+commit of a dev build, and what is compiled in, a line each. The
+commit comes from a build script (\texttt{qua/build.rs}, the same
+file in \texttt{quai-wasm}): for a version that ends in
+\texttt{-dev} it asks git for the head's eight digits and passes
+them on as \texttt{QUARB\_BUILD\_COMMIT}, and it runs again when
+the head's log changes. A release build and a crate from the
+registry say no commit. One consequence: two dev builds of one
+source differ in their bytes when their commits differ, so two pins
+are compared by asking them, not by checksum. What is compiled in
+is read from the features (\texttt{qua::compiled\_in}): the
+adapters and the Python command libraries. \texttt{quai} answers
+with \texttt{qua}'s lines, whose library it is built on. The word
+is outside the language on purpose: no query reads it, so no answer
+depends on the build. The one-shot browser build
+(\texttt{quarb-wasm}) takes neither word.
+
+\section{The Hosted Wheel}\label{sec:hosted-wheel}
+
+The wheel of \texttt{quarb-full} carries the whole command: every
+adapter and the Python command libraries, which reach an
+interpreter through pyo3. Until 0.73 it carried the native program,
+which embeds an interpreter and so needs the interpreter's shared
+library where the loader looks. A fresh Debian or Ubuntu has no
+such file; a Python that uv manages and a conda environment keep it
+where the loader does not look; and on Windows the program imports
+\texttt{python3.dll}, which Windows resolves by its own search
+order (the program's directory, the system directories, the
+\texttt{PATH}) and never by where pip put the wheel. So the program
+did not start there, or started on another Python.
+
+From 0.73 the wheel is hosted, on every platform (rulings
+2026-11-21). \texttt{qua} is a console script; its Python imports
+the engine as an extension module and calls it with the arguments.
+The crate is \texttt{quarb-full-py}: the module
+\texttt{quarb\_full.\_qua} with one function, \texttt{run}, and
+the package \texttt{quarb\_full} beside it
+(\texttt{python/quarb\_full}), whose \texttt{main} the script
+names and which \texttt{python -m quarb\_full} runs too. A module
+the interpreter loads needs no library found, runs in the
+installation it was installed into, and is built on the stable ABI
+(pyo3's \texttt{abi3-py38}): one wheel per platform serves every
+CPython the project allows, where the native wheels were one per
+Python.
+
+The engine is the \texttt{qua} crate's, the code the native
+program runs. Three things the command reads of its process are
+the host's when it is hosted, and \texttt{qua/src/invocation.rs}
+holds them: the arguments (the process's are \texttt{python
+\ldots/bin/qua ARGS}), what starts the command again (the resident
+session starts itself; hosted that is the interpreter and
+\texttt{-m quarb\_full}, not the process's own file), and the file
+that is this build (the module's, by which a session tells two
+builds apart). \texttt{qua::cli\_main\_hosted} takes an
+\texttt{Invocation}, runs the command and answers the exit status
+the program would end with: 0, 1 for an error that is told, 101
+for a panic. It flushes what the command wrote before it answers,
+since the host's exit does not flush this library's buffers.
+
+\texttt{run} says first that the interpreter is the host's own
+(\texttt{quarb\_pyvalue::foreign::interpreter\_is\_the\_hosts}), so
+the command libraries add nothing to its path: the packages are
+the installation's already, where an embedding program had to add
+an active virtualenv's. Then it gives up the interpreter's lock
+for the run (\texttt{py.detach}): a library takes it when it calls
+into Python, on whatever thread the engine evaluates. The package
+sets Ctrl-C to end the process (\texttt{SIGINT} to its default),
+because Python's own handler waits for the interpreter to run
+again, which it does not while the engine runs.
+
+On Windows the wheel is built with the C runtime linked in
+(\texttt{-C target-feature=+crt-static}): the engine's C++ would
+import \texttt{MSVCP140.dll}, which neither Python nor a Windows
+with nothing installed brings. The module then imports
+\texttt{python3.dll} and no runtime.
+
+The cost is the interpreter's start on every call. Measured on
+scratch builds of 2026-11-21 (the median of 30 or 40 runs): on
+Linux the hosted command takes 24~ms where the native program took
+8.5 and Python alone 11; on Windows 56 to 61~ms, where Python alone
+takes 30. A native program with a starter beside it, which finds
+the installation's Python and runs the command, was built for
+Windows the same day and proven there at 21~ms; it was not shipped,
+for the one shape on every platform and the one wheel for every
+Python. \texttt{cargo install qua} and a build of this tree are
+the native program still.
+
+The wheel's tests are \texttt{quarb-full-py/tests/test\_qua.py},
+run by \texttt{scripts/full-tests.sh} (the gate's \texttt{fulltest}
+step) against a wheel built from the tree and installed into an
+environment of its own.
 
 
 \chapter{Planned Integration Paths}

@@ -122,7 +122,7 @@ fn a_typed_column_reads_the_declared_units() {
     // (the row is a record, its field `:вес`; the table reduction
     // leaves no position for a `::` property to read)
     assert_eq!(
-        values(&a, "/грузы/* | %(::вес) @| # | [1] | :вес | convert(kg)"),
+        values(&a, "/грузы/* | %(::вес) @| #[1] | :вес | convert(kg)"),
         ["32.7609928_kg"]
     );
     // without the import the same column is text

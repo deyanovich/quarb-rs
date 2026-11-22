@@ -82,6 +82,21 @@ pub fn declares_long(written: &str, long: &str) -> bool {
 }
 
 /// Whether the built-in's rows list `--of`, under the notation.
+/// Whether the command always spreads one value into several
+/// (`words`, `split`, `lines`): every signature of its row answers
+/// `…`. A bracket written on such a command reads the list of what
+/// it spread (ruling 2026-11-21, the command's bracket).
+pub fn always_spreads(name: &str) -> bool {
+    row(name).is_some_and(|e| {
+        let mut answers = e
+            .typed
+            .split(';')
+            .filter_map(|signature| signature.split('→').nth(1))
+            .peekable();
+        answers.peek().is_some() && answers.all(|a| a.contains('…'))
+    })
+}
+
 pub fn takes_of_by_signature(name: &str) -> Option<bool> {
     options_of(name).map(|opts| opts.iter().any(|o| o.long.as_deref() == Some("--of")))
 }
@@ -178,6 +193,18 @@ fn named(name: &str) -> &str {
 
 /// The inventory's rows, in the file's order (comments skipped).
 pub fn entries() -> Vec<Entry> {
+    rows().to_vec()
+}
+
+/// The inventory's rows, parsed once. A command that runs for every
+/// thread asks about its own row (`reduces_values`), so the text is
+/// not read again for each question.
+fn rows() -> &'static [Entry] {
+    static ROWS: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(parse_inventory)
+}
+
+fn parse_inventory() -> Vec<Entry> {
     let mut header: Option<Vec<&str>> = None;
     let mut out = Vec::new();
     for line in INVENTORY.lines() {
@@ -221,8 +248,23 @@ pub fn entries() -> Vec<Entry> {
 /// The entry of a command, as written (`upper`, `morph:pos`); an
 /// alias is answered by the row that declares it.
 pub fn entry(name: &str) -> Option<Entry> {
-    let name = named(name);
-    entries().into_iter().find(|e| e.written() == name)
+    row(name).cloned()
+}
+
+/// The row of a command, as written, borrowed from the inventory
+/// read once: a lookup by name, for the callers on the path of every
+/// thread. The first row of a name answers.
+pub fn row(name: &str) -> Option<&'static Entry> {
+    static BY_NAME: std::sync::OnceLock<std::collections::HashMap<String, usize>> =
+        std::sync::OnceLock::new();
+    let by_name = BY_NAME.get_or_init(|| {
+        let mut by_name = std::collections::HashMap::new();
+        for (i, e) in rows().iter().enumerate() {
+            by_name.entry(e.written()).or_insert(i);
+        }
+        by_name
+    });
+    by_name.get(named(name)).map(|&i| &rows()[i])
 }
 
 /// Whether the inventory lists the command as a scalar one (the
@@ -794,15 +836,64 @@ pub fn man(args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// A line of a session that asks for the manual: `man`, `man sort`,
-/// `man @|`, `man --ru sort`, and the same behind the REPL's colon
-/// (`:man sort`). `None` for any other line; a query never opens
-/// with a bare word, so `man` at the head of a line is free. The
-/// hosts that have no shell (the browser extension, the playground)
-/// reach the manual this way and no other. Quotes around a glyph, a
-/// shell's habit, are taken off: `man '<=>'`.
+/// What a build says of itself under the root word `version`: the
+/// line `--version` prints, the commit of a dev build, and what is
+/// compiled in, a line each. The hosts differ exactly there (the
+/// command, the calculator, the session, the browser's session), and
+/// a reader in the browser cannot learn it another way.
+#[derive(Clone, Debug)]
+pub struct Build {
+    /// the program as `--version` names it: `qua`, `qc`, `quai`
+    pub name: &'static str,
+    pub version: &'static str,
+    /// the commit a dev build was made at; a release build has none
+    pub commit: Option<&'static str>,
+    /// what is compiled in: `("adapters", "all")`, a line each
+    pub has: Vec<(&'static str, String)>,
+}
+
+static BUILD: std::sync::RwLock<Option<Build>> = std::sync::RwLock::new(None);
+
+/// The host names its build, once, at its start.
+pub fn set_build(build: Build) {
+    if let Ok(mut b) = BUILD.write() {
+        *b = Some(build);
+    }
+}
+
+/// The answer to the root word `version` (`qua version`, the line
+/// `version` of a session). The word is the tool's and stays
+/// outside the language: no query reads it, so no answer depends on
+/// the build. A host that named no build answers with the engine's
+/// own version.
+pub fn version() -> String {
+    let Some(build) = BUILD.read().ok().and_then(|b| b.clone()) else {
+        return format!("quarb {}", env!("CARGO_PKG_VERSION"));
+    };
+    let mut out = format!("{} {}", build.name, build.version);
+    if let Some(commit) = build.commit {
+        out.push_str(&format!("\ncommit {commit}"));
+    }
+    for (what, which) in &build.has {
+        out.push_str(&format!("\n{what}: {which}"));
+    }
+    out
+}
+
+/// A line of a session that is a root word's: the manual (`man`,
+/// `man sort`, `man @|`, `man --ru sort`) or the build (`version`),
+/// and the same behind the REPL's colon (`:man sort`, `:version`).
+/// `None` for any other line; a query never opens with a bare word,
+/// so a root word at the head of a line is free. The hosts that
+/// have no shell (the browser extension, the playground) reach the
+/// manual this way and no other. Quotes around a glyph, a shell's
+/// habit, are taken off: `man '<=>'`. `version` takes no argument:
+/// a line that goes on after it is not the word.
 pub fn line(line: &str) -> Option<Result<String, String>> {
     let t = line.trim();
+    if t == "version" || t == ":version" {
+        return Some(Ok(version()));
+    }
     let rest = t.strip_prefix(":man").or_else(|| t.strip_prefix("man"))?;
     if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
         return None;
@@ -1007,6 +1098,35 @@ pub fn registry_tsv() -> String {
 
 #[cfg(test)]
 mod tests {
+    /// The root word `version` (ruling 2026-11-21): the one word,
+    /// with the colon or without; anything after it, or a longer
+    /// word, is not it. The build is the one the host named.
+    #[test]
+    fn version_is_a_line_of_its_own() {
+        super::set_build(super::Build {
+            name: "qua",
+            version: "1.2.3-dev",
+            commit: Some("0123abcd"),
+            has: vec![
+                ("adapters", "all".to_string()),
+                ("Python libraries", "none".to_string()),
+            ],
+        });
+        let want = "qua 1.2.3-dev\ncommit 0123abcd\nadapters: all\nPython libraries: none";
+        assert_eq!(super::line("version"), Some(Ok(want.to_string())));
+        assert_eq!(super::line("  :version "), Some(Ok(want.to_string())));
+        assert_eq!(super::line("version x"), None);
+        assert_eq!(super::line("versions"), None);
+        assert_eq!(super::line("/version"), None);
+        super::set_build(super::Build {
+            name: "qc",
+            version: "1.2.3",
+            commit: None,
+            has: Vec::new(),
+        });
+        assert_eq!(super::version(), "qc 1.2.3");
+    }
+
     use super::*;
 
     /// A diagnostic code is a page: the door a line's tail names.
@@ -1223,6 +1343,34 @@ mod tests {
         assert!(tsv.starts_with("name\taliases\tkind\t"), "{tsv}");
         assert!(tsv.lines().any(|l| l.starts_with("mean\tavg\treducing\t")));
         assert!(!tsv.lines().any(|l| l.starts_with("avg\t")));
+    }
+
+    #[test]
+    fn a_row_is_looked_up_as_the_inventory_lists_it() {
+        // The lookup by name answers what a walk of the rows answers:
+        // the first row of a name, an alias by its command's row, a
+        // library's command by its written name, and no row for a
+        // word the inventory lacks. (The rows are parsed once: a
+        // command that runs for every thread asks about its row.)
+        let all = entries();
+        for e in &all {
+            let first = all.iter().find(|x| x.written() == e.written()).unwrap();
+            let found = row(&e.written()).unwrap_or_else(|| panic!("{}", e.written()));
+            assert_eq!(found.synopsis, first.synopsis, "{}", e.written());
+            assert_eq!(found.typed, first.typed, "{}", e.written());
+            for alias in e.written_aliases() {
+                let by_alias = row(&alias).unwrap_or_else(|| panic!("{alias}"));
+                assert_eq!(by_alias.written(), e.written(), "{alias}");
+            }
+        }
+        assert_eq!(row("avg").map(|e| e.name.as_str()), Some("mean"));
+        assert_eq!(
+            entry("count").map(|e| e.typed),
+            row("count").map(|e| e.typed.clone())
+        );
+        assert!(row("nosuchcommand").is_none() && entry("nosuchcommand").is_none());
+        // the two questions asked on the path of a thread
+        assert!(always_spreads("words") && !always_spreads("count"));
     }
 
     #[test]

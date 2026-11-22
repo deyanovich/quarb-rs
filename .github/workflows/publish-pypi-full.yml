@@ -2,9 +2,13 @@ name: "Publish quarb-full-py to PyPI (dist: quarb-full)"
 
 # Triggers on `pyfull/v*` tag pushes to this GitHub mirror. Builds the
 # complete `qua` CLI (every adapter, DuckDB included — expect the C++
-# compile to dominate each job) as a per-platform binary wheel via
-# maturin's `bin` bindings, plus an sdist, and publishes atomically to
-# PyPI using OIDC trusted publishing.
+# compile to dominate each job) as one wheel per platform, plus an
+# sdist, and publishes atomically to PyPI using OIDC trusted
+# publishing. From 0.73 the wheel is the crate quarb-full-py: the
+# engine as an extension module on the stable ABI, `qua` its console
+# script (ruling 2026-11-21). Until 0.72 it was the qua crate's
+# native program (maturin's `bin` bindings), one wheel per Python
+# version.
 #
 # The tag pattern is distinct from quarb-py's `py/v*` and quai's
 # `quai-py/v*`, so each tag triggers exactly one workflow.
@@ -32,44 +36,150 @@ permissions:
   contents: read
 
 jobs:
+  # The hosted wheel (quarb-full-py): `qua` is a console script and
+  # the engine an extension module that the installation's Python
+  # loads. The native program of the wheels until 0.72 embeds an
+  # interpreter and names its shared library; a fresh Debian or
+  # Ubuntu has no such file and a uv-managed Python and a conda
+  # environment keep it off the loader's path, so `qua` did not
+  # start there (measured on 0.72.0, 2026-11-21). The module names
+  # no libpython, and on the stable ABI (pyo3's abi3-py38) one build
+  # serves every CPython the project allows: one job per platform,
+  # where there were five.
+  #
+  # Proven on a scratch build of this tree (x86_64, 2026-11-21, 35
+  # minutes on a private repository's runner): the wheel started and
+  # passed its checks on Ubuntu 24.04 and 22.04 and Debian 12 with no
+  # shared libpython installed, on Fedora 42 and the newest Fedora
+  # (Python 3.15), in Docker's python images 3.9, 3.12 and 3.14 with
+  # the dependencies as pip resolves them, on a uv-managed Python
+  # and in conda. The start-up cost, beside the native program: about
+  # 15 ms a call (24 ms against 8.5 on Python 3.12). aarch64 is the
+  # same recipe on its own runner, proven the same way (2026-11-22,
+  # 38 minutes): the wheel passed its checks on Ubuntu 24.04 and
+  # Debian 12 with no shared libpython installed, in Docker's
+  # python:3.12 image, on a uv-managed Python, in conda and on the
+  # runner.
   build-wheels:
-    name: Build wheels (${{ matrix.platform.target }}, py${{ matrix.python }})
+    name: Build wheel (${{ matrix.platform.target }})
     runs-on: ${{ matrix.platform.os }}
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-        # Linux on the 22.04 runners (glibc 2.35): the wheel is tagged
-        # manylinux_2_35, the oldest glibc the binary runs on, since the
-        # host build cannot be audited (it links the host's libpython).
+        # Linux on the 22.04 runners (glibc 2.35), on the host: the
+        # wheel is tagged manylinux_2_35 with the audit skipped, as
+        # the native wheels were (an audit of the scratch wheel says
+        # its symbols fit manylinux_2_34; liblzma is the one library
+        # it names outside the tag's list, and every system tried had
+        # it). An older glibc would take a build in a manylinux
+        # image, which the module now allows and no release has
+        # tried.
         platform:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
-          # windows-msvc is tried in build-experimental below until
-          # a release proves it (Python 3.14 was proven by 0.59.0).
+          # macOS and windows-msvc are tried in build-untried below
+          # until a release proves the hosted wheel there.
     steps:
       - uses: actions/checkout@v4
 
-      # The Python command libraries embed CPython (pyo3), so the
-      # binary links the libpython it is built against and the wheel
-      # is tagged for that version: one build per interpreter. The
-      # manylinux images' Pythons ship no shared libpython, so the
-      # build runs on the host's setup-python interpreters (built
-      # --enable-shared); PyPI refuses the native linux tag, so the
-      # Linux wheels carry manylinux_2_35 (the 22.04 runners' glibc)
-      # with the audit skipped: it would flag libpython, which the
-      # reader's Python provides.
+      # Any CPython from 3.8 will do for the build: the module is
+      # tagged for the stable ABI, not for this interpreter.
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
+          python-version: "3.12"
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.platform.target }}
+
+      # The features are pyproject.toml's (extension-module,
+      # python-libs): maturin takes them when the command line names
+      # none, so none is named.
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.platform.target }}
+          args: >-
+            --release
+            --strip
+            --manifest-path quarb-full-py/Cargo.toml
+            --interpreter python3.12
+            --skip-auditwheel
+            --out dist
+          # The action passes the tag as --manylinux (one compatibility
+          # flag, not two) and, with the container off, builds on the
+          # host.
+          manylinux: 2_35
+          container: off
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.platform.target }}
+          path: dist/*.whl
+
+  # The hosted wheel where no release has proven it yet: macOS and
+  # windows-msvc. Each leg stands alone: a failed build holds neither
+  # the Linux wheels nor the publish, and what did build goes up
+  # after them, as more files of the same release. A leg that a
+  # release proves moves into build-wheels.
+  #
+  # macOS: the native wheels of 0.72 were built there for five
+  # Pythons each; the module is the same engine linked as a library
+  # the interpreter loads, which maturin does on macOS as on Linux,
+  # but no scratch build ran it.
+  #
+  # windows-msvc: no release has shipped a wheel of quarb-full for
+  # it. With 0.59.0 its five legs failed on one crate, apotheca
+  # (unix-only file locking), which the CLI's manifest took on every
+  # target; it takes it on unix only now. With 0.71.0 and 0.72.0
+  # every crate built and the legs failed at the link, "LNK1181:
+  # cannot open input file 'sqlite3.lib'": qua's manifest asks for
+  # the bundled SQLite itself from 0.73. The hosted wheel was then
+  # proven on a scratch build of this tree (2026-11-21, 44 minutes):
+  # one file ran on Python 3.9, 3.12, 3.13 and 3.14, in a virtual
+  # environment whatever stood on the PATH, on uv's own Python,
+  # under pip's per-user scheme, in its own Python, in a conda
+  # environment, with a DuckDB file and its pushed plan among its
+  # checks, and in a Server Core container. The C runtime is linked
+  # in: the engine's C++ would import MSVCP140.dll, which neither
+  # Python nor a Windows with nothing installed brings. A native
+  # program with a starter beside it was proven the same day and
+  # not shipped (ruling 2026-11-21, "hosted everywhere"): it started
+  # in 21 ms where the hosted command takes 60, and needed a wheel
+  # for every Python.
+  build-untried:
+    name: Try the hosted wheel (${{ matrix.platform.target }})
+    runs-on: ${{ matrix.platform.os }}
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - { os: macos-15, target: aarch64-apple-darwin, python: python3.12 }
+          - { os: macos-latest, target: x86_64-apple-darwin, python: python3.12 }
+          # on Windows the interpreter setup-python selected is
+          # `python` on the PATH; there is no python3.x executable
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, python: python }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform.target }}
+
+      - name: Link the C runtime in (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
@@ -78,21 +188,39 @@ jobs:
           args: >-
             --release
             --strip
-            --manifest-path qua/Cargo.toml
-            --interpreter python${{ matrix.python }}
-            --skip-auditwheel
+            --manifest-path quarb-full-py/Cargo.toml
+            --interpreter ${{ matrix.platform.python }}
             --out dist
-          # The action passes the tag as --manylinux (one compatibility
-          # flag, not two) and, with the container off, builds on the
-          # host, where setup-python's shared libpython is.
-          manylinux: 2_35
-          container: off
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheels-${{ matrix.platform.target }}-py${{ matrix.python }}
+          name: experimental-hosted-${{ matrix.platform.target }}
           path: dist/*.whl
+
+      # The first sight of the module on macOS, told and not
+      # required (the wheel is uploaded already): on the leg whose
+      # target is the runner's own; the x86_64 wheel is built across.
+      - name: A first run
+        if: ${{ matrix.platform.target == 'aarch64-apple-darwin' }}
+        continue-on-error: true
+        run: |
+          python3.12 -m venv venv
+          venv/bin/pip install --quiet --no-deps dist/*.whl
+          venv/bin/qua --version
+          venv/bin/qua version
+          echo '{"a": 7}' | venv/bin/qua '/a::'
+
+      - name: A first run (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          python -m venv venv
+          venv\Scripts\python -m pip install --quiet --no-deps (Get-ChildItem dist\*.whl | Select-Object -First 1).FullName
+          venv\Scripts\qua.exe --version
+          venv\Scripts\qua.exe version
+          venv\Scripts\qua.exe "= 6 * 7"
 
   build-sdist:
     name: Build sdist
@@ -109,8 +237,10 @@ jobs:
         uses: PyO3/maturin-action@v1
         with:
           command: sdist
+          # the module's source, with the workspace crates it builds
+          # from: a build from it needs no libpython either
           args: >-
-            --manifest-path qua/Cargo.toml
+            --manifest-path quarb-full-py/Cargo.toml
             --out dist
 
       - name: Upload sdist artifact
@@ -143,67 +273,9 @@ jobs:
         with:
           packages-dir: dist
 
-  # The wheels no release has proven yet: windows-msvc. With 0.59.0
-  # its five legs failed on one crate, apotheca (unix-only file
-  # locking), which the CLI's manifest took on every target; it
-  # takes it on unix only now, as the mt: door always did, so the
-  # tree on Windows no longer holds it. The crates after it and the
-  # link have still never been built there. Each leg stands alone: a
-  # failed build holds neither the others nor the publish above, and
-  # what did build goes up after the proven set, as more files of the
-  # same release. A leg that a release proves moves into build-wheels
-  # (the four Python 3.14 legs did, after 0.59.0).
-  build-experimental:
-    name: Try a wheel (${{ matrix.target }}, py${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # On Windows the interpreter setup-python selected is
-          # `python` on the PATH; there is no python3.x executable.
-          - { python: "3.10", os: windows-latest, target: x86_64-pc-windows-msvc, interpreter: python }
-          - { python: "3.11", os: windows-latest, target: x86_64-pc-windows-msvc, interpreter: python }
-          - { python: "3.12", os: windows-latest, target: x86_64-pc-windows-msvc, interpreter: python }
-          - { python: "3.13", os: windows-latest, target: x86_64-pc-windows-msvc, interpreter: python }
-          - { python: "3.14", os: windows-latest, target: x86_64-pc-windows-msvc, interpreter: python }
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python }}
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Build wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.target }}
-          args: >-
-            --release
-            --strip
-            --manifest-path qua/Cargo.toml
-            --interpreter ${{ matrix.interpreter }}
-            --skip-auditwheel
-            --out dist
-          manylinux: 2_35
-          container: off
-
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: experimental-${{ matrix.target }}-py${{ matrix.python }}
-          path: dist/*.whl
-
   publish-experimental:
     name: Publish the experimental wheels
-    needs: [publish, build-experimental]
+    needs: [publish, build-untried]
     # after the proven set is out, whatever the tries came to
     if: ${{ !cancelled() && needs.publish.result == 'success' }}
     runs-on: ubuntu-latest

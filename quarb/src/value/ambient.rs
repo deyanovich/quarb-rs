@@ -163,6 +163,20 @@ pub(crate) struct Ambient {
     /// The lone values a numeric command could not take, per
     /// command: one warning each when the run ends, counting them.
     pub(crate) untaken: Vec<Untaken>,
+    /// The values that are no quantity a unit trait on a held value
+    /// met, per spelling: one warning each when the run ends.
+    pub(crate) unconverted: Vec<Unconverted>,
+    /// The threads standing on a node with nothing projected that
+    /// each stage reading a value met; warned once per stage.
+    pub(crate) unprojected: Vec<Unprojected>,
+    /// The lists a reducer or an association skipped beside the
+    /// values it takes, per command: one warning each when the run
+    /// ends, counting them.
+    pub(crate) skipped_lists: Vec<SkippedLists>,
+    /// The lists a command of the aggregation pipe was handed in one
+    /// thread inside a parenthesized pipeline, per command: one
+    /// warning each when the run ends, counting the times.
+    pub(crate) lone_lists: Vec<LoneList>,
     /// The names already put to a declared surface this run, by the
     /// container asked and the name (a label apart from a property):
     /// such a source is asked once per name, and told of once. A
@@ -294,6 +308,301 @@ impl Untaken {
     }
 }
 
+/// The values that are no quantity one unit trait on a held value
+/// met (`$.d<_h>` over a number or a text): the trait only converts
+/// there (ruling 2026-11-21), so each answered null.
+pub(crate) struct Unconverted {
+    /// The operand as written, the warning's site.
+    spelling: String,
+    unit: String,
+    /// The spellings that read such a value, for this operand; none
+    /// for a count (`$steps`, `$iter`), which carries no unit at all.
+    remedy: Option<String>,
+    count: usize,
+    /// The first of them, kind and value, as the warning shows it.
+    first: String,
+}
+
+impl Unconverted {
+    fn warning(&self) -> Diagnostic {
+        let Unconverted {
+            spelling,
+            unit,
+            remedy,
+            count,
+            first,
+        } = self;
+        let met = match count {
+            1 => format!("1 value is of another kind ({first}) and answers null"),
+            _ => format!("{count} values are of another kind (the first: {first}) and answer null"),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_QUANTITY,
+            spelling.clone(),
+            match remedy {
+                Some(remedy) => {
+                    format!("'<_{unit}>' on a held value takes a quantity: {met}; {remedy}")
+                }
+                None => format!(
+                    "'<_{unit}>' on a held value takes a quantity, and a count carries no \
+                     unit: {met}"
+                ),
+            },
+        )
+    }
+}
+
+/// The lists one reducer or association skipped beside the values
+/// it takes (LISTS_SKIPPED, ruling 2026-11-22): `@(1; 2)`, `3` and `4`
+/// after `@| sum` answer 7, the list being no number.
+pub(crate) struct SkippedLists {
+    command: String,
+    /// What they were skipped beside: "the numbers", "the values it
+    /// compares", "the pairs".
+    beside: &'static str,
+    /// Whether the command pairs reads thread by thread (an
+    /// association): the lists are then reads, not values.
+    paired: bool,
+    count: usize,
+    /// The first of them, as the warning shows it.
+    first: String,
+}
+
+impl SkippedLists {
+    fn warning(&self) -> Diagnostic {
+        let SkippedLists {
+            command,
+            beside,
+            paired,
+            count,
+            first,
+        } = self;
+        Diagnostic::warning(
+            crate::diagnostic::LISTS_SKIPPED,
+            "pipeline",
+            match (*paired, *count) {
+                (true, 1) => format!(
+                    "{command}: 1 thread reads a list ({first}) and was skipped beside {beside}"
+                ),
+                (true, _) => format!(
+                    "{command}: {count} threads read a list (the first: {first}) and were \
+                     skipped beside {beside}"
+                ),
+                (false, 1) => format!(
+                    "{command}: 1 value is a list ({first}) and was skipped beside {beside}; \
+                     open it first: '| ... @| {command}' where threads hold lists, \
+                     '| flatten | {command}' inside one list"
+                ),
+                (false, _) => format!(
+                    "{command}: {count} values are lists (the first: {first}) and were skipped \
+                     beside {beside}; open them first: '| ... @| {command}' where threads hold \
+                     them, '| flatten | {command}' inside one list"
+                ),
+            },
+        )
+    }
+}
+
+/// Lists the command `command` skipped beside the values it takes:
+/// the answer is that of the rest, and the run warns once for the
+/// command when it ends, counting them and showing the first.
+pub(crate) fn record_skipped_lists(
+    command: &str,
+    beside: &'static str,
+    paired: bool,
+    count: usize,
+    first: impl FnOnce() -> String,
+) {
+    with_ambient(
+        |a| match a.skipped_lists.iter_mut().find(|s| s.command == command) {
+            Some(s) => s.count += count,
+            None => a.skipped_lists.push(SkippedLists {
+                command: command.to_string(),
+                beside,
+                paired,
+                count,
+                first: first(),
+            }),
+        },
+    );
+}
+
+/// A list one command of the aggregation pipe was handed in one
+/// thread, inside a parenthesized pipeline (LONE_LIST, ruling
+/// 2026-11-22): `(v @| count)` over `@(12; 30; 8)` is 1, the thread
+/// counted, where until 0.73 the list was opened and the answer was
+/// 3.
+pub(crate) struct LoneList {
+    /// The command as `--expand` prints it, its pipe before it:
+    /// `@| count`, `@| [1..2]`.
+    command: String,
+    /// Whether it selects threads (a bracket) or is a command.
+    selects: bool,
+    /// How many times it was handed such a thread.
+    count: usize,
+    /// The first list's length and its opening, as the warning
+    /// shows them.
+    items: usize,
+    first: String,
+}
+
+impl LoneList {
+    fn warning(&self) -> Diagnostic {
+        let LoneList {
+            command,
+            selects,
+            count,
+            items,
+            first,
+        } = self;
+        let shown = match *items > LONE_LIST_SHOWN {
+            true => format!("{first}, {items} items"),
+            false => first.clone(),
+        };
+        let bare = command.strip_prefix("@| ").unwrap_or(command);
+        let met = match *count {
+            1 => format!("one thread holding a list ({shown})"),
+            _ => format!("one thread holding a list {count} times (the first: {shown})"),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::LONE_LIST,
+            "pipeline",
+            match *selects {
+                false => format!(
+                    "'{command}' inside parentheses was handed {met} and read the thread, not \
+                     the list's items; '| {bare}' reads the list, '| ... {command}' opens it \
+                     into threads first"
+                ),
+                true => format!(
+                    "'{command}' inside parentheses was handed {met} and selected among the \
+                     threads, not the list's items; the bracket on the value reads the list \
+                     ('v{bare}'), '| ... {command}' opens it into threads first"
+                ),
+            },
+        )
+    }
+}
+
+/// How many items of a lone list its warning shows.
+const LONE_LIST_SHOWN: usize = 3;
+
+/// The command `command` (as `--expand` prints it) was handed one
+/// thread holding `list` inside a parenthesized pipeline: the run
+/// warns once for the command when it ends, counting the times and
+/// showing the first list's opening.
+pub(crate) fn record_lone_list(
+    command: impl FnOnce() -> String,
+    selects: bool,
+    list: &[crate::value::Value],
+) {
+    let command = command();
+    with_ambient(
+        |a| match a.lone_lists.iter_mut().find(|l| l.command == command) {
+            Some(l) => l.count += 1,
+            None => {
+                let mut first: Vec<String> = list
+                    .iter()
+                    .take(LONE_LIST_SHOWN)
+                    .map(|v| {
+                        // an item of any size is shown by its opening
+                        let s = v.to_quarb();
+                        match s.char_indices().nth(40) {
+                            Some((cut, _)) => format!("{}…", &s[..cut]),
+                            None => s,
+                        }
+                    })
+                    .collect();
+                if list.len() > LONE_LIST_SHOWN {
+                    first.push("…".to_string());
+                }
+                a.lone_lists.push(LoneList {
+                    command,
+                    selects,
+                    count: 1,
+                    items: list.len(),
+                    first: format!("@({})", first.join("; ")),
+                });
+            }
+        },
+    );
+}
+
+/// The threads one stage met standing on a node with nothing
+/// projected, where it reads a value (NOT_A_VALUE, ruling
+/// 2026-11-21: "warn"): `//title | cc` answers null for every title,
+/// since a thread that never projected holds no topic.
+pub(crate) struct Unprojected {
+    /// What the warning is counted by: the command's name, or the
+    /// stage's text where it is an expression.
+    key: String,
+    /// The stage as written: `cc`, `+ 2`, `> 10`, `sum`.
+    stage: String,
+    /// The pipe the stage stands after, `|` or `@|`.
+    pipe: &'static str,
+    /// What became of them.
+    answer: Unread,
+    count: usize,
+    /// The first node's path.
+    first: String,
+}
+
+/// What a stage answers a thread it could read no value from.
+#[derive(Clone, Copy)]
+pub(crate) enum Unread {
+    /// The stage answers null.
+    Null,
+    /// A comparison answers false.
+    False,
+    /// A command that spreads its answer answers no thread.
+    Nothing,
+    /// A reduction reads it as null among the rest.
+    ReadNull,
+}
+
+impl Unread {
+    fn told(self, one: bool) -> &'static str {
+        match (self, one) {
+            (Unread::Null, true) => "answers null",
+            (Unread::Null, false) => "answer null",
+            (Unread::False, true) => "answers false",
+            (Unread::False, false) => "answer false",
+            (Unread::Nothing, true) => "answers nothing",
+            (Unread::Nothing, false) => "answer nothing",
+            (Unread::ReadNull, true) => "is read as null",
+            (Unread::ReadNull, false) => "are read as null",
+        }
+    }
+}
+
+impl Unprojected {
+    fn warning(&self) -> Diagnostic {
+        let Unprojected {
+            stage,
+            pipe,
+            answer,
+            count,
+            first,
+            ..
+        } = self;
+        let met = match count {
+            1 => format!(
+                "1 thread stands on a node with nothing projected ({first}) and {}",
+                answer.told(true)
+            ),
+            _ => format!(
+                "{count} threads stand on a node with nothing projected (the first: {first}) \
+                 and {}",
+                answer.told(false)
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_VALUE,
+            "pipeline",
+            format!("'{stage}' reads a value: {met}; project the value first: ':: {pipe} {stage}'"),
+        )
+    }
+}
+
 /// Open an ambient for a run; it closes when the guard drops, and
 /// its refusal then waits in the finished slot.
 pub(crate) fn enter(a: Ambient) -> AmbientGuard {
@@ -316,6 +625,20 @@ impl Drop for AmbientGuard {
             // thread
             let untaken: Vec<Diagnostic> = done.untaken.iter().map(Untaken::warning).collect();
             done.diagnostics.extend(untaken);
+            // and one per unit trait on a held value for what it
+            // did not convert
+            let unconverted: Vec<Diagnostic> =
+                done.unconverted.iter().map(Unconverted::warning).collect();
+            done.diagnostics.extend(unconverted);
+            let unprojected: Vec<Diagnostic> =
+                done.unprojected.iter().map(Unprojected::warning).collect();
+            done.diagnostics.extend(unprojected);
+            let skipped: Vec<Diagnostic> = done
+                .skipped_lists
+                .iter()
+                .map(SkippedLists::warning)
+                .collect();
+            done.diagnostics.extend(skipped);
             // the verdict of the tests of presence: a name nothing
             // asked has is told of, container by container; one that
             // something has was the question the test put
@@ -332,6 +655,13 @@ impl Drop for AmbientGuard {
                         done.diagnostics.push(d);
                     }
                 }
+            }
+            // the lone lists: a run that refused has its error to
+            // tell, and where the command itself refused the list
+            // (`sum`) that error names both spellings
+            if done.refusal.is_none() {
+                let lone: Vec<Diagnostic> = done.lone_lists.iter().map(LoneList::warning).collect();
+                done.diagnostics.extend(lone);
             }
             // the verdict of the field reads: a name no record read
             // under it has, one warning each, after the answers; a
@@ -607,6 +937,59 @@ fn record_not_taken(
                 command: command.to_string(),
                 takes,
                 outside,
+                count: 1,
+                first: first(),
+            }),
+        }
+    });
+}
+
+/// A value that is no quantity under the unit trait on a held value
+/// written `spelling` (NOT_A_QUANTITY): the answer is null, and the
+/// run warns once for the spelling when it ends, counting them,
+/// showing the first and naming the `remedy`.
+pub(crate) fn record_unconverted(
+    spelling: &str,
+    unit: &str,
+    remedy: impl FnOnce() -> Option<String>,
+    first: impl FnOnce() -> String,
+) {
+    with_ambient(
+        |a| match a.unconverted.iter_mut().find(|u| u.spelling == spelling) {
+            Some(u) => u.count += 1,
+            None => a.unconverted.push(Unconverted {
+                spelling: spelling.to_string(),
+                unit: unit.to_string(),
+                remedy: remedy(),
+                count: 1,
+                first: first(),
+            }),
+        },
+    );
+}
+
+/// A thread standing on a node with nothing projected that the stage
+/// `stage` read a value from: it answered `answer`, and the run warns
+/// once for the stage, counting such threads and naming the first.
+pub(crate) fn record_unprojected(
+    key: &str,
+    pipe: &'static str,
+    answer: Unread,
+    stage: impl FnOnce() -> String,
+    first: impl FnOnce() -> String,
+) {
+    with_ambient(|a| {
+        match a
+            .unprojected
+            .iter_mut()
+            .find(|u| u.key == key && u.pipe == pipe)
+        {
+            Some(u) => u.count += 1,
+            None => a.unprojected.push(Unprojected {
+                key: key.to_string(),
+                stage: stage(),
+                pipe,
+                answer,
                 count: 1,
                 first: first(),
             }),

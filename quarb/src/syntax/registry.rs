@@ -478,7 +478,7 @@ pub const SPECS: &[FnSpec] = &[
     ),
     both(
         "[]",
-        "a row of a table by position, or a slice of its rows (written '| [n]', '| [a..b]')",
+        "the bracket after a pipe: '@| [cond]' keeps the threads that hold ('| [cond]' is accepted), '@| [n]' and '@| [a..b]' select threads by position; inside a value the bracket is written on it, 'v[n]', '#[a..b]'",
     ),
     both(
         "cell",
@@ -1026,14 +1026,17 @@ pub fn known_keyed(name: &str) -> bool {
 
 /// Whether an argument of the command names a column of the topic
 /// table rather than a value to read on the capsa: every operand of
-/// `autocast`, `melt` and `clean`, and `correlate`'s `--on`. The
-/// pipe and a parenthesised pipe tail both resolve a scalar command's
-/// expression arguments, and both ask this, so a command behaves the
-/// same in either position. (Each had a list of its own; `(T |
-/// melt(:a))` read `:a` on the enclosing topic.)
+/// `autocast`, `melt`, `clean` and `pivot`, and `correlate`'s `--on`.
+/// The pipe and a parenthesised pipe tail both resolve a scalar
+/// command's expression arguments, and both ask this, so a command
+/// behaves the same in either position. (Each had a list of its own;
+/// `(T | melt(:a))` read `:a` on the enclosing topic. `pivot` was
+/// missing: `(T | pivot(:d; :loc; :v))` and, since a command takes a
+/// bracket, `T | pivot(:d; :loc; :v)[..2]` read its three names as
+/// values and were refused.)
 pub fn names_columns(command: &str, arg: &crate::syntax::ast::Arg) -> bool {
     match command {
-        "autocast" | "melt" | "clean" => true,
+        "autocast" | "melt" | "clean" | "pivot" => true,
         "correlate" => {
             matches!(arg, crate::syntax::ast::Arg::Opt { name, .. } if name == "--on")
         }

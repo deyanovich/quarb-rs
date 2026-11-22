@@ -210,6 +210,19 @@ fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
          edges still to take — the closure would be silently incomplete; raise \
          --quantifier-bound. Give a bound: qua man QUANTIFIER_BOUND"
     );
+    // a mount argument the engine refuses: the same record, the site
+    // the mount (0.72.0 flattened the error to text on its way up and
+    // printed the bare `Error: parse error: …`)
+    assert_eq!(
+        told(&["/a", "deep.json", "py=python:python3"]),
+        "error SYNTAX (mount): parse error: 'py=python:python3' names no module: an interpreter \
+         alone is no target; mount a module file ('py=python:./helpers.py') or an import path \
+         ('py=python:pkg.helpers')"
+    );
+    assert_eq!(
+        told(&["/a", "deep.json", "py=python:./nosuch.py"]),
+        "error SYNTAX (mount): parse error: 'py=python:./nosuch.py': no such module file"
+    );
     // no engine error, no code: the runtime's own layout
     assert_eq!(
         told(&["/a", "nosuch.json"]),

@@ -54,6 +54,9 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "adapters")]
 use std::rc::Rc;
 
+mod invocation;
+pub use invocation::Invocation;
+
 /// Query a filesystem tree, a JSON, XML, HTML, or CSV document.
 #[derive(Parser, Default)]
 #[command(
@@ -61,7 +64,8 @@ use std::rc::Rc;
     about,
     after_help = "The manual: `man` as the first argument lists the commands, `man NAME` prints a \
                   command's page, `man '<=>'` a glyph's (a pipe, a sigil, an operator), `man syntax \
-                  [KIND]` lists the glyphs; `--ru` for Russian."
+                  [KIND]` lists the glyphs; `--ru` for Russian. The build: `version` as the only \
+                  argument says what this program is and has."
 )]
 struct Cli {
     /// Quarb query, e.g. '//*.rs', '/users/*/name::', or '//a::href'.
@@ -634,6 +638,28 @@ pub fn cli_main() -> anyhow::Result<()> {
     report_top_error(r)
 }
 
+/// `qua` hosted (the `quarb-full` wheel: a console script whose
+/// Python loads the engine as an extension module; see
+/// [`Invocation`]). The host names the invocation, the command runs
+/// as it does as a program, and the answer is the exit status the
+/// program would end with: 0, 1 for an error that is told (the
+/// teller ends the process itself, as it does in the program), 101
+/// for a panic, whose message the runtime has printed. What the
+/// command wrote is flushed before the host has the status back,
+/// since the host's own exit does not flush this library's buffers.
+pub fn cli_main_hosted(invocation: Invocation) -> i32 {
+    use std::io::Write as _;
+    invocation::host(invocation);
+    let status = match std::panic::catch_unwind(cli_main) {
+        Ok(Ok(())) => 0,
+        Ok(Err(_)) => 1,
+        Err(_) => 101,
+    };
+    std::io::stdout().flush().ok();
+    std::io::stderr().flush().ok();
+    status
+}
+
 /// The refusal that ends a run, on stderr, the word painted when
 /// colour is on; the exit status stays 1.
 ///
@@ -921,7 +947,66 @@ mod alloc_stats {
     }
 }
 
+/// The commit a dev build was made at (build.rs); none in a release
+/// build and in a build outside a repository.
+pub const BUILD_COMMIT: Option<&str> = option_env!("QUARB_BUILD_COMMIT");
+
+/// What this build has compiled in, as the root word `version`
+/// lists it: the adapters and the Python command libraries, the two
+/// things a build of this source may have or lack.
+pub fn compiled_in() -> Vec<(&'static str, String)> {
+    let adapters = if !cfg!(feature = "adapters") {
+        "none (the calculator)"
+    } else if cfg!(feature = "kuzu") {
+        "all, and Kuzu"
+    } else {
+        "all"
+    };
+    let mut libraries: Vec<&str> = Vec::new();
+    if cfg!(feature = "morph") {
+        libraries.push("morph:");
+    }
+    if cfg!(feature = "numpy") {
+        libraries.push("np:");
+    }
+    if cfg!(feature = "pandas") {
+        libraries.push("pd:");
+    }
+    if cfg!(feature = "sklearn") {
+        libraries.push("sklearn:");
+    }
+    if cfg!(feature = "scipy") {
+        libraries.push("sp:");
+    }
+    let mut python = if libraries.is_empty() {
+        "none".to_string()
+    } else {
+        libraries.join(" ")
+    };
+    if cfg!(feature = "python") {
+        python = if libraries.is_empty() {
+            "python: mounts".to_string()
+        } else {
+            format!("{python}, and python: mounts")
+        };
+    }
+    vec![
+        ("adapters", adapters.to_string()),
+        ("Python libraries", python),
+    ]
+}
+
 fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
+    // The build, for the root word `version`.
+    quarb::man::set_build(quarb::man::Build {
+        name: match profile {
+            Profile::Qua => "qua",
+            Profile::Calc => "qc",
+        },
+        version: env!("CARGO_PKG_VERSION"),
+        commit: BUILD_COMMIT,
+        has: compiled_in(),
+    });
     // Restore the default SIGPIPE disposition. Rust ignores
     // SIGPIPE at startup, which turns a closed downstream pipe
     // (`qua ... | head`) into a panic on the next write; a Unix
@@ -957,9 +1042,15 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // `qua man [--ru] [NAME | GLYPH | syntax]` and `qc man`: the command
     // inventory, before the query grammar sees the words (`man` is
     // reserved as a first argument); `--commands` lists the
-    // registry as TSV for the documentation gate.
-    let argv: Vec<String> = std::env::args().collect();
+    // registry as TSV for the documentation gate. `qua version` and
+    // `qc version`: the build, the other root word, alone on the
+    // line.
+    let argv: Vec<String> = invocation::args();
     match argv.get(1).map(String::as_str) {
+        Some("version") if argv.len() == 2 => {
+            println!("{}", quarb::man::version());
+            return Ok(());
+        }
         Some("man") => {
             let args: Vec<&str> = argv[2..].iter().map(String::as_str).collect();
             return match quarb::man::man(&args) {
@@ -977,7 +1068,19 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         _ => {}
     }
     let mut cli = match profile {
-        Profile::Qua => Cli::parse(),
+        // The command is `qua` whatever started it: clap would take
+        // the name from the first argument, a file's name in a
+        // program of its own and what the host passed in the wheel.
+        Profile::Qua => {
+            use clap::{CommandFactory, FromArgMatches};
+            let mut matches = Cli::command()
+                .bin_name("qua")
+                .get_matches_from(invocation::args_os());
+            match Cli::from_arg_matches_mut(&mut matches) {
+                Ok(cli) => cli,
+                Err(e) => e.format(&mut Cli::command().bin_name("qua")).exit(),
+            }
+        }
         // The calculator's help names it, and says what it is.
         Profile::Calc => {
             use clap::{CommandFactory, FromArgMatches};
@@ -1000,7 +1103,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
                         .help("The rest of the expression: the arguments are joined with spaces, so quotes are needed only around what the shell would take (| * ; ( ) $ \")")
                 })
                 .mut_arg("lines", |a| a.hide(false));
-            Cli::from_arg_matches(&cmd.get_matches())?
+            Cli::from_arg_matches(&cmd.get_matches_from(invocation::args_os()))?
         }
     };
     // Environment mounts (`ALIAS=SCHEME:TARGET` with an environment
@@ -1603,10 +1706,7 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
 #[cfg(unix)]
 #[cfg(feature = "adapters")]
 fn engine_build() -> String {
-    engine_build_of(
-        env!("CARGO_PKG_VERSION"),
-        std::env::current_exe().ok().as_deref(),
-    )
+    engine_build_of(env!("CARGO_PKG_VERSION"), invocation::identity().as_deref())
 }
 
 #[cfg(unix)]
@@ -1701,7 +1801,8 @@ fn resident_note(cli: &Cli) -> String {
     // the arguments as the first client wrote them: the serve flag
     // and the query are no part of how the inputs are read
     let mut query_seen = false;
-    let args: Vec<String> = std::env::args_os()
+    let args: Vec<String> = invocation::args_os()
+        .into_iter()
         .skip(1)
         .filter(|a| a != "--resident-serve")
         .filter(|a| {
@@ -1872,8 +1973,12 @@ fn spawn_resident(sock: &std::path::Path) -> anyhow::Result<std::os::unix::net::
     let log = sock.with_extension("log");
     let logfile =
         std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
-    let exe = std::env::current_exe().context("resolving qua binary")?;
+    // The command as it starts again: its own file, or under a host
+    // the host's program and what stands before the command's
+    // arguments (`python -m quarb_full`).
+    let (exe, before) = invocation::relaunch().context("resolving qua binary")?;
     let mut cmd = std::process::Command::new(exe);
+    cmd.args(before);
     // The flag goes first: after a `--` in the user's arguments it
     // would be a path, and the child would be a client spawning its
     // own child, without end. The marker is the second lock.
@@ -1881,7 +1986,7 @@ fn spawn_resident(sock: &std::path::Path) -> anyhow::Result<std::os::unix::net::
         anyhow::bail!("a resident session does not spawn a session of its own");
     }
     cmd.arg("--resident-serve")
-        .args(std::env::args_os().skip(1))
+        .args(invocation::args_os().into_iter().skip(1))
         .env("QUARB_RESIDENT_CHILD", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2409,7 +2514,10 @@ fn take_environments(cli: &mut Cli) -> anyhow::Result<(Vec<quarb::Environment>, 
                 }
                 environments.push(e);
             }
-            Some(Err(e)) => anyhow::bail!("{e}"),
+            // the engine's refusal of the argument keeps its type on
+            // the way up, so it is told under its code, at the site
+            // it is raised for: `error SYNTAX (mount): …`
+            Some(Err(e)) => return Err(e.with_site("mount").into()),
         }
     }
     // The python: mounts bound as libraries, beside the linked ones.

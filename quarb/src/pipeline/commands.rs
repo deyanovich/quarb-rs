@@ -121,6 +121,25 @@ pub(crate) fn record_field(v: Value, name: &str) -> Value {
 /// the length. The result — topic, register, provenance — is the
 /// one the two commands produce; a word count over a novel spends
 /// its time on the words instead of on lists it then discards.
+/// The info of a spelling accepted beside its canonical form
+/// (CANONICAL_FORM, ruling 2026-11-21): a condition after the plain
+/// pipe is the thread filter, whose canonical spelling stands after
+/// the aggregation pipe with the other selections of threads. Told
+/// once per spelling, where infos are shown.
+pub(crate) fn accepted_spelling(command: &Command) {
+    if let Command::Filter(cond) = command {
+        let bracket = format!("[{}]", crate::syntax::unparse::pred_expr(cond));
+        crate::value::ambient::record_info_once(
+            crate::diagnostic::CANONICAL_FORM,
+            &format!("| {bracket}"),
+            format!(
+                "'| {bracket}' filters the threads; the canonical form is '@| {bracket}', \
+                 beside '@| [n]' and '@| [a..b]'"
+            ),
+        );
+    }
+}
+
 pub(crate) fn apply_commands<H: Host>(
     commands: &[Command],
     mode: PipeMode,
@@ -152,11 +171,30 @@ pub(crate) fn apply_commands<H: Host>(
         } else {
             Vec::new()
         };
+        accepted_spelling(&commands[i]);
         caps = apply_command_in(&commands[i], mode, caps, host, trace, outer);
         if lineage {
             host.note_step(&commands[i], &inputs, &mut caps);
         }
         mode = command_mode_out(&commands[i], mode);
+        // After an aggregation a thread stands for many paths and
+        // has no count of steps of its own (`$STEPS`, ruling
+        // 2026-11-21, by the letter: every command of the
+        // aggregation pipe and every fold, one that keeps each
+        // thread whole included).
+        if matches!(
+            &commands[i],
+            Command::Agg(_)
+                | Command::AggPush { .. }
+                | Command::AggRecord { .. }
+                | Command::AggExpr(_)
+                | Command::AggRecall(_)
+                | Command::Fold { .. }
+        ) {
+            for c in &mut caps {
+                c.ext.lose_path();
+            }
+        }
         // A walk's facts are in scope for the one command after it:
         // a navigation stage's own walk (`| (->e)+`) is read by the
         // command that follows it, as the head's walk is.
@@ -574,10 +612,29 @@ pub(crate) fn apply_command_in<H: Host>(
         Command::Func(call) if call.name == "map" => {
             map_cells_command(call, caps, host, trace, outer, peers)
         }
-        // `| [$.pos]`, `| [@(2; 4)]` — brackets that look at no
-        // node, read per capsa: an integer or a list of integers
-        // selects the rows or items of the topic; any other value
-        // is the condition it always was, judged by truthiness.
+        // `| [n]` built by a template or a constructor (`q(… |
+        // [${$_}])` filled with a position): the written form is
+        // refused when the query is parsed, and the built one here,
+        // in the same words
+        Command::Func(call)
+            if call.name == "[]" && !call.args.iter().any(|a| matches!(a, Arg::Expr(_))) =>
+        {
+            let written = crate::syntax::unparse::command(command);
+            let bracket = written.strip_prefix("| ").unwrap_or(&written);
+            record_refusal(format!(
+                "'| {bracket}' is retired: after a pipe a bracket is a condition on the thread. \
+                 Inside the value it is written without the pipe, '$_{bracket}'; the threads \
+                 are selected with '@| {bracket}'"
+            ));
+            Vec::new()
+        }
+        // `| [$.pos]` — brackets that look at no node, read per
+        // capsa: any value but a position is the condition it always
+        // was, judged by truthiness. An integer or a list of integers
+        // selected the rows or items of the topic until 0.73: retired
+        // with the written `| [n]` (ruling 2026-11-21: "Piping into a
+        // predicate filters threads"), and refused here, where the
+        // value is first known, with the spelling without the pipe.
         Command::Func(call)
             if call.name == "[]" && call.args.iter().any(|a| matches!(a, Arg::Expr(_))) =>
         {
@@ -591,12 +648,14 @@ pub(crate) fn apply_command_in<H: Host>(
                         operand_scalar(host, &c.ext, op, trace, c.scope(Some(i + 1), peers, outer));
                     match crate::pipeline::positions_of(&value) {
                         Some(_) => {
-                            let resolved = FnCall {
-                                headless: false,
-                                name: "[]".into(),
-                                args: vec![Arg::Lit(value)],
-                            };
-                            func_command(&resolved, vec![c], host, trace, outer, peers)
+                            let written = crate::syntax::unparse::operand_text(op);
+                            record_refusal(format!(
+                                "'| [{written}]' holds a position here ({value}), and after a \
+                                 pipe a bracket is a condition on the thread: inside the value \
+                                 it is written without the pipe, '$_[{written}]'; the threads \
+                                 are selected with '@| [{written}]'"
+                            ));
+                            Vec::new()
                         }
                         None => filter_command(
                             &PredExpr::Truthy(op.clone()),
@@ -1086,7 +1145,9 @@ pub(crate) fn apply_command_in<H: Host>(
                 return caps;
             }
             let mut seed = seed_capsa(&caps, host);
-            let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+            let scope = seed
+                .scope(Some(crate::pipeline::run::group_ordinal()), peers, outer)
+                .whole_of(&caps);
             let (value, o) = capture(|| operand_value(host, &seed.ext, body, trace, scope));
             seed.ext = host.unplaced_ext();
             seed.register.push(Reg {
@@ -1112,7 +1173,7 @@ pub(crate) fn apply_command_in<H: Host>(
             if regs.is_empty() {
                 let seed = seed_capsa(&caps, host);
                 // the whole context is the one group
-                let scope = seed.scope(Some(1), peers, outer);
+                let scope = seed.scope(Some(1), peers, outer).whole_of(&caps);
                 let (value, o) =
                     capture(|| operand_value(host, &seed.ext, body, trace, scope));
                 let prov = Prov::leaf(o);
@@ -1138,8 +1199,17 @@ pub(crate) fn apply_command_in<H: Host>(
                 let seed_members: Vec<Thread<H::Ext>> =
                     members.iter().map(|&i| caps[i].clone()).collect();
                 let seed = seed_capsa(&seed_members, host);
+                // the context operands in the body are the
+                // partition's, as the fold has them (spec: the
+                // selector "feeds the body each partition"): `@@_`
+                // and `@_` read its members. They were handed the
+                // whole context's, so `.t@{.c}(@@_::n | sum)` filed
+                // the context's sum on every partition.
+                let part = Peers::new(seed_members);
                 // the partition's ordinal in the selector's order
-                let scope = seed.scope(Some(k + 1), peers, outer);
+                let scope = seed
+                    .scope(Some(k + 1), peers.is_some().then_some(&part), outer)
+                    .whole_of(&part.caps);
                 let (value, o) =
                     capture(|| operand_value(host, &seed.ext, body, trace, scope));
                 let prov = Prov::leaf(o);
@@ -1167,7 +1237,9 @@ pub(crate) fn apply_command_in<H: Host>(
         // the shared regulae its register.
         Command::AggRecord { call, enriched } => {
             let seed = seed_capsa(&caps, host);
-            let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+            let scope = seed
+                .scope(Some(crate::pipeline::run::group_ordinal()), peers, outer)
+                .whole_of(&caps);
             let built = match record_fields_prov(&call.args, host, &seed.ext, trace, scope) {
                 Ok(f) => f,
                 Err(why) => {
@@ -1209,6 +1281,7 @@ pub(crate) fn apply_command_in<H: Host>(
                 true,
                 Some(crate::pipeline::run::group_ordinal()),
                 vec![seed],
+                Some(&caps),
                 host,
                 trace,
                 outer,
@@ -1355,13 +1428,12 @@ pub(crate) fn apply_command_in<H: Host>(
                 ),
             }
         }
-        // An expression predicate in select position — reachable only
-        // through an inline aggregate pipe (`(... @| [cond] ...)`),
-        // which unlike the top-level `@|` does not reject it at parse
-        // time — filters per capsa exactly as `| [cond]` does, never a
-        // silent pass-through of every item.
+        // `@| [cond]` — a condition in select position is the thread
+        // filter, in its canonical form (ruling 2026-11-21): each
+        // thread judged on its own topic, node and capsa, the ones
+        // that hold passed on, as `| [cond]` filters them.
         Command::Select(Predicate::Expr(e)) => {
-            apply_command(&Command::Filter(e.clone()), caps, host, trace, outer)
+            filter_command(e, caps, host, trace, outer, peers)
         }
         // Per-capsa filter: each capsa is kept iff the condition
         // holds against its node.
@@ -1443,9 +1515,11 @@ pub(crate) fn apply_command_in<H: Host>(
             .collect(),
         // `| ,name` — the session push (spec: Capsa Operations,
         // "Session memory", draft 166): it GATHERS — one thread files
-        // its topic (a node the record of its properties), several
-        // file the list of their topics, as `@| @` — and the threads
-        // pass on untouched.
+        // its topic as it is (a node the record of its properties),
+        // several file the list of their topics — and the threads
+        // pass on untouched. (Its own rule, not the gather's: `@| @`
+        // answers a list of one for one thread since the ruling of
+        // 2026-11-22, and the push keeps filing the one topic.)
         Command::SessionPush(name) => {
             let Some(memory) = run_option(|o| o.session.clone()) else {
                 return refuse_all::<H>(
@@ -1686,6 +1760,7 @@ pub(crate) fn default_command<H: Host>(
                             e,
                             trace,
                             Scope {
+                                whole: false,
                                 prov: None,
                                 register: &c.register,
                                 members: &c.members,
@@ -1793,6 +1868,19 @@ pub(crate) fn agg_as_func_command<H: Host>(
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
+    // a reducer of values on a thread standing on a node with nothing
+    // projected reduces a null (NOT_A_VALUE), as after `@|`
+    if reduces_values(&call.name) {
+        for c in caps.iter().filter(|c| unprojected(c, host)) {
+            crate::value::ambient::record_unprojected(
+                &call.name,
+                "|",
+                crate::value::ambient::Unread::Null,
+                || crate::syntax::unparse::fn_call_text(call),
+                || node_path(c, host),
+            );
+        }
+    }
     let stripped = call.without_of();
     let of = call.of_expr();
     let call = if of.is_some() { &stripped } else { call };
@@ -1934,6 +2022,28 @@ pub(crate) fn agg_as_func_command<H: Host>(
             // whether the reducer stands on a list: its ordering
             // and cutting commands then answer a list
             let on_a_list = matches!(c.topic, Some(Value::List(_))) || !c.members.is_empty();
+            // the list view always answers a list (rulings of
+            // 2026-11-22: a table read as rows is the list of its
+            // rows, of one row too; "| @ and @| @ should always
+            // return a list"): the thread's topic through
+            // `stdlib::list_view`. A group's thread reduces its
+            // members below, and keeps the list there too.
+            let rows_view = matches!(call.name.as_str(), "rows" | "@");
+            if rows_view
+                && of.is_none()
+                && c.members.is_empty()
+                && let Some(topic) = c.topic.take()
+            {
+                c.topic = Some(match stdlib::list_view(topic) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        record_refusal(format!("{}: {why}", call.name));
+                        Value::Null
+                    }
+                });
+                c.prov = c.prov.flat();
+                return c;
+            }
             let items = match of {
                 // `| sum(--of=:n)` after `group`: the expression is
                 // read on each member in turn (each its own capsa),
@@ -2125,7 +2235,8 @@ pub(crate) fn agg_as_func_command<H: Host>(
                 // member as of several; a table's rows drawn or
                 // ordered are the one table
                 1 if !(stdlib::answers_a_list(&call.name)
-                    || on_a_list && stdlib::keeps_a_list(call))
+                    || on_a_list && stdlib::keeps_a_list(call)
+                    || rows_view)
                     || matches!(out[0], Value::Table(_)) =>
                 {
                     out.pop().expect("len checked")
@@ -2262,6 +2373,19 @@ pub(crate) fn repeat_command<H: Host>(
             })
             .collect()
     };
+    // the walks that enclose the push: those in scope around the
+    // pipeline, and the one its threads have just ended (a push
+    // right after a quantified group)
+    let enclosing = {
+        use crate::thread::WalkLevels;
+        outer.map_or(0, |o| o.walk_levels())
+            + caps
+                .iter()
+                .filter_map(|c| c.ext.walk_facts())
+                .map(|w| w.rounds().len())
+                .max()
+                .unwrap_or(0)
+    };
     let mut round = 0;
     let mut moving = false;
     while round < limit {
@@ -2271,7 +2395,14 @@ pub(crate) fn repeat_command<H: Host>(
         } else {
             None
         };
-        caps = apply_command(inner, caps, host, trace, outer);
+        // the round is the body's `$iter` (ruling 2026-11-21)
+        caps = crate::pipeline::run::with_quantifier(
+            crate::pipeline::run::QFrame::Push {
+                round: round + 1,
+                enclosing,
+            },
+            || apply_command(inner, caps, host, trace, outer),
+        );
         round += 1;
         if let Some(b) = before {
             let same = b == signature(&caps);
@@ -2306,7 +2437,7 @@ pub(crate) fn subcontext_command<H: Host>(
         .enumerate()
         .map(|(i, mut c)| {
             // The body sees this capsa as its enclosing scope:
-            // `$.name` / `$$_` / `$$ord` reach it (correlated
+            // `$.name` / `$$_` / `$$ORD` reach it (correlated
             // subqueries).
             let scope = c.scope(Some(i + 1), peers, outer);
             let (value, prov) = host.subcontext_traced(body, &c.ext, trace, Some(&scope));
@@ -2336,18 +2467,23 @@ pub(crate) fn expr_command<H: Host>(
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
-    expr_command_at(expr, value_mode, None, caps, host, trace, outer, peers)
+    expr_command_at(
+        expr, value_mode, None, caps, None, host, trace, outer, peers,
+    )
 }
 
 /// [`expr_command`] with the ordinal its scopes stand at: `None` for
 /// each thread's place in the context, `Some(g)` for a reducing
-/// command's seed, which stands for the group `g` (`@| ($ord)`).
+/// command's seed, which stands for the group `g` (`@| ($ORD)`).
 #[allow(clippy::too_many_arguments)]
 fn expr_command_at<H: Host>(
     expr: &Operand,
     value_mode: bool,
     group: Option<usize>,
     caps: Vec<Thread<H::Ext>>,
+    // the context the one thread of `caps` stands for, where the
+    // expression is read over it as a whole (`@| (expr)`)
+    whole: Option<&[Thread<H::Ext>]>,
     host: &H,
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
@@ -2372,6 +2508,10 @@ fn expr_command_at<H: Host>(
                 return vec![c];
             }
             let scope = c.scope(group.or(Some(i + 1)), peers, outer);
+            let scope = match whole {
+                Some(members) => scope.whole_of(members),
+                None => scope,
+            };
             // An operand that yields several values is a step in
             // value position: each value is its own row, as each
             // target of a navigation is.
@@ -2390,6 +2530,42 @@ fn expr_command_at<H: Host>(
                         })
                         .collect::<Vec<_>>();
                 }
+                // an operator at the head of the stage (`| + 2`,
+                // `| > 10`) reads the topic as a command does: on a
+                // thread standing on a node with nothing projected it
+                // read null (NOT_A_VALUE), a comparison answering false
+                if unprojected(&c, host) && topic_headed(expr) {
+                    use crate::value::ambient::Unread;
+                    let answer = match values.last() {
+                        None | Some(Value::Null) => Some(Unread::Null),
+                        Some(Value::Bool(false)) => Some(Unread::False),
+                        _ => None,
+                    };
+                    if let Some(answer) = answer {
+                        // the stage as it is written after its pipe: a
+                        // condition without the parentheses it prints in
+                        let stage = || {
+                            let text =
+                                crate::syntax::unparse::command(&Command::Expr(expr.clone()));
+                            let text = text.strip_prefix("| ").unwrap_or(&text);
+                            match expr {
+                                Operand::Group(_) => text
+                                    .strip_prefix('(')
+                                    .and_then(|t| t.strip_suffix(')'))
+                                    .unwrap_or(text),
+                                _ => text,
+                            }
+                            .to_string()
+                        };
+                        crate::value::ambient::record_unprojected(
+                            &stage(),
+                            "|",
+                            answer,
+                            stage,
+                            || node_path(&c, host),
+                        );
+                    }
+                }
                 // One value, or none: the thread's topic. The operand
                 // is evaluated once: it ran a second time for its one
                 // value (`group_value` on a thread with no members is
@@ -2406,6 +2582,74 @@ fn expr_command_at<H: Host>(
             vec![c]
         })
         .collect()
+}
+
+/// Whether the thread stands on a node with nothing projected: no
+/// topic, and a position (a reduction's thread and the calculator's
+/// have none).
+fn unprojected<H: Host>(c: &Thread<H::Ext>, host: &H) -> bool {
+    c.topic.is_none() && host.placed(&c.ext)
+}
+
+/// The path of the node a thread stands on, for a warning.
+fn node_path<H: Host>(c: &Thread<H::Ext>, host: &H) -> String {
+    match host.project(&c.ext, &Projection::CoreMeta("name-path".into())) {
+        Value::Null => "a node".to_string(),
+        path => path.to_string(),
+    }
+}
+
+/// Whether the command reads its topic as a value: a command of the
+/// registry that answers from a value and has no answer of its own to
+/// a null topic. The commands that read the thread's position, the
+/// ones that take null on purpose (`default`, `type`, the
+/// serializers), `rnd` (it reads no topic) and a library's or an
+/// environment's command are no part of it.
+fn reads_a_value(name: &str) -> bool {
+    use crate::syntax::registry::{Layer, OnNull};
+    name != "rnd"
+        && crate::syntax::registry::spec(name)
+            .is_some_and(|s| s.layer == Layer::Value && s.null != OnNull::Keep)
+}
+
+/// Whether the command reduces values: a reducer or an association
+/// whose inventory row takes a list of numbers, of values or of
+/// truth values (`sum`, `mean`, `join`, `all`). The reducers that
+/// take threads as they are, nodes among them (`count`, `first`,
+/// `sort`, `unique`), are no part of it.
+fn reduces_values(name: &str) -> bool {
+    use crate::syntax::registry::Agg;
+    matches!(
+        crate::syntax::registry::spec(name).and_then(|s| s.agg),
+        Some(Agg::Reducing | Agg::Association { .. })
+    ) && crate::syntax::man::row(name).is_some_and(|e| {
+        ["list(number)", "list(value)", "list(bool)", "list(int)"]
+            .iter()
+            .any(|takes| e.typed.trim_start().starts_with(takes))
+    })
+}
+
+/// Whether a stage's expression is headed by the topic: an arithmetic,
+/// a concatenation or a comparison whose first operand is the topic,
+/// as an operator at the head of a stage reads it (`| + 2`, `| > 10`).
+fn topic_headed(expr: &Operand) -> bool {
+    fn pred(p: &PredExpr) -> bool {
+        match p {
+            PredExpr::Compare(left, _, _) => operand(left),
+            PredExpr::Chain(operands, _) => operands.first().is_some_and(operand),
+            PredExpr::And(first, _) | PredExpr::Or(first, _) => pred(first),
+            _ => false,
+        }
+    }
+    fn operand(o: &Operand) -> bool {
+        matches!(o, Operand::Topic) || topic_headed(o)
+    }
+    match expr {
+        Operand::Arith { left, .. } | Operand::Concat { left, .. } => operand(left),
+        Operand::Group(p) => pred(p),
+        Operand::Cond { cond, .. } => pred(cond),
+        _ => false,
+    }
 }
 
 /// A projection standing alone at the cursor: `:k`, `::k`, `:::k`,
@@ -3816,17 +4060,35 @@ pub(crate) fn func_command<H: Host>(
             } else {
                 call
             };
-            stdlib::apply_scalar(call, topic, &|e| host.scale_of(e))
-                .into_iter()
-                .map(move |v| Thread::<H::Ext> {
-                    prov: prov.clone(),
-                    register: c.register.clone(),
-                    topic: Some(v),
-                    members: Vec::new(),
-                    captures: c.captures.clone(),
-                    named: c.named.clone(),
-                    ext: c.ext.clone(),
-                })
+            let out = stdlib::apply_scalar(call, topic, &|e| host.scale_of(e));
+            // a command that reads a value, on a thread standing on a
+            // node with nothing projected: it read null (NOT_A_VALUE)
+            if unprojected(&c, host)
+                && reads_a_value(&call.name)
+                && out.iter().all(|v| matches!(v, Value::Null))
+            {
+                use crate::value::ambient::Unread;
+                crate::value::ambient::record_unprojected(
+                    &call.name,
+                    "|",
+                    if out.is_empty() {
+                        Unread::Nothing
+                    } else {
+                        Unread::Null
+                    },
+                    || crate::syntax::unparse::fn_call_text(call),
+                    || node_path(&c, host),
+                );
+            }
+            out.into_iter().map(move |v| Thread::<H::Ext> {
+                prov: prov.clone(),
+                register: c.register.clone(),
+                topic: Some(v),
+                members: Vec::new(),
+                captures: c.captures.clone(),
+                named: c.named.clone(),
+                ext: c.ext.clone(),
+            })
         })
         .collect()
 }
@@ -3884,6 +4146,14 @@ pub(crate) fn map_command<H: Host>(
                     .into_iter()
                     .map(|p| (p.topic.unwrap_or(Value::Null), p.prov))
                     .unzip();
+            // The iteration pipe never drops a thread (ruling
+            // 2026-11-22: "$| never drops threads, it does not
+            // operate on threads"): the items are a group within the
+            // thread, not threads beside it. A topic that is no list
+            // is a list of that one item: one answer back is the
+            // answer itself, none is the empty list (`20 $| [> 100]`
+            // is `@()`, where the plain pipe leaves no thread), and
+            // several are their list.
             if was_list || out.len() != 1 {
                 c.prov = Prov::list(provs);
                 c.topic = Some(Value::list(out));
@@ -3942,6 +4212,58 @@ fn properties_read_of_the_cursor(cond: &PredExpr) -> Vec<String> {
     v.0
 }
 
+/// The rows of a table that a condition keeps, as a table under the
+/// same header (spec: Indexing a Value, `t[cond]`): each row stands
+/// as the cursor record (`:Age` its cell), keyed by the header or by
+/// position on the array face, and `holds` judges it; a table of
+/// none is empty. A read of a column the table lacks is refused
+/// there (ruling 2026-11-11), and so is a property read (`::floor`)
+/// where the table has a column of that name and the thread's node
+/// no such property: the row's cell was meant, the one-colon read;
+/// `None` then, the refusal recorded.
+pub(crate) fn rows_that_hold<H: Host>(
+    t: &crate::value::Table,
+    cond: &PredExpr,
+    host: &H,
+    ext: &H::Ext,
+    mut holds: impl FnMut(&Value) -> bool,
+) -> Option<Value> {
+    if let Some(name) = properties_read_of_the_cursor(cond)
+        .into_iter()
+        .find(|name| {
+            t.column(name).is_some()
+                && matches!(
+                    host.project(ext, &Projection::Property(Some(name.clone()))),
+                    Value::Null
+                )
+        })
+    {
+        record_refusal(crate::pipeline::run::property_read_on_a_row(&name));
+        return None;
+    }
+    let columns: Vec<String> = match &t.header {
+        Some(h) => h.clone(),
+        None => (1..=t.width()).map(|j| j.to_string()).collect(),
+    };
+    let mut kept: Vec<Vec<Value>> = Vec::new();
+    crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
+        for row in t.rows() {
+            let record = Value::Record(match &t.header {
+                Some(h) => h.iter().cloned().zip(row.iter()).collect(),
+                None => row
+                    .iter()
+                    .enumerate()
+                    .map(|(j, v)| ((j + 1).to_string(), v))
+                    .collect(),
+            });
+            if holds(&record) {
+                kept.push(row.cells());
+            }
+        }
+    });
+    Some(Value::table(t.keep_rows(kept)))
+}
+
 fn filter_threads<H: Host>(
     cond: &PredExpr,
     caps: Vec<Thread<H::Ext>>,
@@ -3953,63 +4275,22 @@ fn filter_threads<H: Host>(
     caps.into_iter()
         .enumerate()
         .filter_map(|(i, mut c)| {
-            // A predicate on a table value filters its rows (spec: The
-            // Table): each row is tested as the cursor record (`:Age`
-            // its cell), and the rows that hold answer as a table
-            // under the same header; a table of none is empty, never
-            // the whole table passed through.
-            if let Some(Value::Table(t)) = &c.topic {
-                let t = t.clone();
-                // A property read (`::floor`) asks the thread's node, not
-                // the row: where the table has a column of that name
-                // and the node no such property, the row's cell was
-                // meant, the one-colon read (ruling 2026-11-11; the
-                // test was null on every row and kept none).
-                if let Some(name) = properties_read_of_the_cursor(cond)
-                    .into_iter()
-                    .find(|name| {
-                        t.column(name).is_some()
-                            && matches!(
-                                host.project(&c.ext, &Projection::Property(Some(name.clone()))),
-                                Value::Null
-                            )
-                    })
-                {
-                    record_refusal(format!(
-                        "'::{name}' reads a property of the thread's node, which has none of \
-                         that name: the row's column is ':{name}'"
-                    ));
-                    return None;
-                }
-                let columns: Vec<String> = match &t.header {
-                    Some(h) => h.clone(),
-                    None => (1..=t.width()).map(|j| j.to_string()).collect(),
-                };
-                let mut kept: Vec<Vec<Value>> = Vec::new();
-                // each row stands as the cursor record, and a read of
-                // a column the table lacks is refused there
-                crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
-                    for row in t.rows() {
-                        let mut probe = c.clone();
-                        // the row as the cursor record: keyed by the
-                        // header, or by position on the array face (as
-                        // `| %` keys an array's columns)
-                        probe.topic = Some(Value::Record(match &t.header {
-                            Some(h) => h.iter().cloned().zip(row.iter()).collect(),
-                            None => row
-                                .iter()
-                                .enumerate()
-                                .map(|(j, v)| ((j + 1).to_string(), v))
-                                .collect(),
-                        }));
-                        let scope = probe.scope(Some(i + 1), peers, outer);
-                        if eval_pred_expr(host, &probe.ext, cond, trace, scope) {
-                            kept.push(row.cells());
-                        }
-                    }
-                });
-                c.topic = Some(Value::table(t.keep_rows(kept)));
-                return Some(c);
+            // A condition piped onto a table topic filtered its rows
+            // until 0.73, each judged as the cursor record. Retired
+            // (ruling 2026-11-21: "Piping into a predicate filters
+            // threads"; the piped value forms are "refused, naming the
+            // glued form, never re-read"): the rows are filtered by the
+            // bracket written on the table, `#[:Age > 30]`, read by
+            // [`rows_that_hold`].
+            if let Some(Value::Table(_)) = &c.topic {
+                let written = crate::syntax::unparse::pred_expr(cond);
+                record_refusal(format!(
+                    "'[{written}]' piped onto a table is retired: after a pipe a bracket is a \
+                     condition on the thread. The rows are filtered without the pipe, on the \
+                     command that answers the table ('#[{written}]') or on the topic \
+                     ('$_[{written}]')"
+                ));
+                return None;
             }
             let scope = c.scope(Some(i + 1), peers, outer);
             // A capsa that carries a correlation witness is
@@ -4656,8 +4937,35 @@ pub(crate) fn agg_command<H: Host>(
                 vec![Value::Null]
             }
         },
+        // the gather is the list of the threads' topics, one item
+        // per thread (rulings 2026-11-22: "| @ and @| @ should always
+        // return a list"; of its edges, "first three ok, keep the
+        // rest"). One thread answered its bare value, one thread
+        // holding a list that list, one holding a record a refusal,
+        // and no thread no thread, so the shape followed the count:
+        // they are `@(v)`, `@(@(5; 6))`, `@(%(t = "Emma"))` and `@()`.
+        // KEPT: a null topic stays null, and one thread holding a
+        // table, a record of columns or a library value is opened
+        // into its rows as threads, the one spelling that makes row
+        // threads of a table.
+        None if matches!(call.name.as_str(), "@" | "rows") && gathers_as_items(&topics) => {
+            vec![Value::list(topics)]
+        }
         None => stdlib::apply(call, topics, &|e| host.scale_of(e)),
     };
+    // a reducer of values over threads standing on a node with
+    // nothing projected: each is read as null (NOT_A_VALUE)
+    if reduces_values(&call.name) {
+        for c in caps.iter().filter(|c| unprojected(c, host)) {
+            crate::value::ambient::record_unprojected(
+                &call.name,
+                "@|",
+                crate::value::ambient::Unread::ReadNull,
+                || crate::syntax::unparse::fn_call_text(call),
+                || node_path(c, host),
+            );
+        }
+    }
     outputs
         .into_iter()
         .map(|v| Thread::<H::Ext> {
@@ -4676,6 +4984,24 @@ pub(crate) fn agg_command<H: Host>(
             ext: node.clone(),
         })
         .collect()
+}
+
+/// Whether the gather (`@| @`) over these topics is the list of
+/// them as they stand: no thread, or one thread whose topic has no
+/// row reading and is not null. Several threads are their list by
+/// the stream's own reading.
+fn gathers_as_items(topics: &[Value]) -> bool {
+    match topics {
+        [] => true,
+        [Value::Null | Value::Table(_) | Value::Foreign(_)] => false,
+        // a record of columns reads as its rows; any other record
+        // is an item
+        [Value::Record(fields)] => {
+            fields.is_empty() || !fields.iter().all(|(_, v)| matches!(v, Value::List(_)))
+        }
+        [_] => true,
+        _ => false,
+    }
 }
 
 /// One folding regula's slot of a partition: its value, its name,
@@ -4788,7 +5114,7 @@ pub(crate) fn fold_command<H: Host>(
                 }
             }
         }
-        // the group's ordinal, for `$ord` in a reducing command
+        // the group's ordinal, for `$ORD` in a reducing command
         let before = crate::pipeline::with_run(|s| s.fold_ordinal.replace(k + 1));
         let mut folded = apply_command_in(command, mode, members, host, trace, outer);
         crate::pipeline::with_run(|s| s.fold_ordinal = before);

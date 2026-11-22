@@ -59,25 +59,25 @@ fn the_streamed_table_answers_as_the_thread_path() {
             "/row[1..] @| # | mean(--by=:Note)",
         ),
         (
-            "/row[::Age > 30] @| # | [..2]",
-            "/row[::Age > 30][1..] @| # | [..2]",
+            "/row[::Age > 30] @| #[..2]",
+            "/row[::Age > 30][1..] @| #[..2]",
         ),
         ("//row @| # | header", "//row[1..] @| # | header"),
         (
-            "/* @| # | sort_by(:Age) | [1]",
-            "/*[1..] @| # | sort_by(:Age) | [1]",
+            "/* @| # | sort_by(:Age)[1]",
+            "/*[1..] @| # | sort_by(:Age)[1]",
         ),
         ("/row @| # @| count", "/row[1..] @| # @| count"),
         ("/row @| # | $_:Age", "/row[1..] @| # | $_:Age"),
         // the options: the index column(s), the name
         ("/row @| #(-i=:Name)", "/row[1..] @| #(-i=:Name)"),
         (
-            "/row @| #(-i=:Name) | [[\"Cumings\"]]",
-            "/row[1..] @| #(-i=:Name) | [[\"Cumings\"]]",
+            "/row @| #(-i=:Name)[[\"Cumings\"]]",
+            "/row[1..] @| #(-i=:Name)[[\"Cumings\"]]",
         ),
         (
-            "/row @| #(-i=(:Note; :Name)) | [..2]",
-            "/row[1..] @| #(-i=(:Note; :Name)) | [..2]",
+            "/row @| #(-i=(:Note; :Name))[..2]",
+            "/row[1..] @| #(-i=(:Note; :Name))[..2]",
         ),
         (
             "/row @| #(--name=\"t\") | header",

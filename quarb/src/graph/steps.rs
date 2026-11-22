@@ -29,6 +29,8 @@ pub(crate) fn navigate_paths(
     let mut ctx: Vec<(GraphExt, Vec<Reg>)> = vec![(
         GraphExt {
             node: start,
+            // the thread navigating, or 0 at the query's start
+            steps: crate::pipeline::steps_base(),
             bindings: Vec::new(),
             arrived: Vec::new(),
             unplaced: false,
@@ -98,6 +100,9 @@ pub(crate) fn navigate_paths(
                     // a link step hands its edges over: one thread
                     // per edge (two rows on one leg, a node linked
                     // both ways)
+                    // the step's own predicates read the count with
+                    // the step being taken (`$STEPS`)
+                    let _stepping = crate::pipeline::SteppingBase::new(ext.steps.map(|n| n + 1));
                     let succs: Vec<(NodeId, Option<EdgeCtx>)> = if let Some(edges) =
                         link_edges(adapter, node, step, trace, outer, witness, ext, register)
                     {
@@ -133,6 +138,9 @@ pub(crate) fn navigate_paths(
                             Some(i),
                             GraphExt {
                                 node: s,
+                                // every step counts one, a deep
+                                // step too (`$STEPS`)
+                                steps: ext.steps.map(|n| n + 1),
                                 bindings: Vec::new(),
                                 arrived,
                                 unplaced: false,
@@ -149,6 +157,7 @@ pub(crate) fn navigate_paths(
                     let anchor = GPath {
                         ext: GraphExt {
                             node,
+                            steps: ext.steps,
                             bindings: Vec::new(),
                             arrived: Vec::new(),
                             unplaced: false,
@@ -161,6 +170,8 @@ pub(crate) fn navigate_paths(
                         set_walk: true,
                         node_level,
                         hops: 0,
+                        rounds: Vec::new(),
+                        starts: Vec::new(),
                         total: 0.0,
                         costs: Vec::new(),
                     };
@@ -318,7 +329,12 @@ pub(crate) fn navigate_from_level(
     )
     .into_iter()
     .filter(|(e, r)| seen.insert((adapter.intrinsic(e.node), arrival_key(e), reg_key(r))))
-    .map(|(e, _)| e.node)
+    .map(|(e, _)| {
+        // the steps taken to the node, for `$STEPS` in the operand's
+        // pipe
+        crate::pipeline::note_operand_steps(e.node.0, e.steps);
+        e.node
+    })
     .collect()
 }
 
@@ -375,6 +391,19 @@ pub(crate) struct GPath {
     pub(crate) node_level: bool,
     /// The steps the walk has taken to reach this path's node.
     pub(crate) hops: usize,
+    /// The rounds of the quantified walks this path is in, the
+    /// outermost group's first: for each, the repetition of the
+    /// group that is being walked, or was last walked through; one
+    /// for the first, zero at a start that admits none (spec: Walk
+    /// facts, `$iter`, `$iter2`). A group alone has one entry, a
+    /// group inside a group two. A group of one step has as many
+    /// rounds as steps; a group of several has not, and the round
+    /// read the step count there until 0.73.
+    pub(crate) rounds: Vec<usize>,
+    /// The steps the path had taken where each of those walks began,
+    /// beside its round: a level's own steps are the path's less
+    /// these (`$steps`, `$steps2`).
+    pub(crate) starts: Vec<usize>,
     /// The cost so far under every budget brace, in budget order
     /// (spec: Def. Walk, the braces stack); `None` before the first
     /// leg (a `max`/`min` rule has no zero).
@@ -557,6 +586,19 @@ pub(crate) struct WalkBraces<'a> {
     /// The index into `budgets` of the last brace, when it is a
     /// budget: the total the reach orders by.
     pub(crate) primary: Option<usize>,
+    /// The number of rounds the walk's start carries: those of the
+    /// groups around this one.
+    pub(crate) base: usize,
+}
+
+/// Set the round of the walk whose start carries `base` rounds: the
+/// path's rounds are those and this one. A group nested in the walk
+/// walks rounds of its own on the way and leaves the path with its
+/// last, so this is called where a repetition starts and again where
+/// it ends.
+fn at_round(p: &mut GPath, base: usize, round: usize) {
+    p.rounds.truncate(base);
+    p.rounds.push(round);
 }
 
 impl WalkBraces<'_> {
@@ -576,26 +618,38 @@ pub(crate) fn walk_facts(
     for q in braces {
         if q.budget.is_some() {
             let b = &budgets[j];
+            // before the first leg a rule that sums (the signed sum,
+            // abs, rise, fall) stands at zero, and one that has no
+            // value before a leg (max, min) at nothing
             costs.push(match path.costs.get(j).copied().flatten() {
                 Some(c) => b.quantity(c),
-                None => b.quantity(0.0),
+                None if !matches!(b.rule, CostRule::Max | CostRule::Min) => b.quantity(0.0),
+                None => Value::Null,
             });
             j += 1;
         } else {
-            costs.push(Value::Int(path.hops as i64));
+            // a count brace's cost: the steps of this walk
+            let from = path.starts.last().copied().unwrap_or(0);
+            costs.push(Value::Int(path.hops.saturating_sub(from) as i64));
         }
     }
     WalkFacts {
-        round: path.hops,
+        rounds: path.rounds.clone(),
+        starts: path.starts.clone(),
         hops: path.hops,
-        total: primary.map(|i| {
+        total: primary.and_then(|i| {
             let b = &budgets[i];
-            (
+            if matches!(b.rule, CostRule::Max | CostRule::Min)
+                && path.costs.get(i).copied().flatten().is_none()
+            {
+                return None;
+            }
+            Some((
                 path.total,
                 b.base.clone(),
                 path.total / b.scale,
                 b.unit.clone(),
-            )
+            ))
         }),
         costs,
         trail: path.trail(),
@@ -618,6 +672,7 @@ impl GPath {
         GPath {
             ext: GraphExt {
                 node,
+                steps: self.ext.steps.map(|n| n + 1),
                 bindings: Vec::new(),
                 arrived: Vec::new(),
                 unplaced: false,
@@ -630,6 +685,8 @@ impl GPath {
             set_walk: self.set_walk,
             node_level: self.node_level,
             hops: self.hops + 1,
+            rounds: self.rounds.clone(),
+            starts: self.starts.clone(),
             total: self.total,
             costs: self.costs.clone(),
         }
@@ -940,10 +997,14 @@ pub(crate) fn expand_group(
         }
     }
     let budget: Option<&BudgetBounds> = primary.map(|i| &budgets[i]);
+    // the levels this walk stands under: the rounds of the groups
+    // around it, which its own round joins
+    let base = anchor.rounds.len();
     let shape = WalkBraces {
         braces: &braces,
         budgets: &budgets,
         primary,
+        base,
     };
     if let Some(n) = count_quant.max {
         if n > n_max {
@@ -974,6 +1035,9 @@ pub(crate) fn expand_group(
     // under the run's units; a budgeted walk is exact.
     let mut anchor = anchor;
     anchor.costs = vec![None; budgets.len()];
+    // this walk counts its steps from here
+    anchor.starts.truncate(base);
+    anchor.starts.push(anchor.hops);
     // The SET WALK (spec: Expansion paths): a group with no push and
     // no mark, under an open quantifier whose floor is at most one,
     // for all matches or the proximal reach — the forms whose answer
@@ -1063,17 +1127,32 @@ pub(crate) fn expand_group(
         let mut next = Vec::new();
         let current = promise.borrow().clone();
         for path in frontier {
+            // the repetition about to be walked: every path it
+            // reaches carries this round. A group nested in this
+            // one walks rounds of its own on the way and leaves its
+            // last on the path, so the round is set again where the
+            // repetition ends: inside the nested walk the round is
+            // that walk's, after it this one's.
+            let mut seed = path.clone();
+            at_round(&mut seed, base, round);
             for alt in &group.alts {
-                next.extend(expand_elems(
-                    adapter,
-                    alt,
-                    vec![path.clone()],
-                    trace,
-                    outer,
-                    witness,
-                    &shape,
-                    current.as_deref(),
-                ));
+                next.extend(
+                    expand_elems(
+                        adapter,
+                        alt,
+                        vec![seed.clone()],
+                        trace,
+                        outer,
+                        witness,
+                        &shape,
+                        current.as_deref(),
+                    )
+                    .into_iter()
+                    .map(|mut p| {
+                        at_round(&mut p, base, round);
+                        p
+                    }),
+                );
             }
         }
         let next = dedup_paths(next);
@@ -1142,8 +1221,12 @@ pub(crate) fn expand_group(
         fresh
     };
     let mut matches: Vec<(GPath, usize)> = Vec::new();
+    // the start under a floor of zero: no repetition made, round
+    // zero (ruling 2026-11-21: `$iter` = 0 there)
     if count_quant.min == 0 && admits(&anchor) {
-        matches.push((anchor.clone(), 0));
+        let mut start = anchor.clone();
+        at_round(&mut start, base, 0);
+        matches.push((start, 0));
     }
     // The lightest walks under a budget (spec: The budget
     // quantifier, the proximal reach): the survivors of LEAST total,
@@ -1204,17 +1287,24 @@ pub(crate) fn expand_group(
         let mut pending: Vec<(GPath, Vec<u32>)> = Vec::new();
         let mut placed: Vec<Vec<u32>> = matches.iter().map(|_| Vec::new()).collect();
         let mut at_start: u32 = 0;
+        let first = {
+            let mut seed = anchor.clone();
+            at_round(&mut seed, base, 1);
+            seed
+        };
         for alt in &group.alts {
-            for p in expand_elems(
+            for mut p in expand_elems(
                 adapter,
                 alt,
-                vec![anchor.clone()],
+                vec![first.clone()],
                 trace,
                 outer,
                 witness,
                 &shape,
                 promise.borrow().as_deref(),
             ) {
+                // after a nested walk's rounds, this walk's again
+                at_round(&mut p, base, 1);
                 pending.push((p, vec![at_start]));
                 at_start += 1;
             }
@@ -1271,17 +1361,33 @@ pub(crate) fn expand_group(
                 placed.push(place.clone());
             }
             let mut next: Vec<GPath> = Vec::new();
+            let onward = {
+                let mut seed = path.clone();
+                at_round(
+                    &mut seed,
+                    base,
+                    path.rounds.get(base).copied().unwrap_or(0) + 1,
+                );
+                seed
+            };
             for alt in &group.alts {
-                next.extend(expand_elems(
-                    adapter,
-                    alt,
-                    vec![path.clone()],
-                    trace,
-                    outer,
-                    witness,
-                    &shape,
-                    promise.borrow().as_deref(),
-                ));
+                next.extend(
+                    expand_elems(
+                        adapter,
+                        alt,
+                        vec![onward.clone()],
+                        trace,
+                        outer,
+                        witness,
+                        &shape,
+                        promise.borrow().as_deref(),
+                    )
+                    .into_iter()
+                    .map(|mut p| {
+                        at_round(&mut p, base, onward.rounds.get(base).copied().unwrap_or(1));
+                        p
+                    }),
+                );
             }
             if crate::value::ambient::refusal_pending() {
                 return Vec::new();
@@ -1515,12 +1621,16 @@ pub(crate) fn expand_group(
 }
 
 /// The walk's results leave the group with the walk's facts on them
-/// (spec: Edge facts): the one command after the group reads `$-`
-/// and `$-:round`, `$-:steps`, `$-:total` for the walk that ended
+/// (spec: Walk facts): the one command after the group reads `$-`
+/// and `$iter`, `$steps`, `$total`, `@total` for the walk that ended
 /// there.
 fn exit_walk(mut out: Vec<GPath>, shape: &WalkBraces) -> Vec<GPath> {
     for p in &mut out {
         p.ext.walk = Some(shape.facts(p));
+        // the walk is over: the path goes on under the groups
+        // around it alone
+        p.rounds.truncate(shape.base);
+        p.starts.truncate(shape.base);
     }
     out
 }
@@ -1571,8 +1681,8 @@ fn one_step_alternatives(group: &Group) -> bool {
 }
 
 /// Whether the group's guard reads the walk: the edge it arrived by
-/// (`$-`, `@-`) or a fact of the walk, read off the same accessor
-/// (`$-:steps`, `$-:total`, `$-:round`). A guard that reads the node
+/// (`$-`, `@-`) or a fact of the walk (`$iter`, `$steps`, `$total`,
+/// `@total`). A guard that reads the node
 /// alone answers alike for every walk that ends there; one that
 /// reads the walk tells two arrivals apart, so a search that keeps
 /// one arrival per node cannot run it (spec: Expansion paths, the
@@ -1588,8 +1698,9 @@ fn guard_reads_walk(group: &Group) -> bool {
     reads.0
 }
 
-/// Whether any of `commands` reads an arriving edge (`$-`, `@-`):
-/// what follows a walk then tells two arrivals at a node apart.
+/// Whether any of `commands` reads an arriving edge (`$-`, `@-`) or
+/// a fact of the walk (`$iter`, `$steps`, `$total`, `@total`): what
+/// follows a walk then tells two arrivals at a node apart.
 pub(crate) fn commands_read_edges(commands: &[Command]) -> bool {
     use crate::syntax::ast::visit::Visitor;
     let mut reads = EdgeReads(false);
@@ -1605,7 +1716,13 @@ struct EdgeReads(bool);
 
 impl crate::syntax::ast::visit::Visitor for EdgeReads {
     fn operand(&mut self, o: &Operand) {
-        if matches!(o, Operand::Edge { .. } | Operand::Edges { .. }) {
+        if matches!(
+            o,
+            Operand::Edge { .. }
+                | Operand::Edges { .. }
+                | Operand::WalkFact { .. }
+                | Operand::StepsTaken
+        ) {
             self.0 = true;
         } else {
             crate::syntax::ast::visit::walk_operand(self, o);
@@ -1984,20 +2101,16 @@ pub(crate) fn expand_elems(
                     // a link step hands its edges over: one walk per
                     // edge (two rows on one leg, a node linked both
                     // ways)
-                    let succs: Vec<(NodeId, Option<EdgeCtx>)> = if let Some(edges) = link_edges(
-                        adapter,
-                        path.ext.node,
-                        step,
-                        trace,
-                        outer,
-                        witness,
-                        &path.ext,
-                        &path.register,
-                    ) {
-                        edges.into_iter().map(|(s, e)| (s, Some(e))).collect()
-                    } else {
-                        let mut succs = Vec::new();
-                        apply_step(
+                    // The step's own predicates are evaluated while
+                    // it is tried, before the path it makes exists:
+                    // inside a quantified group they read the walk's
+                    // round and the steps with this one from a frame
+                    // (ruling 2026-11-21; they read no fact of the
+                    // walk until 0.73).
+                    let try_step = || -> Vec<(NodeId, Option<EdgeCtx>)> {
+                        let _stepping =
+                            crate::pipeline::SteppingBase::new(path.ext.steps.map(|n| n + 1));
+                        if let Some(edges) = link_edges(
                             adapter,
                             path.ext.node,
                             step,
@@ -2006,12 +2119,42 @@ pub(crate) fn expand_elems(
                             witness,
                             &path.ext,
                             &path.register,
-                            &mut succs,
-                        );
-                        succs
-                            .into_iter()
-                            .map(|s| (s, arrived_edge(adapter, path.ext.node, step, s)))
-                            .collect()
+                        ) {
+                            edges.into_iter().map(|(s, e)| (s, Some(e))).collect()
+                        } else {
+                            let mut succs = Vec::new();
+                            apply_step(
+                                adapter,
+                                path.ext.node,
+                                step,
+                                trace,
+                                outer,
+                                witness,
+                                &path.ext,
+                                &path.register,
+                                &mut succs,
+                            );
+                            succs
+                                .into_iter()
+                                .map(|s| (s, arrived_edge(adapter, path.ext.node, step, s)))
+                                .collect()
+                        }
+                    };
+                    let succs = if path.rounds.is_empty() {
+                        try_step()
+                    } else {
+                        crate::pipeline::with_quantifier(
+                            crate::pipeline::QFrame::Step {
+                                rounds: path.rounds.clone(),
+                                steps: path
+                                    .starts
+                                    .iter()
+                                    .map(|from| (path.hops + 1).saturating_sub(*from))
+                                    .collect(),
+                                enclosing: outer.map_or(0, |o| o.walk_levels()),
+                            },
+                            try_step,
+                        )
                     };
                     for (s, edge) in succs {
                         // A simple path never revisits a node; under

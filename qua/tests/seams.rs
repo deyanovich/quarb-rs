@@ -63,9 +63,13 @@ fn glued_filters_chain_on_the_pipe() {
         values("/a/* | :: | [$_ > 1][$_ < 4] @| count"),
         values("/a/* | :: | [$_ > 1] | [$_ < 4] @| count")
     );
-    // Positional selection stays whole-context.
+    // A position after a condition takes its own pipe.
     let e = quarb::run("/a/* | :: | [$_ > 1][2]", &doc()).unwrap_err();
-    assert!(e.to_string().contains("whole-context"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("write it after its own pipe, '@| [cond] @| [n]'"),
+        "{e}"
+    );
 }
 
 #[test]

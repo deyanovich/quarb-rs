@@ -30,10 +30,17 @@ name: "Publish quarb-calc to PyPI (dist: quarb-calc)"
 #    quarb-py workflow); this reuses it.
 #
 # Windows: qua links SQLite for its saved results, and the runner has
-# no sqlite3.lib, so vcpkg builds a static one that libsqlite3-sys
-# finds through VCPKG_ROOT. The Windows job may fail without holding
-# the release back (the other wheels and the sdist publish; a rerun
-# adds the Windows wheel, since existing files are skipped).
+# no sqlite3.lib. Through 0.72 a vcpkg step built a static one for
+# the link; from 0.73 qua's manifest asks for rusqlite's bundled
+# build, which compiles SQLite itself on every target, and the step
+# is gone (a scratch build without it linked and ran, a result
+# saved to an SQLite file included, 2026-11-20). qc.exe also
+# imported VCRUNTIME140.dll, which a Windows with nothing installed
+# does not have; from 0.73 the Windows leg links the C runtime in
+# (a scratch build ran in a Server Core container, 2026-11-21). The
+# Windows job may fail without holding the release back (the other
+# wheels and the sdist publish; a rerun adds the Windows wheel,
+# since existing files are skipped).
 
 on:
   push:
@@ -75,16 +82,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: SQLite for the link (Windows, vcpkg)
-        if: runner.os == 'Windows'
-        run: vcpkg install sqlite3:x64-windows-static-md
+      - name: Link the C runtime in (Windows)
+        if: ${{ runner.os == 'Windows' }}
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
 
       - name: Build wheel
         uses: PyO3/maturin-action@v1
-        env:
-          # The runner's VCPKG_INSTALLATION_ROOT is a process variable,
-          # not in the workflow's env context, so the path is spelled.
-          VCPKG_ROOT: C:\vcpkg
         with:
           target: ${{ matrix.target }}
           args: >-

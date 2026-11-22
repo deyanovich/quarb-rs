@@ -43,9 +43,9 @@ pub(crate) trait Attachment: Clone {
     /// read in place of the thread's own while a search evaluates.
     type Witness: ?Sized;
     type Key: std::hash::Hash + Eq + Clone + 'static;
-    /// What a walk knows of the edge it crossed (the graph: the
-    /// round, the steps, the budget's total — spec: Edge facts).
-    type Walk;
+    /// What a walk knows of itself (the graph: its rounds, its
+    /// steps, the budget's total — spec: Walk facts).
+    type Walk: WalkLevels;
     fn view(&self) -> Self::View;
     fn key(&self) -> Self::Key;
     /// The walk that ended at this attachment, if one did and no
@@ -54,8 +54,22 @@ pub(crate) trait Attachment: Clone {
     fn walk_exit(&self) -> Option<(&Self::Crossing, &Self::Walk)> {
         None
     }
+    /// The facts of the walk that ended at this attachment, whatever
+    /// edge it crossed: the start of a walk that admits no
+    /// repetition has them and crossed none.
+    fn walk_facts(&self) -> Option<&Self::Walk> {
+        None
+    }
     /// A command has run: the walk's facts leave the scope.
     fn end_walk(&mut self) {}
+    /// The steps the thread has taken since the query began
+    /// (`$STEPS`); `None` once it stands for many paths.
+    fn steps_taken(&self) -> Option<usize> {
+        Some(0)
+    }
+    /// The thread has left an aggregation: it stands for many paths
+    /// and has no count of steps of its own.
+    fn lose_path(&mut self) {}
     /// The edge the thread most recently walked, where no walk's
     /// exit stands in scope (the graph: a plain step's arrived-by
     /// edge, read by `$-` in the command after the step).
@@ -76,6 +90,37 @@ pub(crate) trait Attachment: Clone {
     /// somewhere (the graph: on a node), as against a navigation
     /// scope with no thread yet.
     fn standing(view: &Self::View) -> bool;
+}
+
+/// What a walk says of the quantifiers it is walked under (rulings
+/// 2026-11-21: `$iter`, `$iter2`…, `$steps`, `$total`, `@total`).
+pub(crate) trait WalkLevels {
+    /// The rounds of the nest of groups the walk is in, outermost
+    /// first: a group alone has one, a group inside a group two.
+    fn rounds(&self) -> &[usize];
+    /// The steps the walk at `level` of the nest (an index into the
+    /// rounds) has taken: each level counts from its own start.
+    fn steps_at(&self, level: usize) -> usize;
+    /// The walk's own fact; for the iteration, its innermost round.
+    fn fact(&self, fact: crate::syntax::ast::WalkFact) -> crate::Value;
+    /// Whether the two are one walk's facts (a scope and a scope
+    /// derived from it may each hold a copy).
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl WalkLevels for () {
+    fn rounds(&self) -> &[usize] {
+        &[]
+    }
+    fn steps_at(&self, _: usize) -> usize {
+        0
+    }
+    fn fact(&self, _: crate::syntax::ast::WalkFact) -> crate::Value {
+        crate::Value::Null
+    }
+    fn same(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The calculator's attachment: nothing.

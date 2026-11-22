@@ -287,5 +287,13 @@ fn an_engine_error_is_told_under_its_code() {
     assert!(
         err.contains("error SYNTAX (query): parse error: 'nosuch' is not a command"),
         "{err}"
+    ); // a mount argument the engine refuses ends the session before
+    // its first line, and is told the same way, the site the mount
+    let (out, err, ok) = quai(&dir, &["--run", "cells.quai", "py=python:python3"], "");
+    assert!(!ok);
+    assert_eq!(out, "");
+    assert!(
+        err.starts_with("error SYNTAX (mount): parse error: 'py=python:python3' names no module: "),
+        "{err}"
     );
 }

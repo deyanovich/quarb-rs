@@ -36,14 +36,14 @@ fn record_keys_are_scalars_compared_as_values() {
         r#"%(1 = "a"; 2013-01-01 = 5; x = 3)"#
     );
     assert_eq!(
-        one(r#"= %(1 = "a"; 2013-01-01 = 5) | keys | [1] | type"#),
+        one(r#"= %(1 = "a"; 2013-01-01 = 5) | keys[1] | type"#),
         "int"
     );
     assert_eq!(
-        one(r#"= %(1 = "a"; 2013-01-01 = 5) | keys | [2] | type"#),
+        one(r#"= %(1 = "a"; 2013-01-01 = 5) | keys[2] | type"#),
         "instant"
     );
-    assert_eq!(one(r#"= %('2013-01-01' = 5) | keys | [1] | type"#), "text");
+    assert_eq!(one(r#"= %('2013-01-01' = 5) | keys[1] | type"#), "text");
     // 1 and "1" are two keys; records are equal item by item
     assert_eq!(one(r#"= %(1 = "a") | .a | ($.a = %("1" = "a"))"#), "false");
     assert_eq!(one(r#"= %(1 = "a") | .a | ($.a = %(1 = "a"))"#), "true");
@@ -97,7 +97,7 @@ fn a_declared_field_is_kept_and_the_options_declare_all() {
         "%(2013-01-01 = 5; 2013-01-02 = 6)"
     );
     assert_eq!(
-        one(r#"= %(--keys=instant; "2013-01-01" = 5) | keys | [1] | type"#),
+        one(r#"= %(--keys=instant; "2013-01-01" = 5) | keys[1] | type"#),
         "instant"
     );
     assert_eq!(
@@ -119,7 +119,7 @@ fn two_records_align_by_key_in_arithmetic() {
         "%(1 = null; 2 = 12; 3 = null)"
     );
     assert_eq!(
-        one("= %(1 = 1; 2 = 2) + %(2 = 10; 3 = 5) | keys | [3] | type"),
+        one("= %(1 = 1; 2 = 2) + %(2 = 10; 3 = 5) | keys[3] | type"),
         "int"
     );
     assert_eq!(
@@ -157,7 +157,7 @@ fn the_index_names_a_column_the_labels_of_the_rows() {
         one(&format!("= {D} | :A")),
         "%(2013-01-01 = 1; 2013-01-02 = 2; 2013-01-03 = 3)"
     );
-    assert_eq!(one(&format!("= {D} | :A | keys | [1] | type")), "instant");
+    assert_eq!(one(&format!("= {D} | :A | keys[1] | type")), "instant");
     assert_eq!(one(&format!("= {D} | .t | $.t:A | type")), "record");
     assert_eq!(one(&format!("= {D} | :A | :2013-01-02")), "2");
     let e = refuse(r#"= #(@(k; v); %("a"; 1); %("a"; 2)) | #(-i=:k) | :v"#);
@@ -168,7 +168,7 @@ fn the_index_names_a_column_the_labels_of_the_rows() {
         "%(A = %(2013-01-01 = 1; 2013-01-02 = 2; 2013-01-03 = 3); B = %(2013-01-01 = 10; 2013-01-02 = 20; 2013-01-03 = 30))"
     );
     assert_eq!(
-        one(&format!("= {D} | @ | [1]")),
+        one(&format!("= {D} | @[1]")),
         "%(date = 2013-01-01; A = 1; B = 10)"
     );
     // a group's records indexed by their key
@@ -277,19 +277,19 @@ fn the_double_bracket_looks_a_label_up() {
     assert!(e.contains("a list is indexed by position"), "{e}");
     // the pipe form beside `| [n]`
     assert_eq!(
-        one(&format!("= {D} | [[2013-01-02]]")),
+        one(&format!("= {D} | $_[[2013-01-02]]")),
         "%(date = 2013-01-02; A = 2; B = 20)"
     );
     assert_eq!(
-        one(&format!("= {D} | [[2013-01-02..2013-01-03]] | :::index")),
+        one(&format!("= {D} | $_[[2013-01-02..2013-01-03]] | :::index")),
         "@(2013-01-02; 2013-01-03)"
     );
-    assert_eq!(one(&format!("= {D} | :A | [[2013-01-02]]")), "2");
-    assert_eq!(one(r#"= %(1 = "a"; x = 2) | [["x"]]"#), "2");
+    assert_eq!(one(&format!("= {D} | :A[[2013-01-02]]")), "2");
+    assert_eq!(one(r#"= %(1 = "a"; x = 2)[["x"]]"#), "2");
     // on a record nothing coerces a label: a quoted date is text and
     // finds no instant key, where the table casts to its index's type
-    assert_eq!(one(&format!("= {D} | :A | [[\"2013-01-02\"]]")), "null");
-    assert_eq!(one(&format!("= {D} | [[\"2013-01-02\"]] | :A")), "2");
+    assert_eq!(one(&format!("= {D} | :A[[\"2013-01-02\"]]")), "null");
+    assert_eq!(one(&format!("= {D} | $_[[\"2013-01-02\"]] | :A")), "2");
 }
 
 const M: &str = r#"@(%(first = "bar"; second = "one"; A = 1; B = 10); %(first = "bar"; second = "two"; A = 2; B = 20); %(first = "baz"; second = "one"; A = 3; B = 30); %(first = "baz"; second = "two"; A = 4; B = 40)) | #(-i=(:first; :second))"#;
@@ -302,7 +302,7 @@ fn a_composite_index_nests_level_by_level() {
     );
     // a label is the record of its levels
     assert_eq!(
-        one(&format!("= {M} | :::index | [1]")),
+        one(&format!("= {M} | :::index[1]")),
         r#"%(first = "bar"; second = "one")"#
     );
     // a column nests level by level, the inner record by its outer label
@@ -340,13 +340,11 @@ fn a_composite_index_nests_level_by_level() {
     );
     // a level alone is a column; the sort by label goes level by level
     assert_eq!(
-        one(&format!("= {M} | [:second = \"one\"] | :A")),
+        one(&format!("= {M} | $_[:second = \"one\"] | :A")),
         "%(bar = %(one = 1); baz = %(one = 3))"
     );
     assert_eq!(
-        one(&format!(
-            "= {M} @| sort_by(:::index; --desc) | :::index | [1]"
-        )),
+        one(&format!("= {M} @| sort_by(:::index; --desc) | :::index[1]")),
         r#"%(first = "baz"; second = "two")"#
     );
     // the option in another order re-nests
@@ -444,7 +442,7 @@ fn header_levels_stack_unstack_and_transpose() {
         "#(@(date; variable; value);\n  %(2013-01-01; \"A\"; 1);\n  %(2013-01-01; \"B\"; 10);\n  %(2013-01-02; \"A\"; 2);\n  %(2013-01-02; \"B\"; 20);\n  %(2013-01-03; \"A\"; 3);\n  %(2013-01-03; \"B\"; 30))"
     );
     assert_eq!(
-        one(&format!("= {D} | stack | :::index | [1]")),
+        one(&format!("= {D} | stack | :::index[1]")),
         r#"%(date = 2013-01-01; variable = "A")"#
     );
     assert_eq!(
@@ -475,7 +473,7 @@ fn header_levels_stack_unstack_and_transpose() {
         "%(A = %(one = %(bar = 1; baz = 3); two = %(bar = 2; baz = 4)); B = %(one = %(bar = 10; baz = 30); two = %(bar = 20; baz = 40)))"
     );
     assert_eq!(
-        one(&format!("= {m} | unstack | @ | [1]")),
+        one(&format!("= {m} | unstack | @[1]")),
         r#"%(first = "bar"; A = %(one = 1; two = 2); B = %(one = 10; two = 20))"#
     );
     // transpose carries the levels across; the printed header writes
@@ -490,7 +488,7 @@ fn header_levels_stack_unstack_and_transpose() {
         r#"@("A"; "B")"#
     );
     assert_eq!(
-        one(&format!("= {m} | unstack | transpose | :::index | [1]")),
+        one(&format!("= {m} | unstack | transpose | :::index[1]")),
         r#"%(column = "A"; column2 = "one")"#
     );
 }
@@ -502,11 +500,11 @@ fn melt_and_pivot_keep_the_index() {
         "@(:date<*; instant>; :variable<*; text>; :value<*; int>)"
     );
     assert_eq!(
-        one(&format!("= {D} | melt | :::index | [1]")),
+        one(&format!("= {D} | melt | :::index[1]")),
         r#"%(date = 2013-01-01; variable = "A")"#
     );
     assert_eq!(
-        one(&format!("= {D} | melt | [[2013-01-02; \"B\"]] | :value")),
+        one(&format!("= {D} | melt[[2013-01-02; \"B\"]] | :value")),
         "20"
     );
     let l = r#"@(%(first = "bar"; second = "one"; C = "x"; D = 1); %(first = "bar"; second = "two"; C = "x"; D = 2); %(first = "baz"; second = "one"; C = "y"; D = 3))"#;
@@ -516,12 +514,12 @@ fn melt_and_pivot_keep_the_index() {
     );
     assert_eq!(
         one(&format!(
-            "= {l} | # | pivot((:first; :second); C; D) | [[\"bar\"]] | :x"
+            "= {l} | # | pivot((:first; :second); C; D)[[\"bar\"]] | :x"
         )),
         "%(one = 1; two = 2)"
     );
     assert_eq!(
-        one(&format!("= {l} | pivot((:first; :second); C; D) | [1]")),
+        one(&format!("= {l} | pivot((:first; :second); C; D)[1]")),
         r#"%(first = "bar"; second = "one"; x = 1; y = null)"#
     );
     // flatten opens a record to its values
@@ -535,7 +533,7 @@ fn describe_summarizes_the_numeric_columns() {
         one(&format!("{t} | describe")),
         "#(@(statistic; A; B);\n  %(\"count\"; 3.0; 3.0);\n  %(\"mean\"; 2.0; 20.25);\n  %(\"std\"; 1.0; 9.75);\n  %(\"min\"; 1.0; 10.5);\n  %(\"25%\"; 1.5; 15.375);\n  %(\"50%\"; 2.0; 20.25);\n  %(\"75%\"; 2.5; 25.125);\n  %(\"max\"; 3.0; 30.0))"
     );
-    assert_eq!(one(&format!("{t} | describe | :::index | [2]")), "mean");
+    assert_eq!(one(&format!("{t} | describe | :::index[2]")), "mean");
     assert_eq!(one(&format!("{t} | describe | :A:std")), "1.0");
     // no numeric column: the empty table; a list and a record of
     // numbers: the record of the statistics; over the context too

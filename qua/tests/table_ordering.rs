@@ -87,7 +87,9 @@ fn a_keyed_aggregate_ranks_the_rows_of_one_table() {
     );
     // the result is a table: the row predicate composes after it
     assert_eq!(
-        one(&format!("{TABLE} @| sort_by(:pages; --desc) | [:year > 0]")),
+        one(&format!(
+            "{TABLE} @| sort_by(:pages; --desc) | $_[:year > 0]"
+        )),
         table(&[EMMA, HAMLET])
     );
 }

@@ -3,7 +3,7 @@
 //! A session REPL over one or more sources. Each accepted line is
 //! labelled `&N` and becomes a reusable query macro: later lines pick
 //! it up as `&N` and continue through the pipe (`&2 | /name::`,
-//! `&2 | [pred]`, `&2 @| count`). The materialized source is opened
+//! `&2 @| [pred]`, `&2 @| count`). The materialized source is opened
 //! once and queried many times.
 //!
 //! The session logic lives in [`quarb_session`]; `quai` is its native
@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
     about,
     after_help = "The manual: `quai man` lists the commands, `quai man NAME` prints a command's page, \
                   `quai man '<=>'` a glyph's (a pipe, a sigil, an operator), `quai man syntax [KIND]` \
-                  lists the glyphs; `--ru` for Russian. Inside a session: `man NAME`."
+                  lists the glyphs; `--ru` for Russian. Inside a session: `man NAME`. The build: \
+                  `quai version`, and `version` inside a session."
 )]
 struct Cli {
     /// Source paths: a directory (filesystem), a document
@@ -419,10 +420,33 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
     ))
 }
 
+/// An engine error that ends a session before its first line (a
+/// mount argument the engine refuses) is told as a cell's is, under
+/// its code: `error SYNTAX (mount): parse error: …`. Any other
+/// failure of the start is the runtime's `Error: …` with its causes.
 fn main() -> Result<()> {
+    let r = run();
+    if let Err(e) = &r
+        && e.downcast_ref::<quarb::QuarbError>().is_some()
+    {
+        eprintln!("{}{}", error_prefix(), e.told_top());
+        std::process::exit(1);
+    }
+    r
+}
+
+fn run() -> Result<()> {
     // The manual is a line of a session here: a diagnostic's tail
     // names it so (`Narrow first: man SORT_NOT_PUSHED`).
     quarb::diagnostic::set_manual_door("man");
+    // The build, for the root word `version`: the commit and what is
+    // compiled in are qua's, whose library this program is built on.
+    quarb::man::set_build(quarb::man::Build {
+        name: "quai",
+        version: env!("CARGO_PKG_VERSION"),
+        commit: qua::BUILD_COMMIT,
+        has: qua::compiled_in(),
+    });
     // Offline kaiv resolution by default, as in qua: registry
     // imports come from built-ins, local bases, or the warm cache
     // — never a surprise fetch. `KAIV_OFFLINE=0` opts back in.
@@ -443,6 +467,12 @@ fn main() -> Result<()> {
     // session. Read before the arguments are parsed, where `man`
     // was taken for a source to mount ("reading man: No such file").
     let argv: Vec<String> = std::env::args().collect();
+    // `quai version`: the build, as the line `version` of a session
+    // answers it.
+    if argv.len() == 2 && argv[1] == "version" {
+        println!("{}", quarb::man::version());
+        return Ok(());
+    }
     if argv.get(1).map(String::as_str) == Some("man") {
         let args: Vec<&str> = argv[2..].iter().map(String::as_str).collect();
         return match quarb::man::man(&args) {
@@ -509,7 +539,9 @@ fn main() -> Result<()> {
                 }
                 environments.push(e);
             }
-            Some(Err(e)) => anyhow::bail!("{e}"),
+            // the engine's refusal of the argument keeps its type on
+            // the way up: `main` tells it under its code
+            Some(Err(e)) => return Err(e.with_site("mount").into()),
         }
     }
     cli.paths = kept;

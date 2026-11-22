@@ -49,7 +49,7 @@ fn the_streamed_mount_answers_as_the_whole_one() {
         ":::columns",
         "/row[2]::Note",
         "/row[3]::Note",
-        "/row @| # | [..2]",
+        "/row @| #[..2]",
         "/row[::Name = \"Futrelle\"]::Fare",
         "/row @| first(2) | ::Age",
         "/row @| last | ::Name",

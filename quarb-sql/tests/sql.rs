@@ -18,7 +18,7 @@ fn translations() {
     assert_eq!(t("SELECT COUNT(*) FROM tracks"), "/tracks/* @| count");
     assert_eq!(
         t("SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer HAVING total > 1"),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total | [$_ > 1] | %."
+        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %."
     );
     assert_eq!(
         t(
@@ -62,7 +62,7 @@ fn translations() {
             "SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer \
            HAVING SUM(qty) > 1"
         ),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total | [$_ > 1] | %."
+        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %."
     );
     // An aliased group key names the key field.
     assert_eq!(
@@ -76,7 +76,7 @@ fn translations() {
             "SELECT a.name, t.title FROM artists a LEFT JOIN tracks t ON t.artist_id = a.id \
            WHERE t.secs IS NULL"
         ),
-        "/artists/* <=>*? /tracks/*[::artist_id = $$0::id] | [$$1::secs = null] \
+        "/artists/* <=>*? /tracks/*[::artist_id = $$0::id] @| [$$1::secs = null] \
          | %(::name; \"t.title\" = $$1::title)"
     );
     // RIGHT is LEFT with the tables' places exchanged.
@@ -522,6 +522,14 @@ fn export_translations() {
     );
     assert_eq!(
         x("/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total | [$_ > 1] | %."),
+        "SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer \
+         HAVING SUM(qty) > 1"
+    );
+    // (the thread filter in its canonical form reads the same)
+    assert_eq!(
+        x(
+            "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %."
+        ),
         "SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer \
          HAVING SUM(qty) > 1"
     );
