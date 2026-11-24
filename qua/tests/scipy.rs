@@ -166,3 +166,36 @@ fn rows_cluster_and_pairs_read_by_position() {
         .unwrap();
     assert_eq!(r, vec!["2"]);
 }
+
+/// Where neither package is installed the line names the library's
+/// own package, the one its remedy installs. With numpy asked first
+/// it read "the Python package numpy is not importable (…); install
+/// it: pip install scipy" (met on the hosted wheel installed alone,
+/// 2026-11-23). Both packages are hidden behind stubs that fail as a
+/// missing module does, so the test holds where they are installed.
+#[test]
+fn a_bare_python_is_told_the_librarys_own_package() {
+    let dir = std::env::temp_dir().join(format!("quarb-sp-bare-{}", std::process::id()));
+    for m in ["numpy", "scipy"] {
+        std::fs::create_dir_all(dir.join(m)).unwrap();
+        std::fs::write(
+            dir.join(m).join("__init__.py"),
+            format!("raise ModuleNotFoundError(\"No module named '{m}'\")\n"),
+        )
+        .unwrap();
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .arg("= @(1; 2; 3) | sp:describe")
+        .env("PYTHONPATH", &dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+    let e = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        e.contains("library 'sp' is not usable here: the Python package scipy is not importable")
+            && e.contains("install it: pip install scipy")
+            && !e.contains("package numpy"),
+        "{e}"
+    );
+}

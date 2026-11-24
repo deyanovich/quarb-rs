@@ -14,6 +14,7 @@
 use crate::doc::{Doc, Dyn};
 use anyhow::{Context, Result, bail};
 use quarb::NodeId;
+use quarb::source::LIT_READS;
 use quarb_text::TextModel;
 use std::rc::Rc;
 
@@ -420,8 +421,7 @@ fn no_such_reading(level: &str, kind: &str) -> anyhow::Error {
     };
     if level == "lit" {
         anyhow::anyhow!(
-            "lit: reads TEI, USX, OSIS, USFM, FictionBook, RNC, OpenCorpora, PROIEL and \
-             litogramma — this source is {what}, whose prose corpus: reads (text: its \
+            "{LIT_READS} — this source is {what}, whose prose corpus: reads (text: its \
              structure)"
         )
     } else {
@@ -769,8 +769,7 @@ fn lit_level(notation: &str, text: &str, scheme: Option<&str>) -> Result<TextMod
         _ => match quarb_text_koine::detect_xml_kind(text) {
             Some(k) => k,
             None => bail!(
-                "lit: reads TEI, USX, OSIS, FictionBook, RNC, OpenCorpora, PROIEL and \
-                 litogramma — this text declares none of them; the corpus reading reads prose"
+                "{LIT_READS} — this text declares none of them; the corpus reading reads prose"
             ),
         },
     };
@@ -789,7 +788,7 @@ fn lit_level(notation: &str, text: &str, scheme: Option<&str>) -> Result<TextMod
                 .map_err(|e| anyhow::anyhow!("reading {}: {e}", kind.to_uppercase()))
         }
         other => bail!(
-            "lit: reads TEI, USX, OSIS, USFM, RNC, OpenCorpora, PROIEL and litogramma — not \
+            "{LIT_READS} — not \
              {other} (the koine reading reads the others)"
         ),
     }

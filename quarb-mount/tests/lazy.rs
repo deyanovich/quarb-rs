@@ -48,7 +48,7 @@ fn values(q: &str, a: &impl AstAdapter) -> Vec<Value> {
 }
 
 #[test]
-fn a_hop_by_name_opens_that_mount_alone() {
+fn a_step_by_name_opens_that_mount_alone() {
     let (m, na, nb) = table();
     assert_eq!(values("/a/x/* @| count", &m), [Value::Int(2)]);
     assert_eq!((na.get(), nb.get()), (1, 0));

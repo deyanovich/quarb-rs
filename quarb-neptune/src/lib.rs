@@ -38,7 +38,7 @@ pub enum NeptuneError {
     #[error("neptune: {0}")]
     Api(String),
     #[error("neptune target: {0} (expected neptune://HOST[:8182][?region=…&key=PROP])")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error(
         "neptune: no credentials in the chain (set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or ~/.aws/credentials)"
     )]
@@ -101,7 +101,7 @@ impl NeptuneAdapter {
     pub fn connect(target: &str) -> Result<Self, NeptuneError> {
         let rest = target
             .strip_prefix("neptune://")
-            .ok_or_else(|| NeptuneError::Target(target.to_string()))?;
+            .ok_or_else(|| NeptuneError::Target(quarb::target::Quoted::of(target)))?;
         let (hostport, query) = match rest.split_once('?') {
             Some((h, q)) => (h, Some(q)),
             None => (rest, None),
@@ -117,7 +117,7 @@ impl NeptuneAdapter {
             Some(e) => e.trim_end_matches('/').to_string(),
             None => {
                 if hostport.is_empty() {
-                    return Err(NeptuneError::Target(target.to_string()));
+                    return Err(NeptuneError::Target(quarb::target::Quoted::of(target)));
                 }
                 let hp = if hostport.contains(':') {
                     hostport.to_string()

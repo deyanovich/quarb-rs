@@ -29,11 +29,10 @@ use quarb_duckdb::DuckdbAdapter;
 use quarb_html::HtmlAdapter;
 #[cfg(feature = "adapters")]
 use quarb_json::JsonAdapter;
-#[cfg(feature = "kuzu")]
-#[cfg(feature = "adapters")]
-use quarb_kuzu::KuzuAdapter;
 #[cfg(feature = "adapters")]
 use quarb_mount::{Latent, Mount, MountAdapter};
+#[cfg(feature = "adapters")]
+use quarb_mssql::MssqlAdapter;
 #[cfg(feature = "adapters")]
 use quarb_mysql::MysqlAdapter;
 #[cfg(feature = "adapters")]
@@ -88,7 +87,15 @@ struct Cli {
     /// is narrower, so that `a=b.json` can be a file, and must not
     /// read a statement's name back.
     #[arg(skip)]
+    #[cfg_attr(not(feature = "adapters"), allow(dead_code))]
     stated: std::collections::HashMap<PathBuf, (String, PathBuf)>,
+
+    /// The query as the command line gave it, before a translator, a
+    /// definitions file or a model put anything in its place or in
+    /// front of it: the argument a resident session's note leaves
+    /// out.
+    #[arg(skip)]
+    written_query: String,
 
     /// The calculator's: one thread per line of the input, the line
     /// as its topic (`seq 5 | qc -l '$_ * 2'`); sugar for
@@ -480,7 +487,7 @@ enum Output {
 /// pinned it) and nothing of one query leaks into the next.
 #[derive(Clone)]
 struct OutputCtx {
-    /// The --json / --jsonl / --table / --csv choice.
+    /// The --json / --jsonl / --pretty / --csv choice.
     output: Output,
     /// --expand / --expand-1 with a target: print the expansion.
     expand: bool,
@@ -618,9 +625,6 @@ fn is_relational_target(s: &str) -> bool {
         || is_pg_config(s)
 }
 
-/// The complete CLI entry point (the `qua` binary is a thin
-/// shim over this; the `quarb-full` wheel ships it as
-/// `qua-full`).
 /// Which command runs: `qua`, with every source it can open, or
 /// `qc`, the calculator — the same code, the adapters compiled out
 /// and a query that would need one refused by name.
@@ -630,7 +634,8 @@ enum Profile {
     Calc,
 }
 
-/// `qua`'s entry point.
+/// `qua`'s entry point, the complete command line (the `qua` binary
+/// is a thin shim over this).
 pub fn cli_main() -> anyhow::Result<()> {
     let r = cli_main_with(Profile::Qua);
     #[cfg(feature = "alloc-stats")]
@@ -687,9 +692,7 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
         format!("{pre}error{post}{rest}")
     };
     let engine = |cause: &(dyn std::error::Error + 'static)| {
-        cause
-            .downcast_ref::<quarb::QuarbError>()
-            .map(|q| q.diagnostic().line())
+        cause.downcast_ref::<quarb::QuarbError>().map(engine_line)
     };
     // the stack, when it was asked for by name (RUST_LIB_BACKTRACE):
     // after the refusal, as the runtime lays it out
@@ -758,10 +761,63 @@ impl std::fmt::Display for Told {
 
 impl std::error::Error for Told {}
 
+thread_local! {
+    /// How many characters the tool put in front of the query as it
+    /// was written: the definitions of a `--defs` file and of a
+    /// model, each with the line break after it.
+    static BEFORE_QUERY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Note text put in front of the query, with the line break after it.
+fn put_before_query(text: &str) {
+    BEFORE_QUERY.with(|b| b.set(b.get() + text.chars().count() + 1));
+}
+
+/// An engine error's line, its position told in the query as it was
+/// written: with a definitions file the position counted the file
+/// (`/works/*::title | foo` was refused "at character 19" alone and
+/// "at character 63" with `--defs`).
+fn engine_line(q: &quarb::QuarbError) -> String {
+    q.clone()
+        .in_text_after(BEFORE_QUERY.with(|b| b.get()))
+        .diagnostic()
+        .line()
+}
+
+/// The notes raised with no run to report them under (a lenient
+/// translation's warnings, what a mount told), told at the level the
+/// command line asks for, where the tool answers without a run:
+/// `--expand`, `--expand-1`, `--highlight`. Those returned before the
+/// output context that tells the notes existed, and the warnings of
+/// a lenient translation were lost exactly where a reader looks at
+/// the translation.
+fn tell_notes_early(cli: &Cli) {
+    let level =
+        level_asked(&cli.diagnostics, cli.info, cli.debug).unwrap_or(quarb::Severity::Warning);
+    for d in quarb::take_at_mount().into_iter().chain(take_notes()) {
+        if d.severity.shown_at(level) {
+            eprintln!("{}", painted_line(&d));
+        }
+    }
+}
+
+/// A failed run as the one line the tool prints for it, where it
+/// has one: a told refusal's line, an engine error's diagnostic
+/// line. `None` for a failure with no code (a file that is missing),
+/// which is told with its causes.
+#[cfg(feature = "adapters")]
+fn told_line(e: &anyhow::Error) -> Option<String> {
+    if let Some(Told(line)) = e.downcast_ref::<Told>() {
+        return Some(line.clone());
+    }
+    e.downcast_ref::<quarb::QuarbError>().map(engine_line)
+}
+
 /// A translator's error as the run's refusal: its one line where it
 /// has a word (`worded`: the code, the reason, whether the lenient
 /// translator takes the construct), else the error under the
 /// bridge's name.
+#[cfg(feature = "adapters")]
 fn translator_error<E>(
     bridge: &'static str,
     worded: Option<(&'static str, String, bool)>,
@@ -951,6 +1007,33 @@ mod alloc_stats {
 /// build and in a build outside a repository.
 pub const BUILD_COMMIT: Option<&str> = option_env!("QUARB_BUILD_COMMIT");
 
+/// The level of diagnostics a command line asks for: `--debug`, else
+/// `--info`, else the word `--diagnostics` names. One reading for
+/// qua and quai (it was written out three times).
+pub fn level_asked(diagnostics: &str, info: bool, debug: bool) -> anyhow::Result<quarb::Severity> {
+    if debug {
+        return Ok(quarb::Severity::Debug);
+    }
+    if info {
+        return Ok(quarb::Severity::Info);
+    }
+    diagnostics
+        .parse::<quarb::Severity>()
+        .map_err(|e| anyhow::anyhow!("--diagnostics: {e}"))
+}
+
+/// A refusal is a message, not a crash: unless it is asked for by its
+/// own name (`RUST_LIB_BACKTRACE=1`), an error captures no stack,
+/// whatever `RUST_BACKTRACE` says for a panic. Called first in a
+/// program, single-threaded and before the first error is made.
+pub fn errors_without_stacks() {
+    if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
+        unsafe {
+            std::env::set_var("RUST_LIB_BACKTRACE", "0");
+        }
+    }
+}
+
 /// What this build has compiled in, as the root word `version`
 /// lists it: the adapters and the Python command libraries, the two
 /// things a build of this source may have or lack.
@@ -1007,6 +1090,11 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         commit: BUILD_COMMIT,
         has: compiled_in(),
     });
+    // the door a diagnostic's tail names: the calculator's own (it
+    // installs without `qua`, and its lines ended `qua man CODE`)
+    if profile == Profile::Calc {
+        quarb::diagnostic::set_manual_door("qc man");
+    }
     // Restore the default SIGPIPE disposition. Rust ignores
     // SIGPIPE at startup, which turns a closed downstream pipe
     // (`qua ... | head`) into a panic on the next write; a Unix
@@ -1033,11 +1121,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // meaning for a panic; the stack of an error is asked for by
     // its own name, `RUST_LIB_BACKTRACE=1` (single-threaded here,
     // and before the first error is made).
-    if std::env::var_os("RUST_LIB_BACKTRACE").is_none() {
-        unsafe {
-            std::env::set_var("RUST_LIB_BACKTRACE", "0");
-        }
-    }
+    errors_without_stacks();
 
     // `qua man [--ru] [NAME | GLYPH | syntax]` and `qc man`: the command
     // inventory, before the query grammar sees the words (`man` is
@@ -1106,6 +1190,12 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
             Cli::from_arg_matches(&cmd.get_matches_from(invocation::args_os()))?
         }
     };
+    // The colour of every line this run prints, a refusal of the
+    // arguments, of a translator or of a mount included: it was set
+    // after them, so `--color=always` did not paint those refusals
+    // and `--color=never` at a terminal did not unpaint them.
+    set_color(cli.color);
+    cli.written_query = cli.query.clone();
     // Environment mounts (`ALIAS=SCHEME:TARGET` with an environment
     // scheme) are taken off the inputs here, from the command line
     // only: mounting one is the opt-in that lets `ALIAS:name(…)`
@@ -1216,8 +1306,6 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         cli.query = translation.query;
     }
 
-    set_color(cli.color);
-
     if cli.highlight {
         // Explicit --highlight forces color (the query is the
         // deliverable), but NO_COLOR still wins.
@@ -1226,6 +1314,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         } else {
             println!("{}", quarb::highlight::highlight_ansi(&cli.query));
         }
+        tell_notes_early(&cli);
         return Ok(());
     }
 
@@ -1240,7 +1329,9 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
         quarb::parse_defs(&text)
             .with_context(|| format!("parsing definitions in {}", defs_path.display()))?;
-        cli.query = format!("{}\n{}", quarb::strip_defs_comments(&text), cli.query);
+        let before = quarb::strip_defs_comments(&text);
+        put_before_query(&before);
+        cli.query = format!("{before}\n{}", cli.query);
     }
     // The calculator reads its query once the definitions are in
     // front of it, so a fragment a --defs file supplies is known.
@@ -1261,17 +1352,22 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
                 quarb::expand(&cli.query, &quarb::Defs::default())
                     .context("expanding the query")?
             );
+            tell_notes_early(&cli);
             return Ok(());
         }
     }
     // --expand-1: one ledger step, printed and stop (macroexpand-1).
     if cli.expand_1 {
-        if cli.paths.is_empty() {
+        // (a model's definitions are in scope once it is read, below,
+        // as for `--expand`: this guard did not ask for the model,
+        // and `--expand-1` of a model's fragment was "unknown")
+        if cli.paths.is_empty() && cli.model.is_none() {
             for t in quarb::expand_first(&cli.query, &quarb::Defs::default())
                 .context("expanding the query")?
             {
                 println!("{t}");
             }
+            tell_notes_early(&cli);
             return Ok(());
         }
     }
@@ -1330,9 +1426,16 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // targets against the model file's directory. They lead, so
         // any positional CLI targets merge after (a collision under
         // the multi-mount root is refused there).
+        // In the order the model states them: each is put in front
+        // of the inputs, so they are taken last first. (They were
+        // taken first first, and `qua --model two.model '/*'`
+        // answered the model's second mount before its first, where a
+        // session answers them as stated.) The files a mount's
+        // options name are resolved as the target is.
         let base_dir = model_path.parent();
-        for m in &model.mounts {
+        for m in model.mounts.iter().rev() {
             let target = quarb_model::resolve_mount_target(&m.target, base_dir);
+            let target = quarb_model::resolve_option_files(&target, base_dir);
             // An environment is mounted from the command line only:
             // a model file mounts sources, never code.
             if quarb::Environment::is_environment_target(&target) {
@@ -1354,6 +1457,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         if !model.defs_text.trim().is_empty() {
             quarb::parse_defs(&model.defs_text)
                 .with_context(|| format!("parsing definitions in {}", model_path.display()))?;
+            put_before_query(&model.defs_text);
             cli.query = format!("{}\n{}", model.defs_text, cli.query);
         }
         parsed_model = Some(model);
@@ -1365,6 +1469,18 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
                 quarb::expand(&cli.query, &quarb::Defs::default())
                     .context("expanding the query")?
             );
+            tell_notes_early(&cli);
+            return Ok(());
+        }
+        // --expand-1 likewise: one ledger step, the model's
+        // definitions in scope
+        if cli.expand_1 && cli.paths.is_empty() {
+            for t in quarb::expand_first(&cli.query, &quarb::Defs::default())
+                .context("expanding the query")?
+            {
+                println!("{t}");
+            }
+            tell_notes_early(&cli);
             return Ok(());
         }
     }
@@ -1407,15 +1523,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
             // The switch seeds the session's level; `session(…)` in a
             // query may move it.
             let memory = quarb::session_memory();
-            let level = if cli.debug {
-                quarb::Severity::Debug
-            } else if cli.info {
-                quarb::Severity::Info
-            } else {
-                cli.diagnostics
-                    .parse::<quarb::Severity>()
-                    .map_err(|e| anyhow::anyhow!("--diagnostics: {e}"))?
-            };
+            let level = level_asked(&cli.diagnostics, cli.info, cli.debug)?;
             memory.borrow_mut().diagnostics = level;
             // --seed pins the seed of the session's random values;
             // `session(--seed=n)` in a query may move it
@@ -1637,56 +1745,128 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
 #[cfg(feature = "adapters")]
 fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
     use std::hash::{Hash, Hasher};
+    // Every option of the command line is named here once: in the
+    // key, or among those that change no answer of a session. One
+    // added later does not compile until it is put in one of the
+    // two. (The key was a list kept by hand, and options were found
+    // missing from it four times: the root, the environments, the
+    // seed with the plan and the budget, and, when they were all
+    // written out here, the diagnostics level and `--reproducible`.)
+    let Cli {
+        // what a client sends, or what is done to its query before a
+        // session is reached (a translation, the definitions in front)
+        query: _,
+        written_query: _,
+        xpath: _,
+        jq: _,
+        sql: _,
+        lenient: _,
+        // the inputs' own table of stated targets rides the paths
+        stated: _,
+        // refused beside `--resident`, read from standard input (a
+        // session has none), or run without a session
+        lines: _,
+        kaiv_origins: _,
+        stdin_format: _,
+        in_yaml: _,
+        in_toml: _,
+        in_xml: _,
+        in_html: _,
+        in_markdown: _,
+        in_text: _,
+        in_fb2: _,
+        retired_table: _,
+        expand: _,
+        expand_1: _,
+        highlight: _,
+        highlight_html: _,
+        save: _,
+        save_as: _,
+        // how a session is kept and how its rows are read, not what
+        // it answers
+        resident: _,
+        resident_ttl: _,
+        resident_serve: _,
+        cache: _,
+        cache_dir: _,
+        no_stream: _,
+        stream: _,
+        // the locale as it was resolved is the context's, below
+        locale: _,
+        // the colour is the client's: a session tells its lines plain
+        // and each client paints them for its own terminal
+        color: _,
+        // the key
+        paths,
+        root,
+        hidden,
+        no_ignore,
+        graft,
+        no_graft,
+        allow_shell,
+        quantifier_bound,
+        frontier_bound,
+        graph_bound,
+        now,
+        refs,
+        defs,
+        model,
+        desm,
+        no_pushdown,
+        seed,
+        plan,
+        budget,
+        reproducible,
+        diagnostics,
+        info,
+        debug,
+        json,
+        jsonl,
+        csv,
+        table,
+        kaiv,
+        grouping,
+    } = cli;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    for p in &cli.paths {
+    for p in paths {
         std::fs::canonicalize(p)
             .unwrap_or_else(|_| p.clone())
             .hash(&mut h);
     }
-    (
-        cli.graft,
-        cli.no_graft,
-        cli.hidden,
-        cli.no_ignore,
-        cli.allow_shell,
-        cli.quantifier_bound,
-        &cli.now,
-        &cli.refs,
-        &cli.defs,
-        &cli.model,
-        cli.no_pushdown,
-        // A session renders under the locale it was started with.
-        oc.locale.map(|(l, _)| l).map(|l| l.tag),
-    )
-        .hash(&mut h);
-    // (a thirteenth element: tuples hash up to twelve)
-    cli.frontier_bound.hash(&mut h);
-    // The root the tree is opened at, the graph bound, and the
-    // environments mounted. The key hashes `allow_shell` so that a
-    // client is never answered by a session with more reach than it
-    // asked for; the mounts that replaced the flag are taken out of
-    // the paths before the paths are hashed, so a client that mounted
-    // nothing reached a session started with `bin=exec:/bin` and ran
-    // `bin:cat` in it, for the session's half hour. And a session
-    // opened at `--root /a` answered a client that named no root.
-    cli.root.hash(&mut h);
-    cli.graph_bound.hash(&mut h);
+    (graft, no_graft, hidden, no_ignore, no_pushdown).hash(&mut h);
+    (now, refs, defs, model, desm).hash(&mut h);
+    // The key hashes `allow_shell` and the environments mounted so
+    // that a client is never answered by a session with more reach
+    // than it asked for: the mounts are taken out of the paths before
+    // the paths are hashed, and a client that mounted nothing reached
+    // a session started with `bin=exec:/bin` and ran `bin:cat` in it,
+    // for the session's half hour.
+    allow_shell.hash(&mut h);
     for e in &oc.environments {
         (&e.alias, std::mem::discriminant(&e.kind), &e.target).hash(&mut h);
     }
-    // A session renders as it was started: its output form and its
-    // grouping are part of its identity, so a --json session never
-    // answers a plain client. A relative source (`t.txt`,
-    // `text:t.txt`) names a different file from each directory.
-    (
-        cli.json,
-        cli.jsonl,
-        cli.csv,
-        cli.table,
-        cli.kaiv,
-        cli.grouping,
-    )
-        .hash(&mut h);
+    // The root the tree is opened at and the three bounds (a session
+    // opened at `--root /a` answered a client that named no root).
+    (root, quantifier_bound, frontier_bound, graph_bound).hash(&mut h);
+    // The seed, the plan, the budget and the mappings a session was
+    // started with are how it answers: a client that asked for
+    // another seed was given the session's order, one that asked for
+    // the plan was given rows, and one that set a budget, its guard
+    // against a costly run, was answered past it. `--reproducible`
+    // is how its provenance reads.
+    (seed, plan, budget, reproducible).hash(&mut h);
+    // What a session tells beside its rows: the level of its
+    // diagnostics is decided where the session runs, so a client
+    // that asked for `--debug` was answered at the level of whoever
+    // started the session.
+    (diagnostics, info, debug).hash(&mut h);
+    // A session renders as it was started: its output form, its
+    // grouping and its locale are part of its identity, so a --json
+    // session never answers a plain client. A relative source
+    // (`t.txt`, `text:t.txt`) names a different file from each
+    // directory.
+    (json, jsonl, csv, table, kaiv, grouping).hash(&mut h);
+    oc.locale.map(|(l, _)| l).map(|l| l.tag).hash(&mut h);
     std::env::current_dir().ok().hash(&mut h);
     // The engine that answers. A session is a process of one build,
     // and its key named the inputs and the options only: a client of
@@ -1806,7 +1986,10 @@ fn resident_note(cli: &Cli) -> String {
         .skip(1)
         .filter(|a| a != "--resident-serve")
         .filter(|a| {
-            let is_query = !query_seen && a.to_string_lossy() == cli.query;
+            // (as the command line gave it: with `--defs` the
+            // definitions stand in front of `cli.query`, no argument
+            // equalled it, and the query stayed in the note)
+            let is_query = !query_seen && a.to_string_lossy() == cli.written_query;
             query_seen |= is_query;
             !is_query
         })
@@ -1923,6 +2106,14 @@ fn resident_client(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<()> {
             spawn_resident(&sock)?
         }
     };
+    // a client that speaks for a standing session names it (quai's
+    // daemon executor): the server keeps that session's memory
+    if let Some(name) = std::env::var("QUARB_RESIDENT_SESSION")
+        .ok()
+        .filter(|n| !n.is_empty() && n.len() <= 64 && !n.contains('\n'))
+    {
+        stream.write_all(format!("S {name}\n").as_bytes())?;
+    }
     let q = cli.query.as_bytes();
     stream.write_all(format!("Q {}\n", q.len()).as_bytes())?;
     stream.write_all(q)?;
@@ -1951,6 +2142,9 @@ fn resident_client(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<()> {
     if dlen > 0 {
         std::io::Read::read_exact(&mut reader, &mut diag)?;
     }
+    // what the session told, painted here: the colour is this
+    // client's, by its terminal and its `--color`
+    let diag = painted_told(&diag);
     if status == 0 {
         std::io::stdout().write_all(&body)?;
         if dlen > 0 {
@@ -1958,8 +2152,49 @@ fn resident_client(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<()> {
         }
         Ok(())
     } else {
-        anyhow::bail!("{}", String::from_utf8_lossy(&body));
+        // what the session's run told before it failed
+        if dlen > 0 {
+            std::io::stderr().write_all(&diag)?;
+        }
+        // a refusal's own line is told as the one-off run tells it
+        let text = String::from_utf8_lossy(&body).into_owned();
+        if text.starts_with("error ") {
+            return Err(Told(text).into());
+        }
+        anyhow::bail!("{text}");
     }
+}
+
+/// The lines a session told, their severity words painted as this
+/// process paints its own diagnostics. A session sends its lines
+/// plain, since it writes to no terminal, and they were printed as
+/// they came: `--color=always` through a session painted nothing.
+#[cfg(unix)]
+#[cfg(feature = "adapters")]
+fn painted_told(told: &[u8]) -> Vec<u8> {
+    let paint = stderr_paint();
+    if !paint.on {
+        return told.to_vec();
+    }
+    let text = String::from_utf8_lossy(told);
+    let mut out = String::with_capacity(text.len() + 16);
+    for line in text.split_inclusive('\n') {
+        let painted = [
+            quarb::Severity::Error,
+            quarb::Severity::Warning,
+            quarb::Severity::Info,
+            quarb::Severity::Debug,
+        ]
+        .into_iter()
+        .find_map(|severity| {
+            let word = severity.word();
+            let rest = line.strip_prefix(word).filter(|r| r.starts_with(' '))?;
+            let (pre, post) = paint.word(severity);
+            Some(format!("{pre}{word}{post}{rest}"))
+        });
+        out.push_str(painted.as_deref().unwrap_or(line));
+    }
+    out.into_bytes()
 }
 
 /// Start the session daemon (this binary, same arguments, plus the
@@ -2130,6 +2365,15 @@ fn resident_serve_loop<A: AstAdapter>(
     }
     listener.set_nonblocking(true)?;
     let mut idle = std::time::Instant::now();
+    // The settings and the memory a client's session begins with:
+    // the session's own as it was started. One store served every
+    // client, so one client's `session(--pretty=always)` or
+    // `| ,name` reached the next for the session's half hour (ruling
+    // 2026-11-23: each client a session of its own, the loaded data
+    // shared; a client that names itself keeps one memory).
+    let started = oc.session.borrow().clone();
+    let mut named: std::collections::HashMap<String, quarb::SessionMemory> =
+        std::collections::HashMap::new();
     loop {
         match listener.accept() {
             Ok((mut conn, _)) => {
@@ -2144,6 +2388,30 @@ fn resident_serve_loop<A: AstAdapter>(
                 if std::io::BufRead::read_line(&mut reader, &mut header).is_err() {
                     continue;
                 }
+                // `S NAME`: the client names the session it speaks
+                // for, and keeps that session's memory from line to
+                // line; a client that names none has a session of
+                // its own for this one query.
+                let client = match header.trim_end().strip_prefix("S ") {
+                    Some(name) if !name.is_empty() && name.len() <= 64 => {
+                        let name = name.to_string();
+                        header.clear();
+                        if std::io::BufRead::read_line(&mut reader, &mut header).is_err() {
+                            continue;
+                        }
+                        Some(name)
+                    }
+                    _ => None,
+                };
+                let session = match client {
+                    Some(name) => named
+                        .entry(name)
+                        .or_insert_with(|| {
+                            std::rc::Rc::new(std::cell::RefCell::new(started.clone()))
+                        })
+                        .clone(),
+                    None => std::rc::Rc::new(std::cell::RefCell::new(started.clone())),
+                };
                 let len: usize = match header
                     .trim_end()
                     .strip_prefix("Q ")
@@ -2193,6 +2461,7 @@ fn resident_serve_loop<A: AstAdapter>(
                     encoding,
                     copy,
                     now,
+                    session,
                     ..oc.clone()
                 };
                 DIAG_SINK.with(|s| *s.borrow_mut() = Some(Vec::new()));
@@ -2204,9 +2473,18 @@ fn resident_serve_loop<A: AstAdapter>(
                 let diag_lines = DIAG_SINK
                     .with(|s| s.borrow_mut().take())
                     .unwrap_or_default();
+                // A refusal travels as the line the one-off run
+                // prints for it, the code, the site and the door to
+                // its remedy (the bare message travelled, and the
+                // client printed `Error: parse error: …`).
                 let (status, body) = match result {
                     Ok(()) => (0u8, output),
-                    Err(e) => (1u8, format!("{e:#}").into_bytes()),
+                    Err(e) => (
+                        1u8,
+                        told_line(&e)
+                            .unwrap_or_else(|| format!("{e:#}"))
+                            .into_bytes(),
+                    ),
                 };
                 // The diagnostics follow the body, their length a
                 // fourth field of the header (absent = none).
@@ -2238,6 +2516,8 @@ fn resident_serve_loop<A: AstAdapter>(
     Ok(())
 }
 
+#[cfg(feature = "adapters")]
+use quarb::diagnostic::{DELEGATED, LENIENT_TRANSLATION, PLAN, PUSHED};
 /// The codes the tool itself raises, named in the engine's list
 /// with every other (`quarb::diagnostic`): the planner's account
 /// (what was pushed to a source, what a source answered natively;
@@ -2247,10 +2527,7 @@ fn resident_serve_loop<A: AstAdapter>(
 /// unresolved, a reading a mount declined, a lenient translation,
 /// and the debug codes of the plan a source was handed and the
 /// mount a query ran over.
-use quarb::diagnostic::{
-    DELEGATED, LENIENT_TRANSLATION, LOCALE, LOCALE_UNKNOWN, MOUNT, PLAN, PUSHED, READING,
-    UNRESOLVED,
-};
+use quarb::diagnostic::{LOCALE, LOCALE_UNKNOWN, MOUNT, READING, UNRESOLVED};
 
 thread_local! {
     /// The diagnostics the tool itself raises around a run — the
@@ -2352,14 +2629,6 @@ fn tempfile_in_temp() -> std::io::Result<std::fs::File> {
     Ok(f)
 }
 
-/// Run one query text against the CLI's inputs, printing results —
-/// the whole adapter dispatch.
-/// The plan against the inputs' catalogs, before any is opened:
-/// printed under --plan (`true`: handled); refused under a --budget
-/// it exceeds; else `false`, and the inputs open as usual (the run
-/// checks the budget again on the opened adapters' own estimates).
-/// `false` too when an input has no catalog — a database, a
-/// service — since its plan is the opened adapter's to price.
 #[cfg(feature = "adapters")]
 impl Cli {
     /// An input's mount name and target, where it has a name: the
@@ -2373,6 +2642,12 @@ impl Cli {
     }
 }
 
+/// The plan against the inputs' catalogs, before any is opened:
+/// printed under --plan (`true`: handled); refused under a --budget
+/// it exceeds; else `false`, and the inputs open as usual (the run
+/// checks the budget again on the opened adapters' own estimates).
+/// `false` too when an input has no catalog — a database, a
+/// service — since its plan is the opened adapter's to price.
 #[cfg(feature = "adapters")]
 fn preflight(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<bool> {
     let split_alias = |p: &Path| cli.alias(p);
@@ -2450,12 +2725,6 @@ fn preflight(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Take the environment mounts off the inputs: `go=exec:~/go/bin`,
-/// `sh=shell:`, `py=python:./helpers.py`. A `shell:` mount opens the
-/// shell gate (`--allow-shell`, retired, refuses naming it). Two
-/// environments may not share an alias. A
-/// `python:` mount imports its module here and binds it as a
-/// command library under the alias, the second value.
 /// The command libraries compiled into this binary, by feature.
 pub fn linked_libraries() -> Vec<std::sync::Arc<dyn quarb::CommandLibrary>> {
     #[allow(unused_mut)]
@@ -2499,6 +2768,12 @@ pub fn session_libraries(
     Ok(libraries)
 }
 
+/// Take the environment mounts off the inputs: `go=exec:~/go/bin`,
+/// `sh=shell:`, `py=python:./helpers.py`. A `shell:` mount opens the
+/// shell gate (`--allow-shell`, retired, refuses naming it). Two
+/// environments may not share an alias. A
+/// `python:` mount imports its module here and binds it as a
+/// command library under the alias, the second value.
 fn take_environments(cli: &mut Cli) -> anyhow::Result<(Vec<quarb::Environment>, BoundModules)> {
     let mut environments: Vec<quarb::Environment> = Vec::new();
     let mut kept = Vec::new();
@@ -2562,6 +2837,8 @@ fn python_environment(
     )
 }
 
+/// Run one query text against the CLI's inputs, printing results —
+/// the whole adapter dispatch.
 #[cfg(feature = "adapters")]
 fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     let split_alias = |p: &Path| cli.alias(p);
@@ -2750,9 +3027,12 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             WebSite::Postgres(store) => run_web_store(cli, query, store, &src, ctx, oc),
         };
     }
-    // Kùzu: kuzu:PATH (opt-in: built with --features kuzu).
-    #[cfg(feature = "kuzu")]
     // A SQL Server database: mssql://USER:PASS@HOST[:PORT]/DB.
+    // (The attribute of a Kùzu block removed on 2026-10-08 stood on
+    // this statement, so the door was compiled only in a build with
+    // Kùzu: in every other build `mssql://` fell to the last door
+    // and answered by a scan of whole tables, with no plan, no
+    // prefilter and no account.)
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("mssql://")
     {
@@ -3042,17 +3322,10 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         if let Some(plan) =
             pushdown_plan(cli, query, Some(quarb_sql::Dialect::MySql), Door::CHECKED).filter(
                 |plan| {
-                    column_types_hold(
-                        cli,
-                        "query",
-                        &plan.column_types,
-                        plan.keyed_by.as_ref(),
-                        || {
-                            let tables: Vec<&str> =
-                                plan.tables.iter().map(String::as_str).collect();
-                            Ok(quarb_mysql::column_catalog(s, &tables)?)
-                        },
-                    )
+                    column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
+                        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+                        Ok(quarb_mysql::column_catalog(s, &tables)?)
+                    })
                 },
             )
         {
@@ -3089,7 +3362,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         }
         let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::MySql), true)
             .filter(|pl| {
-                column_types_hold(cli, "prefilter", &pl.column_types, None, || {
+                column_types_hold("prefilter", &pl.column_types, None, || {
                     Ok(quarb_mysql::column_catalog(s, &[pl.table.as_str()])?)
                 })
             }) {
@@ -3140,16 +3413,10 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             Door::CHECKED,
         )
         .filter(|plan| {
-            column_types_hold(
-                cli,
-                "query",
-                &plan.column_types,
-                plan.keyed_by.as_ref(),
-                || {
-                    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                    Ok(quarb_postgres::column_catalog(s, &tables)?)
-                },
-            )
+            column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
+                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+                Ok(quarb_postgres::column_catalog(s, &tables)?)
+            })
         }) {
             crosslinks_named(ctx, "the database", || {
                 let mut a = PostgresAdapter::connect(s).context("connecting to PostgreSQL")?;
@@ -3186,7 +3453,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         }
         let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Postgres), true)
             .filter(|pl| {
-                column_types_hold(cli, "prefilter", &pl.column_types, None, || {
+                column_types_hold("prefilter", &pl.column_types, None, || {
                     Ok(quarb_postgres::column_catalog(s, &[pl.table.as_str()])?)
                 })
             }) {
@@ -3231,16 +3498,10 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
         if let Some(plan) = pushdown_plan(cli, query, None, Door::CHECKED).filter(|plan| {
-            column_types_hold(
-                cli,
-                "query",
-                &plan.column_types,
-                plan.keyed_by.as_ref(),
-                || {
-                    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                    Ok(quarb_duckdb::column_catalog(p, &tables)?)
-                },
-            )
+            column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
+                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+                Ok(quarb_duckdb::column_catalog(p, &tables)?)
+            })
         }) {
             crosslinks_named(ctx, &p.display().to_string(), || {
                 let mut a = DuckdbAdapter::open(p).context("opening DuckDB database")?;
@@ -3279,7 +3540,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         // the file whole). No dialect: the conditions are the
         // portable ones, and a regex narrows by `strpos`.
         let adapter = match partial_plan_with(cli, query, None, true).filter(|pl| {
-            column_types_hold(cli, "prefilter", &pl.column_types, None, || {
+            column_types_hold("prefilter", &pl.column_types, None, || {
                 Ok(quarb_duckdb::column_catalog(p, &[pl.table.as_str()])?)
             })
         }) {
@@ -3324,17 +3585,14 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         if let Some(plan) =
             pushdown_plan(cli, query, Some(quarb_sql::Dialect::Sqlite), Door::CHECKED).filter(
                 |plan| {
-                    column_types_hold(
-                        cli,
-                        "query",
-                        &plan.column_types,
-                        plan.keyed_by.as_ref(),
-                        || {
-                            let tables: Vec<&str> =
-                                plan.tables.iter().map(String::as_str).collect();
-                            Ok(quarb_sqlite::column_catalog(p, &tables)?)
-                        },
-                    )
+                    column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
+                        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+                        Ok(quarb_sqlite::column_catalog(
+                            p,
+                            &tables,
+                            &plan.column_types.numeric,
+                        )?)
+                    })
                 },
             )
         {
@@ -3358,7 +3616,24 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
                         .map(|(t, c)| (t.as_str(), c.as_slice())),
                 ),
             };
+            // SQLite has no nan: its sum of +inf and -inf is NULL,
+            // which is also its answer for no number at all. A sum
+            // that came back NULL is the scan's to answer (it was
+            // printed: `/t/*::f @| sum` answered null for nan).
+            let sums: Vec<&str> = plan.sums.iter().map(|s| s.text.as_str()).collect();
             match ran {
+                Ok((_, rows)) if quarb_sqlite::sum_answered_null(&plan.sql, &sums, &rows) => {
+                    note_info(
+                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
+                        "query",
+                        format!(
+                            "the plan's answer was not taken (a sum came back NULL, which is \
+                             SQLite's answer for no number and for the sum of +inf and -inf \
+                             alike); scanning — the plan: {}",
+                            plan.sql
+                        ),
+                    );
+                }
                 Ok((cols, rows)) => {
                     print_raw(&cols, rows, plan.record, plan.properties, oc)?;
                     return Ok(());
@@ -3381,8 +3656,12 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         let refs = relational_refs(&cli.refs)?;
         let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Sqlite), true)
             .filter(|pl| {
-                column_types_hold(cli, "prefilter", &pl.column_types, None, || {
-                    Ok(quarb_sqlite::column_catalog(p, &[pl.table.as_str()])?)
+                column_types_hold("prefilter", &pl.column_types, None, || {
+                    Ok(quarb_sqlite::column_catalog(
+                        p,
+                        &[pl.table.as_str()],
+                        &pl.column_types.numeric,
+                    )?)
                 })
             }) {
             Some(pl) => {
@@ -3490,6 +3769,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
 /// The notation the flags name for standard input: `--format NAME`
 /// or one of the direct flags, JSON without any; two at once are
 /// refused.
+#[cfg(feature = "adapters")]
 fn stdin_notation(cli: &Cli) -> anyhow::Result<String> {
     let direct: Vec<&str> = [
         (cli.in_yaml, "yaml"),
@@ -3635,6 +3915,7 @@ fn pushdown_applies(cli: &Cli) -> bool {
 /// What keeps the run from pushing anything to its source, as the
 /// user wrote it: the option a refusal names (`OPTION_NOT_PUSHED`).
 /// `None` where pushdown applies.
+#[cfg(feature = "adapters")]
 fn pushdown_off(cli: &Cli) -> Option<&'static str> {
     if cli.no_pushdown {
         Some("--no-pushdown")
@@ -3680,7 +3961,6 @@ fn partial_plan(
 /// scans.
 #[cfg(feature = "adapters")]
 fn column_types_hold(
-    _cli: &Cli,
     site: &str,
     types: &quarb_sql::ColumnTypes,
     keyed_by: Option<&(quarb_sql::Refusal, String)>,
@@ -3689,8 +3969,9 @@ fn column_types_hold(
     if types.is_empty() {
         return true;
     }
-    let unmet = match catalog() {
-        Ok(c) => types.unmet(&c),
+    let read = catalog();
+    let unmet = match &read {
+        Ok(c) => types.unmet(c),
         Err(_) => types
             .numeric
             .iter()
@@ -3711,6 +3992,18 @@ fn column_types_hold(
                     n.pop();
                 }
             });
+        }
+        // A catalog that could not be read is told as that. It was
+        // told as a type that does not hold, "the comparison on a
+        // would follow the column's type", of a server that had
+        // refused the connection.
+        if let Err(e) = &read {
+            note_info(
+                quarb::diagnostic::STATEMENT_NOT_PUSHED,
+                site,
+                format!("the column types could not be read ({e:#}); scanning"),
+            );
+            return false;
         }
         // A sort, a fold or a distinct count by a column that is not
         // numeric is told under its own word: the database would run
@@ -3824,19 +4117,19 @@ fn columns_compared_unchecked(site: &str, types: &quarb_sql::ColumnTypes) -> boo
     true
 }
 
-/// [`partial_plan`]; `keyed_hops` for an adapter that reads steps by
+/// [`partial_plan`]; `keyed_steps` for an adapter that reads steps by
 /// key, where crosslinks and resolutions keep the prefilter.
 #[cfg(feature = "adapters")]
 fn partial_plan_with(
     cli: &Cli,
     query: &str,
     dialect: Option<quarb_sql::Dialect>,
-    keyed_hops: bool,
+    keyed_steps: bool,
 ) -> Option<quarb_sql::Partial> {
     if !pushdown_applies(cli) {
         return None;
     }
-    let plan = if keyed_hops {
+    let plan = if keyed_steps {
         quarb_sql::partial_pushdown_keyed(query, dialect)
     } else {
         quarb_sql::partial_pushdown_explained(query, dialect)
@@ -3886,7 +4179,10 @@ fn note_not_pushed(site: &str, e: &quarb_sql::SqlError) {
                 }
             }
         }
-        None if matches!(e, quarb_sql::SqlError::Syntax(_)) => {}
+        None if matches!(
+            e,
+            quarb_sql::SqlError::Syntax(_) | quarb_sql::SqlError::Query(_)
+        ) => {}
         None => note_info(
             quarb::diagnostic::OPERATOR_NOT_PUSHED,
             site,
@@ -3945,7 +4241,6 @@ impl Door {
     };
 }
 
-/// The order a plan owes, as its driver takes it.
 /// A plan's statement with its float sums in the source's ordered
 /// form (`quarb_sql::FloatSum`): the door's driver says the form
 /// for each sum, from its catalog, or nothing for a sum that stays
@@ -3986,6 +4281,7 @@ fn with_ordered_sums(
     sql
 }
 
+/// The order a plan owes, as its driver takes it.
 #[cfg(feature = "adapters")]
 fn plan_order(plan: &quarb_sql::Pushdown) -> quarb_relational::PlanOrder<'_> {
     quarb_relational::PlanOrder {
@@ -4060,7 +4356,7 @@ fn pushdown_plan(
                 } else if plan.order_groups {
                     Some((quarb::diagnostic::FOLD_NOT_PUSHED, "a fold"))
                 } else if plan.limit.is_some() {
-                    Some((quarb::diagnostic::TAKE_NOT_PUSHED, "a positional selection"))
+                    Some((quarb::diagnostic::TAKE_NOT_PUSHED, "a selection by ordinal"))
                 } else {
                     None
                 };
@@ -4134,7 +4430,7 @@ fn print_raw(
         note_info(PUSHED, "query", format!("pushdown: {sql}"));
     }
     // The same printer as the scan path, so --json / --jsonl /
-    // --table / --csv hold whether or not the plan was pushed down.
+    // --pretty / --csv hold whether or not the plan was pushed down.
     let values: Vec<Value> = rows
         .into_iter()
         .flat_map(|row| {
@@ -4356,6 +4652,7 @@ fn clipboard_tool(text: &str) -> anyhow::Result<&'static str> {
 /// output boundary is the tool's, so the host that prints applies
 /// it; the engine's [`quarb::take_copy`] knows the spelling and the
 /// rendering's name.
+#[cfg(feature = "adapters")]
 fn take_copy(query: &str) -> (String, Option<&'static str>) {
     match quarb::take_copy(query) {
         Some((rest, rendering)) => (rest, Some(rendering)),
@@ -4373,6 +4670,8 @@ impl std::io::Write for OutSink {
     }
 }
 
+type OutputEncoding = Option<(String, quarb::source::Escape)>;
+
 /// Take `@| encoding(LABEL)` off the end of a query: the output
 /// boundary is the tool's, not the engine's (it has no byte
 /// value). The command anywhere else reaches the executor and is
@@ -4380,8 +4679,6 @@ impl std::io::Write for OutSink {
 /// the encoding lacks becomes: after `@| json` / `@| jsonl` the
 /// format's `\u` escape; after anything else the output is
 /// refused at the first such character.
-type OutputEncoding = Option<(String, quarb::source::Escape)>;
-
 #[cfg(feature = "adapters")]
 fn take_output_encoding(query: &str) -> anyhow::Result<(String, OutputEncoding)> {
     let trimmed = query.trim_end();
@@ -4419,10 +4716,6 @@ fn take_output_encoding(query: &str) -> anyhow::Result<(String, OutputEncoding)>
     Ok((rest.to_string(), Some((label.to_string(), escape))))
 }
 
-/// The web level (`web:`): a directory of built pages or an
-/// archive of them (`.tar`, `.tgz`, `.zip`) as one site. Pages
-/// join against `?base=<url>`, else the base read off a page's
-/// canonical URL.
 /// Run a query over an index-backed site store: the planner first
 /// — a count outright, a candidate set the engine re-verifies, or
 /// nothing (the scan) — with the pushdown account among the infos on stderr.
@@ -4522,6 +4815,7 @@ fn run_web_store<S: quarb_web::db::SqlStore + 'static>(
 /// The target as written when it carries the unit-suffix options
 /// (`?autounits`, `?autounit=_km`), which open through the mount
 /// path; None otherwise.
+#[cfg(feature = "adapters")]
 fn units_target(p: &Path) -> Option<PathBuf> {
     let s = p.to_str()?;
     if p.exists() {
@@ -4547,6 +4841,7 @@ fn units_target(p: &Path) -> Option<PathBuf> {
 /// The target with its root: `--root PATH` appended as `?root=PATH`,
 /// or the target as written when it carries the option itself; None
 /// when neither.
+#[cfg(feature = "adapters")]
 fn rooted_target(p: &Path, flag: Option<&str>) -> Option<PathBuf> {
     let s = p.to_str()?;
     if let Some(root) = flag {
@@ -4722,8 +5017,8 @@ fn run_dispatch<A: AstAdapter>(
 }
 
 impl OutputCtx {
-    /// The options one query runs under: the flags (--allow-shell,
-    /// --quantifier-bound, --frontier-bound, --reproducible), the invocation instant
+    /// The options one query runs under: the flags (--quantifier-bound,
+    /// --frontier-bound, --reproducible), the invocation instant
     /// (always bound in the CLI: --now, or one startup clock read),
     /// the output locale's collation, the session's sentence bonds.
     fn run_opts(&self) -> quarb::Run {
@@ -4871,11 +5166,16 @@ fn run_wrapped<A: AstAdapter>(
         })
     };
     if let Some(source) = kaiv_source {
-        let rows = if oc.calc {
-            parsed.run_traced_prov_calc(&run)?
+        // what the run left beside its rows is told as a plain
+        // run's is: under `--kaiv` every warning was lost
+        let (rows, refs, diagnostics) = if oc.calc {
+            let (rows, diagnostics) = parsed.run_traced_told_calc(&run)?;
+            (rows, Vec::new(), diagnostics)
         } else {
-            parsed.run_traced_prov(adapter, &run)?
+            parsed.run_traced_told(adapter, &run)?
         };
+        oc.explain_refs(&refs);
+        oc.report_diagnostics(&diagnostics);
         print!(
             "{}",
             emit_kaiv(
@@ -5059,7 +5359,7 @@ fn emit_values(
 }
 
 /// Records as columns, as the `@| pretty` and `@| csv` commands print
-/// them: `--table` and `--csv` are the query with the command appended.
+/// them: `--pretty` and `--csv` are the query with the command appended.
 fn write_table(
     out: &mut impl std::io::Write,
     values: &[Value],

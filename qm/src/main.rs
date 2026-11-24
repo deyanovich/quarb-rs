@@ -5,7 +5,7 @@
 //! per invocation (the session), addresses messages as *node
 //! handles* (not re-matched text), and phrases its canned
 //! subcommands as Quarb queries where a query is the natural
-//! shape. Message numbers are positions in the date-sorted list
+//! shape. Message numbers are ordinals in the date-sorted list
 //! (newest first), stable within a mailbox state.
 //!
 //! Reading is the engine's; *actions* are the tool's: `qm seen`
@@ -211,7 +211,23 @@ fn qstr(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn main() -> anyhow::Result<()> {
+/// An engine error is told as its diagnostic's line, the code, the
+/// site and the door to its remedy, as `qua` and `quai` tell it
+/// (ruling 2026-11-18: "qua and quai should get the same line"); it
+/// was handed to the runtime, which printed `Error: parse error: …`.
+/// Any other failure prints as the runtime would.
+fn main() -> std::process::ExitCode {
+    let Err(e) = run() else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    match e.downcast_ref::<quarb::QuarbError>() {
+        Some(q) => eprintln!("{}", q.diagnostic().line()),
+        None => eprintln!("Error: {e:?}"),
+    }
+    std::process::ExitCode::FAILURE
+}
+
+fn run() -> anyhow::Result<()> {
     // A refusal is a message, as in qua: `RUST_BACKTRACE=1` is a
     // panic's; an error's stack is asked for by `RUST_LIB_BACKTRACE=1`
     // (the first statement, before any thread or error).

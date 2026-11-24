@@ -273,3 +273,27 @@ fn version_names_the_calculator() {
         assert!(lines.contains(&line.as_str()), "{line} is not in:\n{out}");
     }
 }
+
+/// Unit text keys a correlation by magnitude at the calculator as it
+/// does in `qua` (the review of 2026-11-23): the calculator's door
+/// installs no unit resolver, and two readers took "no resolver" for
+/// "no unit", so `"1 km"` missed `"1000 m"` here alone.
+#[test]
+fn unit_text_keys_a_correlation_by_magnitude_at_the_calculator() {
+    let (ok, out) = qc(&[concat!(
+        r#"#(@(k; b); %("2000 m"; "y"); %("1000 m"; "x"); %("7 m"; "z")) "#,
+        r#"| #(-c=:k<text>; -i=:k) | .u "#,
+        r#"| #(@(k; a); %("1 km"; 1); %("2 km"; 2); %("3 km"; 3)) "#,
+        r#"| #(-c=:k<text>) | correlate($.u; --on=:k)"#,
+    )]);
+    assert!(ok, "{out}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        [
+            "#(@(k; a; b);",
+            r#"  %("1_km"; 1; "x");"#,
+            r#"  %("2_km"; 2; "y");"#,
+            r#"  %("3_km"; 3; null))"#,
+        ]
+    );
+}

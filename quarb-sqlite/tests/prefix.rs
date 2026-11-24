@@ -37,7 +37,7 @@ fn nodes(a: &SqliteAdapter, q: &str) -> Vec<NodeId> {
 }
 
 #[test]
-fn a_prefix_hop_reads_k_rows_and_the_whole_read_finds_them() {
+fn a_prefix_step_reads_k_rows_and_the_whole_read_finds_them() {
     let a = SqliteAdapter::open(&file_db("prefix")).unwrap();
     assert_eq!(values(&a, "/books/* @| [..2] | ::title"), ["Iliad", "Emma"]);
     assert_eq!(values(&a, "/books:::n-loaded"), ["2"]);
@@ -78,7 +78,7 @@ fn a_count_on_a_table_not_read_is_the_servers() {
 }
 
 #[test]
-fn a_prefix_after_a_keyed_hop_keeps_the_row() {
+fn a_prefix_after_a_keyed_step_keeps_the_row() {
     let a = SqliteAdapter::open(&file_db("keyed")).unwrap();
     let emma = nodes(&a, "/books/2");
     assert_eq!(values(&a, "/books:::n-loaded"), ["1"]);

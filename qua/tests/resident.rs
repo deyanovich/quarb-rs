@@ -203,7 +203,7 @@ fn a_session_mounts_what_its_model_states() {
     );
     assert_eq!(
         qua(&a, &["--model", "shelf.model", "/* | :name"]),
-        "notes-1.0\nf.json"
+        "f.json\nnotes-1.0"
     );
 }
 
@@ -289,5 +289,137 @@ fn a_session_over_a_repository_answers_it_as_it_stands() {
     assert_eq!(
         qua(&dir, &["/HEAD(->parent){;3} | ::subject", "git:repo"]),
         "canto 2\ncanto 1"
+    );
+}
+
+/// A session is keyed by the seed, the plan, the budget and the
+/// mappings it was started with (the review of 2026-11-23): a client
+/// that asked for another seed was given the session's order, and
+/// one that set a budget, its guard against a costly run, was
+/// answered past it.
+#[test]
+fn a_session_is_keyed_by_its_seed_and_its_budget() {
+    let dir = fixture("seed");
+    std::fs::write(
+        dir.join("a/works.json"),
+        r#"{"works": [{"title": "Iliad"}, {"title": "Odyssey"}, {"title": "Histories"},
+            {"title": "Faust"}, {"title": "Aeneid"}, {"title": "Inferno"}]}"#,
+    )
+    .unwrap();
+    let a = dir.join("a");
+    let shuffled = "/works/*::title @| shuffle";
+    let alone = |seed: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&a)
+            .args(["--seed", seed, shuffled, "works.json"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    // each seed's session answers that seed's order, the one-off's
+    assert_eq!(
+        qua(&a, &["--seed", "7", shuffled, "works.json"]),
+        alone("7")
+    );
+    assert_eq!(
+        qua(&a, &["--seed", "9", shuffled, "works.json"]),
+        alone("9")
+    );
+    assert_ne!(alone("7"), alone("9"));
+    // a budget is held by the session a client meets
+    assert_eq!(qua(&a, &["/works/*::title @| count", "works.json"]), "6");
+    let refused = qua_refused(
+        &a,
+        &["--budget", "nodes=1", "/works/*::title", "works.json"],
+    );
+    assert!(refused.contains("the budget allows 1"), "{refused}");
+}
+
+/// A session is keyed by the level of what it tells beside its rows,
+/// and each client paints what it is told (the review of 2026-11-23:
+/// the key is a destructuring of the whole command line, and the
+/// level, the colour and `--reproducible` were in no list). A client
+/// that asked for `--diagnostics=error` after a plain one was told
+/// the session's warnings; one that asked for `--color=always` was
+/// answered unpainted, a session sending its lines plain.
+#[test]
+fn a_session_is_keyed_by_its_level_and_a_client_paints() {
+    let dir = fixture("told");
+    std::fs::write(
+        dir.join("a/works.json"),
+        r#"{"works": [{"title": "Iliad"}]}"#,
+    )
+    .unwrap();
+    let a = dir.join("a");
+    let q = "/works/*[1] | %(t = ::title) | :nope";
+    let told = |flags: &[&str]| {
+        let mut args = flags.to_vec();
+        args.extend([q, "works.json"]);
+        let (out, said) = qua_said(&a, "2", &args);
+        format!("{out}\n{said}")
+    };
+    let plain = told(&[]);
+    assert!(plain.contains("warning UNKNOWN_FIELD"), "{plain}");
+    // another level: a session of its own, which tells no warning
+    let quiet = told(&["--diagnostics=error"]);
+    assert!(
+        quiet.contains("null") && !quiet.contains("UNKNOWN_FIELD"),
+        "{quiet}"
+    );
+    assert!(quiet.contains("resident session starting"), "{quiet}");
+    // a colour: the plain client's session, painted by this client
+    let painted = told(&["--color=always"]);
+    assert!(
+        painted.contains("\u{1b}[33mwarning\u{1b}[0m UNKNOWN_FIELD"),
+        "{painted:?}"
+    );
+    assert!(!painted.contains("resident session starting"), "{painted}");
+    // and the plain client is told as it was
+    let plain = told(&[]);
+    assert!(
+        plain.contains("warning UNKNOWN_FIELD") && !plain.contains('\u{1b}'),
+        "{plain:?}"
+    );
+}
+
+/// Through a resident session a refusal is told as the one-off run
+/// tells it: the code, the site and the message (ruling 2026-11-18:
+/// "qua and quai should get the same line"). The bare message
+/// travelled, and the client printed `Error: parse error: …`.
+#[test]
+fn a_sessions_refusal_keeps_its_code() {
+    let dir = fixture("coded");
+    let refused = qua_refused(&dir.join("a"), &["/n[", "f.json"]);
+    assert!(
+        refused.contains("error SYNTAX (query): parse error:"),
+        "{refused}"
+    );
+    assert!(!refused.contains("Error: parse error"), "{refused}");
+}
+
+/// Each client of a resident session has a session of its own, its
+/// settings and its memory beginning as the session was started; the
+/// loaded data is what the clients share (ruling 2026-11-23). One
+/// store served every client: a client's `session(--pretty=always)`
+/// changed how the next one's records were printed, and one client
+/// read what another had pushed with `| ,name`.
+#[test]
+fn each_client_of_a_session_has_a_session_of_its_own() {
+    let dir = fixture("own");
+    let a = dir.join("a");
+    let record = "= %(n = 7; m = 8)";
+    let plain = qua(&a, &[record, "f.json"]);
+    assert_eq!(plain, "%(n = 7; m = 8)");
+    qua(&a, &["session(--pretty=always)", "f.json"]);
+    assert_eq!(qua(&a, &[record, "f.json"]), plain);
+    // a push into the session's memory ends with its client (and a
+    // query that ends in one prints nothing, ruling 2026-11-24)
+    assert_eq!(qua(&a, &["= 5 | ,x", "f.json"]), "");
+    let refused = qua_refused(&a, &["= $,x", "f.json"]);
+    assert!(
+        refused.contains("no value ',x' in the session memory"),
+        "{refused}"
     );
 }

@@ -3,7 +3,7 @@
 //! member's record), `$_ | …` runs its commands over the members, and
 //! a projection command after a group is the members' values as a
 //! list.
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{QueryResult, Value};
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[

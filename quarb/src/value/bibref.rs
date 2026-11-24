@@ -1502,17 +1502,19 @@ mod tests {
 
     #[test]
     fn cmos_book_article_and_chapter() {
-        let r = parse("cmos", "Gibbon, Edward. The History of the Decline and Fall of the Roman Empire. Vol. 1. London: Strahan and Cadell, 1776.").unwrap().unwrap();
+        let r = parse(
+            "cmos",
+            "Alighieri, Dante. La divina commedia. Vol. 1. Rome: Fulgoni, 1791.",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r.genus, Some("book"));
-        assert_eq!(r.get("author"), Some("Gibbon, Edward"));
-        assert_eq!(
-            r.get("title"),
-            Some("The History of the Decline and Fall of the Roman Empire")
-        );
+        assert_eq!(r.get("author"), Some("Alighieri, Dante"));
+        assert_eq!(r.get("title"), Some("La divina commedia"));
         assert_eq!(r.get("volume"), Some("1"));
-        assert_eq!(r.get("address"), Some("London"));
-        assert_eq!(r.get("publisher"), Some("Strahan and Cadell"));
-        assert_eq!(r.get("year"), Some("1776"));
+        assert_eq!(r.get("address"), Some("Rome"));
+        assert_eq!(r.get("publisher"), Some("Fulgoni"));
+        assert_eq!(r.get("year"), Some("1791"));
         let r = parse("cmos", "Austen, Jane. \"On the Reading of Novels.\" The Quarterly Review 12, no. 3 (1816): 45–67. https://doi.org/10.1000/qr.1816.")
             .unwrap()
             .unwrap();
@@ -1542,17 +1544,19 @@ mod tests {
 
     #[test]
     fn ams_book_and_article() {
-        let r = parse("ams", "1. E. Gibbon, The history of the decline and fall of the Roman Empire, Strahan and Cadell, London, 1776.").unwrap().unwrap();
+        let r = parse(
+            "ams",
+            "1. D. Alighieri, La divina commedia, Fulgoni, Rome, 1791.",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(r.label.as_deref(), Some("1"));
         assert_eq!(r.genus, Some("book"));
-        assert_eq!(r.get("author"), Some("E. Gibbon"));
-        assert_eq!(
-            r.get("title"),
-            Some("The history of the decline and fall of the Roman Empire")
-        );
-        assert_eq!(r.get("publisher"), Some("Strahan and Cadell"));
-        assert_eq!(r.get("address"), Some("London"));
-        assert_eq!(r.get("year"), Some("1776"));
+        assert_eq!(r.get("author"), Some("D. Alighieri"));
+        assert_eq!(r.get("title"), Some("La divina commedia"));
+        assert_eq!(r.get("publisher"), Some("Fulgoni"));
+        assert_eq!(r.get("address"), Some("Rome"));
+        assert_eq!(r.get("year"), Some("1791"));
         let r = parse("ams", "G. Cantor and R. Dedekind, On a property of the collection of all real algebraic numbers, J. Reine Angew. Math. 77 (1874), no. 2, 258–262.").unwrap().unwrap();
         assert_eq!(r.genus, Some("article"));
         assert_eq!(r.get("author"), Some("G. Cantor and R. Dedekind"));
@@ -1562,7 +1566,14 @@ mod tests {
         assert_eq!(r.get("number"), Some("2"));
         assert_eq!(r.get("pages"), Some("258–262"));
         // A Chicago entry is no AMS one: no initials open it.
-        assert!(parse("ams", "Gibbon, Edward. The History of the Decline and Fall of the Roman Empire. Vol. 1. London: Strahan and Cadell, 1776.").unwrap().is_none());
+        assert!(
+            parse(
+                "ams",
+                "Alighieri, Dante. La divina commedia. Vol. 1. Rome: Fulgoni, 1791."
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 
     #[test]

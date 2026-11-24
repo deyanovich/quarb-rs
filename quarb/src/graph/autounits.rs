@@ -1417,7 +1417,7 @@ impl<A: AstAdapter> AstAdapter for AutoUnits<A> {
         if plan.is_empty() {
             return self.inner.row_text(node, f);
         }
-        // the converted columns' readings by position: a numeric cell
+        // the converted columns' readings by ordinal: a numeric cell
         // there is respelled as the value it reads as (`12` in a
         // column of grams → `12_g`, an epoch number → its ISO text),
         // so the one-pass typed build types the column as the

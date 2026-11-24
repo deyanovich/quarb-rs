@@ -40,7 +40,7 @@ pub enum OracleError {
     #[error("oracle: {0}")]
     Oracle(#[from] oracle::Error),
     #[error("oracle target: {0} (expected oracle://USER:PASS@HOST[:PORT]/SERVICE)")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error("{0}")]
     Plan(String),
 }
@@ -133,13 +133,13 @@ fn date_expr(col: &str) -> String {
 fn parse_target(target: &str) -> Result<(String, String, String), OracleError> {
     let rest = target
         .strip_prefix("oracle://")
-        .ok_or_else(|| OracleError::Target(quarb::target::redact(target)))?;
+        .ok_or_else(|| OracleError::Target(quarb::target::Quoted::of(target)))?;
     let (auth, hostpart) = rest
         .split_once('@')
-        .ok_or_else(|| OracleError::Target(quarb::target::redact(target)))?;
+        .ok_or_else(|| OracleError::Target(quarb::target::Quoted::of(target)))?;
     let (user, pass) = auth
         .split_once(':')
-        .ok_or_else(|| OracleError::Target(quarb::target::redact(target)))?;
+        .ok_or_else(|| OracleError::Target(quarb::target::Quoted::of(target)))?;
     // A host/service pair becomes an Easy Connect string; any
     // other shape (already //…, or a TNS alias) passes through.
     let connect = if let Some((host, service)) = hostpart.split_once('/') {

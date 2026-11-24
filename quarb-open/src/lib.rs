@@ -18,6 +18,7 @@
 pub mod offline;
 
 use anyhow::Context;
+use quarb::source::LIT_READS;
 use quarb::{AstAdapter, NodeId};
 use quarb_age::AgeAdapter;
 use quarb_arangodb::ArangoAdapter;
@@ -326,10 +327,6 @@ pub fn is_atrep(text: &str) -> bool {
     decl.starts_with("@@@!") || decl.starts_with("\\\\\\!")
 }
 
-/// Whether the input should be parsed as XML: an `.xml`/`.svg`/
-/// `.xhtml` extension, or content that begins with the `<?xml`
-/// prologue. Checked before HTML, whose generic `<` sniff would
-/// otherwise swallow XML.
 /// Whether the file's head is plain XML for the stream: no declared
 /// encoding but UTF-8, and no vocabulary the koine route reads at the
 /// text level.
@@ -353,6 +350,10 @@ fn xml_head_is_plain(p: &Path) -> bool {
     quarb_text_koine::detect_xml_kind(&text).is_none()
 }
 
+/// Whether the input should be parsed as XML: an `.xml`/`.svg`/
+/// `.xhtml` extension, or content that begins with the `<?xml`
+/// prologue. Checked before HTML, whose generic `<` sniff would
+/// otherwise swallow XML.
 pub fn is_xml(path: Option<&Path>, text: &str) -> bool {
     let by_ext = path
         .and_then(Path::extension)
@@ -375,15 +376,6 @@ pub fn is_html(path: Option<&Path>, text: &str) -> bool {
     by_ext || text.trim_start().starts_with('<')
 }
 
-/// The text-level reading of a document (`text:` targets and
-/// `.txt` files): the producer is chosen by extension, `<` sniffs
-/// markup for the rest, plain paragraphs are the fallback.
-/// The binary text-level producers, by extension: formats whose
-/// bytes are a container, not UTF-8. Plain (unprefixed) paths
-/// keep their archive reading — `text:` opts into the reader's
-/// model.
-/// A DjVu by its extension (`.djvu`, `.djv`): the text layer's
-/// reading, at `text:`.
 /// An OFD package (GB/T 33190), the fixed-layout reading's text
 /// level under `text:`; the plain mount reads the zip's members.
 pub fn is_ofd(path: &Path) -> bool {
@@ -392,12 +384,18 @@ pub fn is_ofd(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("ofd"))
 }
 
+/// A DjVu by its extension (`.djvu`, `.djv`): the text layer's
+/// reading, at `text:`.
 pub fn is_djvu(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("djvu") || e.eq_ignore_ascii_case("djv"))
 }
 
+/// The binary text-level producers, by extension: formats whose
+/// bytes are a container, not UTF-8. Plain (unprefixed) paths
+/// keep their archive reading — `text:` opts into the reader's
+/// model.
 pub fn binary_text_kind(path: &Path) -> Option<&'static str> {
     // A Lingvo DSL dictionary (`.dsl`, `.dsl.dz`): the koine route's
     // import, under the dictionary vocabulary.
@@ -553,8 +551,6 @@ pub fn set_references_option(standard: &str, ctx: &SourceCtx) -> anyhow::Result<
     Ok(())
 }
 
-/// Apply the mount's `?references=` to a model just built (every
-/// document of a folder mount alike).
 /// The readings of a lone string, for `graft(READING:NOTATION)`
 /// (spec: Grafting): the string read as `READING:x.NOTATION` would
 /// read a source. `text` is the text model of the notation, `corpus`
@@ -663,6 +659,8 @@ pub fn string_reader(ctx: &SourceCtx) -> quarb_compose::StringReader {
     })
 }
 
+/// Apply the mount's `?references=` to a model just built (every
+/// document of a folder mount alike).
 pub fn apply_references(
     mut model: quarb_text::TextModel,
     ctx: &SourceCtx,
@@ -675,6 +673,10 @@ pub fn apply_references(
     Ok(model)
 }
 
+/// The web level (`web:`): a directory of built pages or an
+/// archive of them (`.tar`, `.tgz`, `.zip`) as one site. Pages
+/// join against `?base=<url>`, else the base read off a page's
+/// canonical URL.
 pub fn web_level(spec: &str, ctx: &SourceCtx) -> anyhow::Result<WebSite> {
     let (path_part, base) = match spec.split_once('?') {
         Some((p, q)) => {
@@ -840,13 +842,6 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
     imported.with_context(|| format!("importing {} through atrep", target.display()))
 }
 
-/// The corpus reading (`corpus:`): the text-level
-/// reading of a document with every prose block's tokens as its
-/// children — the tokenizer decided once, at mount. Every source
-/// `text:` reads as a prose model qualifies: plain text, HTML,
-/// Markdown, LaTeX, atrep, TEI and the other koine dialects,
-/// .docx and .epub. An archive keeps to `text:` for now, and a
-/// PDF's reading is line geometry, never prose.
 /// A document under the property reading (`json2:`, `yaml2:`,
 /// `toml2:`, `cbor2:`).
 pub enum PropertyDoc {
@@ -919,6 +914,13 @@ pub fn property_reading(
     Ok(PropertyDoc::Json(a))
 }
 
+/// The corpus reading (`corpus:`): the text-level
+/// reading of a document with every prose block's tokens as its
+/// children — the tokenizer decided once, at mount. Every source
+/// `text:` reads as a prose model qualifies: plain text, HTML,
+/// Markdown, LaTeX, atrep, TEI and the other koine dialects,
+/// .docx and .epub. An archive keeps to `text:` for now, and a
+/// PDF's reading is line geometry, never prose.
 pub fn corpus_level(
     rest: &str,
     allow_shell: bool,
@@ -1283,7 +1285,7 @@ pub fn lit_level(
     let target = Path::new(rest);
     if is_ofd(target) {
         anyhow::bail!(
-            "lit: reads TEI, USX, OSIS, USFM, FictionBook, RNC, OpenCorpora, PROIEL and litogramma — {rest} is an OFD, a fixed layout whose lines text:{rest} reads"
+            "{LIT_READS} — {rest} is an OFD, a fixed layout whose lines text:{rest} reads"
         );
     }
     if is_archive(target) && binary_text_kind(target).is_none() {
@@ -1296,7 +1298,7 @@ pub fn lit_level(
     if let Some(kind) = binary_text_kind(target) {
         if kind == "dsl" {
             anyhow::bail!(
-                "lit: reads TEI, USX, OSIS, USFM, FictionBook, RNC, OpenCorpora, PROIEL and litogramma — {rest} is a dictionary, no literary edition; koine:{rest} reads it (text:{rest} and corpus:{rest} alike)"
+                "{LIT_READS} — {rest} is a dictionary, no literary edition; koine:{rest} reads it (text:{rest} and corpus:{rest} alike)"
             );
         }
         let what = match kind {
@@ -1308,7 +1310,7 @@ pub fn lit_level(
             _ => "an EPUB",
         };
         anyhow::bail!(
-            "lit: reads TEI, USX, OSIS, USFM, FictionBook, RNC, OpenCorpora, PROIEL and litogramma — {rest} is {what}, whose prose corpus:{rest} reads (text:{rest} its structure)"
+            "{LIT_READS} — {rest} is {what}, whose prose corpus:{rest} reads (text:{rest} its structure)"
         );
     }
     let ext = target
@@ -1327,11 +1329,9 @@ pub fn lit_level(
                 match quarb_text_koine::detect_xml_kind(&text) {
                     Some(k) => k.to_string(),
                     None if is_xml(Some(target), &text) => anyhow::bail!(
-                        "lit: reads TEI, USX, OSIS, FictionBook, RNC, OpenCorpora, PROIEL and litogramma — {rest} declares none of them (koine:{rest} reads the other XML vocabularies)"
+                        "{LIT_READS} — {rest} declares none of them (koine:{rest} reads the other XML vocabularies)"
                     ),
-                    None => anyhow::bail!(
-                        "lit: reads TEI, USX, OSIS, FictionBook, RNC, OpenCorpora, PROIEL and litogramma — corpus:{rest} reads plain prose"
-                    ),
+                    None => anyhow::bail!("{LIT_READS} — corpus:{rest} reads plain prose"),
                 }
             }
         },
@@ -1348,7 +1348,7 @@ pub fn lit_level(
             .with_context(|| format!("reading {} as {}", target.display(), kind.to_uppercase()))?
         }
         other => anyhow::bail!(
-            "lit: reads TEI, USX, OSIS, USFM, RNC, OpenCorpora, PROIEL and litogramma — not {other} (koine:{rest} reads the other XML vocabularies)"
+            "{LIT_READS} — not {other} (koine:{rest} reads the other XML vocabularies)"
         ),
     };
     model.set_document_path(rest);
@@ -1544,9 +1544,18 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
     // goes to the driver as written.
     if let Some((url, options)) = split_database_url(s) {
         for (key, value) in options {
+            // each of the engine's options by its name (a catch-all
+            // read every name but `graft` as `crosslinks`: a third
+            // one added to the list would have been held as
+            // crosslinks in silence)
             match key {
                 "graft" => set_graft_option(value, "the database", ctx)?,
-                _ => set_crosslinks_option(value, "the database", ctx)?,
+                "crosslinks" => set_crosslinks_option(value, "the database", ctx)?,
+                other => anyhow::bail!(
+                    "the mount option '{other}' of a database has no reader here (the \
+                     engine's own: {})",
+                    DATABASE_MOUNT_OPTIONS.join(", ")
+                ),
             }
         }
         return Ok(PathBuf::from(url));
@@ -1847,6 +1856,9 @@ pub fn conllu_dir_text(dir: &Path, ctx: &SourceCtx) -> anyhow::Result<quarb_text
     Ok(m)
 }
 
+/// The text-level reading of a document (`text:` targets and
+/// `.txt` files): the producer is chosen by extension, `<` sniffs
+/// markup for the rest, plain paragraphs are the fallback.
 pub fn text_level(
     text: &str,
     path: Option<&Path>,
@@ -2082,10 +2094,6 @@ fn document_streams(p: &Path, from: Option<u64>) -> bool {
             .unwrap_or(false)
 }
 
-/// Open any target qua speaks — filesystem paths, documents, and
-/// the full adapter-scheme fleet (`gcl:`, `kafka:`, `neo4j://`,
-/// …) — as a boxed adapter plus its locator renderer. The door
-/// session tools use to mount what the CLI mounts.
 /// Entries a directory listing counts before the catalog stops:
 /// past this many the count is a lower bound.
 pub const LISTING_BUDGET: u64 = 200_000;
@@ -2287,6 +2295,10 @@ fn catalog_with(
     ))
 }
 
+/// Open any target qua speaks — filesystem paths, documents, and
+/// the full adapter-scheme fleet (`gcl:`, `kafka:`, `neo4j://`,
+/// …) — as a boxed adapter plus its locator renderer. The door
+/// session tools use to mount what the CLI mounts.
 pub fn open_target(target: &str, opts: &OpenOpts) -> anyhow::Result<Mounted> {
     open_mount(Path::new(target), opts)
 }
@@ -2322,6 +2334,40 @@ impl Drop for Unpacked {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// A new directory under the system's temporary one for what a lone
+/// compressed file unpacks to: this user's alone (mode 0700 where the
+/// system has modes), under a name nobody can foretell, and made by
+/// this call or not at all. (It was `quarb-unpacked-<pid>-<n>`, made
+/// with `create_dir_all` under the process's umask: the unpacked text
+/// of a private file lay readable by all while the query ran, and a
+/// directory another user had made there beforehand was accepted,
+/// with whatever link it held for the file's name.)
+fn private_dir() -> std::io::Result<PathBuf> {
+    use std::hash::{BuildHasher, Hasher};
+    let mut last = None;
+    for _ in 0..16 {
+        // the standard library seeds each `RandomState` from the
+        // system's randomness
+        let salt = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = std::env::temp_dir().join(format!("quarb-unpacked-{salt:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        // not recursive: a directory that stands there is an error
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free name for a temporary directory")))
 }
 
 /// A mounted adapter with what it reads from kept beside it.
@@ -2377,16 +2423,14 @@ fn unpack_lone(p: &Path) -> anyhow::Result<Option<(PathBuf, Unpacked)>> {
     else {
         return Ok(None);
     };
-    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "quarb-unpacked-{}-{}",
-        std::process::id(),
-        COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).with_context(|| format!("unpacking {}", file.display()))?;
+    let dir = private_dir().with_context(|| format!("unpacking {}", file.display()))?;
     let keep = Unpacked(dir.clone());
     let out_path = dir.join(&inner);
-    let mut out = std::fs::File::create(&out_path)
+    // a file of this run's own making: never one that stands there
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out_path)
         .with_context(|| format!("unpacking {}", file.display()))?;
     let lone = quarb_archive::decompress_lone(file, &mut out, MAX_UNPACKED_BYTES)
         .with_context(|| format!("unpacking {}", file.display()))?;
@@ -3928,6 +3972,35 @@ mod stream_threshold_tests {
         // `--no-stream`, a session: never
         for size in [0, 48 << 20, 5 << 30] {
             assert!(!streams_document(size, None), "{size}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod private_dir_tests {
+    use super::private_dir;
+
+    /// The directory a lone compressed file unpacks into is made by
+    /// the call, differs from call to call, does not carry the
+    /// process id, and is the user's alone.
+    #[test]
+    fn it_is_new_unforetold_and_the_users_alone() {
+        let a = private_dir().unwrap();
+        let b = private_dir().unwrap();
+        assert_ne!(a, b);
+        for dir in [&a, &b] {
+            assert!(dir.is_dir());
+            let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            let salt = name.strip_prefix("quarb-unpacked-").expect("the prefix");
+            assert_eq!(salt.len(), 16, "{name}");
+            assert!(salt.chars().all(|c| c.is_ascii_hexdigit()), "{name}");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(dir).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o700, "{name}");
+            }
+            std::fs::remove_dir(dir).unwrap();
         }
     }
 }

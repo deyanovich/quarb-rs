@@ -259,13 +259,13 @@ fn brackets_glued_to_a_value_take_a_condition() {
     );
     assert_eq!(one(&format!("{T} | $_[nulls = 0] | :::dim")), "@(3; 3)");
     assert_eq!(one("@(1; 5; 3) | $_[$_ > 2]"), "@(5; 3)");
-    // the index forms stand: a position, a range, a list, a cell, a name
+    // the index forms stand: an ordinal, a range, a list, a cell, a name
     assert_eq!(one("@(1; 5; 3) | .v | $.v[2]"), "5");
     assert_eq!(one("@(1; 5; 3) | .v | $.v[2..3]"), "@(5; 3)");
     assert_eq!(one("@(1; 5; 3) | .v | $.v[@(1; 3)]"), "@(1; 3)");
     assert_eq!(one("#(@(a; b); %(1; 2); %(3; 4)) | $_[2; \"b\"]"), "4");
     assert_eq!(one("%(a = 1; b = 2) | $_[\"a\"]"), "1");
-    // a bare variable: a position when it holds a number, a condition
+    // a bare variable: an ordinal when it holds a number, a condition
     // judged once otherwise
     assert_eq!(one("2 | .n | @(1; 5; 3) | $_[$.n]"), "5");
     assert_eq!(one("true | .n | @(1; 5; 3) | $_[$.n]"), "@(1; 5; 3)");

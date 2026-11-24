@@ -685,6 +685,21 @@ impl AstAdapter for HtmlAdapter {
         Some(Value::Str(self.text_of(node).to_string()))
     }
 
+    /// The `:::` keys this adapter answers (`:meta` lists the ones
+    /// a node answers).
+    fn metadata_catalogue(&self) -> &'static [&'static str] {
+        &[
+            "tag",
+            "classes",
+            "attrs",
+            "n-attrs",
+            "lemma",
+            "grammata",
+            "hypograph",
+            "texts",
+        ]
+    }
+
     /// `:::tag`, `:::classes` (the class attribute, split),
     /// `:::attrs` (the attribute names, sorted — the parser does
     /// not preserve source order), and `:::n-attrs` — facts about
@@ -706,21 +721,6 @@ impl AstAdapter for HtmlAdapter {
     /// element's immediate text runs, no child element's text in
     /// it, inline ones included. All four collapse white space and
     /// trim, and are null where there is no such text.
-    /// The `:::` keys this adapter answers (`:meta` lists the ones
-    /// a node answers).
-    fn metadata_catalogue(&self) -> &'static [&'static str] {
-        &[
-            "tag",
-            "classes",
-            "attrs",
-            "n-attrs",
-            "lemma",
-            "grammata",
-            "hypograph",
-            "texts",
-        ]
-    }
-
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
         match key {
@@ -827,8 +827,6 @@ impl AstAdapter for HtmlAdapter {
         self.ids.get(fragment).copied()
     }
 
-    /// The bare arrow's property: an anchor-family element's
-    /// `href`, a frame's `src`.
     /// An element's properties are its attributes.
     fn property_names(&self, node: NodeId) -> Vec<String> {
         self.nodes[node.0 as usize]
@@ -844,6 +842,8 @@ impl AstAdapter for HtmlAdapter {
         Some(true)
     }
 
+    /// The bare arrow's property: an anchor-family element's
+    /// `href`, a frame's `src`.
     fn ref_property(&self, node: NodeId) -> Option<String> {
         let n = &self.nodes[node.0 as usize];
         let (prop, tags): (&str, &[&str]) = match n.tag.map(|t| self.names.get(t)) {

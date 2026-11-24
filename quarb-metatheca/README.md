@@ -54,7 +54,7 @@ qua 'mt:/path/to/vault' '/paths/docs/a.md/*[::kind = "core/path"] | ::path'
 /head(->previous)+ @| count                     ancestry walk
 /states/'~1'/paths/docs/a.md::                  as-of content read
 /states/'2026-07-01T12:00:00Z':::short          instant stateref
-/head(->previous)+[/paths/img.png]? | :::short  nearest state where
+/head(->previous)+[/paths/img.png]? | :::short  proximal state where
                                                 the file existed
 /paths/docs/a.md/*[::kind = "core/path"] | ::path      the renames
 /paths/docs/a.md/*[::kind = "core/blob-ref"]::at       every content

@@ -117,6 +117,32 @@ impl Doc {
         )
     }
 
+    /// The bare root (spec: the expression head), for a session with
+    /// no source: what `qua '= expr'` runs on, one node with nothing
+    /// under it. Where the opener is linked it carries the composing
+    /// layer, as every mounted source does, so `= "…" | graft(json) |
+    /// /a/*::` grafts a literal with no file behind it. (A quai
+    /// session with no source stood on an empty JSON document with no
+    /// layer, and refused the graft that `qua` answers.)
+    pub fn bare() -> Doc {
+        #[cfg(feature = "native")]
+        {
+            let m = quarb_open::Mounted::of(
+                std::rc::Rc::new(quarb::adapter::Bare),
+                Box::new(|_| String::new()),
+            );
+            Doc::Boxed(Dyn(m.adapter), m.render, m.family)
+        }
+        #[cfg(not(feature = "native"))]
+        {
+            Doc::Boxed(
+                Dyn(Box::new(quarb::adapter::Bare)),
+                Box::new(|_| String::new()),
+                "quarb",
+            )
+        }
+    }
+
     /// Parse a text document by format name — the wasm entry point,
     /// and the text tail of the native `open`. Formats: json, yaml,
     /// toml, csv, tsv, xml, html, markdown, jsonl/ndjson, kaiv/daiv.
@@ -260,10 +286,6 @@ impl Doc {
         }
     }
 
-    /// Run one query against this source with the session's invocation
-    /// instant and shell permission. The query text carries any macro
-    /// definitions inline (the session prepends its table), which
-    /// `quarb::run` expands.
     /// The concrete adapter behind this `Doc`, as `&dyn` — the base a
     /// `--model` enrichment layer wraps (one match, so the model
     /// paths avoid duplicating the variant arms). Wasm-safe; the
@@ -321,6 +343,17 @@ impl Doc {
             .map_err(|e| quarb::QuarbError::parse(format!("reading the model: {e}")))?;
         quarb::Query::parse_with(query, &quarb::Defs::default(), &enriched, run)?
             .run(&enriched, run)
+    }
+
+    /// Hold a model against this source, as every run under it does
+    /// first ([`Doc::run_modeled`]): what only the source can tell of
+    /// a declaration (a `ref` whose target is not there, a query that
+    /// does not parse).
+    pub fn check_model(&self, model: &quarb_model::Model) -> Result<()> {
+        self.base_dyn().refresh();
+        quarb_model::ModelAdapter::new(quarb_model::Borrowed(self.base_dyn()), model.clone())
+            .check()
+            .map_err(|e| anyhow::anyhow!("reading the model: {e}"))
     }
 
     /// Render a node from a model-enriched run: `/container/value`

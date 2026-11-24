@@ -1,4 +1,5 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Provenance: where a value was read (the node and the command),
+//! and the origins a thread's topic carries as it is combined.
 
 use crate::thread::Position;
 
@@ -8,7 +9,7 @@ pub const ORIGIN_CAP: usize = 8;
 
 /// Where a value was read: a node, and the pipeline command (1-based
 /// ordinal of the top-level command; 0 = branch level) during which
-/// it was read. The coordinate a capsa's provenance is made of.
+/// it was read. The coordinate a thread's provenance is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Origin {
     pub position: Position,
@@ -88,7 +89,7 @@ impl Origins {
 /// out again.
 /// The parts are shared, never copied: a register holding a list
 /// pushed from a sub-pipeline carries a part per item, and every
-/// capsa of the context clones the register at every command, so
+/// thread of the context clones the register at every command, so
 /// a clone of the tree is a reference count, not a walk.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Prov {

@@ -5,7 +5,7 @@
 //! `qua --resident`, which materializes the source once in a
 //! background process keyed by the target set and answers later
 //! queries from the standing arbor. `quai` sends the combined query
-//! text (its macro table prepended) and wraps the rendered lines as
+//! text (its fragment table prepended) and wraps the rendered lines as
 //! [`Cell`]s.
 //!
 //! The win is a *shared, persistent* hot arbor: it survives `quai`
@@ -28,7 +28,7 @@ pub struct DaemonExecutor {
     /// so the daemon reads the clock per query — which keeps the
     /// session reusable across `quai` restarts.
     pinned_now: Option<String>,
-    /// Semantics flags forwarded verbatim (`--allow-shell`, …).
+    /// Semantics flags forwarded verbatim (`--quantifier-bound`, …).
     flags: Vec<String>,
 }
 
@@ -36,7 +36,6 @@ impl DaemonExecutor {
     pub fn new(
         paths: Vec<PathBuf>,
         pinned_now: Option<String>,
-        allow_shell: bool,
         hidden: bool,
         no_ignore: bool,
         graft: bool,
@@ -55,9 +54,8 @@ impl DaemonExecutor {
             flags.push("--model".to_string());
             flags.push(f.display().to_string());
         }
-        // The shell gate travels as the `sh=shell:` mount among the
-        // raw inputs; `--allow-shell` is retired.
-        let _ = allow_shell;
+        // (The shell gate travels as the `sh=shell:` mount among the
+        // raw inputs.)
         if hidden {
             flags.push("--hidden".to_string());
         }
@@ -82,6 +80,16 @@ impl DaemonExecutor {
             pinned_now,
             flags,
         })
+    }
+
+    /// More options for every `qua` the executor starts, as the
+    /// command line writes them: the session's seed, its diagnostics
+    /// level, its mappings. Eight options were forwarded and these
+    /// were not, so `quai --daemon --seed 7` answered another number
+    /// at every line.
+    pub fn with_flags(mut self, more: Vec<String>) -> Self {
+        self.flags.extend(more);
+        self
     }
 }
 
@@ -110,6 +118,10 @@ impl DaemonExecutor {
         let mut cmd = Command::new(&self.qua);
         if resident {
             cmd.arg("--resident");
+            // this session's lines share one memory in the resident
+            // session, as they always did; a plain `qua --resident`
+            // client has a session of its own
+            cmd.env("QUARB_RESIDENT_SESSION", "quai");
         }
         if let Some(iso) = &self.pinned_now {
             cmd.arg("--now").arg(iso);
@@ -127,8 +139,24 @@ impl DaemonExecutor {
                 self.qua.display()
             )
         })?;
+        // What `qua` told beside its answer is passed on (it was
+        // read only when the run failed, so an answer's warning was
+        // dropped); of a failed run, every line but the last, which
+        // is the refusal itself.
+        let told = String::from_utf8_lossy(&out.stderr);
+        let told = told.trim_end();
         if !out.status.success() {
-            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+            let (before, refusal) = match told.rsplit_once('\n') {
+                Some((before, last)) => (before, last),
+                None => ("", told),
+            };
+            if !before.is_empty() {
+                eprintln!("{before}");
+            }
+            bail!("{}", refusal.trim());
+        }
+        if !told.is_empty() {
+            eprintln!("{told}");
         }
         Ok(String::from_utf8_lossy(&out.stdout)
             .lines()

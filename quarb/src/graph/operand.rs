@@ -1,4 +1,6 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! An operand read at a node: the paths, projections and
+//! subcontexts a predicate or a join condition evaluates on the
+//! node under test.
 
 use super::navigate::ref_nodes;
 use super::*;
@@ -44,14 +46,10 @@ pub(crate) fn node_scalar(adapter: &impl AstAdapter, node: NodeId) -> Value {
     adapter.name(node).map_or(Value::Null, Value::Str)
 }
 
-/// The node set a bare node operand denotes — a path from the
-/// current node (the anchor's rule), a correlation context
-/// reference, the invoking position — deduplicated, in
-/// walk order. The node side of the cross-capsa read.
 /// The nodes a relative path reaches from the operand's base: from
 /// each anchor node, the steps walked under the witness in force
-/// (the tuple under test in a predicate, else the capsa's), the
-/// capsa's topic reachable as `$_` in the path's predicates, the
+/// (the tuple under test in a predicate, else the thread's), the
+/// thread's topic reachable as `$_` in the path's predicates, the
 /// members cleared (a path reads the node, not the group), deduped.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rel_nodes(
@@ -93,6 +91,10 @@ pub(crate) fn rel_nodes(
     nodes
 }
 
+/// The node set a bare node operand denotes — a path from the
+/// current node (the anchor's rule), a correlation context
+/// reference, the invoking position — deduplicated, in
+/// walk order. The node side of the cross-thread read.
 pub(crate) fn operand_nodes(
     adapter: &impl AstAdapter,
     node: NodeId,
@@ -187,7 +189,7 @@ pub(crate) fn eval_operand_at(
     scope: Scope<'_, GraphExt>,
 ) -> Vec<Value> {
     let scope = at_witness(scope, bound);
-    eval_operand(adapter, &GraphExt::at(node), operand, trace, scope)
+    eval_operand(adapter, &GraphExt::continuing(node), operand, trace, scope)
 }
 
 pub(crate) fn operand_value_at(
@@ -199,7 +201,7 @@ pub(crate) fn operand_value_at(
     scope: Scope<'_, GraphExt>,
 ) -> Value {
     let scope = at_witness(scope, bound);
-    operand_value(adapter, &GraphExt::at(node), expr, trace, scope)
+    operand_value(adapter, &GraphExt::continuing(node), expr, trace, scope)
 }
 
 pub(crate) fn eval_pred_expr_at(
@@ -212,7 +214,7 @@ pub(crate) fn eval_pred_expr_at(
 ) -> bool {
     let scope = at_witness(scope, bound);
     crate::value::ambient::with_keying(|| {
-        eval_pred_expr(adapter, &GraphExt::at(node), e, trace, scope)
+        eval_pred_expr(adapter, &GraphExt::continuing(node), e, trace, scope)
     })
 }
 
@@ -229,7 +231,12 @@ pub(crate) fn eval_join_condition_at(
 ) -> bool {
     let scope = at_witness(scope, bound);
     crate::value::ambient::with_keying(|| {
-        crate::pipeline::operand::eval_join_condition(adapter, &GraphExt::at(node), e, trace, scope)
-            == Some(true)
+        crate::pipeline::operand::eval_join_condition(
+            adapter,
+            &GraphExt::continuing(node),
+            e,
+            trace,
+            scope,
+        ) == Some(true)
     })
 }

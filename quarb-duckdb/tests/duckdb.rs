@@ -101,7 +101,7 @@ fn non_text_columns_decode() {
 // A step reads the rows it lands on (`WHERE key IN (…)`), not the
 // table; the answers are those of a table read whole.
 #[test]
-fn hops_read_by_key() {
+fn steps_read_by_key() {
     let path = fixture();
     let v = |q: &str| {
         let a = DuckdbAdapter::open(&path).unwrap();

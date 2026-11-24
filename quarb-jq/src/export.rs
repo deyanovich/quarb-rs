@@ -8,9 +8,9 @@
 //!
 //! The translatable subset: child steps (`/name` → `.name`, `/*` →
 //! `.[]`), terminal value projections (bare `::`), predicates
-//! (comparisons, `and`/`or`/`not`, truthiness, `=~` → `test()`,
+//! (comparisons, `and`/`or`/`not`, truthiness, `==` → `test()`,
 //! `*=` → `contains()`, indexes and ranges), unions (`,`),
-//! `rec(...)` → object construction, and the aggregate family via
+//! `%(…)` → object construction, and the reducers after `@|` via
 //! the array-collect idiom (`count` → `length`, `sum` → `add`, …).
 //!
 //! Notes report the standing divergences (1-based vs 0-based
@@ -23,8 +23,7 @@ use quarb::{AstAdapter, NodeId, Value};
 
 /// Translate a Quarb query to a jq filter.
 pub fn export(quarb: &str) -> Result<Translation, JqError> {
-    let arbor =
-        QueryArbor::parse(quarb).map_err(|e| JqError::Syntax(0, format!("parsing Quarb: {e}")))?;
+    let arbor = QueryArbor::parse(quarb).map_err(|e| JqError::Query(e.to_string()))?;
     if has_group(&arbor) {
         return Err(JqError::Syntax(
             0,
@@ -153,21 +152,18 @@ impl Exporter {
                 "the '{axis}' axis (jq navigates down one level at a time)"
             )));
         }
-        if self.prop(s, "leaf") == Some(Value::Bool(true)) {
-            return Err(JqError::Unsupported("the leaf anchor '$'".into()));
-        }
         if self.kid(s, "trait").is_some() {
             return Err(JqError::Unsupported("trait filters (<...>)".into()));
         }
-        // Positional predicates fold into the step's own indexing;
-        // expression predicates become select() after iteration.
+        // Ordinal predicates fold into the step's own indexing;
+        // conditional predicates become select() after iteration.
         let mut positional = String::new();
         let mut selects = Vec::new();
         for p in self.kids(s, "predicate") {
             match self.prop_s(p, "kind").as_str() {
                 "index" | "range" => {
                     if !positional.is_empty() {
-                        return Err(JqError::Unsupported("stacked positional predicates".into()));
+                        return Err(JqError::Unsupported("stacked ordinal predicates".into()));
                     }
                     positional = self.positional(p)?;
                 }
@@ -179,7 +175,7 @@ impl Exporter {
                 let name = self.prop_s(s, "matcher");
                 if !positional.is_empty() {
                     return Err(JqError::Unsupported(
-                        "a positional predicate on a named step".into(),
+                        "an ordinal predicate on a named step".into(),
                     ));
                 }
                 match quarb::item_index(&name) {
@@ -219,14 +215,14 @@ impl Exporter {
         Ok(out)
     }
 
-    /// A positional predicate as jq indexing/slicing on the array
+    /// An ordinal predicate as jq indexing/slicing on the array
     /// itself (replacing the `[]` iteration).
+    /// (A note stood here, "Quarb is 1-based and positions within
+    /// the whole step result; jq is 0-based per array". It named no
+    /// difference in the answers: a position at a child step is
+    /// counted among the nodes one origin reached, which is per
+    /// array, and the shift from one to zero is the translation.)
     fn positional(&mut self, p: NodeId) -> Result<String, JqError> {
-        self.notes.push(
-            "positional: Quarb is 1-based and positions within the whole \
-             step result; jq is 0-based per array"
-                .to_string(),
-        );
         match self.prop_s(p, "kind").as_str() {
             "index" => {
                 let n = match self.prop(p, "value") {
@@ -250,6 +246,19 @@ impl Exporter {
                 };
                 if from.is_some_and(|n| n < 0) || to.is_some_and(|n| n < 0) {
                     return Err(JqError::Unsupported("negative range ends".into()));
+                }
+                // a closed range is the ordinals it lists, in their
+                // order (ruling 2026-11-24): a slice keeps the
+                // array's order and has no stride
+                if self.prop(p, "stride").is_some() {
+                    return Err(JqError::Unsupported("a range with a stride".into()));
+                }
+                if let (Some(a), Some(b)) = (from, to)
+                    && (a > b || a == 0)
+                {
+                    return Err(JqError::Unsupported(
+                        "a range that runs backwards (a slice keeps the array's order)".into(),
+                    ));
                 }
                 let lo = from.map(|n| (n - 1).to_string()).unwrap_or_default();
                 let hi = to.map(|n| n.to_string()).unwrap_or_default();
@@ -311,29 +320,40 @@ impl Exporter {
                     "=" => format!("{l} == {r}"),
                     "!=" => format!("{l} != {r}"),
                     "<" | "<=" | ">" | ">=" => format!("{l} {op} {r}"),
-                    "==" | "=~" => format!("({l} | test({r}))"),
-                    "!==" | "!~" => format!("({l} | test({r}) | not)"),
+                    "==" => format!("({l} | test({r}))"),
+                    "!==" => format!("({l} | test({r}) | not)"),
                     "*=" => format!("({l} | contains({r}))"),
                     other => {
                         return Err(JqError::Unsupported(format!("the '{other}' comparison")));
                     }
                 })
             }
-            // A bare truthy operand.
+            // A bare truthy operand: Quarb's truthiness written out,
+            // everything but null, false, 0 and "" (ruling
+            // 2026-11-24: an exact form is the translation; it was
+            // jq's own truthiness with a note, which keeps 0 and "").
             _ => {
-                self.notes
-                    .push("truthiness: 0 and \"\" are falsy in Quarb but truthy in jq".to_string());
-                self.operand(e)
+                let read = self.operand(e)?;
+                Ok(format!(
+                    "({read} | . != null and . != false and . != 0 and . != \"\")"
+                ))
             }
         }
     }
 
     fn operand(&mut self, o: NodeId) -> Result<String, JqError> {
         match self.kind(o).as_str() {
+            // A literal as jq reads it: a string through the JSON
+            // string encoder, the null as the word. A text was
+            // written between quotes as it stood, so a quote ended
+            // it, a backslash escaped what followed (`"a\b"` read a
+            // backspace, a regex's `\\b` a word boundary), and the
+            // null literal was written as nothing.
             "literal" => {
                 let v = self.prop(o, "value").unwrap_or(Value::Null);
                 Ok(match self.prop_s(o, "type").as_str() {
-                    "text" => format!("\"{}\"", v),
+                    "text" => jq_string(&v.to_string()),
+                    "null" => "null".to_string(),
                     _ => v.to_string(),
                 })
             }
@@ -365,7 +385,7 @@ impl Exporter {
                 })
             }
             other => Err(JqError::Unsupported(format!(
-                "the '{other}' operand (registers, topics, and captures are Quarb-side state)"
+                "the '{other}' operand (pushed values, topics and captures are Quarb-side state)"
             ))),
         }
     }
@@ -386,7 +406,7 @@ impl Exporter {
                 match name.as_str() {
                     "upper" => Ok(format!("{input} | ascii_upcase")),
                     "lower" => Ok(format!("{input} | ascii_downcase")),
-                    "rec" | "record" => {
+                    "rec" => {
                         let fields = self.record_fields(s)?;
                         Ok(format!("{input} | {{{fields}}}"))
                     }
@@ -397,11 +417,14 @@ impl Exporter {
             }
             "agg" => {
                 let name = self.prop_s(s, "name");
-                self.notes.push(
-                    "array collect: jq boxes the stream into one array for the aggregate"
-                        .to_string(),
-                );
+                // (jq boxes the stream into one array for the command
+                // after `@|`, and the two answer alike: nothing is
+                // said of it, ruling 2026-11-24)
                 Ok(match name.as_str() {
+                    // `@| @`, the one list of the stream, is jq's
+                    // array constructor: what the bridge that reads
+                    // jq writes for `[…]`
+                    "@" => format!("[{input}]"),
                     "count" => format!("[{input}] | length"),
                     "sum" => format!("[{input}] | add"),
                     "min" => format!("[{input}] | min"),
@@ -421,26 +444,28 @@ impl Exporter {
                             .kid(s, "literal")
                             .map(|l| self.prop_s(l, "value"))
                             .unwrap_or_default();
-                        format!("[{input}] | join(\"{sep}\")")
+                        format!("[{input}] | join({})", jq_string(&sep))
                     }
                     other => {
-                        return Err(JqError::Unsupported(format!("the '{other}' aggregate")));
+                        return Err(JqError::Unsupported(format!(
+                            "the '{other}' command after '@|'"
+                        )));
                     }
                 })
             }
             "select" => {
                 let p = self.arbor.children(s)[0];
                 let pos = self.positional(p)?;
-                // Positional selection over the whole stream: collect.
+                // Selection by ordinal over the whole stream: collect.
                 Ok(format!("[{input}] | .{pos}"))
             }
             other => Err(JqError::Unsupported(format!(
-                "the '{other}' command (registers and grouping are Quarb-side state)"
+                "the '{other}' command (pushes and grouping are Quarb-side state)"
             ))),
         }
     }
 
-    /// `rec(...)` fields: auto-named path projections and
+    /// A record's fields (`%(…)`): auto-named path projections and
     /// literal-name/value pairs.
     fn record_fields(&mut self, s: NodeId) -> Result<String, JqError> {
         let kids = self.arbor.children(s);
@@ -480,4 +505,24 @@ fn quote_jq_field(name: &str) -> String {
     } else {
         format!("\"{name}\"")
     }
+}
+
+/// A text as a jq string literal: the JSON string encoding, which
+/// jq reads back as the same text.
+fn jq_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }

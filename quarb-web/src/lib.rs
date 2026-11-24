@@ -1076,7 +1076,7 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
     fn graph_declarations(&self) -> Vec<quarb::GraphDeclaration> {
         vec![quarb::GraphDeclaration {
             scope: "//page".to_string(),
-            hop: "->link".to_string(),
+            step: "->link".to_string(),
             measures: vec!["pagerank".to_string()],
         }]
     }
@@ -1084,11 +1084,11 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
     fn graph_measure(
         &self,
         _scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
-        if hop != "->link" || measure != "pagerank" {
+        if step != "->link" || measure != "pagerank" {
             return None;
         }
         nodes
@@ -1304,9 +1304,6 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
         self.page_for_url(id)
     }
 
-    /// `//page`, `//dir`, `//tag`, `//category` below the root, the
-    /// sites, a site, a container, or a directory, from the store's
-    /// rank order — no walk of the tree.
     /// A page's subtree is its document (the text reading's sections
     /// and paragraphs): no page, dir, redirect, tag, category or
     /// resource stands below a page, a redirect, a resource or any
@@ -1333,6 +1330,9 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
         }
     }
 
+    /// `//page`, `//dir`, `//tag`, `//category` below the root, the
+    /// sites, a site, a container, or a directory, from the store's
+    /// rank order — no walk of the tree.
     fn descendants_named(&self, id: NodeId, name: &str) -> Option<Vec<(NodeId, usize)>> {
         let kind = kind_named(name)?;
         let sites: Vec<SiteId> = self.store.catalog().sites.iter().map(|s| s.id).collect();

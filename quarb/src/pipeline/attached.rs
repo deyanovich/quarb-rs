@@ -1,7 +1,7 @@
 //! The attached regulae (spec: Attached Regulae): values a push
 //! attaches to the node the thread stands at, read by every thread
 //! through the node's identity. Part of the executor: see
-//! `exec/mod.rs`.
+//! `pipeline/mod.rs`.
 //!
 //! The store is the run's: it lives in [`RunState`] as long as the
 //! query does and is never written to the data. Reads see the

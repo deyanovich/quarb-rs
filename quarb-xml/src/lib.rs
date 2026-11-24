@@ -205,14 +205,14 @@ impl XmlAdapter {
         })
     }
 
-    /// A locator path to `node`, like `/library/book[2]/author`, for
-    /// rendering. A `[n]` index is added only to disambiguate
-    /// same-tag siblings.
     /// The element carrying `id` / `xml:id` = `id`, if any.
     pub fn node_by_id(&self, id: &str) -> Option<NodeId> {
         self.ids.get(id).copied()
     }
 
+    /// A locator path to `node`, like `/library/book[2]/author`, for
+    /// rendering. A `[n]` index is added only to disambiguate
+    /// same-tag siblings.
     pub fn locator(&self, node: NodeId) -> String {
         let mut segments = Vec::new();
         let mut cur = Some(node);
@@ -388,6 +388,12 @@ impl AstAdapter for XmlAdapter {
         Some(Value::Str(self.nodes[node.0 as usize].text.clone()))
     }
 
+    /// The `:::` keys this adapter answers (`:meta` lists the ones
+    /// a node answers).
+    fn metadata_catalogue(&self) -> &'static [&'static str] {
+        &["tag", "local-name", "ns-prefix", "n-attrs", "texts"]
+    }
+
     /// `:::tag`, `:::local-name`, `:::ns-prefix`, and `:::n-attrs`
     /// — facts about the element, never its data: attributes are
     /// properties (`::pages`), text is the bare projection.
@@ -396,12 +402,6 @@ impl AstAdapter for XmlAdapter {
     /// list of the element's immediate text runs, no child
     /// element's text in it; each run with its white space
     /// collapsed and trimmed, null where there is none.
-    /// The `:::` keys this adapter answers (`:meta` lists the ones
-    /// a node answers).
-    fn metadata_catalogue(&self) -> &'static [&'static str] {
-        &["tag", "local-name", "ns-prefix", "n-attrs", "texts"]
-    }
-
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
         match key {

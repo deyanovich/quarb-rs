@@ -252,7 +252,7 @@ fn scipy_and_sklearn_by_reflection_beside_the_declared_commands() {
         vec!["0.5"]
     );
     // An estimator: constructed with its options, the method over the
-    // matrix; the labels come back by position through `| @`.
+    // matrix; the labels come back by ordinal through `| @`.
     let out = run(r#"/rows/* | %(::book; ::x; ::y) @| sklearn:cluster.KMeans.fit_predict(2; --random-state=0 --n-init=1) @| @ @| count"#)
         .unwrap();
     assert_eq!(out, vec!["4"]);

@@ -1,4 +1,6 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! The comparisons the operators run: ordering and equality over
+//! values, the set tests, the pattern and glob matches, and the
+//! equality index a list is probed through.
 
 use crate::stdlib::UnitScale;
 use crate::stdlib::text::regex_test;
@@ -45,11 +47,6 @@ pub(crate) fn retype_shaped_lit(op: &Operand, v: Value, scale: UnitScale) -> Val
     v
 }
 
-/// Compare two values under `op`. A list operand reads as a set:
-/// `=` asks whether any element equals the other side (membership),
-/// `!=` whether none does (its complement), and the ordering,
-/// pattern and substring operators whether any element satisfies
-/// them; two lists are equal when they match element by element.
 /// The set behind a large list of strings used as a membership
 /// operand: built once per list and kept while the list lives
 /// (`Arc` identity), so `[$_ = $.set]` over thousands of rows
@@ -89,7 +86,18 @@ pub(crate) fn set_probe(ys: &std::sync::Arc<Vec<Value>>, needle: &str) -> Option
     })
 }
 
+/// Compare two values under `op`. A list operand reads as a set:
+/// `=` asks whether any element equals the other side (membership),
+/// `!=` whether none does (its complement), and the ordering,
+/// pattern and substring operators whether any element satisfies
+/// them; two lists are equal when they match element by element.
 pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
+    // `!*=` is the negation of the whole substring test (ruling
+    // 2026-11-23): true wherever `*=` is false, a null side among
+    // those cases.
+    if op == CmpOp::NotContains {
+        return !compare(a, CmpOp::Contains, b, scale);
+    }
     // A projector compares as its bare key's text (spec:
     // Projection Value, draft 164).
     if let Value::Projection { key, .. } = a {
@@ -132,11 +140,20 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
         // rule multi-valued projections have); `=` and `!=` beside a
         // value distribute too, the idiomatic membership being the
         // containment comparison `VALUE <<= LIST`.
+        // (A null item compares false, as it does where the
+        // comparison is a value (spec, A list operand: "a null
+        // element comparing false"): the predicate handed it to the
+        // scalar rule, where a null is unequal to everything, so
+        // `[@(null) != 1]` held and `(@(null) != 1) | any` did not.)
         (Value::List(xs), _) => {
-            return xs.iter().any(|x| compare(x, op, b, scale));
+            return xs
+                .iter()
+                .any(|x| !matches!(x, Value::Null) && compare(x, op, b, scale));
         }
         (_, Value::List(ys)) => {
-            return ys.iter().any(|y| compare(a, op, y, scale));
+            return ys
+                .iter()
+                .any(|y| !matches!(y, Value::Null) && compare(a, op, y, scale));
         }
         _ => {}
     }
@@ -164,7 +181,11 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
             (Value::Null, _) | (_, Value::Null) => false,
             _ => a.to_string().contains(&b.to_string()),
         },
-        CmpOp::Within | CmpOp::Encloses | CmpOp::NotWithin | CmpOp::NotEncloses => {
+        CmpOp::Within
+        | CmpOp::Encloses
+        | CmpOp::NotWithin
+        | CmpOp::NotEncloses
+        | CmpOp::NotContains => {
             unreachable!("handled above")
         }
     }
@@ -174,7 +195,7 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
 /// and a scalar it distributes, a list of booleans in the list's
 /// order, from either side (`@(22; 38) > 35` → `@(false; true)`,
 /// `35 < @(22; 38)` alike), a null element comparing false; between
-/// two lists the ordering comparisons zip by position, shapes
+/// two lists the ordering comparisons zip item by item, shapes
 /// agreeing, where `=` and `!=` stay whole-value equality (a list is
 /// a value); the regex `==` / `!==` distributes with the list on the
 /// left only, a list in the pattern slot refused. Two scalars are
@@ -216,7 +237,7 @@ pub(crate) fn compare_value(
             }
             if xs.len() != ys.len() {
                 return Err(format!(
-                    "the lists differ in length, {} against {}; a comparison zips them by position",
+                    "the lists differ in length, {} against {}; a comparison zips them item by item",
                     xs.len(),
                     ys.len()
                 ));
@@ -261,10 +282,20 @@ pub(crate) fn within(a: &Value, b: &Value, scale: UnitScale) -> bool {
         }
         Value::Period { .. } | Value::Instant { .. } | Value::Str(_) => {
             let container = b.calendar_reading();
+            // On a scalar the containment is equality (spec:
+            // Containment), and text is a scalar whatever it also
+            // reads as: text of four to six digits reads as a year,
+            // the number beside it has no calendar reading, and
+            // `1999 <<= "1999"` was false where `123 <<= "123"` is
+            // true (so `2024 !<<= "2024"` was true).
+            let text = matches!(b, Value::Str(_));
             match container {
                 Some(c) => match a.calendar_reading() {
-                    Some(p) => c.start <= p.start && p.end() <= c.end(),
-                    None => false,
+                    Some(p) => {
+                        (c.start <= p.start && p.end() <= c.end())
+                            || (text && value_eq(a, b, scale))
+                    }
+                    None => text && value_eq(a, b, scale),
                 },
                 // text that is no period: itself alone
                 None => value_eq(a, b, scale),

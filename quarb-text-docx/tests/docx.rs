@@ -350,9 +350,9 @@ fn citation_fields_and_the_sources_part() {
     const SOURCES: &str = r#"<?xml version="1.0"?>
 <b:Sources xmlns:b="http://schemas.openxmlformats.org/officeDocument/2006/bibliography">
   <b:Source><b:Tag>Gib76</b:Tag><b:SourceType>Book</b:SourceType>
-    <b:Author><b:Author><b:NameList><b:Person><b:Last>Gibbon</b:Last><b:First>Edward</b:First></b:Person></b:NameList></b:Author></b:Author>
-    <b:Title>The History of the Decline and Fall of the Roman Empire</b:Title>
-    <b:Year>1776</b:Year><b:City>London</b:City><b:Publisher>Strahan &amp; Cadell</b:Publisher></b:Source>
+    <b:Author><b:Author><b:NameList><b:Person><b:Last>Alighieri</b:Last><b:First>Dante</b:First></b:Person></b:NameList></b:Author></b:Author>
+    <b:Title>La divina commedia</b:Title>
+    <b:Year>1791</b:Year><b:City>Rome</b:City><b:Publisher>Fulgoni</b:Publisher></b:Source>
   <b:Source><b:Tag>Her</b:Tag><b:SourceType>Book</b:SourceType>
     <b:Author><b:Author><b:Corporate>Herodotus</b:Corporate></b:Author></b:Author>
     <b:Title>The Histories</b:Title></b:Source>
@@ -360,11 +360,11 @@ fn citation_fields_and_the_sources_part() {
     <b:Author><b:Author><b:NameList><b:Person><b:Last>Homer</b:Last></b:Person></b:NameList></b:Author></b:Author>
     <b:Title>The Iliad</b:Title><b:JournalName>Epics</b:JournalName></b:Source>
 </b:Sources>"#;
-    let body = "<w:p><w:r><w:t xml:space=\"preserve\">Gibbon says so </w:t></w:r>\
+    let body = "<w:p><w:r><w:t xml:space=\"preserve\">Alighieri says so </w:t></w:r>\
         <w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
         <w:r><w:instrText xml:space=\"preserve\"> CITATION Gib76 \\l 1033 \\p 15 </w:instrText></w:r>\
         <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>\
-        <w:r><w:t>(Gibbon, 1776, p. 15)</w:t></w:r>\
+        <w:r><w:t>(Alighieri, 1791, p. 15)</w:t></w:r>\
         <w:r><w:fldChar w:fldCharType=\"end\"/></w:r>\
         <w:r><w:t xml:space=\"preserve\"> and Herodotus </w:t></w:r>\
         <w:fldSimple w:instr=\" CITATION Her \\l 1033 \"><w:r><w:t>(Herodotus)</w:t></w:r></w:fldSimple>\
@@ -375,7 +375,7 @@ fn citation_fields_and_the_sources_part() {
         <w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
         <w:r><w:instrText xml:space=\"preserve\"> BIBLIOGRAPHY </w:instrText></w:r>\
         <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>\
-        <w:r><w:t>Gibbon, E. (1776). The History.</w:t></w:r></w:p>\
+        <w:r><w:t>Alighieri, D. (1791). La divina commedia.</w:t></w:r></w:p>\
         <w:p><w:r><w:t>Herodotus. The Histories.</w:t></w:r>\
         <w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>\
         <w:p><w:r><w:t>Closing words.</w:t></w:r></w:p>";
@@ -404,7 +404,7 @@ fn citation_fields_and_the_sources_part() {
     assert_eq!(
         values(&m, "//paragraph[1]::"),
         [
-            "Gibbon says so (Gibbon, 1776, p. 15) and Herodotus (Herodotus) and a ghost (Twain, 1883)."
+            "Alighieri says so (Alighieri, 1791, p. 15) and Herodotus (Herodotus) and a ghost (Twain, 1883)."
         ]
     );
     // The sources: tag, authors "Last, First" (a corporate name
@@ -412,12 +412,9 @@ fn citation_fields_and_the_sources_part() {
     assert_eq!(values(&m, "//bib::onym"), ["Gib76", "Her", "Hom"]);
     assert_eq!(
         values(&m, "//bib::auctor"),
-        ["Gibbon, Edward", "Herodotus", "Homer"]
+        ["Alighieri, Dante", "Herodotus", "Homer"]
     );
-    assert_eq!(
-        values(&m, "//bib[::officina]::officina"),
-        ["Strahan & Cadell"]
-    );
+    assert_eq!(values(&m, "//bib[::officina]::officina"), ["Fulgoni"]);
     assert_eq!(
         values(&m, "//bib:::genus"),
         ["liber", "liber", "commentarius"]
@@ -426,7 +423,7 @@ fn citation_fields_and_the_sources_part() {
     // Resolution in-document: the arrow, the two linters.
     assert_eq!(
         values(&m, "//cit[::target = \"Gib76\"]->*::titulus"),
-        ["The History of the Decline and Fall of the Roman Empire"]
+        ["La divina commedia"]
     );
     assert_eq!(values(&m, "//cit<dangling>::target"), ["Twa83"]);
     assert_eq!(values(&m, "//bib[!<-cit]::onym"), ["Hom"]);
@@ -759,7 +756,7 @@ fn the_bibliography_field_keeps_the_text_around_it() {
         <w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
         <w:r><w:instrText> BIBLIOGRAPHY </w:instrText></w:r>\
         <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>\
-        <w:r><w:t>Gibbon, E. (1776). The Decline and Fall.</w:t></w:r></w:p>\
+        <w:r><w:t>Alighieri, D. (1791). La divina commedia.</w:t></w:r></w:p>\
         <w:p><w:r><w:t>Herodotus. The Histories.</w:t></w:r>\
         <w:r><w:fldChar w:fldCharType=\"end\"/></w:r>\
         <w:r><w:t> End of the list.</w:t></w:r></w:p>";
@@ -773,7 +770,7 @@ fn the_bibliography_field_keeps_the_text_around_it() {
         <w:r><w:fldChar w:fldCharType=\"begin\"/></w:r>\
         <w:r><w:instrText> BIBLIOGRAPHY </w:instrText></w:r>\
         <w:r><w:fldChar w:fldCharType=\"separate\"/></w:r>\
-        <w:r><w:t>Gibbon, E. (1776).</w:t></w:r>\
+        <w:r><w:t>Alighieri, D. (1791).</w:t></w:r>\
         <w:r><w:fldChar w:fldCharType=\"end\"/></w:r>\
         <w:r><w:t>above.</w:t></w:r></w:p>";
     let m = parse(&docx(one)).unwrap();

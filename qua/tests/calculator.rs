@@ -146,8 +146,9 @@ fn keys_and_values_split_a_record_and_a_frame() {
     );
     assert!(refuse("= @(%(a = 1); 2) | keys").contains("not all records"));
     assert!(refuse("= @(1; 2) | keys").contains("not all records"));
-    // (a stream of values crosses as the list it is)
-    assert!(refuse("= 7 | values").contains("not all records"));
+    // a value that is no list is named by its own kind (the review
+    // of 2026-11-23: it crossed as a list of one, "this list")
+    assert!(refuse("= 7 | values").contains("not a number"));
 }
 
 #[test]
@@ -166,12 +167,12 @@ fn the_pairwise_record_constructor() {
         one(r#"= 1 | .k(@("a"; "b")) | .v(@(1; 2)) | %($.k = $.v)"#),
         "%(a = 1; b = 2)"
     );
-    // (the keys filed first: a push sets the topic to what it pushes)
+    // (the keys pushed first: a push sets the topic to what it pushes)
     assert_eq!(
         one(r#"= @("a"; "b") | .k | @(1; 2) | %($.k = $_)"#),
         "%(a = 1; b = 2)"
     );
-    // the round trip: the record filed first, since a push sets the
+    // the round trip: the record pushed first, since a push sets the
     // topic to what it pushes (`.k(keys)` would leave the keys)
     assert_eq!(
         one("= %(a = 1; b = 2) | .r | keys | .k | $.r | values | %($.k = $_)"),
@@ -210,7 +211,7 @@ fn transpose_yields_a_matrix_of_one_type() {
         "#(@(1; 2; 3);\n  @(4; 5; 6))"
     );
     // a frame transposes to a frame: the header as the column
-    // `column`, each old row a column numbered by position; its
+    // `column`, each old row a column numbered by ordinal; its
     // column reading (a record of lists) and its row reading (a
     // list of records) the same way; `| values` keeps the matrix
     assert_eq!(
@@ -229,7 +230,7 @@ fn transpose_yields_a_matrix_of_one_type() {
         one("= #(@(a; b); %(1; 2)) | values | transpose"),
         "#(@(1);\n  @(2))"
     );
-    // a ragged grid refuses by position
+    // a ragged grid refuses by ordinal
     assert!(refuse("= @(@(1); @(2; 3)) | transpose").contains("row 2 holds 2"));
 }
 

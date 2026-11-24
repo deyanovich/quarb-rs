@@ -138,7 +138,7 @@ impl Attachment for () {
     }
 }
 
-/// One entry in a capsa's register: the value, where it was read
+/// One entry in a thread's register: the value, where it was read
 /// (`prov`), and where it was pushed (`site`).
 #[derive(Clone)]
 pub(crate) struct Reg {
@@ -168,7 +168,7 @@ pub(crate) struct Thread<X: Attachment> {
     /// `@| group` alongside the list topic so keyed aggregates on
     /// `|` can work per group and `@| ungroup` can flatten back.
     pub(crate) members: Vec<Thread<X>>,
-    /// The groups of the last successful `=~` match in a filter
+    /// The groups of the last successful pattern match in a filter
     /// command (`$1` … `$9`); empty until one matches.
     pub(crate) captures: Vec<String>,
     /// The named groups of that match (`%+`), as `(name, text)`.
@@ -178,6 +178,25 @@ pub(crate) struct Thread<X: Attachment> {
 }
 
 impl<X: Attachment> Thread<X> {
+    /// The one thread a reduction leaves: a register, a topic and its
+    /// provenance at an attachment, with no members and no captures.
+    pub(crate) fn reduced(
+        ext: X,
+        register: Vec<Reg>,
+        topic: Option<Value>,
+        prov: Prov,
+    ) -> Thread<X> {
+        Thread {
+            register,
+            topic,
+            prov,
+            members: Vec::new(),
+            captures: Vec::new(),
+            named: Vec::new(),
+            ext,
+        }
+    }
+
     /// A thread carrying nothing but its attachment and a topic.
     pub(crate) fn bare(ext: X, topic: Option<Value>) -> Thread<X> {
         Thread {
@@ -188,6 +207,25 @@ impl<X: Attachment> Thread<X> {
             captures: Vec::new(),
             named: Vec::new(),
             ext,
+        }
+    }
+}
+
+impl<X: Attachment + Clone> Thread<X> {
+    /// This thread with another topic and provenance: its register,
+    /// its captures and its attachment, and no members. (The fields
+    /// were written out at each of the places a command answers
+    /// several threads for one, and a field added to the thread was
+    /// added to each.)
+    pub(crate) fn with_topic(&self, topic: Option<Value>, prov: Prov) -> Thread<X> {
+        Thread {
+            register: self.register.clone(),
+            topic,
+            prov,
+            members: Vec::new(),
+            captures: self.captures.clone(),
+            named: self.named.clone(),
+            ext: self.ext.clone(),
         }
     }
 }

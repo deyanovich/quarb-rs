@@ -1,10 +1,10 @@
-//! The session: a macro table where each accepted line becomes
+//! The session: a fragment table where each accepted line becomes
 //! `def &N: <line> ;`, evaluated through an [`Executor`] and persisted
 //! through a [`Store`].
 //!
 //! History is the language's own reuse mechanism, not a bolted-on
 //! cell store: line 3 is the fragment `&3`, continued through the pipe
-//! (`&3 | /name::`, `&3 | [pred]`, `&3 @| count`). Frozen recall
+//! (`&3 | /name::`, `&3 @| [pred]`, `&3 @| count`). Frozen recall
 //! (`&N#`) replays a line's captured footprint; the live/version-
 //! pinned variants sharpen once a re-materializing executor (the
 //! daemon) is in play.
@@ -16,7 +16,7 @@ use std::collections::HashMap;
 pub struct Session {
     executor: Box<dyn Executor>,
     store: Box<dyn Store>,
-    /// The macro table as definition text, re-parsed per query
+    /// The fragment table as definition text, re-parsed per query
     /// (`def &1: …;\n …`). Kept as text so it seeds from `--defs`,
     /// round-trips for display, and persists trivially.
     defs_text: String,
@@ -32,7 +32,7 @@ pub struct Session {
 
 impl Session {
     /// Build a session over an executor and a store, restoring any
-    /// persisted macro history from the store.
+    /// persisted fragment history from the store.
     pub fn new(executor: Box<dyn Executor>, store: Box<dyn Store>) -> Session {
         let state = store.load().unwrap_or_default();
         let line_no = state.line_no.max(1);
@@ -85,20 +85,38 @@ impl Session {
     }
 
     /// Swap the executor under a running session — an in-session
-    /// remount (`:mount`). History and the macro table stay: `&N`
+    /// remount (`:mount`). History and the fragment table stay: `&N`
     /// re-runs against the new source set.
     pub fn set_executor(&mut self, executor: Box<dyn Executor>) {
         self.executor = executor;
     }
 
-    /// Seed the macro table from a `--defs` file (validated first).
+    /// Seed the fragment table from a `--defs` file (validated first).
     /// Stored stripped of `#` comment lines: the table is prepended
     /// to query text, and the query lexer has no comment syntax.
+    ///
+    /// The statements are added to what the table holds, a model's
+    /// definitions and then a `--defs` file's: the table was assigned,
+    /// so the second seeding dropped the first, and a persisted
+    /// session lost its own definitions at every start. What the
+    /// table holds already is not added again.
     pub fn seed_defs(&mut self, text: &str) -> Result<()> {
         quarb::parse_defs(text).context("parsing --defs")?;
-        self.defs_text = format!("{}\n", quarb::strip_defs_comments(text));
+        let stripped = quarb::strip_defs_comments(text);
+        if !stripped.trim().is_empty() && self.defs_text.contains(stripped.trim()) {
+            return Ok(());
+        }
+        let candidate = format!("{}{}\n", self.defs_text, stripped);
+        quarb::parse_defs(&candidate).context("parsing --defs")?;
+        self.defs_text = candidate;
         self.persist();
         Ok(())
+    }
+
+    /// Whether a line closes with a session push, `| ,name`, asked of
+    /// the parsed line with the session's definitions in scope.
+    pub fn closes_with_session_push(&self, line: &str) -> bool {
+        quarb::closes_with_session_push(&self.combined(line))
     }
 
     /// Add a `def`/`macro` line to the table (validated first). Unlike
@@ -117,7 +135,7 @@ impl Session {
         Ok(())
     }
 
-    /// The line with the macro table prepended, so history refs
+    /// The line with the fragment table prepended, so history refs
     /// resolve inline.
     fn combined(&self, line: &str) -> String {
         if self.defs_text.is_empty() {
@@ -127,12 +145,28 @@ impl Session {
         }
     }
 
+    /// A line's result, an engine error's position told in the line
+    /// as it was written: the table stands in front of the line that
+    /// runs, and its length was counted in (one line was refused "at
+    /// character 19" as a session's first and "at character 91" as
+    /// its fourth).
+    fn in_line<T>(&self, result: Result<T>) -> Result<T> {
+        if self.defs_text.is_empty() {
+            return result;
+        }
+        let before = self.defs_text.chars().count() + 1;
+        result.map_err(|e| match e.downcast::<quarb::QuarbError>() {
+            Ok(q) => q.in_text_after(before).into(),
+            Err(e) => e,
+        })
+    }
+
     /// Evaluate a line against the standing arbor (`&N`). Pure —
     /// history is not touched (a failed line commits nothing).
     pub fn eval(&self, line: &str) -> Result<Vec<Cell>> {
         let q = self.combined(line);
         self.within_budget(&q)?;
-        self.executor.run(&q)
+        self.in_line(self.executor.run(&q))
     }
 
     /// Evaluate a line, and when its closing command is `@| pretty`,
@@ -142,11 +176,11 @@ impl Session {
     pub fn eval_table(&self, line: &str) -> Result<(Vec<Cell>, Option<String>)> {
         let q = self.combined(line);
         self.within_budget(&q)?;
-        if quarb::closes_with_table(&q) {
+        self.in_line(if quarb::closes_with_table(&q) {
             self.executor.run_table(&q)
         } else {
-            Ok((self.executor.run(&q)?, None))
-        }
+            self.executor.run(&q).map(|cells| (cells, None))
+        })
     }
 
     /// Evaluate a line and hand back its rich form beside the cells
@@ -155,7 +189,7 @@ impl Session {
     pub fn eval_rich(&self, line: &str) -> Result<(Vec<Cell>, Option<String>)> {
         let q = self.combined(line);
         self.within_budget(&q)?;
-        self.executor.run_rich(&q)
+        self.in_line(self.executor.run_rich(&q))
     }
 
     /// The rich form of values already in hand (a frozen `&N#`
@@ -244,7 +278,7 @@ impl Session {
     pub fn eval_fresh(&self, line: &str) -> Result<Vec<Cell>> {
         let q = self.combined(line);
         self.within_budget(&q)?;
-        self.executor.run_fresh(&q)
+        self.in_line(self.executor.run_fresh(&q))
     }
 
     /// Run a line and render its results as exportable markup
@@ -261,7 +295,7 @@ impl Session {
 
     /// Register an accepted line as `&N` and capture its output as the
     /// frozen footprint for `&N#`. Returns whether the line's shape
-    /// could be a macro body (so `&N` will resolve); either way the
+    /// could be a fragment body (so `&N` will resolve); either way the
     /// line number advances so labels track what the user saw.
     pub fn commit(&mut self, line: &str, snapshot: Vec<Cell>) -> bool {
         self.snapshots.insert(self.line_no, snapshot);
@@ -277,6 +311,29 @@ impl Session {
         referenceable
     }
 
+    /// `&N# | …` — line N's frozen footprint as the head of a
+    /// pipeline: the captured cells as literals, one cell the value
+    /// itself, several a list spread into one thread each (a node
+    /// cell its locator as text), then the tail. The query every
+    /// host of a session runs for such a line.
+    pub fn frozen_head_query(&self, n: usize, tail: &str) -> std::result::Result<String, String> {
+        let cells = self
+            .frozen(n)
+            .ok_or_else(|| format!("&{n}# has no captured result (line {n} hasn't run)"))?;
+        let lits: Vec<String> = cells
+            .iter()
+            .map(|c| match c {
+                Cell::Value(v) => v.to_quarb(),
+                Cell::Node(s) => quarb::Value::Str(s.clone()).to_quarb(),
+            })
+            .collect();
+        let head = match lits.as_slice() {
+            [one] => one.clone(),
+            many => format!("@({}) | ...", many.join("; ")),
+        };
+        Ok(format!("= {head} {tail}"))
+    }
+
     /// The frozen output of line `n`, if captured — what a `&N#`
     /// recall replays.
     pub fn frozen(&self, n: usize) -> Option<&Vec<Cell>> {
@@ -284,7 +341,7 @@ impl Session {
     }
 
     /// Record a frozen-recall line: it takes the next number and keeps
-    /// its own snapshot, but is not itself a referenceable macro body.
+    /// its own snapshot, but is not itself a referenceable fragment body.
     pub fn record_frozen(&mut self, snapshot: Vec<Cell>) {
         self.snapshots.insert(self.line_no, snapshot);
         self.line_no += 1;
@@ -313,12 +370,12 @@ impl Session {
         self.line_no
     }
 
-    /// The macro history text, for a `:history` command.
+    /// The fragment history text, for a `:history` command.
     pub fn history(&self) -> &str {
         &self.defs_text
     }
 
-    /// Replace the macro history and line counter — restoring a
+    /// Replace the fragment history and line counter — restoring a
     /// persisted session (e.g. from the browser's localStorage). Frozen
     /// snapshots are not restored; they regenerate on re-run.
     pub fn restore(&mut self, defs_text: String, line_no: usize) {
@@ -326,7 +383,7 @@ impl Session {
         self.line_no = line_no.max(1);
     }
 
-    /// Clear the macro history and restart line numbering.
+    /// Clear the fragment history and restart line numbering.
     pub fn reset(&mut self) {
         self.defs_text.clear();
         self.snapshots.clear();
@@ -359,4 +416,31 @@ mod tests {
         assert!(s.history().contains("def &a"));
         assert!(s.history().contains("def &b"));
     }
+}
+
+/// `&N#` / `&N!` heading a line, alone or before a pipe tail
+/// (`&4# | ,df`, `&4! | count`): N, the suffix, and the tail from its
+/// pipe (empty when the reference stands alone). The session reads
+/// the two suffixes, not the engine, whose lexer has no `#` and
+/// whose `!` marks a data-aware macro. One reading for every host:
+/// the terminal's had it alone, and the browser's refused `&3# |
+/// count` and handed `&3! | count` to the engine.
+pub fn history_head(line: &str) -> Option<(usize, char, &str)> {
+    let rest = line.trim().strip_prefix('&')?;
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits == 0 {
+        return None;
+    }
+    let n: usize = rest[..digits].parse().ok()?;
+    let rest = &rest[digits..];
+    let suffix = rest.chars().next().filter(|c| matches!(c, '#' | '!'))?;
+    let tail = rest[1..].trim_start();
+    if !(tail.is_empty()
+        || tail.starts_with('|')
+        || tail.starts_with("@|")
+        || tail.starts_with("*__"))
+    {
+        return None;
+    }
+    Some((n, suffix, tail))
 }

@@ -8,16 +8,16 @@ pip install quai
 quai data.json
 ```
 
-`quai` opens a session over one or more sources and holds it. Each
-line you run is labelled `&1`, `&2`, … — and every label is a
-reusable *macro*: not the printed value, but the *query* that produced
-it, ready to continue through the pipe. It is the notebook loop, cell
-by cell, except a cell is a path into your data.
+`quai` opens a session over one or more sources and holds it. Each line
+you run is labelled `&1`, `&2`, … — and every label is a reusable
+*fragment*: not the printed value, but the *query* that produced it,
+ready to continue through the pipe. It is the notebook loop, cell by
+cell, except a cell is a path into your data.
 
 ```
 &1  /teams/*/members/*
     /teams/1/members/1  ⋮  (every member, across all teams, one path)
-&2  &1 | [/langs/*:: = 'Go'] | /name::
+&2  &1 @| [/langs/*:: = 'Go'] | /name::
     ada
     eu
 &3  &1 @| count

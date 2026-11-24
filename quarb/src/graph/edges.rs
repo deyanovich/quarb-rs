@@ -38,7 +38,7 @@ pub enum Collect {
 /// the label it names (`None` for a wildcard) and the name algebra
 /// on it (`->(a || !b)`).
 #[derive(Clone, Debug)]
-pub struct Hop {
+pub struct EdgeStep {
     pub collect: Collect,
     pub label: Option<String>,
     pub labels: Vec<LabelClause>,
@@ -49,7 +49,7 @@ pub struct Hop {
     pub filter: Option<Box<crate::syntax::ast::Step>>,
 }
 
-impl Hop {
+impl EdgeStep {
     /// A bare wildcard (`->*`, `--*`, `~*`): the step that skips the
     /// references an edge declaration consumed (spec: Edge rows).
     fn wild(&self) -> bool {
@@ -103,7 +103,7 @@ impl Hop {
 /// group, `(->road|->rail)`) and the `--weight` option.
 #[derive(Clone, Debug)]
 pub struct EdgesSpec {
-    pub hops: Vec<Hop>,
+    pub steps: Vec<EdgeStep>,
     pub weight: Option<Weight>,
 }
 
@@ -210,11 +210,11 @@ pub enum GraphTable {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphDeclaration {
     pub scope: String,
-    pub hop: String,
+    pub step: String,
     pub measures: Vec<String>,
 }
 
-fn hop_of(step: &crate::syntax::ast::Step) -> Result<Hop, String> {
+fn edge_step_of(step: &crate::syntax::ast::Step) -> Result<EdgeStep, String> {
     let filter =
         (!step.predicates.is_empty() || !step.traits.is_empty()).then(|| Box::new(step.clone()));
     let collect = match step.axis {
@@ -222,14 +222,14 @@ fn hop_of(step: &crate::syntax::ast::Step) -> Result<Hop, String> {
         Axis::InLink => Collect::In,
         Axis::BothLink => Collect::Both,
         Axis::Any => Collect::Any,
-        _ => return Err(hop_message()),
+        _ => return Err(step_message()),
     };
     let label = match &step.matcher {
         Matcher::Name(l) => Some(l.clone()),
         Matcher::Any => None,
-        _ => return Err(hop_message()),
+        _ => return Err(step_message()),
     };
-    Ok(Hop {
+    Ok(EdgeStep {
         collect,
         label,
         labels: step.labels.clone(),
@@ -272,7 +272,7 @@ impl GraphTable {
         let mut coefficient = false;
         let mut resolution = 1.0f64;
         let mut spec = EdgesSpec {
-            hops: Vec::new(),
+            steps: Vec::new(),
             weight: None,
         };
         let mut damping = quarb_lib_graph::DAMPING;
@@ -463,19 +463,37 @@ impl GraphTable {
                     steps,
                     projection: None,
                     ..
-                }) if spec.hops.is_empty() => match steps.as_slice() {
-                    [PathElem::Step(step)] => spec.hops.push(hop_of(step)?),
+                }) if spec.steps.is_empty() => match steps.as_slice() {
+                    [PathElem::Step(step)] => spec.steps.push(edge_step_of(step)?),
                     // `(->road|->rail)`: the alternatives of a plain
                     // group, each one step — the table forms; the
                     // library takes one step (label algebra inside it)
                     [PathElem::Group(g)]
                         if !library && g.quant.min == 1 && g.quant.max == Some(1) =>
                     {
+                        // The group lends its alternatives and nothing
+                        // else: a guard, a trait, a reach selector or a
+                        // budget written on it was dropped in silence
+                        // (`edges((->x|->y)[P])` answered every edge).
+                        // Each step carries its own condition.
+                        if !g.predicates.is_empty()
+                            || !g.traits.is_empty()
+                            || !g.more.is_empty()
+                            || g.quant.budget.is_some()
+                            || g.reach != crate::syntax::ast::Reach::All
+                        {
+                            return Err(
+                                "edges reads the alternatives of a group, each one step, and \
+                                 nothing written on the group: put a condition or a trait on \
+                                 each step, 'edges((->road[P]|->rail[P]))'"
+                                    .to_string(),
+                            );
+                        }
                         for alt in &g.alts {
                             let [PathElem::Step(step)] = alt.as_slice() else {
-                                return Err(hop_message());
+                                return Err(step_message());
                             };
-                            spec.hops.push(hop_of(step)?);
+                            spec.steps.push(edge_step_of(step)?);
                         }
                     }
                     [PathElem::Group(_)] if library => {
@@ -483,13 +501,13 @@ impl GraphTable {
                             "{shown} takes one step (->link, --road, ->*, ~*, ->(a || b)); write the labels' algebra inside it, not an alternation of steps"
                         ));
                     }
-                    _ => return Err(hop_message()),
+                    _ => return Err(step_message()),
                 },
-                _ => return Err(hop_message()),
+                _ => return Err(step_message()),
             }
         }
-        if spec.hops.is_empty() {
-            spec.hops.push(Hop {
+        if spec.steps.is_empty() {
+            spec.steps.push(EdgeStep {
                 collect: Collect::Out,
                 label: None,
                 labels: Vec::new(),
@@ -638,7 +656,7 @@ impl GraphTable {
     pub(crate) fn fingerprint(&self) -> String {
         let spec = self
             .spec()
-            .map(|s| format!("{:?} {:?}", s.hops, s.weight))
+            .map(|s| format!("{:?} {:?}", s.steps, s.weight))
             .unwrap_or_default();
         let options = match self {
             GraphTable::Pagerank {
@@ -662,14 +680,16 @@ impl GraphTable {
     }
 }
 
-fn hop_message() -> String {
+fn step_message() -> String {
     "edges takes the collecting step as its operand: edges(->road) the outgoing road edges, \
      edges(<-road) the incoming, edges(--road) either way, edges(~*) every edge the navop \
      wildcard walks; bare edges is edges(->*)"
         .to_string()
 }
 
-/// One stored edge of the induced subgraph.
+/// One stored edge of the induced subgraph. (Copied where a step's
+/// brackets name one candidate twice, `[1; 1]`.)
+#[derive(Clone)]
 pub(crate) struct Row {
     from: NodeId,
     to: NodeId,
@@ -703,7 +723,7 @@ fn collect_rows(
 ) -> (Vec<Row>, bool) {
     let inside: HashSet<NodeId> = nodes.iter().copied().collect();
     let mut rows: Vec<Row> = Vec::new();
-    let mut seen: HashSet<(NodeId, String, NodeId, Option<NodeId>)> = HashSet::new();
+    let mut seen: HashSet<crate::graph::navigate::EdgeKey> = HashSet::new();
     // a candidate edge: the row and the node the step arrives at,
     // the topic of the step's predicate
     let mut push = |rows: &mut Vec<Row>,
@@ -723,7 +743,7 @@ fn collect_rows(
         }
     };
     let mut directed = true;
-    for hop in &spec.hops {
+    for edge_step in &spec.steps {
         // The edges into a node, over a source that cannot walk its
         // links back, are read off the forward links of the set (the
         // user, 2026-11-10): the table holds the edges among the
@@ -731,15 +751,17 @@ fn collect_rows(
         // nothing is short. (The collection was refused, as the walk
         // forms `<-x`, `--x` are and stay: a walk leaves the set.)
         let incoming: Option<HashMap<NodeId, Vec<(String, NodeId, Option<NodeId>)>>> = {
-            let named = if hop.labels.is_empty() {
-                hop.label.as_deref()
+            let named = if edge_step.labels.is_empty() {
+                edge_step.label.as_deref()
             } else {
                 None
             };
-            (matches!(hop.collect, Collect::In | Collect::Both | Collect::Any)
-                && nodes
-                    .iter()
-                    .any(|&n| adapter.backlinks_unsupported(n, named)))
+            (matches!(
+                edge_step.collect,
+                Collect::In | Collect::Both | Collect::Any
+            ) && nodes
+                .iter()
+                .any(|&n| adapter.backlinks_unsupported(n, named)))
             .then(|| {
                 let mut into: HashMap<NodeId, Vec<(String, NodeId, Option<NodeId>)>> =
                     HashMap::new();
@@ -756,10 +778,15 @@ fn collect_rows(
         let mut found: Vec<(Row, NodeId)> = Vec::new();
         for &n in nodes {
             let from_here = found.len();
-            if matches!(hop.collect, Collect::Out | Collect::Both | Collect::Any) {
+            if matches!(
+                edge_step.collect,
+                Collect::Out | Collect::Both | Collect::Any
+            ) {
                 let rows = adapter.edge_rows(n);
-                for (label, t, row) in hop.select(&rows).into_iter().cloned() {
-                    if inside.contains(&t) && !(hop.wild() && adapter.link_consumed(n, &label)) {
+                for (label, t, row) in edge_step.select(&rows).into_iter().cloned() {
+                    if inside.contains(&t)
+                        && !(edge_step.wild() && adapter.link_consumed(n, &label))
+                    {
                         found.push((
                             Row {
                                 from: n,
@@ -773,13 +800,18 @@ fn collect_rows(
                     }
                 }
             }
-            if matches!(hop.collect, Collect::In | Collect::Both | Collect::Any) {
+            if matches!(
+                edge_step.collect,
+                Collect::In | Collect::Both | Collect::Any
+            ) {
                 let rows = match &incoming {
                     Some(into) => into.get(&n).cloned().unwrap_or_default(),
                     None => adapter.backlink_rows(n),
                 };
-                for (label, s, row) in hop.select(&rows).into_iter().cloned() {
-                    if inside.contains(&s) && !(hop.wild() && adapter.link_consumed(s, &label)) {
+                for (label, s, row) in edge_step.select(&rows).into_iter().cloned() {
+                    if inside.contains(&s)
+                        && !(edge_step.wild() && adapter.link_consumed(s, &label))
+                    {
                         found.push((
                             Row {
                                 from: s,
@@ -793,9 +825,9 @@ fn collect_rows(
                     }
                 }
             }
-            if hop.collect == Collect::Any
-                && hop.named(CHILD)
-                && hop
+            if edge_step.collect == Collect::Any
+                && edge_step.named(CHILD)
+                && edge_step
                     .labels
                     .iter()
                     .all(|c| c.matches(std::slice::from_ref(&CHILD.to_string())))
@@ -831,19 +863,21 @@ fn collect_rows(
             }
             // The step's predicate and traits, as a walk applies them
             // from this node: the node arrived at is the topic, `$-`
-            // the edge (spec: The graph library, draft.191), and a
-            // positional predicate counts among this node's edges
+            // the edge (spec: The graph library, draft.191), and an
+            // ordinal predicate counts among this node's edges
             // (ruling 2026-11-10: `edges(->*[..2])` keeps two edges
             // per source node, as the step keeps them in a path; the
             // predicates ran once over the edges of all the nodes
             // together, so it kept two edges in all).
-            if let Some(step) = &hop.filter {
+            if let Some(step) = &edge_step.filter {
                 let mut here = found.split_off(from_here);
                 here.retain(|(_, at)| {
                     crate::graph::steps::trait_clauses_ok(adapter, *at, &step.traits)
                 });
                 if !step.predicates.is_empty() {
-                    let state = crate::graph::navigate::GraphExt::at(n);
+                    let state = crate::graph::navigate::GraphExt::continuing(n);
+                    // (no thread takes a step here: `$THREAD` reads none)
+                    let _no_thread = crate::pipeline::stepping_as(None);
                     here = crate::graph::steps::apply_predicates(
                         adapter,
                         here,
@@ -863,7 +897,7 @@ fn collect_rows(
         for (r, _) in found {
             push(&mut rows, r.from, r.label, r.to, r.tree, r.row);
         }
-        if !matches!(hop.collect, Collect::Out | Collect::In) {
+        if !matches!(edge_step.collect, Collect::Out | Collect::In) {
             directed = false;
         }
     }
@@ -1245,7 +1279,7 @@ pub(crate) fn edge_weights(
                 unit: written,
                 scale: bv / mag,
                 written: unit.clone(),
-                rule: crate::syntax::ast::CostRule::Sum,
+                function: crate::syntax::ast::CostFunction::Sum,
             };
             rows.iter()
                 .map(|r| {

@@ -63,7 +63,7 @@ pub enum GclError {
         "gcplogs target: {0} (expected gcl:PROJECT?since=1h&filter=…&limit=N; \
          a mount must be bounded — give it since= and/or limit=)"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One log entry, decoded from the API's JSON.
@@ -165,14 +165,14 @@ fn parse_target(target: &str) -> Result<Target, GclError> {
     let rest = target
         .strip_prefix("gcl:")
         .or_else(|| target.strip_prefix("gcplogs:"))
-        .ok_or_else(|| GclError::Target(target.to_string()))?;
+        .ok_or_else(|| GclError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//");
     let (project, query) = match rest.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
     if project.is_empty() {
-        return Err(GclError::Target(target.to_string()));
+        return Err(GclError::Target(quarb::target::Quoted::of(target)));
     }
     let param = |k: &str| {
         query.and_then(|q| {
@@ -185,30 +185,33 @@ fn parse_target(target: &str) -> Result<Target, GclError> {
         && !is_duration(s)
         && parse_iso(s).is_none()
     {
-        return Err(GclError::Target(format!(
+        return Err(GclError::Target(quarb::target::Quoted::of(&format!(
             "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
-        )));
+        ))));
     }
     let until = param("until");
     if let Some(u) = &until
         && parse_iso(u).is_none()
     {
-        return Err(GclError::Target(format!("until={u}: not an ISO instant")));
+        return Err(GclError::Target(quarb::target::Quoted::of(&format!(
+            "until={u}: not an ISO instant"
+        ))));
     }
     let limit = match param("limit") {
         None => None,
-        Some(l) => Some(
-            l.parse::<u64>()
-                .map_err(|_| GclError::Target(format!("limit={l}: not a number")))?,
-        ),
+        Some(l) => Some(l.parse::<u64>().map_err(|_| {
+            GclError::Target(quarb::target::Quoted::of(&format!(
+                "limit={l}: not a number"
+            )))
+        })?),
     };
     // The explicit-cost gate: an unbounded mount is refused, with
     // the fix in the message.
     if since.is_none() && limit.is_none() {
-        return Err(GclError::Target(format!(
+        return Err(GclError::Target(quarb::target::Quoted::of(&format!(
             "{target}: unbounded — a busy project holds more logs than \
              you want to snapshot"
-        )));
+        ))));
     }
     Ok(Target {
         project: project.to_string(),
@@ -514,10 +517,13 @@ impl GclAdapter {
                 .collect(),
             Plan::Items(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field(f),
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

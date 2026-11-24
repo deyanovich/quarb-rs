@@ -7,7 +7,7 @@
 //! steps and total are `$steps` and `$total`, and the totals under
 //! every brace the list `@total`, with the same numbers (a `$` word
 //! is one value, the `@` word a list). `$STEPS` is the steps a
-//! thread has taken since the query began, and `$ORD` its ordinal:
+//! thread has taken since the query began, and `$THREAD` its ordinal:
 //! the globals of the language are in capitals. Until 0.73 a walk's
 //! four were read off the edge accessor (`$-:round`, `$-:steps`,
 //! `$-:total`, `$-:costs`), the round read the step count, a push
@@ -365,24 +365,17 @@ fn a_parenthesis_continues_its_thread_s_count() {
     );
 }
 
-/// `$ORD` is the thread's ordinal; the earlier spellings name it.
+/// `$THREAD` is the thread's ordinal, in capitals as a global of
+/// the language. (Its earlier spellings and the two ordinals in
+/// lower case: tests/ordinals.rs.)
 #[test]
 fn the_ordinal_is_in_capitals() {
-    assert_eq!(rows_of(MIXED, "/list/* | $ORD"), ["1", "2", "3"]);
-    for old in ["$ord", "$ordinal"] {
-        let e = refused(&format!("/a/b | {old}"));
-        assert!(
-            e.contains(&format!(
-                "'{old}' is retired: the thread's ordinal is '$ORD'"
-            )),
-            "{old}: {e}"
-        );
-    }
+    assert_eq!(rows_of(MIXED, "/list/* | $THREAD"), ["1", "2", "3"]);
 }
 
-/// An arithmetic expression in the brackets glued to a value is a
-/// position, and a lone accessor too; a comparison or a boolean is a
-/// condition, as it was. Position 0 and a position past the end are
+/// An arithmetic expression in the brackets glued to a value is an
+/// ordinal, and a lone accessor too; a comparison or a boolean is a
+/// condition, as it was. Ordinal 0 and an ordinal past the end are
 /// null. Until 0.73 `[$.k + 1]` was read as a condition, true of
 /// every item, and answered the whole list.
 #[test]
@@ -403,7 +396,7 @@ fn arithmetic_in_a_value_s_brackets_is_a_position() {
     assert_eq!(
         rows_of(
             MIXED,
-            "/list/*:: | %(p = $_; prev = @_[$ORD - 1]; next = @_[$ORD + 1]; me = @_[$ORD])"
+            "/list/*:: | %(p = $_; prev = @_[$THREAD - 1]; next = @_[$THREAD + 1]; me = @_[$THREAD])"
         ),
         [
             "%(p = 5; prev = null; next = 7; me = 5)",
@@ -414,7 +407,7 @@ fn arithmetic_in_a_value_s_brackets_is_a_position() {
     assert_eq!(
         rows_of(
             MIXED,
-            "/list/* | .x(::) | %(p = $.x; prev = #.:x[$ORD - 1])"
+            "/list/* | .x(::) | %(p = $.x; prev = #.:x[$THREAD - 1])"
         ),
         [
             "%(p = 5; prev = null)",
@@ -423,7 +416,7 @@ fn arithmetic_in_a_value_s_brackets_is_a_position() {
         ]
     );
     assert_eq!(
-        rows_of(MIXED, "/list/* | %(p = ::; prev = @@_[$ORD - 1]:name)"),
+        rows_of(MIXED, "/list/* | %(p = ::; prev = @@_[$THREAD - 1]:name)"),
         [
             "%(p = 5; prev = null)",
             r#"%(p = 7; prev = "1")"#,
@@ -434,8 +427,8 @@ fn arithmetic_in_a_value_s_brackets_is_a_position() {
 
 /// `-.`, the monus: the difference where it is zero or more, and
 /// zero where it would be negative, a quantity's zero in its unit;
-/// null where a side is null. A position computed with it stops at
-/// the edge, position 0 being null.
+/// null where a side is null. An ordinal computed with it stops at
+/// the edge, ordinal 0 being null.
 #[test]
 fn the_monus_stops_at_zero() {
     assert_eq!(rows("= 2 -. 5"), ["0"]);
@@ -448,7 +441,7 @@ fn the_monus_stops_at_zero() {
     // the minus before a number that opens with a dot is the minus
     assert_eq!(rows("= 5 - .5"), ["4.5"]);
     assert_eq!(
-        rows_of(MIXED, "/list/*:: | %(p = $_; back = @_[$ORD -. 2])"),
+        rows_of(MIXED, "/list/*:: | %(p = $_; back = @_[$THREAD -. 2])"),
         [
             "%(p = 5; back = null)",
             "%(p = 7; back = null)",
@@ -625,7 +618,7 @@ fn a_name_in_capitals_is_the_language_s() {
     let e = refused("= $FOO");
     assert!(
         e.contains("'$FOO': after '$' a name in capitals is the language's")
-            && e.contains("'$ORD' and '$STEPS'"),
+            && e.contains("'$THREAD' and '$STEPS'"),
         "{e}"
     );
 }

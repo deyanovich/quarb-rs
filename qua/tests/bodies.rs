@@ -4,7 +4,7 @@
 //! command may be headless (a built-in applied to the seed), a
 //! bare word in it names a command (never text), a command's own
 //! parentheses hold options where a bare word is a string. The
-//! aggregate push `| .name@(body)` files once on every capsa and
+//! aggregate push `| .name@(body)` files once on every thread and
 //! passes the context on; `@| %(…)` is the aggregate record; `@|
 //! %.` and `@| $.name` read the shared regulae once; every
 //! reduction keeps the regulae its inputs share.
@@ -96,7 +96,7 @@ fn the_aggregate_push_files_once_on_every_capsa_and_passes_the_context_on() {
         values("/w/* | :: | .total@(count) | %(w = $_; total = $.total) @| [1..2]"),
         vec!["%(w = \"tom\"; total = 6)", "%(w = \"tom\"; total = 6)"]
     );
-    // A second body sees the same stream and the regula just filed.
+    // A second body sees the same stream and the regula just pushed.
     assert_eq!(
         values("/w/* | :: | .total@(count) | .unique@(unique | count) @| %."),
         vec!["%(total = 6; unique = 3)"]
@@ -133,7 +133,7 @@ fn the_aggregate_record_builds_from_the_context_as_a_whole() {
         values("/w/* | :: | .total@(count) @| %%(unique = unique | count)"),
         vec!["%(total = 6; unique = 3)"]
     );
-    // The field bodies may read the register every capsa shares.
+    // The field bodies may read the register every thread shares.
     assert_eq!(
         values("/w/* | :: | .total@(count) @| %(share = unique | count | ($_ div $.total))"),
         vec!["%(share = 0.5)"]
@@ -147,12 +147,12 @@ fn register_accessors_after_the_aggregation_pipe_read_once() {
         values("/w/* | :: | .total@(count) @| %."),
         vec!["%(total = 6)"]
     );
-    // After `|` they read per capsa, as before.
+    // After `|` they read per thread, as before.
     assert_eq!(
         values("/w/* | :: | .total@(count) | $.total @| count"),
         vec!["6"]
     );
-    // Only what every capsa shares: a per-capsa push is not shared.
+    // Only what every thread shares: a per-thread push is not shared.
     assert_eq!(
         values("/w/* | :: | .w | .total@(count) @| %."),
         vec!["%(total = 6)"]
@@ -164,18 +164,18 @@ fn register_accessors_after_the_aggregation_pipe_read_once() {
 
 #[test]
 fn a_reduction_keeps_the_regulae_its_inputs_share() {
-    // The filed total survives the reduction.
+    // The pushed total survives the reduction.
     assert_eq!(
         values("/w/* | :: | .total@(count) @| unique @| count | %(unique = $_; total = $.total)"),
         vec!["%(unique = 3; total = 6)"]
     );
-    // A single capsa keeps its whole register across an aggregate.
+    // A single thread keeps its whole register across an aggregate.
     assert_eq!(
         values("/n/* | :: | .seven @| count | %."),
         vec!["%(seven = 7)"]
     );
     assert_eq!(values("/n/* | :: | .seven @| sum | $.seven"), vec!["7"]);
-    // Rows that filed different values share nothing under the name.
+    // Rows that pushed different values share nothing under the name.
     assert_eq!(
         values("/p/* | ::x | .x | ::k | .k @| count | %."),
         vec!["%()"]
@@ -189,7 +189,7 @@ fn a_reduction_keeps_the_regulae_its_inputs_share() {
 #[test]
 fn the_aggregate_push_stays_out_of_expression_pipes() {
     let err = refuse("/w/* | :: | .n(($_ | .t@(count)))");
-    assert!(err.contains("pushes belong to real capsae"), "{err}");
+    assert!(err.contains("a push goes into a thread's capsa"), "{err}");
 }
 
 /// A field group glued to an opener is a value group, not the

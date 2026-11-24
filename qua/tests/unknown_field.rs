@@ -124,8 +124,8 @@ fn a_field_some_record_has_is_quiet() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
-/// A predicate reads the field as any expression does, the bare test
-/// of presence included: quiet where a record has the field, told of
+/// A predicate reads the field as any expression does, the flag
+/// predicate included: quiet where a record has the field, told of
 /// where none has, as a node's property is.
 #[test]
 fn a_predicate_reads_the_field() {

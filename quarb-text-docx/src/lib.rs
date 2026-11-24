@@ -42,7 +42,7 @@
 //! - Citations: Word's `CITATION tag \p 15` field (fldSimple or
 //!   the fldChar run sequence) is a `cit` mark with `::target`
 //!   the source tag and `::locator` the `\p` value; its cached
-//!   result ("(Gibbon, 1776)") stays prose, as an atrep cite
+//!   result ("(Alighieri, 1791)") stays prose, as an atrep cite
 //!   span's text does. The sources list — the `b:Sources` custom
 //!   XML part Word keeps beside the body — lowers to one `bib`
 //!   per `b:Source`, the tag as `::onym`, the campi under the

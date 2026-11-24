@@ -256,18 +256,18 @@ impl AstAdapter for Declaring {
     fn graph_declarations(&self) -> Vec<quarb::GraphDeclaration> {
         vec![quarb::GraphDeclaration {
             scope: "//page".into(),
-            hop: "->link".into(),
+            step: "->link".into(),
             measures: vec!["pagerank".into()],
         }]
     }
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
-        assert_eq!((scope, hop, measure), ("//page", "->link", "pagerank"));
+        assert_eq!((scope, step, measure), ("//page", "->link", "pagerank"));
         Some(
             nodes
                 .iter()
@@ -289,7 +289,7 @@ fn declared_graphs_read_through_a_mount() {
     let decls = m.graph_declarations();
     assert_eq!(decls.len(), 1);
     assert_eq!(decls[0].scope, "/site//page");
-    assert_eq!(decls[0].hop, "->link");
+    assert_eq!(decls[0].step, "->link");
     // the stored measure, through the mount's ids
     let pages: Vec<NodeId> = m.children(m.children(m.root())[0]);
     assert_eq!(pages.len(), 2);

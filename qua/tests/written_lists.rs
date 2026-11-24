@@ -139,7 +139,7 @@ fn what_the_data_decides_is_left_to_the_run() {
     for (q, answer, warned) in [
         // threads handed by a path
         ("= 1 | (^/books/*::year @| sum)", "1065", false),
-        // a position names an item
+        // an ordinal names an item
         ("/books/* @| (@@_[1] @| count)", "1", false),
         // the top level, outside parentheses
         ("= @(3; 1; 2) @| count", "1", false),

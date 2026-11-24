@@ -1,8 +1,8 @@
-//! The name of a list item is its position, counted from one, in
-//! every source that names items by position (ruling 2026-11-14):
+//! The name of a list item is its ordinal, counted from one, in
+//! every source that names items by ordinal (ruling 2026-11-14):
 //! `/shelves/1` is the first shelf and `:name` agrees with `:index`.
 //! Until 0.63 the name counted from zero while the index and every
-//! position counted from one. A reference the document itself
+//! ordinal counted from one. A reference the document itself
 //! writes (a JSON Pointer) counts as its standard does, from zero,
 //! and lands on the node named one higher.
 

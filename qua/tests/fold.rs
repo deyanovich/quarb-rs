@@ -2,7 +2,7 @@
 //! `@|{.name}` partitions the context by the regula's value and runs
 //! the aggregation-pipe command per partition as `@|` runs it over the
 //! whole context; `@|{.}` folds by the last push, `@|{.-1}` and
-//! `@|{.2}` by position; a mark's node is the fold's position; null
+//! `@|{.2}` by ordinal; a mark's node is the fold's position; null
 //! is a group; `@|` is unchanged.
 
 use quarb::{QueryResult, Value};
@@ -102,12 +102,12 @@ fn a_fold_by_position_and_the_null_group() {
 fn the_fold_s_selector_is_refused_when_misspelled() {
     assert!(err("/books/* | .g(::genre) @| {.g} count").contains("glued to the pipe"));
     assert!(err("/books/* | .g(::genre) @|{g} count").contains("names a regula as the capsa does"));
-    assert!(err("/books/* | .g(::genre) @|{.5} count").contains("no regula at position"));
-    // the dot forms count the value side alone, as `$.` does, and a
-    // position past the capsa refuses at parse time, the recall too
-    assert!(err("/books/* | .b | /tags/* @|{.} count").contains("no regula at position '.'"));
-    assert!(err("/books/* | .g(::genre) | $.3").contains("no regula at position '.3'"));
-    assert!(err("/books/* | $.").contains("no regula at position '.'"));
+    assert!(err("/books/* | .g(::genre) @|{.5} count").contains("no regula has the ordinal"));
+    // the dot forms count the value side alone, as `$.` does, and an
+    // ordinal past the thread refuses at parse time, the recall too
+    assert!(err("/books/* | .b | /tags/* @|{.} count").contains("no regula has the ordinal '.'"));
+    assert!(err("/books/* | .g(::genre) | $.3").contains("no regula has the ordinal '.3'"));
+    assert!(err("/books/* | $.").contains("no regula has the ordinal '.'"));
     assert_eq!(
         rows("/books/* | .g(::genre) | .y(::year) | $.-2 @| unique"),
         vec!["epic", "novel", "tragedy"]

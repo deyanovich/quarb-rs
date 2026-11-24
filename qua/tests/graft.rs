@@ -222,9 +222,9 @@ fn readings_refuse_what_they_do_not_read() {
 }
 
 #[test]
-fn a_graft_inside_a_subcontext_opens_the_way_for_a_hop() {
+fn a_graft_inside_a_subcontext_opens_the_way_for_a_step() {
     // The static mode along an inline pipe: after graft the thread
-    // stands on the parsed root, and the next stage may step.
+    // stands on the parsed root, and the next command may step.
     assert_eq!(
         run("/rows/* | %(id = ::id; t = (::body | graft(json) | /t::))").unwrap(),
         vec![
@@ -237,7 +237,7 @@ fn a_graft_inside_a_subcontext_opens_the_way_for_a_hop() {
         run("/rows/*[(::body | graft(json) | /t::) = 2]/id::").unwrap(),
         vec!["2"]
     );
-    // ... and a step with nothing filed before it still refuses.
+    // ... and a step with nothing pushed before it still refuses.
     let e = refuse("/rows/* | %(t = (::body | /t::))");
     assert!(e.contains("cannot navigate in value mode"), "{e}");
 }

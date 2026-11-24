@@ -281,11 +281,13 @@ impl CsvAdapter {
             .delimiter(delimiter)
             .flexible(true)
             .from_reader(text.as_bytes());
-        let columns: Vec<String> = reader
+        let header: Vec<String> = reader
             .headers()?
             .iter()
             .map(|h| h.trim().to_string())
             .collect();
+        // a name used twice, or left empty, reads by its place
+        let columns = quarb::adapter::header_names(&header, None);
         let width = columns.len();
         let mut rows = Vec::new();
         let mut fields = Vec::new();
@@ -456,15 +458,15 @@ impl AstAdapter for CsvAdapter {
         true
     }
 
-    /// `:::columns` (root), `:::n-rows` (root), `:::delimiter` and
-    /// `:::decimal` (root, as decided), `:::n-fields` (row), and any
-    /// column by name.
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["delimiter", "decimal", "columns", "n-rows", "n-fields"]
     }
 
+    /// `:::columns` (root), `:::n-rows` (root), `:::delimiter` and
+    /// `:::decimal` (root, as decided), `:::n-fields` (row), and any
+    /// column by name.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         if node.0 == 0 {
             match key {
@@ -616,11 +618,13 @@ impl CsvStream {
                 std::fs::File::open(path)?,
                 data_start,
             ));
-        let columns: Vec<String> = reader
+        let header: Vec<String> = reader
             .headers()?
             .iter()
             .map(|h| h.trim().to_string())
             .collect();
+        // a name used twice, or left empty, reads by its place
+        let columns = quarb::adapter::header_names(&header, None);
         let mut offsets = Vec::new();
         let mut record = csv::ByteRecord::new();
         while reader.read_byte_record(&mut record)? {

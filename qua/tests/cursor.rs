@@ -193,12 +193,12 @@ fn marks_are_regulae() {
     assert_eq!(ok(&d, &format!("{q}@.")), "@(10)\n@(20)");
     assert_eq!(ok(&d, &format!("{q}%.")), "%(v = 10)\n%(v = 20)");
     assert_eq!(ok(&d, &format!("{q}%.*")), "%(v = 10)\n%(v = 20)");
-    // Positions count per side: the first value, the first and
+    // Ordinals count per side: the first value, the first and
     // second reference.
     assert_eq!(ok(&d, &format!("{q}$.1")), "10\n20");
     assert_eq!(ok(&d, &format!("{q}$$.1::k")), "1\n1");
     assert_eq!(ok(&d, &format!("{q}$$.2::v")), "10\n20");
-    // A name reads whatever was filed under it last: a reference
+    // A name reads whatever was pushed under it last: a reference
     // prints as its locator, is of type node, and `-->` resolves it.
     assert_eq!(ok(&d, "/a/*[::k = 1] | .A | /b/* | $.A"), "/a/1\n/a/1");
     assert_eq!(

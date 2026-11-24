@@ -83,15 +83,14 @@ const COMMANDS: &[Synopsis] = &[
     },
     kind!(
         "step",
-        "a step: its axis, its matcher, whether it is a leaf anchor; the traits and the predicates beneath",
+        "a step: its axis, its matcher; the traits and the predicates beneath",
         [
             op(
                 "axis",
                 "the axis as spelled: /, //, \\, \\\\, >, <, ->, <-, --, ~, ~~",
                 true
             ),
-            op("matcher", "the name, a glob, or *", true),
-            op("leaf", "true for a leaf anchor", false)
+            op("matcher", "the name, a glob, or *", true)
         ]
     ),
     kind!(
@@ -149,22 +148,27 @@ const COMMANDS: &[Synopsis] = &[
     ),
     kind!(
         "predicate",
-        "a predicate: the condition beneath, or a position by its kind and values",
+        "a predicate: the condition beneath, or an ordinal predicate by its kind and values",
         [
             op(
                 "kind",
                 "expr (the default), index, range, positions or computed",
                 false
             ),
-            op("value", "the index, for an index predicate", false),
+            op("value", "the ordinal, for the kind index", false),
             op("from", "the range's start", false),
-            op("to", "the range's end", false)
+            op("to", "the range's end", false),
+            op("stride", "the range's stride, between two bounds", false)
         ]
     ),
     kind!(
         "compare",
         "a comparison: its operator; the two operands beneath",
-        [op("op", "=, !=, <, <=, >, >=, ==, !==, *=, <<=, >>=", true)]
+        [op(
+            "op",
+            "=, !=, <, <=, >, >=, ==, !==, *=, !*=, <<=, >>=, !<<=, !>>=",
+            true
+        )]
     ),
     kind!("and", "a conjunction of the two conditions beneath", []),
     kind!("or", "a disjunction of the two conditions beneath", []),
@@ -217,10 +221,10 @@ const COMMANDS: &[Synopsis] = &[
         ]
     ),
     kind!("expr", "an expression command: the operand beneath", []),
-    kind!("filter", "a per-capsa filter: the condition beneath", []),
+    kind!("filter", "the thread filter: the condition beneath", []),
     kind!(
         "select",
-        "a positional selection: the predicate beneath",
+        "a selection by ordinal: the predicate beneath",
         []
     ),
     kind!(
@@ -235,7 +239,7 @@ const COMMANDS: &[Synopsis] = &[
     kind!(
         "arith",
         "an arithmetic expression: its operator; the two operands beneath",
-        [op("op", "+, -, *, /, idiv, mod", true)]
+        [op("op", "+, -, -., *, div, idiv, mod, x", true)]
     ),
     kind!(
         "concat",
@@ -398,6 +402,17 @@ fn built(kind: &str, ops: Vec<Value>) -> Result<Form, String> {
             }
             i += 1;
         } else {
+            // the third operand of a step was its leaf anchor until
+            // 0.74 (retired, ruling 2026-11-24): a value there that
+            // is no child is told so, and not as a child of the
+            // wrong kind
+            if kind == "step" && !is_child(&v) && !matches!(v, Value::Null) {
+                return Err(
+                    "the leaf anchor is retired: build the predicate, '[:is-leaf]', beneath \
+                     the step"
+                        .to_string(),
+                );
+            }
             rest.push(v);
         }
     }
@@ -474,7 +489,6 @@ impl Form {
                 labels: Vec::new(),
                 traits: Vec::new(),
                 predicates: Vec::new(),
-                leaf: false,
             })),
             "group" => Form::Elem(PathElem::Group(Group {
                 alts: Vec::new(),
@@ -482,13 +496,13 @@ impl Form {
                     min: 1,
                     max: Some(1),
                     budget: None,
-                    rule: None,
+                    function: None,
                 },
                 more: Vec::new(),
                 predicates: Vec::new(),
                 traits: Vec::new(),
                 reach: Reach::All,
-                marks: Vec::new(),
+                selectors: Vec::new(),
             })),
             "mark" => Form::Elem(PathElem::Mark(None)),
             "push" => Form::Command(Command::Push(None)),
@@ -557,7 +571,7 @@ impl Form {
                 expr: Box::new(Operand::Topic),
                 commands: Vec::new(),
             }),
-            "map" => Form::Command(Command::Map(Box::new(Command::Push(None)))),
+            "map" => Form::Command(Command::Iterate(Box::new(Command::Push(None)))),
             "repeat" => Form::Command(Command::Repeat {
                 command: Box::new(Command::Push(None)),
                 min: 1,
@@ -866,10 +880,10 @@ impl Form {
                 count(0, "no children")?;
                 Form::Command(Command::Recall(r))
             }
-            Form::Command(Command::Map(_)) => {
+            Form::Command(Command::Iterate(_)) => {
                 count(1, "one command")?;
                 let c = children.into_iter().next().expect("one");
-                Form::Command(Command::Map(Box::new(
+                Form::Command(Command::Iterate(Box::new(
                     as_command(c).map_err(|c| cannot(&c))?,
                 )))
             }

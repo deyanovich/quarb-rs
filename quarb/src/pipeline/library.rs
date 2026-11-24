@@ -19,7 +19,7 @@ use crate::value::Value;
 /// Which pipe a command rides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pipe {
-    /// `| lib:cmd` — once per capsa, the topic the input.
+    /// `| lib:cmd` — once per thread, the topic the input.
     Plain,
     /// `@| lib:cmd` — once over the context, the stream the input.
     Agg,

@@ -298,18 +298,26 @@ impl QueryArbor {
     }
 
     fn walk_group(&mut self, g: &Group, parent: usize) {
-        let mut props = vec![("min".to_string(), Value::Int(g.quant.min as i64))];
-        if let Some(max) = g.quant.max {
+        // the bounds of the count brace, wherever it stands among the
+        // braces (they were read off the first brace: `{;300_EUR}{1;3}`
+        // reflected a minimum of 0 and no maximum); a group with
+        // budgets alone counts from zero with no ceiling
+        let (min, max) = std::iter::once(&g.quant)
+            .chain(g.more.iter())
+            .find(|q| q.budget.is_none())
+            .map_or((0, None), |q| (q.min, q.max));
+        let mut props = vec![("min".to_string(), Value::Int(min as i64))];
+        if let Some(max) = max {
             props.push(("max".to_string(), Value::Int(max as i64)));
         }
-        if let Some(mark) = reach_mark(g.reach) {
-            props.push(("reach".to_string(), Value::Str(mark.to_string())));
+        if let Some(selector) = reach_selector(g.reach) {
+            props.push(("reach".to_string(), Value::Str(selector.to_string())));
         }
         // the cost function of the last brace, the one the reach orders
-        // by (spec: Def. Cost Rule; the term "cost function", ruling
+        // by (spec: Def. Cost Function; the term "cost function", ruling
         // 2026-11-08); absent for the signed sum
-        if let Some(rule) = g.more.last().map_or(g.quant.rule, |q| q.rule) {
-            props.push(("cost".to_string(), Value::Str(rule.name().to_string())));
+        if let Some(function) = g.more.last().map_or(g.quant.function, |q| q.function) {
+            props.push(("cost".to_string(), Value::Str(function.name().to_string())));
         }
         if !g.more.is_empty() {
             props.push(("braces".to_string(), Value::Int(1 + g.more.len() as i64)));
@@ -356,7 +364,6 @@ impl QueryArbor {
                     "algebra".to_string()
                 }),
             ),
-            ("leaf".to_string(), Value::Bool(s.leaf)),
         ];
         match &s.axis {
             Axis::Resolve { property, label } => {
@@ -481,13 +488,16 @@ impl QueryArbor {
                     Some(parent),
                 );
             }
-            Predicate::Range(from, to) => {
+            Predicate::Range(from, to, stride) => {
                 let mut props = vec![("kind".to_string(), Value::Str("range".to_string()))];
                 if let Some(f) = from {
                     props.push(("from".to_string(), Value::Int(*f)));
                 }
                 if let Some(t) = to {
                     props.push(("to".to_string(), Value::Int(*t)));
+                }
+                if let Some(s) = stride {
+                    props.push(("stride".to_string(), Value::Int(*s)));
                 }
                 self.intern(Some("predicate"), props, Some(parent));
             }
@@ -564,7 +574,7 @@ impl QueryArbor {
             PredExpr::Compare(l, op, r) => {
                 let id = self.intern(
                     Some("compare"),
-                    vec![("op".to_string(), Value::Str(cmp_spelling(*op).to_string()))],
+                    vec![("op".to_string(), Value::Str(op.symbol().to_string()))],
                     Some(parent),
                 );
                 self.walk_operand(l, id);
@@ -573,7 +583,7 @@ impl QueryArbor {
             PredExpr::Chain(operands, ops) => {
                 let ops = ops
                     .iter()
-                    .map(|op| Value::Str(cmp_spelling(*op).to_string()))
+                    .map(|op| Value::Str(op.symbol().to_string()))
                     .collect();
                 let id = self.intern(
                     Some("chain"),
@@ -720,16 +730,9 @@ impl QueryArbor {
                 );
             }
             Operand::Arith { op, left, right } => {
-                let spelling = match op {
-                    crate::syntax::ast::ArithOp::Add => "+",
-                    crate::syntax::ast::ArithOp::Sub => "-",
-                    crate::syntax::ast::ArithOp::Monus => "-.",
-                    crate::syntax::ast::ArithOp::Mul => "*",
-                    crate::syntax::ast::ArithOp::Div => "div",
-                    crate::syntax::ast::ArithOp::IDiv => "idiv",
-                    crate::syntax::ast::ArithOp::Mod => "mod",
-                    crate::syntax::ast::ArithOp::MatMul => "x",
-                };
+                // the operator as written (one spelling, which the
+                // constructor reads back: `ArithOp::from_symbol`)
+                let spelling = op.symbol();
                 let id = self.intern(
                     Some("arith"),
                     vec![("op".to_string(), Value::Str(spelling.to_string()))],
@@ -758,7 +761,7 @@ impl QueryArbor {
                 let id = self.intern(Some("record-with"), Vec::new(), Some(parent));
                 for (name, item) in items {
                     if let Some(n) = name {
-                        self.walk_args(&[Arg::Lit(Value::Str(n.clone()))], id);
+                        self.walk_args(&[Arg::Lit(Value::Str(n.text.clone()))], id);
                     }
                     self.walk_operand(item, id);
                 }
@@ -956,11 +959,16 @@ impl QueryArbor {
                 self.walk_operand(right, id);
             }
             Operand::Range { from, to, step } => {
-                let id = self.intern(Some("range"), Vec::new(), Some(parent));
-                self.walk_operand(from, id);
-                self.walk_operand(to, id);
-                if let Some(s) = step {
-                    self.walk_operand(s, id);
+                // (a range open on one side, in brackets alone, says
+                // which: its one bound is otherwise either)
+                let props = match (from, to) {
+                    (None, _) => vec![("open".to_string(), Value::Str("from".to_string()))],
+                    (_, None) => vec![("open".to_string(), Value::Str("to".to_string()))],
+                    _ => Vec::new(),
+                };
+                let id = self.intern(Some("range"), props, Some(parent));
+                for bound in [from, to, step].into_iter().flatten() {
+                    self.walk_operand(bound, id);
                 }
             }
             // Sugar over a list: it reflects as the list it is.
@@ -1048,8 +1056,16 @@ impl QueryArbor {
                 self.walk_operand(then, id);
                 self.walk_operand(other, id);
             }
-            Operand::Ordinal => {
+            Operand::ThreadOrdinal => {
                 self.intern(Some("ordinal"), Vec::new(), Some(parent));
+            }
+            // (`$THREAD` keeps `ordinal`, so reflected arbors of
+            // earlier queries keep their shape)
+            Operand::GroupOrdinal => {
+                self.intern(Some("group-ordinal"), Vec::new(), Some(parent));
+            }
+            Operand::LocalOrdinal => {
+                self.intern(Some("local-ordinal"), Vec::new(), Some(parent));
             }
             Operand::StepsTaken => {
                 self.intern(Some("steps"), Vec::new(), Some(parent));
@@ -1433,7 +1449,7 @@ impl QueryArbor {
                 };
                 self.intern(Some("spread"), props, Some(parent));
             }
-            Command::Map(inner) => {
+            Command::Iterate(inner) => {
                 let id = self.intern(Some("map"), Vec::new(), Some(parent));
                 self.walk_command(inner, id);
             }
@@ -1565,7 +1581,7 @@ impl QueryArbor {
 
     /// The register scope root of node `idx`: its nearest ancestor
     /// `query` node. Every reflected query — the top query, a
-    /// subcontext body, a correlation operand — evaluates with a
+    /// subcontext, a correlation operand — evaluates with a
     /// register scope of its own at runtime.
     fn scope_query_of(&self, mut idx: usize) -> Option<usize> {
         while let Some(p) = self.nodes[idx].parent {
@@ -1579,7 +1595,7 @@ impl QueryArbor {
 
     /// Whether node `idx` belongs to the register scope rooted at
     /// `scope`: reachable by climbing without crossing another
-    /// `query` node. A nested subcontext body or correlation
+    /// `query` node. A nested subcontext or correlation
     /// operand is its own scope — though the subcontext node
     /// itself still binds in the outer one.
     fn in_scope(&self, mut idx: usize, scope: usize) -> bool {
@@ -1804,6 +1820,35 @@ impl<'a> ExpansionAdapter<'a> {
 
     fn is_data(n: NodeId) -> bool {
         n.0 >= DATA_BASE
+    }
+
+    /// The rows of a data node's edges as the data answers them, the
+    /// far end and the row that is the edge each under its handle;
+    /// none for a node of the expansion arbor.
+    fn data_rows(
+        &self,
+        node: NodeId,
+        read: impl Fn(&dyn AstAdapter, NodeId) -> Vec<(String, NodeId, Option<NodeId>)>,
+    ) -> Vec<(String, NodeId, Option<NodeId>)> {
+        if !Self::is_data(node) {
+            return Vec::new();
+        }
+        let Some(real) = self.untag(node) else {
+            return Vec::new();
+        };
+        read(self.data, real)
+            .into_iter()
+            .map(|(label, end, row)| (label, self.tag(end), row.map(|r| self.tag(r))))
+            .collect()
+    }
+
+    /// The data's own ids of the data nodes among `nodes`.
+    fn data_nodes(&self, nodes: &[NodeId]) -> Vec<NodeId> {
+        nodes
+            .iter()
+            .filter(|n| Self::is_data(**n))
+            .filter_map(|n| self.untag(*n))
+            .collect()
     }
 }
 
@@ -2045,6 +2090,96 @@ impl AstAdapter for ExpansionAdapter<'_> {
                 .is_some_and(|real| self.data.backlinks_unsupported(real, label))
     }
 
+    // What an edge is beyond its two ends: the rows with their
+    // identities, whole and by one label, the labels an edge
+    // declaration consumed, the weights, the acyclic promise and the
+    // hints. Each was the trait's default here, so a walk over the
+    // data inside an expansion read no edge row and no weight where
+    // the same walk outside reads them.
+    fn link_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.data_rows(node, |data, real| data.link_rows(real))
+    }
+
+    fn backlink_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.data_rows(node, |data, real| data.backlink_rows(real))
+    }
+
+    fn edge_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.data_rows(node, |data, real| data.edge_rows(real))
+    }
+
+    fn link_rows_by(&self, node: NodeId, label: &str) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.data_rows(node, |data, real| data.link_rows_by(real, label))
+    }
+
+    fn backlink_rows_by(&self, node: NodeId, label: &str) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.data_rows(node, |data, real| data.backlink_rows_by(real, label))
+    }
+
+    fn link_consumed(&self, source: NodeId, label: &str) -> bool {
+        Self::is_data(source)
+            && self
+                .untag(source)
+                .is_some_and(|real| self.data.link_consumed(real, label))
+    }
+
+    fn edge_weights(
+        &self,
+        source: NodeId,
+        label: &str,
+        target: NodeId,
+        row: Option<NodeId>,
+        forward: bool,
+    ) -> Vec<Value> {
+        if !(Self::is_data(source) && Self::is_data(target)) {
+            return Vec::new();
+        }
+        let (Some(source), Some(target)) = (self.untag(source), self.untag(target)) else {
+            return Vec::new();
+        };
+        let row = row
+            .filter(|r| Self::is_data(*r))
+            .and_then(|r| self.untag(r));
+        self.data.edge_weights(source, label, target, row, forward)
+    }
+
+    fn acyclic_link(&self, label: &str) -> Option<String> {
+        self.data.acyclic_link(label)
+    }
+
+    fn prefetch_links(&self, nodes: &[NodeId], dir: crate::LinkDir) {
+        let real = self.data_nodes(nodes);
+        if !real.is_empty() {
+            self.data.prefetch_links(&real, dir);
+        }
+    }
+
+    fn prefetch_links_by(&self, nodes: &[NodeId], dir: crate::LinkDir, by: crate::LinkBy<'_>) {
+        let real = self.data_nodes(nodes);
+        if !real.is_empty() {
+            self.data.prefetch_links_by(&real, dir, by);
+        }
+    }
+
+    fn intrinsic(&self, node: NodeId) -> NodeId {
+        if Self::is_data(node)
+            && let Some(real) = self.untag(node)
+        {
+            return self.tag(self.data.intrinsic(real));
+        }
+        node
+    }
+
+    fn surface(&self, node: NodeId) -> Option<crate::Surface> {
+        if !Self::is_data(node) {
+            return None;
+        }
+        // the members as a message names them: under the mount
+        let mut surface = self.data.surface(self.untag(node)?)?;
+        surface.container = format!("/data{}", surface.container);
+        Some(surface)
+    }
+
     fn resolve(&self, node: NodeId, property: &str, hint: Option<&str>) -> Option<NodeId> {
         if Self::is_data(node) {
             return self
@@ -2104,25 +2239,6 @@ fn default_key(kind: &str) -> Option<&'static str> {
         "projection" => Some("key"),
         "quarq" => Some("source"),
         _ => None,
-    }
-}
-
-fn cmp_spelling(op: crate::syntax::ast::CmpOp) -> &'static str {
-    use crate::syntax::ast::CmpOp;
-    match op {
-        CmpOp::Eq => "=",
-        CmpOp::Ne => "!=",
-        CmpOp::Lt => "<",
-        CmpOp::Le => "<=",
-        CmpOp::Gt => ">",
-        CmpOp::Ge => ">=",
-        CmpOp::Match => "==",
-        CmpOp::NotMatch => "!==",
-        CmpOp::Contains => "*=",
-        CmpOp::Within => "<<=",
-        CmpOp::Encloses => ">>=",
-        CmpOp::NotWithin => "!<<=",
-        CmpOp::NotEncloses => "!>>=",
     }
 }
 
@@ -2204,7 +2320,7 @@ fn matcher_kind(m: &Matcher) -> &'static str {
 
 /// The `?` / `!` reach selector of a path-pattern group, `None` for the
 /// keep-all default.
-fn reach_mark(r: Reach) -> Option<&'static str> {
+fn reach_selector(r: Reach) -> Option<&'static str> {
     match r {
         Reach::All => None,
         Reach::Proximal => Some("?"),
@@ -2298,11 +2414,11 @@ impl AstAdapter for QueryArbor {
                 };
                 // Every enclosing correlation chain contributes, and
                 // the runtime trace passes outer contexts into
-                // subcontext bodies before any inner correlation
+                // subcontexts before any inner correlation
                 // binds — so collect each chain's top query from the
                 // innermost outward, then flatten operands outermost
-                // first (a `$*1` inside a subcontext body of
-                // `A <=> B | .s(…)` means A, not the body's own
+                // first (a `$*1` inside a subcontext of
+                // `A <=> B | .s(…)` means A, not the subcontext's own
                 // branches).
                 let mut tops: Vec<usize> = Vec::new();
                 let mut cur = idx;
@@ -2347,13 +2463,13 @@ impl AstAdapter for QueryArbor {
                     _ => return None,
                 };
                 let rest = spelling.strip_prefix("$.")?;
-                // The capsa is shared: a body forks the register of
-                // the capsa it serves, so a recall sees the sites of
+                // The capsa is shared: a subcontext forks the register of
+                // the thread it serves, so a recall sees the sites of
                 // its own query AND those of every enclosing query
-                // that precede the body. Collect the scope chain
+                // that precede the subcontext. Collect the scope chain
                 // innermost-first, then the sites outermost-first —
                 // slots number over the inherited register before
-                // the body's own pushes.
+                // the subcontext's own pushes.
                 let mut chain = vec![self.scope_query_of(idx)?];
                 while let Some(up) = self.scope_query_of(*chain.last().unwrap()) {
                     if chain.contains(&up) {
@@ -2365,9 +2481,9 @@ impl AstAdapter for QueryArbor {
                 // Definition sites, in source order: push commands,
                 // expression pushes, and named subcontexts (all three
                 // bind a regula at runtime). A site buried in a nested
-                // body belongs to the inner scope; a site in an
+                // subcontext belongs to the inner scope; a site in an
                 // enclosing scope counts only when it precedes the
-                // recall (the body inherits what was pushed before it
+                // recall (the subcontext inherits what was pushed before it
                 // ran).
                 let inner = *chain.last().unwrap();
                 let sites: Vec<usize> = chain
@@ -2411,8 +2527,10 @@ impl AstAdapter for QueryArbor {
                 // draft 157 reserved the core names on this rung).
                 "query" => Some(Value::Str(self.source.clone())),
                 // The locked vocabulary version (growth is additive
-                // within a version; a break would bump it).
-                "vocabulary" => Some(Value::Int(4)),
+                // within a version; a break would bump it). Version 5
+                // with 0.74 (ruling 2026-11-24): `leaf` left `step`
+                // when the leaf anchor was retired.
+                "vocabulary" => Some(Value::Int(5)),
                 _ => None,
             };
         }
@@ -2538,7 +2656,7 @@ mod tests {
     fn the_expansion_root_carries_the_vocabulary_version() {
         // a macro body can guard on the version (ruling 2026-11-03)
         let arbor = expansion_arbor(&[]);
-        assert_eq!(arbor.metadata(NodeId(0), "vocabulary"), Some(Value::Int(4)));
+        assert_eq!(arbor.metadata(NodeId(0), "vocabulary"), Some(Value::Int(5)));
     }
 
     #[test]
@@ -2577,6 +2695,25 @@ mod tests {
                 r#"/b<x>[::n > 1 && ::m == *"q"*]"#.into()
             ))
         );
+    }
+
+    /// A row's quoted key reflects as its text. (The parser marked
+    /// the quoting with a NUL at the head of the name, and the
+    /// reflection handed the marked name on.)
+    #[test]
+    fn a_rows_quoted_key_reflects_as_its_text() {
+        let arbor = QueryArbor::parse(r#"= %(a = 1) ++ %("b c" = 2)"#).unwrap();
+        let texts: Vec<String> = arbor
+            .nodes
+            .iter()
+            .flat_map(|n| n.props.iter())
+            .filter_map(|(_, v)| match v {
+                Value::Str(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.iter().any(|t| t == "b c"), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains('\u{0}')), "{texts:?}");
     }
 
     /// A tiny data adapter whose node ids deliberately set the top

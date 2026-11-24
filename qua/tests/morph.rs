@@ -118,7 +118,7 @@ fn after_the_aggregation_pipe_the_stream_crosses_once() {
     if !installed() {
         return;
     }
-    // One call over the list, one capsa back per element, the
+    // One call over the list, one thread back per element, the
     // shared regulae carried.
     assert_eq!(
         run("/w/* | :: | .n@(count) @| morph:lemma | %(w = $_; n = $.n) @| [1]").unwrap(),

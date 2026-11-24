@@ -1,6 +1,6 @@
 //! Time expressions and the timeline: `timex` finds them by the
 //! locale's lists, `time_anchor` values one against a point,
-//! `@| timeline` carries the point from capsa to capsa, and a
+//! `@| timeline` carries the point from thread to thread, and a
 //! period is a value that compares as an interval.
 
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ fn an_expression_and_its_anchor() {
     // a locale without lists is refused, naming those carried
     let (_, err) = qua(&dir, &["= 'x' | timex(pl)"]);
     assert!(err.contains("carried: en, zh, es"), "{err}");
-    // the anchor is an expression of the capsa: a diary's entry date
+    // the anchor is an expression of the thread: a diary's entry date
     assert_eq!(
         ok(
             &dir,

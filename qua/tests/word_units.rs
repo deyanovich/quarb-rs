@@ -208,6 +208,17 @@ fn the_dictionary_override_and_the_declaration() {
         ),
         "@(40_lb; 25_lb)"
     );
+    // a word written in quotes is the same word
+    assert_eq!(
+        ok(
+            &d,
+            &[
+                "//table[1] | # | clean(--units=%(\"pounds\" = _lb) --autounits) | :Weight",
+                "words.html"
+            ]
+        ),
+        "@(40_lb; 25_lb)"
+    );
     assert_eq!(
         ok(
             &d,

@@ -3,7 +3,7 @@
 //!
 //! One [`QuaiSession`] object wraps a [`quarb_session::Session`] over a
 //! single pasted text document (the text-format adapter subset). It
-//! carries the full `&N` / `&N!` / `&N#` macro history, exactly as the
+//! carries the full `&N` / `&N!` / `&N#` fragment history, exactly as the
 //! native `quai` REPL, and hands each line's result back to JS as
 //! JSON. Persistence is the JS layer's job (an optional localStorage
 //! checkbox): [`QuaiSession::state`] serializes the history and
@@ -22,7 +22,6 @@ pub fn highlight(query: &str) -> String {
     quarb::highlight::highlight_html(query)
 }
 
-/// The engine version string, for the playground footer.
 /// The engine's table stylesheet, scoped under `.quarb-table`: a
 /// host includes it once and every grid it renders is dressed.
 #[wasm_bindgen]
@@ -38,6 +37,7 @@ pub fn rich_css() -> String {
     quarb::rich::css().to_string()
 }
 
+/// The engine version string, for the playground footer.
 #[wasm_bindgen]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
@@ -400,6 +400,12 @@ fn envelope(
 fn manual(line: &str) -> Option<String> {
     // The build, for the root word `version`: this one reads what
     // the page hands it, as text or as bytes.
+    // (the readers are the session crate's to name, by its features)
+    let readers = quarb_session::readers();
+    let listed = match readers.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => readers.join(""),
+    };
     quarb::man::set_build(quarb::man::Build {
         name: "quai-wasm",
         version: env!("CARGO_PKG_VERSION"),
@@ -407,9 +413,7 @@ fn manual(line: &str) -> Option<String> {
         has: vec![
             (
                 "adapters",
-                "the text formats, SQLite, workbooks, archives, docx and odt, \
-                 from the page's text or bytes"
-                    .to_string(),
+                format!("{listed}, from the page's text or bytes"),
             ),
             ("Python libraries", "none".to_string()),
         ],
@@ -590,7 +594,7 @@ impl QuaiSession {
                 return Some(envelope("", vec![], None, Some(e)));
             }
         };
-        // the session's settings and what it filed stay with it
+        // the session's settings and what it pushed stay with it
         let executor = match self.session.session_memory() {
             Some(memory) => executor.with_session(memory),
             None => executor,
@@ -735,7 +739,7 @@ impl QuaiSession {
         self.session.line_no()
     }
 
-    /// The macro table (`def &1: …;` lines), for a history panel.
+    /// The fragment table (`def &1: …;` lines), for a history panel.
     pub fn history(&self) -> String {
         self.session.history().to_string()
     }
@@ -927,17 +931,28 @@ impl QuaiSession {
         // A `#` elsewhere is the query's own — the table constructor
         // `| #`, `#(--null=…)`, a line comment — never the suffix
         // (the extension could reach no table before, 2026-11-09).
-        let (query, fresh) = if let Some(n) = numeric_ref_with(line, '!') {
-            (format!("&{n}"), true)
-        } else if embedded_frozen_ref(line) {
-            return envelope(
-                "",
-                vec![],
-                None,
-                Some("'&N#' recalls a frozen result, valid only as a standalone line".into()),
-            );
-        } else {
-            (line.to_string(), false)
+        // Either recall may head a pipeline (`&4! | count`, `&4# |
+        // ,df`), by the session's own reading, the terminal's too; a
+        // frozen reference anywhere else in a line has no meaning.
+        let (query, fresh) = match quarb_session::history_head(line) {
+            Some((n, '!', tail)) => (format!("&{n} {tail}").trim_end().to_string(), true),
+            Some((n, '#', tail)) => match self.session.frozen_head_query(n, tail) {
+                Ok(headed) => (headed, false),
+                Err(e) => return envelope("", vec![], None, Some(e)),
+            },
+            _ if embedded_frozen_ref(line) => {
+                return envelope(
+                    "",
+                    vec![],
+                    None,
+                    Some(
+                        "'&N#' recalls a frozen result: alone on a line, or at its head \
+                         before a pipe ('&N# | count')"
+                            .into(),
+                    ),
+                );
+            }
+            _ => (line.to_string(), false),
         };
 
         // every line through the rendering rule (2026-11-09): the
@@ -1179,6 +1194,42 @@ mod tests {
         let mut s = QuaiSession::new("corpus-xml", tei, 1.0).unwrap();
         let r = read(s.run("//section/paragraph[1]//token<word> @| count"));
         assert_eq!(lines(&r), ["4"], "{r}");
+    }
+
+    /// A recall may head a pipeline in the browser's session as in
+    /// the terminal's (the review of 2026-11-23): `&1# | …` runs over
+    /// line 1's frozen answer, `&1! | …` over the line read afresh.
+    /// The browser refused the first and handed the second to the
+    /// engine, which has no such `!`.
+    #[test]
+    fn a_recall_heads_a_pipeline() {
+        let sources =
+            r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,7\nKoper,5\n"}]"#;
+        let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
+        let r = read(s.run("/row | ::port"));
+        assert_eq!(lines(&r), ["Piraeus", "Koper"], "{r}");
+        let r = read(s.run("&1# @| count"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(lines(&r), ["2"], "{r}");
+        let r = read(s.run("&1! @| count"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(lines(&r), ["2"], "{r}");
+        // a line that has not run has no frozen answer
+        let r = read(s.run("&9# @| count"));
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("&9# has no captured result")),
+            "{r}"
+        );
+        // a frozen reference inside a line is told where it stands
+        let r = read(s.run("= (&1#) | dim"));
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("or at its head")),
+            "{r}"
+        );
     }
 
     /// `mount NAME: ?options` (ruling 2026-11-12): a line of the

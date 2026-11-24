@@ -1,10 +1,10 @@
 //! The aggregate push on the plain pipe (ruling 2026-11-04): `|
-//! .name@(body)` runs the body over the whole context and files its
+//! .name@(body)` runs the body over the whole context and pushes its
 //! value on every thread, the threads passing on; `| .name@{.x}(body)`
 //! runs it per partition of the regulae in the braces (the fold's
 //! selector, tuples included); `@| .name(body)` stays the aggregation
 //! pipe's command: the context collapses to the one thread the pipe
-//! answers, the regula filed on it (one per partition under a fold).
+//! answers, the regula pushed on it (one per partition under a fold).
 
 use quarb::{QueryResult, Value};
 
@@ -55,7 +55,7 @@ fn the_body_runs_over_the_whole_context_and_files_on_every_thread() {
         rows("/books/* | ::title | .all@(join(\", \")) | $.all @| first"),
         ["Iliad, Odyssey, Emma, Hamlet"]
     );
-    // the nameless push files under the dot
+    // the nameless push pushes under the dot
     assert_eq!(
         rows("/books/* | ::year | .@(sum) | $."),
         ["1943", "1943", "1943", "1943"]

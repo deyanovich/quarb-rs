@@ -1144,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn distances_count_hops_or_sum_weights_from_the_nearest_seed() {
+    fn distances_count_steps_or_sum_weights_from_the_nearest_seed() {
         // 0 -> 1 -> 2 -> 3, 0 -> 3 (weight 10), seed 0
         let e = Edges::fold(5, [(0, 1, None), (1, 2, None), (2, 3, None), (0, 3, None)]);
         assert_eq!(

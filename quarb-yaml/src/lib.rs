@@ -39,13 +39,17 @@ pub fn parse_as(text: &str, reading: Reading) -> Result<JsonAdapter, serde_yaml_
                 reading,
             )),
             // Neither reading takes a file of several documents:
-            // the root is the list of them. Any other failure is
-            // the one-document reading's own.
+            // the root is the list of them. Where that reading fails
+            // too, on a text that holds a separator, the error is its
+            // own (the one-document reading's says "more than one
+            // document is not supported", which is not so); any other
+            // failure is the one-document reading's.
             Err(e) => match documents(text) {
                 Ok(docs) if docs.len() > 1 => Ok(JsonAdapter::from_json_value_as(
                     serde_json::Value::Array(docs),
                     reading,
                 )),
+                Err(several) if text.lines().any(|l| l.trim_end() == "---") => Err(several),
                 _ => Err(e),
             },
         },

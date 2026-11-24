@@ -1,10 +1,10 @@
 //! Seams met in the corpus-recipes round (lang/TODO.md, "Recipes:
 //! the corpus round" and "The corpus reading"), closed on dev: a
-//! nested path in a command operand forks the capsa (its predicates
+//! nested path in a command operand forks the thread (its predicates
 //! read the register and `_`), an aggregate in a pipe tail keeps the
 //! nodes it permutes, and glued filters chain on the pipe.
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(r#"{"a":[1,2,3,4],"b":[{"x":2},{"x":3}]}"#).unwrap()
@@ -19,13 +19,13 @@ fn values(q: &str) -> Vec<String> {
 
 #[test]
 fn nested_path_predicate_reads_the_register() {
-    // The spec: a body's capsae fork from the invoking capsa — so a
+    // The spec: a body's threads fork from the invoking thread — so a
     // path in an operand sees the push, as the predicate command did.
     let in_predicate = values("/a/* | .v(::) | %(v = $.v; n = (^/a/*[:: < $.v] @| count))");
     let in_filter = values("/a/* | .v(::) | %(v = $.v; n = (^/a/* | [:: < $.v] @| count))");
     assert_eq!(in_predicate, in_filter);
     assert_eq!(in_predicate[3], "%(v = 4; n = 3)");
-    // `_` one scope out is the capsa's node.
+    // `_` one scope out is the thread's node.
     assert_eq!(
         values("/b/* | %(n = (^/a/*[:: < $$__::x] @| count))"),
         ["%(n = 1)", "%(n = 2)"]
@@ -63,7 +63,7 @@ fn glued_filters_chain_on_the_pipe() {
         values("/a/* | :: | [$_ > 1][$_ < 4] @| count"),
         values("/a/* | :: | [$_ > 1] | [$_ < 4] @| count")
     );
-    // A position after a condition takes its own pipe.
+    // An ordinal predicate after a conditional predicate takes its own pipe.
     let e = quarb::run("/a/* | :: | [$_ > 1][2]", &doc()).unwrap_err();
     assert!(
         e.to_string()
@@ -74,7 +74,7 @@ fn glued_filters_chain_on_the_pipe() {
 
 #[test]
 fn expression_arguments_evaluate_per_capsa() {
-    // `levenshtein(::alt)` reads the capsa's node; the expression
+    // `levenshtein(::alt)` reads the thread's node; the expression
     // form hands the first argument in as the topic.
     let d = quarb_json::JsonAdapter::parse(
         r#"{"w":[{"name":"kitten","alt":"sitting"},{"name":"flaw","alt":"lawn"}],"n":[1,2,3,4,5,6,7,8,9,10]}"#,

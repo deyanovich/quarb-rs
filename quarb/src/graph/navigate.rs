@@ -52,7 +52,7 @@ pub(crate) struct WalkFacts {
     /// The steps the path had taken where each walk of the nest
     /// began, beside its round.
     pub(crate) starts: Vec<usize>,
-    pub(crate) hops: usize,
+    pub(crate) steps_taken: usize,
     /// (base value, base unit, written magnitude, written unit)
     pub(crate) total: Option<(f64, String, f64, String)>,
     /// The costs under every brace in brace order (spec: Def. Walk,
@@ -70,7 +70,7 @@ pub(crate) struct WalkFacts {
 /// repetitions.
 impl PartialEq for WalkFacts {
     fn eq(&self, other: &Self) -> bool {
-        self.hops == other.hops
+        self.steps_taken == other.steps_taken
             && self.total == other.total
             && self.costs == other.costs
             && self.trail == other.trail
@@ -82,7 +82,7 @@ impl crate::thread::WalkLevels for WalkFacts {
         &self.rounds
     }
     fn steps_at(&self, level: usize) -> usize {
-        self.hops
+        self.steps_taken
             .saturating_sub(self.starts.get(level).copied().unwrap_or(0))
     }
     /// `$iter`, `$steps`, `$total` (null outside a budget, and at
@@ -110,7 +110,7 @@ impl crate::thread::WalkLevels for WalkFacts {
     fn same(&self, other: &Self) -> bool {
         self.rounds == other.rounds
             && self.starts == other.starts
-            && self.hops == other.hops
+            && self.steps_taken == other.steps_taken
             && self.trail == other.trail
     }
 }
@@ -179,7 +179,7 @@ impl crate::thread::Attachment for GraphExt {
         GraphExt {
             unplaced: self.unplaced,
             steps: self.steps,
-            ..GraphExt::at(self.node)
+            ..GraphExt::continuing(self.node)
         }
     }
     fn standing(view: &GraphView) -> bool {
@@ -188,20 +188,28 @@ impl crate::thread::Attachment for GraphExt {
 }
 
 impl GraphExt {
-    /// Standing at `node` with nothing pocketed, witnessed or
-    /// arrived by.
-    pub(crate) fn at(node: NodeId) -> GraphExt {
+    /// Standing at `node` after `steps` steps (`None` for a thread
+    /// that stands for many paths), with nothing pocketed, witnessed
+    /// or arrived by. Every input is an argument.
+    pub(crate) fn standing(node: NodeId, steps: Option<usize>) -> GraphExt {
         GraphExt {
             node,
-            // the count of the thread in whose evaluation this one
-            // is made: a subcontext's body, a state of a navigation
-            steps: crate::pipeline::steps_base(),
+            steps,
             bindings: Vec::new(),
             arrived: Vec::new(),
             unplaced: false,
             walk: None,
             trail: None,
         }
+    }
+
+    /// Standing at `node`, continuing the count of steps of the
+    /// thread in whose evaluation this one is made (a subcontext, a
+    /// state of a navigation): the count is the run's, read here.
+    /// (This was `at(node)`, which looked pure; a caller with a
+    /// count of its own in hand took the run's without seeing it.)
+    pub(crate) fn continuing(node: NodeId) -> GraphExt {
+        GraphExt::standing(node, crate::pipeline::steps_base())
     }
 
     /// Standing nowhere: the thread a reduction leaves.
@@ -211,7 +219,7 @@ impl GraphExt {
             walk: None,
             // a reduction's thread stands for many paths
             steps: None,
-            ..GraphExt::at(root)
+            ..GraphExt::continuing(root)
         }
     }
 }
@@ -238,7 +246,7 @@ pub(crate) fn ref_nodes(v: &Value) -> Vec<NodeId> {
 /// The nodes of the regula `name` points at, read as a mark. A
 /// regula that holds a value has no node side: the read refuses the
 /// run (ruling 2026-11-11), where it answered nothing. A thread on
-/// which the name is not filed at all is still a miss.
+/// which the name is not pushed at all is still a miss.
 fn mark_nodes(name: &str, value: &Value) -> Vec<NodeId> {
     let nodes = ref_nodes(value);
     let reference = matches!(value, Value::Node(_))
@@ -249,7 +257,7 @@ fn mark_nodes(name: &str, value: &Value) -> Vec<NodeId> {
     nodes
 }
 
-/// The references a register holds, in filing order: the node side
+/// The references a register holds, in the order of the pushes: the node side
 /// of the capsa (`$$.N`, `((.N))`, `(@)`).
 pub(crate) fn references(register: &[Reg]) -> impl Iterator<Item = NodeId> + '_ {
     register.iter().flat_map(|r| ref_nodes(&r.value))
@@ -296,12 +304,12 @@ impl From<Position> for NodeId {
     }
 }
 
-/// A thread of the graph: the engine's capsa, a thread with the
+/// A thread of the graph: the engine's thread with the
 /// graph's state attached.
-pub(crate) type Capsa = Thread<GraphExt>;
+pub(crate) type GraphThread = Thread<GraphExt>;
 
 /// The nodes a relative operand starts from: a
-/// group's members when the capsa is a group and the anchor is
+/// group's members when the thread is a group and the anchor is
 /// the current node, else the anchor's own resolution.
 pub(crate) fn operand_from(
     adapter: &impl AstAdapter,
@@ -317,6 +325,11 @@ pub(crate) fn operand_from(
     anchor_nodes(adapter, anchor, current, trace, bound, scope)
 }
 
+/// The nodes an anchor starts navigation from, resolved against a
+/// thread's mark array. Singular anchors yield at most one node;
+/// the plural forms yield every match in push order (the caller
+/// forks one thread per node); a miss yields nothing, never an
+/// error.
 pub(crate) fn anchor_nodes(
     adapter: &impl AstAdapter,
     anchor: &Anchor,
@@ -361,7 +374,7 @@ pub(crate) fn anchor_nodes(
         // The node side of the capsa (spec: The Capsa): `$$.name`
         // is the latest regula under the name, dereferenced —
         // nothing when a value was pushed under it last (one name
-        // pool); `$$.N` the N-th reference in filing order, `$$.`
+        // pool); `$$.N` the N-th reference in the order of the pushes, `$$.`
         // the latest reference.
         Anchor::Mark(m) => register
             .iter()
@@ -426,7 +439,17 @@ pub(crate) struct EdgeCtx {
     pub(crate) row: Option<NodeId>,
 }
 
+/// An edge as a key: its two ends, its label, and the row that is the
+/// edge where it is one. Two rows on one leg are two edges, so the
+/// row belongs to the key (a key built by hand once left it out).
+pub(crate) type EdgeKey = (NodeId, String, NodeId, Option<NodeId>);
+
 impl EdgeCtx {
+    /// The edge's key, built in this one place.
+    pub(crate) fn key(&self) -> EdgeKey {
+        (self.source, self.label.clone(), self.target, self.row)
+    }
+
     /// The edge's property `name`: the row's cell where the edge is
     /// a row, else what the adapter keeps on the link.
     pub(crate) fn property(&self, adapter: &impl AstAdapter, name: &str) -> Option<Value> {

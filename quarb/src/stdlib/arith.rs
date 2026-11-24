@@ -1,14 +1,10 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! The arithmetic the operators run: numbers, quantities and
+//! instants, and the element-wise and matrix forms over lists and
+//! tables.
 
 use crate::syntax::ast::ArithOp;
 use crate::value::Value;
 
-/// Combine two values arithmetically (spec: Value Expressions and
-/// Arithmetic). Operands combine via their numeric readings; a
-/// missing reading yields null, and null propagates. Integer
-/// results that overflow promote to floats; `div` is always a
-/// float; division by zero gives inf, -inf or nan as IEEE 754 does,
-/// idiv and mod by zero nan.
 /// Temporal arithmetic (spec: The Temporal Fragment). A TYPED
 /// temporal operand (Instant or Duration) activates it — two plain
 /// numbers or strings never reach here, so the numeric fragment's
@@ -501,6 +497,15 @@ pub(crate) fn quantital_arith(
             } else {
                 "idiv"
             };
+            // A side with no reading at all, a null or a text that
+            // is no number, keeps the null that propagates, as under
+            // `+`, `*` and `div`: it fell through to the refusal
+            // written for a number by a quantity, and one null cell
+            // ended a run (`10_km mod null`).
+            let unread = |v: &Value| !typed(v) && v.numeric_reading().is_none();
+            if unread(left) || unread(right) {
+                return Some(Value::Null);
+            }
             // A quantity by a quantity of its own dimension (ruling
             // 2026-11-10): how many times the one goes into the
             // other, a number, as `div` answers; and what is left, in
@@ -559,6 +564,12 @@ pub(crate) fn quantital_arith(
     }
 }
 
+/// Combine two values arithmetically (spec: Value Expressions and
+/// Arithmetic). Operands combine via their numeric readings; a
+/// missing reading yields null, and null propagates. Integer
+/// results that overflow promote to floats; `div` is always a
+/// float; division by zero gives inf, -inf or nan as IEEE 754 does,
+/// idiv and mod by zero nan.
 pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) -> Value {
     // the monus: the difference, and zero where it would be negative
     // (a quantity's zero in its unit)
@@ -578,6 +589,10 @@ pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) 
             other => other,
         };
     }
+    // (From here on the operator is never the monus: the arms that
+    // name it beside the minus, below and in the temporal and the
+    // quantity arithmetic, which this function alone calls, are
+    // there for their matches to be whole.)
     if let Some(v) = temporal_arith(op, left, right, scale) {
         return v;
     }
@@ -682,17 +697,6 @@ fn kind(v: &Value) -> String {
     crate::stdlib::kind_of(v)
 }
 
-/// An arithmetic operator applied with broadcasting (spec:
-/// Arithmetic over structures): cell by cell where an operand is a
-/// list, a record or a table, the lower-dimensional operand
-/// stretched along the higher one's last axis, the result in the
-/// higher shape whichever side it stands on. A scalar applies to
-/// every cell whose type admits the operation and leaves the other
-/// cells as they are; two structures of one shape combine cell by
-/// cell; a list against a table goes coordinate by column, against
-/// a record coordinate by field; a mismatch is refused naming the
-/// dimensions. A table's columns re-type after. `x` is the matrix
-/// product.
 /// Two indexed tables under an operator: the same index shape and
 /// data header; the rows aligned on the index — the union of the
 /// labels in order first met, a label on one side alone giving
@@ -771,6 +775,17 @@ fn labeled_broadcast(
     Ok(Value::table(t.rebuild(rows)?))
 }
 
+/// An arithmetic operator applied with broadcasting (spec:
+/// Arithmetic over structures): cell by cell where an operand is a
+/// list, a record or a table, the lower-dimensional operand
+/// stretched along the higher one's last axis, the result in the
+/// higher shape whichever side it stands on. A scalar applies to
+/// every cell whose type admits the operation and leaves the other
+/// cells as they are; two structures of one shape combine cell by
+/// cell; a list against a table goes coordinate by column, against
+/// a record coordinate by field; a mismatch is refused naming the
+/// dimensions. A table's columns re-type after. `x` is the matrix
+/// product.
 pub(crate) fn broadcast(
     op: ArithOp,
     left: &Value,

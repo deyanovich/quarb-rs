@@ -6,8 +6,8 @@
 //! arbor model.
 //!
 //! It currently implements tree navigation in full (child, descendant,
-//! parent, ancestor, and sibling steps; proximal/distal reach; root and
-//! leaf anchors; literal, glob, and `~(...)` regex name matching;
+//! parent, ancestor, and sibling steps; proximal/distal reach; the root
+//! anchor; literal, glob, and `~(...)` regex name matching;
 //! `<trait>` filters), scalar projection (`::` properties, `:` core
 //! metadata, `:::` adapter metadata), `[...]` predicates (comparisons,
 //! `and`/`or`/`not`/`!`, structural conditions, index selection),
@@ -17,7 +17,7 @@
 //! quantifiers — expansion under the adapter's
 //! [quantifier bound](AstAdapter::quantifier_bound) and
 //! [frontier bound](AstAdapter::frontier_bound)), and the register
-//! system: per-capsa `| f` transforms, `@| f` whole-context
+//! system: per-thread `| f` transforms, `@| f` whole-context
 //! aggregation, `| .` push and `| $.` recall of breadcrumbs, and
 //! `| .(expr)` subcontexts for grouped aggregation. It also does
 //! correlation: `E1 <=> E2[…$$0…]` joins two contexts, a predicate
@@ -76,9 +76,12 @@ pub use syntax::{highlight, man, registry};
 pub use thread::prov::{ORIGIN_CAP, Origin, Origins, Prov};
 pub use value::encoding::{base64, base64_decode, sha256, sha256_hex};
 pub use value::pretty_float;
+// a text as a Quarb string literal that reads back as the text: what
+// a translator writes a literal with
 pub use value::split_seconds_pub;
 pub use value::table::{TABLE_CSS, table_cells, table_columns, table_html, table_html_plain};
 pub use value::{bibref, encoding, locale, number, quantity, table, translit};
+pub use value::{quarb_string, quote_name, quote_text};
 
 pub use diagnostic::{Diagnostic, Severity};
 pub use error::{Kind as ErrorKind, QuarbError, Result};
@@ -129,7 +132,7 @@ pub fn step_body_query(body: &str) -> String {
 pub struct StepBody(ast::PathElem);
 
 /// Parse `body` as one step's body; refuses anything beyond that
-/// single step, and positional predicates (`[1]`, `[2..3]`), which
+/// single step, and ordinal predicates (`[1]`, `[2..3]`), which
 /// have no meaning at a single node.
 pub fn parse_step_body(body: &str) -> Result<StepBody> {
     let q = parser::parse(&lexer::lex(&step_body_query(body))?)?;
@@ -166,12 +169,20 @@ pub fn parse_step_body(body: &str) -> Result<StepBody> {
         matches!(
             p,
             ast::Predicate::Index(_)
-                | ast::Predicate::Range(_, _)
+                | ast::Predicate::Range(..)
                 | ast::Predicate::Positions(_)
                 | ast::Predicate::Computed(_)
         )
     }) {
-        return refuse("a positional predicate");
+        return refuse("an ordinal predicate");
+    }
+    // a condition that reads its own ordinal (`$ord`) selects as a
+    // position does, and one node stands in no list
+    if preds
+        .iter()
+        .any(|p| matches!(p, ast::Predicate::Expr(e) if crate::syntax::local_ordinal::reads(e)))
+    {
+        return refuse("a condition on the node's own ordinal ('$ord')");
     }
     Ok(StepBody(elem))
 }
@@ -188,11 +199,6 @@ pub fn node_matches_step_body(adapter: &impl AstAdapter, node: NodeId, body: &St
     graph::steps::node_matches_elem(adapter, node, &body.0)
 }
 
-/// Convert a refusal recorded during evaluation into an error. The
-/// eval layer below the entry points has no error channel; a walk
-/// that would return a silently incomplete answer (e.g. a
-/// quantifier cut off at the bound) records a refusal instead, and
-/// the entry points surface it here.
 /// A value expression parsed once, evaluated at nodes
 /// ([`node_value`]): what a model's `property` statement holds.
 #[derive(Debug, Clone)]
@@ -212,7 +218,7 @@ impl ValueExpr {
 /// Several values for an operand that yields several; none for a
 /// null one.
 pub fn node_value(adapter: &impl AstAdapter, node: NodeId, expr: &ValueExpr) -> Vec<Value> {
-    let ext = graph::navigate::GraphExt::at(node);
+    let ext = graph::navigate::GraphExt::continuing(node);
     let trace = graph::correlate::Correlation::default();
     let scope = pipeline::Scope::at(&ext);
     pipeline::operand::eval_operand(adapter, &ext, &expr.0, &trace, scope)
@@ -306,6 +312,11 @@ pub fn cast_value(v: &Value, t: &ColumnType) -> Option<Value> {
     value::cast_cell(v, t)
 }
 
+/// Convert a refusal recorded during evaluation into an error. The
+/// eval layer below the entry points has no error channel; a walk
+/// that would return a silently incomplete answer (e.g. a
+/// quantifier cut off at the bound) records a refusal instead, and
+/// the entry points surface it here.
 fn checked<T>(result: T) -> Result<T> {
     match value::ambient::take_refusal_diagnostic() {
         Some(d) => Err(QuarbError::refused(d.message)
@@ -314,11 +325,6 @@ fn checked<T>(result: T) -> Result<T> {
         None => Ok(result),
     }
 }
-
-/// The options a [`run`]-family entry runs under: the enclosing
-/// run's when one is in progress (an adapter answering through the
-/// engine mid-evaluation keeps its caller's instant, bound, gate
-/// and targets), the ambient ones at the top.
 
 /// A query's closing serialization for people — `@| csv` or
 /// `@| pretty` as the last command — taken off for the tool to render.
@@ -382,10 +388,21 @@ pub fn closes_with_table(text: &str) -> bool {
         .and_then(|tokens| parser::parse(&tokens))
         .ok()
         .and_then(|q| match q.pipeline.last() {
-            Some(ast::Command::Agg(call)) => Some(matches!(call.name.as_str(), "table" | "pretty")),
+            Some(ast::Command::Agg(call)) => Some(call.name == "pretty"),
             _ => None,
         })
         .unwrap_or(false)
+}
+
+/// Whether `text` is a query whose closing command is a session
+/// push, `| ,name`: the hosts that print no line for one ask the
+/// parsed query (a host asked the text for a `|` followed by a
+/// comma, and a string that held the two printed nothing). A query
+/// that does not parse closes with nothing.
+pub fn closes_with_session_push(text: &str) -> bool {
+    lexer::lex(text)
+        .and_then(|tokens| parser::parse(&tokens))
+        .is_ok_and(|q| matches!(q.pipeline.last(), Some(ast::Command::SessionPush(_))))
 }
 
 /// Whether `text` is a query whose closing command is a drawing —
@@ -593,7 +610,7 @@ impl Query {
     /// locale.
     pub fn for_rendering(mut self) -> Query {
         if let Some(ast::Command::Agg(call)) = self.ast.pipeline.last_mut()
-            && matches!(call.name.as_str(), "csv" | "table" | "pretty")
+            && matches!(call.name.as_str(), "csv" | "pretty")
         {
             let (delimiter, columns) = stdlib::split_csv_delimiter(call);
             self.closing = Some(ClosingTable {
@@ -630,7 +647,7 @@ impl Query {
     /// other command, runs as it stands.
     pub fn without_closing(mut self) -> Query {
         if let Some(ast::Command::Agg(call)) = self.ast.pipeline.last()
-            && matches!(call.name.as_str(), "table" | "pretty")
+            && call.name == "pretty"
         {
             let (delimiter, columns) = stdlib::split_csv_delimiter(call);
             self.closing = Some(ClosingTable {
@@ -656,44 +673,52 @@ impl Query {
     /// shell command with the gate closed, an argument of the wrong
     /// kind); a malformed query is refused at [`Query::parse`].
     pub fn run(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Outcome> {
+        let (result, plan) = self.over(adapter, run, || {
+            graph::host::eval_with(&self.ast, adapter, Some(run.clone()))
+        })?;
+        Ok(self.outcome(result, plan))
+    }
+
+    /// What every door onto an arbor does around its evaluation: the
+    /// gate, the plan held to the run's budget before anything runs,
+    /// the refusal a walk recorded made the error, and the omission
+    /// warning, once, where the source dropped whole nodes for the
+    /// caller (spec: omitted data). One place: the traced door once
+    /// skipped the plan, so a budget did not guard a run that asked
+    /// for provenance.
+    fn over<T>(
+        &self,
+        adapter: &impl AstAdapter,
+        run: &Run,
+        evaluate: impl FnOnce() -> T,
+    ) -> Result<(T, Option<plan::Plan>)> {
         pipeline::gate(&self.ast, &run.options())?;
         let plan = self.planned(adapter, run)?;
-        let result = checked(graph::host::eval_with(
-            &self.ast,
-            adapter,
-            Some(run.clone()),
-        ))?;
-        // the source dropped whole nodes for the caller: the omission
-        // warning, once (spec: omitted data)
+        let result = checked(evaluate())?;
         if adapter.nodes_withheld() {
             value::ambient::record_omitted_nodes();
         }
-        Ok(Outcome {
+        Ok((result, plan))
+    }
+
+    /// A run's result with what the run hands beside it.
+    fn outcome(&self, result: QueryResult, plan: Option<plan::Plan>) -> Outcome {
+        Outcome {
             result,
             closing: self.closing.clone(),
             refs: pipeline::take_refs(),
             plan,
             html: pipeline::take_drawing_html(),
             diagnostics: value::ambient::take_diagnostics(),
-        })
+        }
     }
 
-    /// The static plan when the run asks for it, held to the run's
-    /// budget: a query the estimate puts beyond the budget is
-    /// refused here, before anything runs.
     /// Run at the calculator: no arbor, the run's topic on the head,
     /// every thread standing nowhere. The result is always values.
     pub fn run_calc(&self, run: &Run) -> Result<Outcome> {
         pipeline::gate(&self.ast, &run.options())?;
         let values = checked(graph::host::eval_calc(&self.ast, Some(run.clone())))?;
-        Ok(Outcome {
-            result: QueryResult::Values(values),
-            closing: self.closing.clone(),
-            refs: pipeline::take_refs(),
-            plan: None,
-            html: pipeline::take_drawing_html(),
-            diagnostics: value::ambient::take_diagnostics(),
-        })
+        Ok(self.outcome(QueryResult::Values(values), None))
     }
 
     /// The calculator's traced run: every value with its provenance.
@@ -702,6 +727,9 @@ impl Query {
         checked(graph::host::eval_calc_traced(&self.ast, Some(run.clone())))
     }
 
+    /// The static plan when the run asks for it, held to the run's
+    /// budget: a query the estimate puts beyond the budget is
+    /// refused here, before anything runs.
     fn planned(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Option<plan::Plan>> {
         if !run.plan && run.budget.is_none() {
             return Ok(None);
@@ -718,7 +746,7 @@ impl Query {
         Ok(Some(plan))
     }
 
-    /// Like [`Query::run`], returning the final capsae as `(node,
+    /// Like [`Query::run`], returning the final threads as `(node,
     /// topic)` pairs, so each result value still knows which node
     /// produced it — the provenance-bearing form used by typed
     /// emission (`qua --daiv`). A `None` topic is a node result.
@@ -737,13 +765,38 @@ impl Query {
     /// Like [`Query::run_traced`], with each value's provenance: the
     /// origins of its topic, per field for a record
     /// ([`graph::host::Traced`]).
+    ///
+    /// Held to the run's budget before anything runs, as
+    /// [`Query::run`] is: this door skipped the plan, so a budget
+    /// did not guard a run that asked for provenance.
     pub fn run_traced_prov(&self, adapter: &impl AstAdapter, run: &Run) -> Result<Vec<Traced>> {
-        pipeline::gate(&self.ast, &run.options())?;
-        checked(graph::host::eval_traced_prov_with(
-            &self.ast,
-            adapter,
-            Some(run.clone()),
+        let (rows, _) = self.over(adapter, run, || {
+            graph::host::eval_traced_prov_with(&self.ast, adapter, Some(run.clone()))
+        })?;
+        Ok(rows)
+    }
+
+    /// The traced run with what [`Query::run`] hands beside its
+    /// result: the unresolved references and the diagnostics. A host
+    /// that prints provenance tells them as it tells a plain run's
+    /// (they were left behind, and `qua --kaiv` lost every warning).
+    pub fn run_traced_told(
+        &self,
+        adapter: &impl AstAdapter,
+        run: &Run,
+    ) -> Result<(Vec<Traced>, Vec<String>, Vec<Diagnostic>)> {
+        let rows = self.run_traced_prov(adapter, run)?;
+        Ok((
+            rows,
+            pipeline::take_refs(),
+            value::ambient::take_diagnostics(),
         ))
+    }
+
+    /// The calculator's traced run, with its diagnostics.
+    pub fn run_traced_told_calc(&self, run: &Run) -> Result<(Vec<Traced>, Vec<Diagnostic>)> {
+        let rows = self.run_traced_prov_calc(run)?;
+        Ok((rows, value::ambient::take_diagnostics()))
     }
 
     /// The static plan: what the query will touch, step by step,
@@ -873,13 +926,6 @@ pub fn run_traced_prov_with_defs(
     Query::parse_with(query, defs, adapter, &r)?.run_traced_prov(adapter, &r)
 }
 
-/// True if `query` (inline defs allowed) opens with an expression
-/// head or a lone root anchor and never navigates a document: every
-/// branch is a step-less, projection-less root anchor and there are
-/// no correlations. Such a query can run against a bare root with
-/// no mounted target — the calculator invocation (spec: The
-/// Expression Head). Unparseable text answers `false`; the caller's
-/// normal run path owns the error message.
 /// The first operand of a calculator query that reads a document —
 /// a path from the root or a mark (`= (/rows/*::x)`), which a bare
 /// root answers with nothing — in its written form, or `None` when
@@ -905,6 +951,13 @@ pub fn calculator_reads(query: &str) -> Option<String> {
     v.0
 }
 
+/// True if `query` (inline defs allowed) opens with an expression
+/// head or a lone root anchor and never navigates a document: every
+/// branch is a step-less, projection-less root anchor and there are
+/// no correlations. Such a query can run against a bare root with
+/// no mounted target — the calculator invocation (spec: The
+/// Expression Head). Unparseable text answers `false`; the caller's
+/// normal run path owns the error message.
 pub fn is_calculator(query: &str) -> bool {
     let Ok(tokens) = lexer::lex(query) else {
         return false;
@@ -1001,7 +1054,7 @@ pub fn take_copy(query: &str) -> Option<(String, &'static str)> {
         "toml" => "TOML",
         "xml" => "XML",
         "csv" => "CSV",
-        "table" | "pretty" => "a table",
+        "pretty" => "a table",
         "kaiv" => "kaiv",
         "markdown" => "Markdown",
         "html" => "HTML",

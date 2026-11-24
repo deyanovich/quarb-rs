@@ -102,7 +102,7 @@ fn keyed_aggregates() {
         values("/row @| unique_by(::dept) | ::dept"),
         vec!["eng", "sales", "ops, misc"]
     );
-    // keyed commands compose with positional selection and projection
+    // keyed commands compose with selection by ordinal and projection
     assert_eq!(
         values("/row @| sort_by(::age) @| [..2] | ::name"),
         vec!["Bo", "Ada"]
@@ -134,7 +134,7 @@ fn records_and_json() {
 }
 
 /// Value-keyed grouping: list topics, keys as recallable regs,
-/// reductions as separate per-capsa commands.
+/// reductions as separate per-thread commands.
 #[test]
 fn grouping() {
     // value_counts
@@ -174,7 +174,7 @@ fn grouping() {
 
 /// The fold by a regula runs a keyed aggregate per partition: the
 /// surviving threads stand on their nodes with the key on top of
-/// each capsa (no ungroup; `group` retired 2026-11-04).
+/// each thread (no ungroup; `group` retired 2026-11-04).
 #[test]
 fn group_members() {
     // per-group top-1 by salary; a missing key does not compete,
@@ -211,46 +211,50 @@ fn group_members() {
     );
     // a keyed command on the plain pipe with no group before it is
     // refused with a pointer (2026-08-27): it would rank each
-    // capsa's single value against itself and pass everything
+    // thread's single value against itself and pass everything
     // through, silently.
     let adapter = CsvAdapter::parse(DOC).unwrap();
     let e = quarb::run("/row | top(1, ::age) @| ungroup @| count", &adapter).unwrap_err();
     assert!(e.to_string().contains("ranks a context"), "{e}");
 }
 
-/// `$ordinal` / `$ORD` — the capsa's 1-based position in the
-/// current context: ephemeral order, unlike the tree fact
-/// `:index`.
+/// `$THREAD` — the thread's 1-based ordinal in the context:
+/// ephemeral order, unlike the tree fact `:index`. A record names
+/// the field by the word.
 #[test]
 fn ordinal() {
     // a computed rank column after a sort
     assert_eq!(
-        values("/row @| sort_by(::age) | %($ORD; ::name)"),
+        values("/row @| sort_by(::age) | %($THREAD; ::name)"),
         vec![
-            "%(ordinal = 1; name = \"Bo\")",
-            "%(ordinal = 2; name = \"Ada\")",
-            "%(ordinal = 3; name = \"Dee\")",
-            "%(ordinal = 4; name = \"Cy\")"
+            "%(THREAD = 1; name = \"Bo\")",
+            "%(THREAD = 2; name = \"Ada\")",
+            "%(THREAD = 3; name = \"Dee\")",
+            "%(THREAD = 4; name = \"Cy\")"
         ]
     );
-    // positional sampling in a per-capsa filter
+    // positional sampling in a per-thread filter
     assert_eq!(
-        values("/row | [$ORD mod 2 = 1] | ::name"),
+        values("/row | [$THREAD mod 2 = 1] | ::name"),
         vec!["Ada", "Cy"]
     );
     // the ordinal is the position in the context at that command:
     // after a filter, survivors renumber
     assert_eq!(
-        values("/row | [::dept = \"eng\"] | $ORD + 0"),
+        values("/row | [::dept = \"eng\"] | $THREAD + 0"),
         vec!["1", "2"]
     );
-    // outside a capsa context (navigation predicates) it is null
-    assert_eq!(values("/row[$ORD = 1] @| count"), vec!["0"]);
+    // at a step the thread is the one taking it: the query's one
+    // thread takes this step, so every row holds or none does
+    assert_eq!(values("/row[$THREAD = 1] @| count"), vec!["4"]);
+    assert_eq!(values("/row[$THREAD = 2] @| count"), vec!["0"]);
+    // a row's own number among the step's nodes is the local ordinal
+    assert_eq!(values("/row[$ord mod 2 = 1]::name"), vec!["Ada", "Cy"]);
 }
 
-/// `@| window(span[, key])` — each capsa gains its neighbors at
+/// `@| window(span[, key])` — each thread gains its neighbors at
 /// ordinal offsets within the span as members (partial near the
-/// edges), so the per-capsa aggregate machinery rolls. Ages in
+/// edges), so the per-thread aggregate machinery rolls. Ages in
 /// context order: 36, 17, 64, 41.
 #[test]
 fn windows() {
@@ -284,7 +288,7 @@ fn windows() {
         values("/row @| window(..-1) | count"),
         vec!["0", "1", "2", "3"]
     );
-    // keyed: neighbors are the nearest same-key capsae, original
+    // keyed: neighbors are the nearest same-key threads, original
     // order preserved (eng, sales, eng, ops)
     assert_eq!(
         values("/row | ::age @| window(-1..0, ::dept) | sum"),
@@ -295,7 +299,7 @@ fn windows() {
         values("/row | ::age @| window(-1..0) | top(1, $_) | sum"),
         vec!["36", "36", "64", "64"]
     );
-    // window is capsa-preserving: registers stay the capsa's own
+    // window is thread-preserving: registers stay the thread's own
     assert_eq!(
         values("/row | ::age | .a @| window(-1..0) | sum | $_ - $.a"),
         vec!["0", "36", "17", "64"]
@@ -303,7 +307,7 @@ fn windows() {
 }
 
 /// `@| shift(n[, key])` — the topic becomes the effective topic of
-/// the capsa `n` positions back in its partition (negative looks
+/// the thread `n` positions back in its partition (negative looks
 /// forward; null past the edge).
 #[test]
 fn shift() {
@@ -320,7 +324,7 @@ fn shift() {
         values("/row | ::age | .now @| shift(1) | $.now - $_"),
         vec!["", "-19", "47", "-23"]
     );
-    // keyed: the previous same-key capsa (eng, sales, eng, ops)
+    // keyed: the previous same-key thread (eng, sales, eng, ops)
     assert_eq!(
         values("/row | ::age @| shift(1, ::dept)"),
         vec!["", "", "36", ""]
@@ -353,7 +357,7 @@ fn interpolation() {
 }
 
 /// The `^` anchor is semantic: inside a subcontext body it reaches
-/// back to the arbor root, so a per-capsa computation can consult
+/// back to the arbor root, so a per-thread computation can consult
 /// the whole table (a share-of-total column).
 #[test]
 fn root_anchor_in_subcontexts() {
@@ -385,7 +389,7 @@ fn macros_end_to_end() {
     );
     // a computed splice parameterizes a filter at expansion time
     assert_eq!(
-        values(r#"macro &odd($n): ^ | "| [\$ORD mod ${$n} = 1]"; /row | &odd(2) | ::name"#),
+        values(r#"macro &odd($n): ^ | "| [\$THREAD mod ${$n} = 1]"; /row | &odd(2) | ::name"#),
         vec!["Ada", "Cy"]
     );
 }
@@ -526,7 +530,7 @@ fn fragments() {
         ),
         vec!["Ada", "Cy"]
     );
-    // arguments are forms, evaluated per capsa at the splice site
+    // arguments are forms, evaluated per thread at the splice site
     assert_eq!(
         values("def &col($c): | .v($c) | $.v; /row | &col(::age * 2) @| max"),
         vec!["128"]
@@ -623,8 +627,8 @@ fn tsv_and_errors() {
     }
 }
 
-/// Correlated subqueries: `$$` steps a capsa-scope operand out to
-/// the invoking capsa, so a subcontext body can mention "this
+/// Correlated subqueries: `$$` steps a thread-scope operand out to
+/// the invoking thread, so a subcontext body can mention "this
 /// row's" values — the wide crosstab, groupwise transforms, and
 /// share-of-group columns.
 #[test]
@@ -680,4 +684,62 @@ fn arrows_are_refused_where_nothing_refers() {
     }
     // the value match is the working spelling
     assert_eq!(values("/*[1]::dept=>(/*::dept)::name"), ["Ada", "Cy"]);
+}
+
+/// A header that names one column twice, or leaves a name empty
+/// (rulings of 2026-11-23: "rename by place with a warning", and of
+/// the collision, "yes, that works"). The first column of a name
+/// keeps it; each later one, and an empty name, reads as `cN`, N its
+/// place counted from one, and `cN_` where the file itself has a
+/// `cN`; each renamed column raises COLUMN_RENAMED at the mount. The
+/// second column of a name read the first one's cell, and an empty
+/// name read as the name "".
+#[test]
+fn a_header_that_names_a_column_twice() {
+    let records = |text: &str| -> (Vec<String>, Vec<String>) {
+        let _ = quarb::take_at_mount();
+        let adapter = CsvAdapter::parse(text).unwrap();
+        let raised: Vec<String> = quarb::take_at_mount()
+            .into_iter()
+            .map(|d| {
+                assert_eq!(d.code, quarb::diagnostic::COLUMN_RENAMED);
+                assert_eq!(d.site, "mount");
+                d.message
+            })
+            .collect();
+        let rows = match quarb::run("/row | %", &adapter).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+            quarb::QueryResult::Nodes(_) => panic!("expected values"),
+        };
+        (rows, raised)
+    };
+    // every column reads its own cell
+    let (rows, raised) = records("title,author,title\nIliad,Homer,Ilias\n");
+    assert_eq!(
+        rows,
+        [r#"%(title = "Iliad"; author = "Homer"; c3 = "Ilias")"#]
+    );
+    assert_eq!(
+        raised,
+        ["column 3 is named 'title' in the header, as column 1 is, and reads as 'c3'"]
+    );
+    // the file's own names win
+    let (rows, raised) = records("x,x,c2\n1,2,3\n");
+    assert_eq!(rows, [r#"%(x = "1"; c2_ = "2"; c2 = "3")"#]);
+    assert_eq!(
+        raised,
+        ["column 2 is named 'x' in the header, as column 1 is, and reads as 'c2_'"]
+    );
+    let (rows, _) = records("c3,x,x\n1,2,3\n");
+    assert_eq!(rows, [r#"%(c3 = "1"; x = "2"; c3_ = "3")"#]);
+    // an empty name
+    let (rows, raised) = records("title,,year\nIliad,Homer,-750\n");
+    assert_eq!(rows, [r#"%(title = "Iliad"; c2 = "Homer"; year = "-750")"#]);
+    assert_eq!(
+        raised,
+        ["column 2 has no name in the header and reads as 'c2'"]
+    );
+    // a header that repeats nothing says nothing
+    let (_, raised) = records("title,author\nIliad,Homer\n");
+    assert!(raised.is_empty(), "{raised:?}");
 }

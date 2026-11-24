@@ -1,7 +1,7 @@
 //! Executor: evaluate a [`Query`] against an [`AstAdapter`].
 //!
 //! Navigation maps a node context step by step. Once a projection
-//! runs, the context becomes a list of *capsae* — each a node with a
+//! runs, the context becomes a list of *threads* — each a node with a
 //! register (breadcrumbs) and a current topic — that the pipeline
 //! commands transform, aggregate, push, and recall.
 
@@ -46,12 +46,6 @@ pub(crate) use operand::*;
 pub(crate) use register::*;
 pub use run::*;
 
-/// The nodes an anchor starts navigation from, resolved against a
-/// thread's mark array. Singular anchors yield at most one node;
-/// the plural forms yield every match in push order (the caller
-/// forks one thread per node); a miss yields nothing, never an
-/// error.
-
 /// A command's input context as its expressions see it (`@_`,
 /// `#_`): the snapshot. (An index of who stands where served the
 /// location read, retired for the node read of spec: Attached
@@ -66,28 +60,70 @@ impl<X: Attachment> Peers<X> {
     }
 }
 
-/// The capsa scope a value expression may reach: the register (for
-/// `$.name` recalls) and the topic (`$_`). Empty where no capsa
-/// exists yet (navigation predicates).
 impl<X: Attachment> Thread<X> {
     /// The scope a pipeline command evaluates this thread's
     /// expressions in: its topic, register, members, captures and
     /// the attachment's view, at `ordinal` (1-based) in the
     /// command's input, with the command's snapshot and the
     /// invoking scope.
-    pub(crate) fn scope<'a>(
+    pub(crate) fn scope_at<'a>(
+        &'a self,
+        ordinal: usize,
+        peers: Option<&'a Peers<X>>,
+        outer: Option<&'a Scope<'a, X>>,
+    ) -> Scope<'a, X> {
+        self.scope_numbered(Some(ordinal), peers, outer)
+    }
+
+    /// The thread's scope with no number of its own: for what a
+    /// command reads once for its whole context, against its first
+    /// thread (a computed ordinal, an option, a size), and for a
+    /// read that takes no number (an anchor, a projector held in the
+    /// register). `$THREAD` read in it is the enclosing scope's.
+    /// (One constructor took the number as an option, and a `None`
+    /// written where the thread's number was in reach read `$THREAD`
+    /// as null, in eight places.)
+    pub(crate) fn scope_unnumbered<'a>(
+        &'a self,
+        peers: Option<&'a Peers<X>>,
+        outer: Option<&'a Scope<'a, X>>,
+    ) -> Scope<'a, X> {
+        self.scope_numbered(None, peers, outer)
+    }
+
+    fn scope_numbered<'a>(
         &'a self,
         ordinal: Option<usize>,
         peers: Option<&'a Peers<X>>,
         outer: Option<&'a Scope<'a, X>>,
     ) -> Scope<'a, X> {
+        // an item of an iteration pipe (ruling 2026-11-23): the
+        // number its command counts is the item's, `$ord`, and
+        // `$THREAD` stays the ordinal of the thread that holds the list
+        // (a run of commands handed one thread of a context counts
+        // from that thread's place: `run::ordinal_base`)
+        let (ordinal, ord) = match crate::pipeline::run::items_of() {
+            Some(thread) => (Some(thread), ordinal),
+            None => (
+                ordinal.map(|o| o + crate::pipeline::run::ordinal_base()),
+                None,
+            ),
+        };
         Scope {
             whole: false,
             prov: Some(&self.prov),
             register: &self.register,
             members: &self.members,
             topic: self.topic.as_ref(),
-            ordinal,
+            group_ordinal: ordinal,
+            // inside a subcontext the thread at the top is the one
+            // the subcontext runs for, or the one that one runs for
+            thread_ordinal: match outer {
+                Some(by) => by.thread_ordinal,
+                None => ordinal,
+            },
+            local_ordinal: ord,
+            seat: ord.or(ordinal),
             captures: &self.captures,
             named: &self.named,
             ext: &self.ext,
@@ -109,21 +145,42 @@ impl<X: Attachment> Thread<X> {
     }
 }
 
+/// The thread scope a value expression may reach: the register (for
+/// `$.name` recalls) and the topic (`$_`). Empty where no thread
+/// exists yet (navigation predicates).
 pub(crate) struct Scope<'a, X: Attachment> {
     pub(crate) register: &'a [Reg],
     pub(crate) topic: Option<&'a Value>,
-    /// The topic's provenance, where the scope belongs to a capsa.
+    /// The topic's provenance, where the scope belongs to a thread.
     pub(crate) prov: Option<&'a Prov>,
-    /// 1-based position in the current context, when known.
-    pub(crate) ordinal: Option<usize>,
+    /// The thread's number among the threads of its own level, when
+    /// known: at the top of the query its ordinal in the context;
+    /// inside parentheses, a group or a subcontext, its number among
+    /// the threads they have in flight, which `$thread` reads.
+    pub(crate) group_ordinal: Option<usize>,
+    /// `$THREAD`: the ordinal of the thread at the top of the query
+    /// that this evaluation serves (ruling 2026-11-23). At the top it
+    /// is `group_ordinal`; a scope made inside parentheses takes it
+    /// from the scope of the thread that entered.
+    pub(crate) thread_ordinal: Option<usize>,
+    /// The ordinal within the construct this scope judges for
+    /// (`$ord`, ruling 2026-11-23): a condition in brackets, or an
+    /// iteration pipe's command. `None` where it judges for neither;
+    /// the read then goes outward ([`Scope::nearest_local_ordinal`]).
+    pub(crate) local_ordinal: Option<usize>,
+    /// The thread's place in the list its command was handed: its
+    /// ordinal, or under an iteration pipe the item's number. It
+    /// seats a random draw (spec: Random Values), so a draw keeps
+    /// its seat whatever `$THREAD` reads.
+    pub(crate) seat: Option<usize>,
     /// Regex captures from the last matching filter (`$1` …).
     pub(crate) captures: &'a [String],
     /// The named groups of the last matching filter (`%+`).
     pub(crate) named: &'a [(String, String)],
-    /// A group's members: the rows the capsa stands
+    /// A group's members: the rows the thread stands
     /// for. A relative operand from a group reads every member's
     /// node, as `:field` reads every member's record; empty on an
-    /// ordinary capsa.
+    /// ordinary thread.
     pub(crate) members: &'a [Thread<X>],
     /// The scope of a body fed its context as a whole (after `@|`,
     /// an aggregate push's body): `members` are the context's
@@ -134,11 +191,11 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// `--of=` or a key is read on each member (ruling 2026-11-20).
     /// A window's thread holds its members itself and is not this.
     pub(crate) whole: bool,
-    /// The command's input context (`@*`), where one exists — the
+    /// The command's input context (`@_`), where one exists — the
     /// snapshot rule: a command is the transition, so "the context"
     /// during its evaluation is what it received.
     pub(crate) peers: Option<&'a Peers<X>>,
-    /// The invoking capsa's scope, one query body out (`$$__`);
+    /// The invoking thread's scope, one query body out (`$$__`);
     /// `None` at the top level.
     pub(crate) outer: Option<&'a Scope<'a, X>>,
     /// The driver's scope inside a join condition (`$$0`); `None`
@@ -209,6 +266,20 @@ impl<'a, X: Attachment> Scope<'a, X> {
         self
     }
 
+    /// `$ord`: the ordinal within the nearest construct around the
+    /// read, this scope's or an enclosing one's (a nested pipeline's
+    /// thread stands under the scope it is written in).
+    pub(crate) fn nearest_local_ordinal(&self) -> Option<usize> {
+        let mut at = Some(self);
+        while let Some(s) = at {
+            if s.local_ordinal.is_some() {
+                return s.local_ordinal;
+            }
+            at = s.outer;
+        }
+        None
+    }
+
     /// The empty scope at an attachment: no thread exists yet.
     pub(crate) fn at(ext: &'a X) -> Scope<'a, X> {
         Scope {
@@ -217,7 +288,10 @@ impl<'a, X: Attachment> Scope<'a, X> {
             register: &[],
             members: &[],
             topic: None,
-            ordinal: None,
+            group_ordinal: None,
+            thread_ordinal: None,
+            local_ordinal: None,
+            seat: None,
             captures: &[],
             named: &[],
             peers: None,
@@ -501,7 +575,7 @@ pub(crate) trait Host {
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         starts: &[Self::Ext],
     ) -> Option<Vec<Value>>;
@@ -510,7 +584,7 @@ pub(crate) trait Host {
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         starts: &[Self::Ext],
         values: &[Value],
@@ -531,94 +605,226 @@ pub(crate) fn split_fields(fields: Vec<(String, Value, Prov)>) -> (Vec<(String, 
     (vs, Prov::record(ps))
 }
 
-/// Apply a positional predicate (`[n]` / `[a..b]`) to a list: keep
-/// the `n`-th item (1-based; negative from the end; out of range
-/// keeps nothing), or the inclusive span (ends optional, negative
-/// allowed, clamped to the list).
-pub(crate) fn positional<T>(items: Vec<T>, pred: &Predicate) -> Vec<T> {
-    // A position list: the union of its items' selections, in the
-    // items' own order, each once.
-    if let Predicate::Positions(parts) = pred {
-        let len = items.len();
-        let mut keep = vec![false; len];
-        for part in parts {
-            let chosen: Vec<usize> = positional((0..len).collect(), part);
-            for i in chosen {
-                keep[i] = true;
-            }
-        }
-        return items
-            .into_iter()
-            .zip(keep)
-            .filter_map(|(it, k)| k.then_some(it))
-            .collect();
-    }
-    match pred {
-        Predicate::Index(n) => match resolve_pos(*n, items.len()) {
-            Some(idx) => items.into_iter().nth(idx).into_iter().collect(),
-            None => Vec::new(),
-        },
-        Predicate::Range(start, end) => {
-            let len = items.len();
-            let s = match start {
-                None | Some(0) => 0,
-                Some(v) if *v > 0 => (*v - 1) as usize,
-                Some(v) => (len as i64 + *v).max(0) as usize,
-            };
-            // The exclusive upper bound of the inclusive end.
-            let e = match end {
-                None => len,
-                Some(0) => 0,
-                Some(v) if *v > 0 => (*v as usize).min(len),
-                Some(v) => (len as i64 + *v + 1).max(0) as usize,
-            };
-            if s < e {
-                items.into_iter().skip(s).take(e - s).collect()
-            } else {
-                Vec::new()
-            }
-        }
-        // An expression predicate is not positional: both call sites
-        // (the navigation-side `apply_predicates` and the `Command::
-        // Select` dispatch) route `Predicate::Expr` to per-capsa
-        // filtering before it reaches here, so this arm is defensive —
-        // it must never silently pass every item through as a filter.
-        Predicate::Expr(_)
-        | Predicate::Computed(_)
-        | Predicate::Positions(_)
-        | Predicate::RangeForm(_, _) => items,
+/// Apply an ordinal predicate to a list of candidates: the
+/// candidates its ordinals name, in the order the brackets write
+/// them and as often as they write them ([`places`]). A predicate
+/// that is no ordinal predicate passes the list on: every caller routes a
+/// condition to its own evaluation before it reaches here.
+pub(crate) fn positional<T: Clone>(items: Vec<T>, pred: &Predicate) -> Vec<T> {
+    match places(pred, items.len()) {
+        Some(places) => take_places(items, &places),
+        None => items,
     }
 }
 
-/// The positional predicate a computed bracket's value spells (spec:
-/// Index Predicates): an integer the position, a list of integers
-/// the position list; `None` for any other value, which is then
-/// taken for its truthiness.
+/// The places a bracket of ordinals names among `len` candidates,
+/// 0-based, in the order written and as often as written (rulings
+/// 2026-11-24: "The selector should respect the order of ordinals:
+/// $_[3;1] should return @($_[3]; $_[1]). Same for ranges"; "[1; 1]
+/// should return a list of two"). An ordinal that names nothing
+/// (zero, one past either end) contributes nothing ("no nulls").
+/// `None` for a predicate that is no ordinal predicate: a condition, a
+/// bracket not yet computed.
+pub(crate) fn places(pred: &Predicate, len: usize) -> Option<Vec<usize>> {
+    fn into(pred: &Predicate, len: usize, out: &mut Vec<usize>) -> bool {
+        match pred {
+            Predicate::Index(n) => out.extend(resolve_pos(*n, len)),
+            Predicate::Range(from, to, stride) => {
+                out.extend(range_places(*from, *to, *stride, len));
+            }
+            Predicate::Positions(parts) => return parts.iter().all(|p| into(p, len, out)),
+            Predicate::Expr(_) | Predicate::Computed(_) | Predicate::RangeForm(..) => {
+                return false;
+            }
+        }
+        true
+    }
+    let mut out = Vec::new();
+    into(pred, len, &mut out).then_some(out)
+}
+
+/// The places a range of ordinals names among `len` candidates.
+///
+/// Closed, the range is the numbers it lists (ruling 2026-11-24: "A
+/// range is the numbers it lists, also across zero"): from the first
+/// bound toward the second, by the stride where one is written, each
+/// looked up as one ordinal. So `3..1` is the third, the second, the
+/// first; `2..-2` the second, the first, nothing for the zero, the
+/// last and the one before it. A stride that points away from the
+/// second bound lists nothing, as the range value's does. Only the
+/// numbers from `-len` to `len` name a candidate, and the walk
+/// starts at the first of the range's numbers among them: a range
+/// far longer than the list costs the list, never the range.
+///
+/// With one end omitted the range names a side and not a number
+/// (the same day: "yes to open forms"): from an ordinal to the end
+/// (`2..`, `-3..`), or from the start to one (`..3`, `..-2`), in the
+/// candidates' order.
+pub(crate) fn range_places(
+    from: Option<i64>,
+    to: Option<i64>,
+    stride: Option<i64>,
+    len: usize,
+) -> Vec<usize> {
+    let l = len as i128;
+    let (Some(a), Some(b)) = (from, to) else {
+        let start = match from {
+            None | Some(0) => 0,
+            Some(v) if v > 0 => (v as i128 - 1).min(l) as usize,
+            Some(v) => (l + v as i128).max(0) as usize,
+        };
+        // the place after the last one named
+        let end = match to {
+            None => len,
+            Some(0) => 0,
+            Some(v) if v > 0 => (v as i128).min(l) as usize,
+            Some(v) => (l + v as i128 + 1).max(0) as usize,
+        };
+        return (start..end).collect();
+    };
+    let (a, b) = (a as i128, b as i128);
+    let s = match stride {
+        Some(s) => s as i128,
+        None if b < a => -1,
+        None => 1,
+    };
+    if s == 0 || (s > 0 && b < a) || (s < 0 && b > a) {
+        return Vec::new();
+    }
+    // the first of the range's numbers that can name a candidate,
+    // and the last
+    let (first, last) = if s > 0 {
+        let skipped = if a < -l { (-l - a + s - 1) / s } else { 0 };
+        (a + skipped * s, b.min(l))
+    } else {
+        let skipped = if a > l { (a - l - s - 1) / -s } else { 0 };
+        (a + skipped * s, b.max(-l))
+    };
+    let mut out = Vec::new();
+    let mut k = first;
+    while if s > 0 { k <= last } else { k >= last } {
+        out.extend(resolve_pos(k as i64, len));
+        k += s;
+    }
+    out
+}
+
+/// The candidates at `places`, in that order. Where the places rise
+/// (one ordinal, a side, a rising range or list) the candidates are
+/// moved; a place named twice, or named out of the candidates'
+/// order, takes copies.
+pub(crate) fn take_places<T: Clone>(items: Vec<T>, places: &[usize]) -> Vec<T> {
+    if places.windows(2).all(|w| w[0] < w[1]) {
+        let mut wanted = places.iter().copied().peekable();
+        return items
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, item)| wanted.next_if_eq(&i).map(|_| item))
+            .collect();
+    }
+    places.iter().map(|&i| items[i].clone()).collect()
+}
+
+/// What a computed bracket picks (spec: Ordinal Predicates): the
+/// predicate where its expression spells ordinals, `None` where it
+/// holds any other value, which is then taken for its truth; an
+/// error for a range one of whose bounds is no whole number.
+///
+/// A range is read by its bounds, each with `read` (rulings
+/// 2026-11-24: a computed bound stands in parentheses, in the closed
+/// and the open forms, `[1..($.n)]`, `[..($.n)]`, `[($.n)..]`; and
+/// "the stride in brackets is a gap, this should be implemented
+/// correctly"). It is the range predicate of those numbers, never
+/// the list of them, so a long range costs the candidates. Any
+/// other expression is read whole ([`positions_of`]).
+pub(crate) fn computed_pick(
+    op: &Operand,
+    read: &dyn Fn(&Operand) -> Value,
+) -> Result<Option<Predicate>, String> {
+    let Operand::Range { from, to, step } = op else {
+        return Ok(positions_of(&read(op)));
+    };
+    let bound = |b: &Option<Box<Operand>>, what: &str| -> Result<Option<i64>, String> {
+        b.as_deref()
+            .map(|e| range_bound(&read(e), what))
+            .transpose()
+    };
+    let (from, to, stride) = (
+        bound(from, "start")?,
+        bound(to, "end")?,
+        bound(step, "stride")?,
+    );
+    if stride == Some(0) {
+        return Err("a range's stride is not zero".into());
+    }
+    Ok(Some(Predicate::Range(from, to, stride)))
+}
+
+/// A bound of a range as the integer it is: an integer, a text that
+/// reads as one, or a whole float (ruling 2026-11-24: "a whole float
+/// end counts as its integer; an end with a fraction is refused").
+/// The one reading, for a range in brackets and for the range value.
+pub(crate) fn range_bound(v: &Value, what: &str) -> Result<i64, String> {
+    match v.numeric_reading() {
+        Some(Value::Int(n)) => Ok(n),
+        Some(Value::Float(f)) if f.is_finite() && f.fract() == 0.0 => Ok(f as i64),
+        Some(Value::Float(f)) => Err(format!(
+            "a range's {what} is a whole number, and {f} is not"
+        )),
+        _ => Err(format!(
+            "a range's {what} is an integer, not {}",
+            crate::stdlib::kind_of(v)
+        )),
+    }
+}
+
+/// The ordinal predicate a computed bracket's value spells (spec:
+/// Ordinal Predicates): a number the ordinal, a list of numbers the
+/// ordinal list; `None` for any other value, which is then taken
+/// for its truthiness.
+///
+/// A number picks where the bracket's ordinal EQUALS it (ruling
+/// 2026-11-24: "the [$ord = 2.0] expansion should take care of this
+/// question"; `[n]` is sugar for `[$ord = n]`, for every number). A
+/// whole float is the ordinal its integer is, `2.0` the second and
+/// `-1.0` the last; a float with a fraction equals no ordinal and
+/// picks nothing, as the ordinal 0 does. (A float was "any other
+/// value", so `[4 div 2]`, `[2.0]` and a register holding either
+/// were truth tests that kept everything.)
+///
+/// A list is each of its numbers by that rule (the same day: "the
+/// list should work just like a range … `[@(1;2;3.0)]` should work
+/// the same way as" its numbers one by one): `[@(1; 3.0)]` picks the
+/// first and the third. A list that holds anything but numbers is no
+/// ordinal list.
 pub(crate) fn positions_of(v: &Value) -> Option<Predicate> {
     match v {
-        Value::Int(n) => Some(Predicate::Index(*n)),
-        Value::List(items) => {
-            let mut parts = Vec::with_capacity(items.len());
-            for it in items.iter() {
-                match it {
-                    Value::Int(n) => parts.push(Predicate::Index(*n)),
-                    _ => return None,
-                }
-            }
-            Some(Predicate::Positions(parts))
-        }
+        Value::List(items) => items
+            .iter()
+            .map(|it| position_of_number(it).map(Predicate::Index))
+            .collect::<Option<Vec<_>>>()
+            .map(Predicate::Positions),
+        number => position_of_number(number).map(Predicate::Index),
+    }
+}
+
+/// The ordinal a number names: an integer itself, a whole float its
+/// integer; no ordinal equals a fraction, a NaN or an infinity, and
+/// the ordinal 0 picks nothing. `None` for a value that is no
+/// number. The one rule, read where a bracket's value is computed
+/// and where an ordinal list is written (`[1; 3.0]`).
+pub(crate) fn position_of_number(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(n) => Some(*n),
+        Value::Float(f) if f.is_finite() && f.fract() == 0.0 => Some(*f as i64),
+        Value::Float(_) => Some(0),
         _ => None,
     }
 }
 
-/// Walk a filter condition for `=~` comparisons and return the
-/// groups of the *last* successful match (Perl's rule) — the
-/// numbered groups, and the named ones as `(name, text)` pairs — or
-/// `None` when no `=~` matched. Non-participating groups capture as
-/// empty text.
 pub(crate) type Captured = (Vec<String>, Vec<(String, String)>);
 
-/// Resolve a 1-based, possibly negative position against a list of
+/// Resolve an ordinal, possibly negative, against a list of
 /// `len` items. `None` when out of range (including 0).
 pub(crate) fn resolve_pos(i: i64, len: usize) -> Option<usize> {
     if i > 0 && i as usize <= len {

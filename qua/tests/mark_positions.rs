@@ -49,12 +49,12 @@ fn a_mark_position_past_the_marks_is_refused_as_a_value_position_is() {
     // one value pushed, one node marked: the second of either is not there
     let e = err("/teams/* . | .(::floor) | /members/* | %(a = $.1; b = $.2)");
     assert!(
-        e.contains("no regula at position '.2'; the query pushes 1 value"),
+        e.contains("no regula has the ordinal '.2'; the query pushes 1 value"),
         "{e}"
     );
     let e = err("/teams/* . | .(::floor) | /members/* | %(a = $$.1::name; b = $$.2::name)");
     assert!(
-        e.contains("no mark at position '.2'; the query marks 1 node"),
+        e.contains("no mark has the ordinal '.2'; the query marks 1 node"),
         "{e}"
     );
     // read bare, as a record's item, as a path's start, as the thread's seat
@@ -66,24 +66,24 @@ fn a_mark_position_past_the_marks_is_refused_as_a_value_position_is() {
     ] {
         let e = err(q);
         assert!(
-            e.contains("no mark at position '.2'; the query marks 1 node"),
+            e.contains("no mark has the ordinal '.2'; the query marks 1 node"),
             "{q}: {e}"
         );
     }
-    // the latest and the counted-back positions, and a query with no mark
+    // the latest and the counted-back ordinals, and a query with no mark
     let e = err("/teams/* . | /members/* | $$.-2::name");
     assert!(
-        e.contains("no mark at position '.-2'; the query marks 1 node"),
+        e.contains("no mark has the ordinal '.-2'; the query marks 1 node"),
         "{e}"
     );
     let e = err("/teams/* | /members/* | $$.");
     assert!(
-        e.contains("no mark at position '.'; the query marks 0 nodes"),
+        e.contains("no mark has the ordinal '.'; the query marks 0 nodes"),
         "{e}"
     );
     let e = err("/teams/* . | /members/* . | $$.3::name");
     assert!(
-        e.contains("no mark at position '.3'; the query marks 2 nodes"),
+        e.contains("no mark has the ordinal '.3'; the query marks 2 nodes"),
         "{e}"
     );
 }
@@ -126,12 +126,12 @@ fn a_dot_after_a_pipe_counts_on_both_sides() {
     );
     let e = err("/teams/* | . | .(::floor) | /members/* | $$.2::name");
     assert!(
-        e.contains("no mark at position '.2'; the query marks 1 node"),
+        e.contains("no mark has the ordinal '.2'; the query marks 1 node"),
         "{e}"
     );
     let e = err("/teams/* | . | .(::floor) | /members/* | $.3");
     assert!(
-        e.contains("no regula at position '.3'; the query pushes 2 values"),
+        e.contains("no regula has the ordinal '.3'; the query pushes 2 values"),
         "{e}"
     );
 }
@@ -145,30 +145,30 @@ fn a_push_of_one_reference_is_a_mark() {
     );
     let e = err("/teams/* | .t($$_) | /members/* | $$.2::name");
     assert!(
-        e.contains("no mark at position '.2'; the query marks 1 node"),
+        e.contains("no mark has the ordinal '.2'; the query marks 1 node"),
         "{e}"
     );
-    // and so does the push of a recalled mark, which files it again
+    // and so does the push of a recalled mark, which pushes it again
     assert_eq!(
         rows("/teams/* | .t($$_) | /members/* | .u($.t) | $$.2::name"),
         ["web", "web", "data"]
     );
     let e = err("/teams/* | .t($$_) | /members/* | .u($.t) | $$.3::name");
     assert!(
-        e.contains("no mark at position '.3'; the query marks 2 nodes"),
+        e.contains("no mark has the ordinal '.3'; the query marks 2 nodes"),
         "{e}"
     );
 }
 
 #[test]
 fn the_marks_stand_uncounted_where_references_move_as_values() {
-    // a reference made the topic (`$$_` as a value) and filed by a
+    // a reference made the topic (`$$_` as a value) and pushed by a
     // dot: one more mark, which the parser does not count
     assert_eq!(
         rows("/teams/* . | /members/* | $$_ | . | $$.2::name"),
         ["ada", "bo", "cy"]
     );
-    // a list of references filed by one push: two more marks
+    // a list of references pushed by one push: two more marks
     assert_eq!(
         rows("/teams/* | .t($$_) | .u(@($$.t; $$.t)) | /members/* | $$.3::name"),
         ["web", "web", "data"]
@@ -178,7 +178,7 @@ fn the_marks_stand_uncounted_where_references_move_as_values() {
         rows("/teams/* . | /members/* . @| collapse | $$.2::name"),
         ["ada", "bo", "cy"]
     );
-    // nothing is refused there: a position past the marks reads null
+    // nothing is refused there: an ordinal past the marks reads null
     assert_eq!(
         rows("/teams/*[1] . | /members/*[1] | $$_ | . | %(x = $$.9::name)"),
         ["%(x = null)"]
@@ -191,7 +191,7 @@ fn the_marks_stand_uncounted_where_references_move_as_values() {
     );
     let e = err("/teams/* . | /members/* | $$.1 | . | $$.3::name");
     assert!(
-        e.contains("no mark at position '.3'; the query marks 2 nodes"),
+        e.contains("no mark has the ordinal '.3'; the query marks 2 nodes"),
         "{e}"
     );
 }
@@ -234,19 +234,19 @@ fn a_push_that_may_run_more_than_once_stands_uncounted() {
     // a group walked at most once is counted as written
     let e = answer("(/a .)? | $$.2::v", &nest).unwrap_err();
     assert!(
-        e.contains("no mark at position '.2'; the query marks 1 node"),
+        e.contains("no mark has the ordinal '.2'; the query marks 1 node"),
         "{e}"
     );
     let e = answer("(/a .(::v))? | $.2", &nest).unwrap_err();
     assert!(
-        e.contains("no regula at position '.2'; the query pushes 1 value"),
+        e.contains("no regula has the ordinal '.2'; the query pushes 1 value"),
         "{e}"
     );
 }
 
 /// A name that holds a value, read as a mark, is an error (ruling
 /// 2026-11-11), where it answered nothing: refused at parse where
-/// every push of the name files a value. A mark's name read as a
+/// every push of the name pushes a value. A mark's name read as a
 /// value stays what it was, the node's reference.
 #[test]
 fn a_value_read_as_a_mark_is_refused() {
@@ -305,7 +305,7 @@ fn a_value_read_as_a_mark_is_refused() {
         rows("/teams/* | .t | /members/* | $$.t::name"),
         ["web", "web", "data"]
     );
-    // a thread on which the name is not filed at all is a miss, as
+    // a thread on which the name is not pushed at all is a miss, as
     // it was: the name is some other thread's
     assert_eq!(
         rows("/teams/* .t || /teams/*/members/* | %(n = ::name; t = $$.t::name)"),

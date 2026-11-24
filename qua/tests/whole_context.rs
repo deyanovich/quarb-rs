@@ -6,7 +6,7 @@
 //! members' records), a path with steps starts from every member's
 //! node, and a reducer's `--of=` or a key is read on each member.
 //! Until 0.73 each of these read the first member alone, without a
-//! word: `/row | .c(::Pclass) | .t@{.c}(sum(::Fare))` filed the
+//! word: `/row | .c(::Pclass) | .t@{.c}(sum(::Fare))` pushed the
 //! partition's first fare, and `@| %(s = sum(--of=::Fare))` the first
 //! fare times the count.
 

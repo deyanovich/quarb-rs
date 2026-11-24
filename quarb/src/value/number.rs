@@ -176,11 +176,6 @@ pub fn canonical(text: &str, decimal: Decimal) -> Option<String> {
     Some(out)
 }
 
-/// `number(LOCALE)`: the convention a locale writes numbers in,
-/// from a small table of CLDR's decimal and group symbols — the
-/// locale's language decides, with the regions that differ from
-/// their language's rule listed by themselves. Unknown locales
-/// have no table and the reading is `None`.
 /// The languages whose decimal convention is carried, by convention:
 /// the point, then the comma. What `number(LOCALE)` names when it
 /// refuses a locale it does not carry.
@@ -195,6 +190,11 @@ pub const COMMA_LANGUAGES: &[&str] = &[
     "fo", "fy", "rm", "br", "oc", "sc", "co",
 ];
 
+/// `number(LOCALE)`: the convention a locale writes numbers in,
+/// from a small table of CLDR's decimal and group symbols — the
+/// locale's language decides, with the regions that differ from
+/// their language's rule listed by themselves. Unknown locales
+/// have no table and the reading is `None`.
 pub fn locale_convention(locale: &str) -> Option<Decimal> {
     let locale = locale.trim().replace('_', "-");
     let lower = locale.to_ascii_lowercase();

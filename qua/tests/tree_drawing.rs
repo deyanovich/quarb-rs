@@ -307,7 +307,7 @@ impl AstAdapter for Firm {
 }
 
 #[test]
-fn crosslinks_are_listed_one_hop_deep() {
+fn crosslinks_are_listed_one_step_deep() {
     // a target in the context not drawn yet is drawn under its
     // crosslink line; a target of that target shows its path alone,
     // `-> ...` marking its onward links; a node is drawn once
@@ -439,7 +439,7 @@ fn leaf_runs_collapse_sampling_and_the_record_part() {
             .join("\n"),
         other => panic!("{q}: {other:?}"),
     };
-    // leaves named by position differ, and do not collapse; rows
+    // leaves named by ordinal differ, and do not collapse; rows
     // with children are not leaves
     assert_eq!(
         text("/flat @| tree(-d=1)"),

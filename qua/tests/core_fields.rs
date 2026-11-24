@@ -37,7 +37,7 @@ fn refuse(q: &str) -> String {
 fn the_inspection_fields_list_the_three_ladders_as_projections() {
     assert_eq!(rows("/a:props"), ["@(::title; ::year)"]);
     assert_eq!(rows("/a:properties"), ["@(::title; ::year)"]);
-    // a JSON array names its items by position, from one, as `::`
+    // a JSON array names its items by ordinal, from one, as `::`
     // reads them
     assert_eq!(rows("/b:props"), ["@(::1; ::2)"]);
     // the adapter's `:::` keys the node answers

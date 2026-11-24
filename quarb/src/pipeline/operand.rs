@@ -3,7 +3,7 @@
 //! that name a node (a relative path, a context reach, the arrived
 //! edges, the peers as nodes) ask the host.
 use crate::pipeline::*;
-use crate::syntax::ast::IndexSpec;
+use crate::syntax::ast::{IndexSpec, RowItem, RowKey};
 
 /// The most values one expression may fork: the members of a range,
 /// or the direct product of two forking operands. Each is a thread,
@@ -79,7 +79,7 @@ fn eval_operand_in<H: Host>(
         Operand::Pattern(_) => Vec::new(),
         // The switch: scrutinee once, arms in order, first hit
         // wins, only the taken branch evaluates. A regex arm tests
-        // like `=~`; a value arm compares by the standard equality.
+        // like `==`; a value arm compares by the standard equality.
         Operand::Match {
             scrutinee,
             arms,
@@ -171,7 +171,7 @@ fn eval_operand_in<H: Host>(
                 })
                 .unwrap_or(Value::Null),
         ],
-        // Capsa-scope operands: a register recall and the topic.
+        // Thread-scope operands: a register recall and the topic.
         Operand::Recall(r) => {
             note_all(&recall_origins(scope.register, r));
             vec![recall(scope.register, r)]
@@ -184,7 +184,7 @@ fn eval_operand_in<H: Host>(
             // Inside the predicate of a path evaluated from a value
             // context (`%(lemma = (^//entry[//inflection:: = $_]
             // ::lemma))`), the predicate's own scope has no topic:
-            // `$_` is the enclosing capsa's, carried across.
+            // `$_` is the enclosing thread's, carried across.
             // On a node of a reflected query (the expansion arbor,
             // a .quarb file) the topic of a node thread is the node
             // itself, as the quarq of its form (design paper: a
@@ -344,8 +344,8 @@ fn eval_operand_in<H: Host>(
                 .iter()
                 .flat_map(|l| match l {
                     Operand::Range {
-                        from,
-                        to,
+                        from: Some(from),
+                        to: Some(to),
                         step: None,
                     } => vec![LabelSpec::Range(
                         operand_value(host, ext, from, trace, scope),
@@ -440,7 +440,7 @@ fn eval_operand_in<H: Host>(
                     ProjShape::Value(v) => {
                         // a record shape builds its fields on the
                         // probe itself (a node reads its core fields
-                        // there), not in a sub-capsa that would take
+                        // there), not in a thread of its own that would take
                         // the enclosing topic; on a list of records
                         // it reads each item (ruling 2026-11-01)
                         let values = match v.as_ref() {
@@ -783,14 +783,14 @@ fn eval_operand_in<H: Host>(
                                     _ => t,
                                 }),
                             });
-                        // `-a` (ruling 2026-11-06): the positions prepended
+                        // `-a` (ruling 2026-11-06): the rows' ordinals prepended
                         // as the index, never beside `-i`
                         let built = built.and_then(|t| {
                             if !*autoindex {
                                 return Ok(t);
                             }
                             if index.is_some() {
-                                return Err("#(…; -a -i=:col) names two indexes, and a table has one: -a prepends the positions as the index, -i=:col makes a column the index".into());
+                                return Err("#(…; -a -i=:col) names two indexes, and a table has one: -a prepends the rows' ordinals as the index, -i=:col makes a column the index".into());
                             }
                             crate::stdlib::autoindex_bare(&t)
                         });
@@ -908,6 +908,10 @@ fn eval_operand_in<H: Host>(
             // position is a condition judged once
             let condition: Option<Result<bool, &PredExpr>> = match rows {
                 IndexSpec::Cond(e) if cols.is_none() => Some(Err(e)),
+                // (a range is its ordinals, whatever its bounds hold)
+                IndexSpec::Expr(e) if cols.is_none() && matches!(**e, Operand::Range { .. }) => {
+                    None
+                }
                 IndexSpec::Expr(e) if cols.is_none() => {
                     let read = operand_value(host, ext, e, trace, scope);
                     match crate::pipeline::positions_of(&read) {
@@ -951,12 +955,19 @@ fn eval_operand_in<H: Host>(
                 }];
             }
             if let Some(cond) = condition {
+                // the condition's own ordinal (`$ord`, ruling
+                // 2026-11-23): the number of the item or the row it is
+                // asked of, as a number in these brackets counts
+                // them; `$THREAD` stays the thread's
+                let asked = std::cell::Cell::new(0usize);
                 let holds = |topic: &Value| -> bool {
                     match cond {
                         Ok(constant) => constant,
                         Err(e) => {
+                            asked.set(asked.get() + 1);
                             let mut s = scope;
                             s.topic = Some(topic);
+                            s.local_ordinal = Some(asked.get());
                             eval_pred_expr(host, ext, e, trace, s)
                         }
                     }
@@ -980,7 +991,7 @@ fn eval_operand_in<H: Host>(
                     }
                     Value::Record(_) => {
                         crate::pipeline::record_refusal(
-                            "a record takes no condition in its brackets (it has no rows): index a field by name, '[\"age\"]', or by position".into(),
+                            "a record takes no condition in its brackets (it has no rows): index a field by name, '[\"age\"]', or by ordinal".into(),
                         );
                         Value::Null
                     }
@@ -1034,16 +1045,18 @@ fn eval_operand_in<H: Host>(
         // refused.
         Operand::Range { from, to, step } => {
             let int = |e: &Operand, what: &str| -> Result<i64, String> {
-                let v = operand_value(host, ext, e, trace, scope);
-                match v.numeric_reading() {
-                    Some(Value::Int(n)) => Ok(n),
-                    _ => Err(format!(
-                        "a range's {what} is an integer, not {}",
-                        crate::stdlib::kind_of(&v)
-                    )),
-                }
+                crate::pipeline::range_bound(&operand_value(host, ext, e, trace, scope), what)
             };
             let bounds = (|| -> Result<Vec<Value>, String> {
+                // (open on one side it names a side of what brackets
+                // pick from, and lists no numbers of its own)
+                let (Some(from), Some(to)) = (from, to) else {
+                    return Err(
+                        "a range open on one side stands in brackets, where it names a side of \
+                         what they pick from ('[..3]', '[2..]'); a range of values has both bounds"
+                            .into(),
+                    );
+                };
                 let a = int(from, "start")?;
                 let b = int(to, "end")?;
                 let s = match step {
@@ -1157,17 +1170,37 @@ fn eval_operand_in<H: Host>(
                 record(scope.named)
             }]
         }
-        // `$ORD`: the thread's position in its context; in a
+        // `$THREAD`: the thread's position in its context; in a
         // reducing command the group's ordinal, the place of the
         // group in a regula fold's order and 1 without a fold (spec:
         // the fold by a regula; ruling 2026-11-10). The scope carries
         // either: a reducing command builds its seed's scope at the
         // group's ordinal. (It fell back to a run-wide slot, which
-        // answered by where `$ORD` was written and reached a nested
+        // answered by where `$THREAD` was written and reached a nested
         // pipeline's arguments.)
-        Operand::Ordinal => vec![
+        Operand::ThreadOrdinal => vec![
             scope
-                .ordinal
+                .thread_ordinal
+                .map(|i| Value::Int(i as i64))
+                .unwrap_or(Value::Null),
+        ],
+        // `$thread`: the thread's number among the threads the
+        // parentheses around the read have in flight (ruling
+        // 2026-11-23). The check after the parse leaves no read
+        // without parentheses.
+        Operand::GroupOrdinal => vec![
+            scope
+                .group_ordinal
+                .map(|i| Value::Int(i as i64))
+                .unwrap_or(Value::Null),
+        ],
+        // `$ord`: the ordinal within the nearest condition in
+        // brackets or iteration pipe around the read (ruling
+        // 2026-11-23). The check after the parse leaves no read
+        // without one.
+        Operand::LocalOrdinal => vec![
+            scope
+                .nearest_local_ordinal()
                 .map(|i| Value::Int(i as i64))
                 .unwrap_or(Value::Null),
         ],
@@ -1255,7 +1288,7 @@ fn eval_operand_in<H: Host>(
         // A record constructor as a value (`%(y = %(n = (@@_ |
         // count)))`) builds its fields on this very scope — the
         // context's peers in reach, as the flat record has them —
-        // not in a sub-capsa of its own, which would stand alone
+        // not in a thread of its own, which would stand alone
         // (finding 2026-11-04).
         Operand::Piped { expr, commands }
             if matches!(**expr, Operand::Topic)
@@ -1277,10 +1310,8 @@ fn eval_operand_in<H: Host>(
             // a random draw inside it belongs to the thread the
             // expression is read on, where that thread's position
             // is known (spec: Random Values)
-            let _position = scope
-                .ordinal
-                .map(|at| crate::pipeline::random_position(at as u64));
-            // A capsa of the tail: this scope's register, captures,
+            let _position = scope.seat.map(|at| crate::pipeline::random_seat(at as u64));
+            // A thread of the tail: this scope's register, captures,
             // marks, witness and arrivals, standing at `n` with
             // `topic` — or none, for a row that is a node, whose
             // value is existence but which a command meets as the
@@ -1310,7 +1341,7 @@ fn eval_operand_in<H: Host>(
                 .into_iter()
                 .map(|(x, topic, prov)| capsa(x, topic, prov))
                 .collect(),
-                // The seed of a headless body: the enclosing capsa
+                // The seed of a headless body: the enclosing thread
                 // as the pipeline hands it to a command — its topic
                 // on its node, or the node itself when there is no
                 // topic (`| cc` meets a node as the pipeline does).
@@ -1400,6 +1431,7 @@ fn eval_operand_in<H: Host>(
             // the nested pipeline reduces its own context: an
             // enclosing fold's group is not its commands' group
             let _own_ground = crate::pipeline::run::fresh_group();
+            let _own_numbers = crate::pipeline::run::own_numbers();
             for command in commands.iter() {
                 crate::pipeline::commands::accepted_spelling(command);
                 // Absence is `default`'s whole job: an unmatched
@@ -1427,22 +1459,27 @@ fn eval_operand_in<H: Host>(
                 // command reads the one thread, and a query written
                 // for the opened list would answer otherwise without
                 // a word.
-                if matches!(command, Command::Agg(_) | Command::Select(_))
-                    && caps.len() == 1
+                // (the thread filter in its plain spelling too,
+                // `(v | [cond])`: ruling 2026-11-24, "the same guard
+                // and warning as `@| [cond]`")
+                if matches!(
+                    command,
+                    Command::Agg(_) | Command::Select(_) | Command::Filter(_)
+                ) && caps.len() == 1
                     && let Some(Value::List(items)) = &caps[0].topic
                 {
                     crate::value::ambient::record_lone_list(
                         || crate::syntax::unparse::command(command),
-                        matches!(command, Command::Select(_)),
+                        matches!(command, Command::Select(_) | Command::Filter(_)),
                         items,
                     );
                 }
                 // A scalar command's expression arguments read the
-                // enclosing capsa, not the piped value: in
+                // enclosing thread, not the piped value: in
                 // `%(g = loglik(:a; :na; :b; :nb))` the fields are
                 // the record's, as `::alt` in `levenshtein(::name;
                 // ::alt)` is the node's (the call form desugars to
-                // this pipe, and the inner capsa is not visible to
+                // this pipe, and the inner thread is not visible to
                 // the query). An option's expression value reads the
                 // same scope (`duration("…"; --to=:a)`: `:a` is the
                 // record's, not the piped literal's).
@@ -1450,40 +1487,13 @@ fn eval_operand_in<H: Host>(
                     matches!(a, Arg::Expr(_))
                         || matches!(a, Arg::Opt { value: Some(v), .. } if !matches!(v, Operand::Lit(_)))
                 };
-                // `(:Name | split(",") | [1])` — a positional bracket
-                // after a command that spread one value into several
-                // picks among what it spread, as `@| [n]` reads the
-                // context (ruling 2026-11-05: a projector item answers
-                // as written); a bracket over one value stays that
-                // value's own index
-                let selecting;
-                let command = match command {
-                    Command::Func(call)
-                        if call.name == "[]"
-                            && caps.len() > 1
-                            && caps.iter().all(|c| {
-                                !matches!(
-                                    c.topic,
-                                    None | Some(
-                                        Value::List(_) | Value::Table(_) | Value::Record(_)
-                                    )
-                                )
-                            })
-                            && let Some(pred) = match call.args.as_slice() {
-                                [Arg::Lit(Value::Int(n))] => {
-                                    Some(crate::syntax::ast::Predicate::Index(*n))
-                                }
-                                [Arg::Range(a, b)] => {
-                                    Some(crate::syntax::ast::Predicate::Range(*a, *b))
-                                }
-                                _ => None,
-                            } =>
-                    {
-                        selecting = Command::Select(pred);
-                        &selecting
-                    }
-                    other => other,
-                };
+                // (A positional bracket with a literal operand, `| [1]`
+                // after a command that spread one value, was turned
+                // into a selection here. No such command is built any
+                // more: the written form is a parse error since 0.73
+                // and a filled one holds an expression; either is
+                // refused where every command is applied, in the
+                // parser's words.)
                 let resolved;
                 // (`map` keeps its arguments: the first is the body it
                 // applies, `--to=` names its cells)
@@ -1526,7 +1536,7 @@ fn eval_operand_in<H: Host>(
                     other => other,
                 };
                 // Only a row that came in as a node can leave as one:
-                // a command over values that hands on a capsa without a
+                // a command over values that hands on a thread without a
                 // topic hands on null.
                 let had_nodes = caps.iter().any(|c| c.topic.is_none());
                 caps = crate::pipeline::commands::apply_command_in(
@@ -1538,6 +1548,11 @@ fn eval_operand_in<H: Host>(
                     Some(&scope),
                 );
                 mode = crate::syntax::parser::command_mode_out(command, mode);
+                if crate::pipeline::commands::ends_paths(command) {
+                    for c in &mut caps {
+                        c.ext.lose_path();
+                    }
+                }
                 if !had_nodes {
                     for c in &mut caps {
                         if c.topic.is_none() {
@@ -1561,9 +1576,9 @@ fn eval_operand_in<H: Host>(
         Operand::Edge { projection } => host.edge(scope, projection.as_ref()),
         Operand::Param(_) => vec![Value::Null],
         // `$$…` — the same operand, one scope out: the invoking
-        // capsa of the enclosing subcontext body (or, in an ON
-        // clause, the driving capsa). Node operands (`_::prop`)
-        // re-anchor on the invoking capsa's node. Null at the top
+        // thread of the enclosing subcontext body (or, in an ON
+        // clause, the driving thread). Node operands (`_::prop`)
+        // re-anchor on the invoking thread's node. Null at the top
         // level, where no enclosing scope exists.
         Operand::Invoking(inner) => match scope.outer {
             Some(o) if bare_cursor(inner) => host.node_ref(o.ext).into_iter().collect(),
@@ -1827,16 +1842,16 @@ fn eval_operand_in<H: Host>(
         // the left's header, its items gathered as a constructor's
         // are. A refusal nulls the result.
         Operand::Concat { mode, left, right } => {
-            let row_of = |items: &[(Option<String>, Operand)]| -> Result<Vec<(Option<String>, Value)>, String> {
-                let mut row: Vec<(Option<String>, Value)> = Vec::with_capacity(items.len());
+            let row_of = |items: &[RowItem]| -> Result<Vec<(Option<RowKey>, Value)>, String> {
+                let mut row: Vec<(Option<RowKey>, Value)> = Vec::with_capacity(items.len());
                 let mut node_items = false;
                 for (name, e) in items {
                     match e {
                         // a declared field casts its value
                         Operand::Typed { inner, typing } => {
                             let v = gathered(eval_operand(host, ext, inner, trace, scope));
-                            let key = name.clone().unwrap_or_default();
-                            row.push((name.clone(), cast_reading(v, &key, Some(typing.clone()))));
+                            let key = name.as_ref().map(|k| k.text.as_str()).unwrap_or_default();
+                            row.push((name.clone(), cast_reading(v, key, Some(typing.clone()))));
                         }
                         // A node as an item of the row (ruling
                         // 2026-11-18: "any record on the right of
@@ -1845,13 +1860,19 @@ fn eval_operand_in<H: Host>(
                         // named item, whatever stands on the left: a
                         // record takes the fields, a list the record,
                         // a table the named cells. The names are text
-                        // as the node has them (the quoted key's
-                        // marker). An item with no name that is no
-                        // node stays a positional cell.
+                        // as the node has them (a quoted key). An
+                        // item with no name that is no node stays a
+                        // positional cell.
                         e if name.is_none() && crate::syntax::ast::node_item(e) => {
                             let exts = node_item_exts(host, ext, e, trace, scope)?;
                             for (k, v) in node_item_fields(host, &exts) {
-                                row.push((Some(format!("\u{0}{k}")), v));
+                                row.push((
+                                    Some(RowKey {
+                                        text: k,
+                                        quoted: true,
+                                    }),
+                                    v,
+                                ));
                             }
                             node_items = true;
                         }
@@ -1878,12 +1899,12 @@ fn eval_operand_in<H: Host>(
                 // the node's names are known only here: one met twice
                 // in the row is refused, as in a record constructor
                 if node_items {
-                    let key = |n: &Option<String>| {
-                        n.as_deref().map(|k| crate::syntax::ast::row_key(k).0.to_string())
-                    };
+                    let key = |n: &Option<RowKey>| n.as_ref().map(|k| k.text.clone());
                     for (i, (name, _)) in row.iter().enumerate() {
                         if let Some(k) = key(name)
-                            && row[..i].iter().any(|(m, _)| key(m).as_deref() == Some(k.as_str()))
+                            && row[..i]
+                                .iter()
+                                .any(|(m, _)| key(m).as_deref() == Some(k.as_str()))
                         {
                             return Err(format!(
                                 "'{k}' is named twice in the row, and the node brings a property \
@@ -1910,6 +1931,13 @@ fn eval_operand_in<H: Host>(
                         return vec![Value::Null];
                     }
                 };
+                // (a property is named by the key's text, quoted or
+                // bare: a quoted one was handed over with its marker
+                // and named no property)
+                let row: Vec<(Option<String>, Value)> = row
+                    .into_iter()
+                    .map(|(name, v)| (name.map(|k| k.text), v))
+                    .collect();
                 return vec![match form.rewrite(*mode, &row) {
                     Ok(f) => Value::quarq_form(f),
                     Err(why) => {
@@ -2062,6 +2090,15 @@ fn eval_operand_in<H: Host>(
                         }
                     }];
                 }
+                // the two sides are in hand: the comparison is judged
+                // on them, as the predicate judges it. (It was handed
+                // back to the predicate, which evaluated both sides a
+                // second time: twice the work, and whatever a side
+                // raised was counted twice.)
+                ordinal_below_one(l, &lhs, *op, r, &rhs);
+                return vec![Value::Bool(holds(l, &lhs, *op, r, &rhs, &|e| {
+                    host.scale_of(e)
+                }))];
             }
             vec![Value::Bool(discard(|| {
                 eval_pred_expr(host, ext, e, trace, scope)
@@ -2159,8 +2196,6 @@ fn not_a_quantity(inner: &Operand, unit: &str, other: &Value, _listed: bool) {
     );
 }
 
-/// Evaluate a value expression against `node`, reduced to its first
-/// value (null when it selects nothing).
 /// A binary operand's values: an operand that reaches nothing is
 /// null, one value (draft 164).
 fn forking(values: Vec<Value>) -> Vec<Value> {
@@ -2379,7 +2414,7 @@ pub(crate) fn label_lookup(
         Value::Table(t) => {
             if t.index == 0 {
                 return Err(
-                    "the table has no index to look a label up in: name one with #(-i=:col), or read a row by position, t[n]"
+                    "the table has no index to look a label up in: name one with #(-i=:col), or read a row by ordinal, t[n]"
                         .into(),
                 );
             }
@@ -2429,7 +2464,7 @@ pub(crate) fn label_lookup(
             Ok(Value::table(t.take_rows(&rows)))
         }
         Value::List(_) => Err(
-            "a list is indexed by position, [n]; the double bracket looks a label up on an indexed table, or a key on a record"
+            "a list is indexed by ordinal, [n]; the double bracket looks a label up on an indexed table, or a key on a record"
                 .into(),
         ),
         other => Err(format!(
@@ -2482,7 +2517,7 @@ pub(crate) fn cast_reading(v: Value, key: &str, typing: Option<crate::Typing>) -
     }
 }
 
-/// A quarq run on the capsa (spec: Quarqs): its body as the tail of
+/// A quarq run on the thread (spec: Quarqs): its body as the tail of
 /// a pipe on the scope's topic — or its node, when there is no topic
 /// — late bound, the registers and the cursor read here.
 pub(crate) fn run_quarq<H: Host>(
@@ -2501,7 +2536,7 @@ pub(crate) fn run_quarq<H: Host>(
 
 /// A value a command takes a command through — a key of a keyed
 /// aggregate, the body of `map` — resolved where it is a held quarq
-/// or projector (spec: Quarqs): the quarq runs on the capsa, a
+/// or projector (spec: Quarqs): the quarq runs on the thread, a
 /// structure of projectors is read on it, anything else is itself.
 pub(crate) fn apply_held<H: Host>(
     host: &H,
@@ -2522,8 +2557,8 @@ pub(crate) fn apply_held<H: Host>(
 }
 
 /// A value index's spec with its expression read (`[@(2; 4)]`,
-/// `[$.pos]`): an integer the position, a list of integers the
-/// position list; any other spec as written.
+/// `[$.pos]`): an integer the ordinal, a list of integers the
+/// ordinal list; any other spec as written.
 pub(crate) fn resolve_index_spec<H: Host>(
     host: &H,
     ext: &H::Ext,
@@ -2533,8 +2568,14 @@ pub(crate) fn resolve_index_spec<H: Host>(
 ) -> Result<IndexSpec, String> {
     match spec {
         IndexSpec::Expr(e) => {
-            match crate::pipeline::positions_of(&operand_value(host, ext, e, trace, scope)) {
+            let read = |o: &Operand| operand_value(host, ext, o, trace, scope);
+            match crate::pipeline::computed_pick(e, &read)? {
                 Some(crate::syntax::ast::Predicate::Index(n)) => Ok(IndexSpec::At(n)),
+                // a range read by its bounds (`v[1..($.n)]`,
+                // `v[..($.n)]`): the range it would be written
+                Some(crate::syntax::ast::Predicate::Range(a, b, s)) => {
+                    Ok(IndexSpec::Range(a, b, s))
+                }
                 Some(crate::syntax::ast::Predicate::Positions(parts)) => Ok(IndexSpec::List(
                     parts
                         .iter()
@@ -2544,9 +2585,9 @@ pub(crate) fn resolve_index_spec<H: Host>(
                         })
                         .collect(),
                 )),
-                _ => Err(
-                    "an index read from an expression is an integer or a list of integers".into(),
-                ),
+                _ => {
+                    Err("an index read from an expression is a number or a list of numbers".into())
+                }
             }
         }
         other => Ok(other.clone()),
@@ -2668,6 +2709,8 @@ fn walk_fact<X: Attachment>(
     }
 }
 
+/// Evaluate a value expression against `node`, reduced to its first
+/// value (null when it selects nothing).
 pub(crate) fn operand_scalar<H: Host>(
     host: &H,
     ext: &H::Ext,
@@ -2681,8 +2724,12 @@ pub(crate) fn operand_scalar<H: Host>(
         .unwrap_or(Value::Null)
 }
 
-/// [`operand_scalar`] under a correlation binding.
-
+/// Record-convention arguments with each field's provenance: every
+/// field expression is evaluated under its own read frame.
+/// A field's value is what its operand yields (as for
+/// a computed push): one value itself, several as a list, none as
+/// null — so `%(where = (//token->place::lemma @| unique))` holds
+/// the list and an aggregate is not needed to keep it.
 pub(crate) fn record_fields_prov<H: Host>(
     args: &[Arg],
     host: &H,
@@ -2836,7 +2883,6 @@ pub(crate) fn record_build<H: Host>(
     };
     let mut args = args.iter().peekable();
     while let Some(arg) = args.next() {
-        let before = fields.len();
         match arg {
             // a template hole never reaches a record build: the fill
             // replaces it before anything runs
@@ -2913,8 +2959,7 @@ pub(crate) fn record_build<H: Host>(
                             item.display_form()
                         ));
                     };
-                    if let Some(first) = fields.iter().find(|(f, _, _)| *f == key) {
-                        let _ = first;
+                    if fields.iter().any(|(f, _, _)| *f == key) {
                         return Err(format!(
                             "two projections share the bare key '{key}' ({}); the record keys by it",
                             Value::projection_spelling(ladder, &key)
@@ -3055,7 +3100,6 @@ pub(crate) fn record_build<H: Host>(
             }
             Arg::Range(_, _) | Arg::Named { .. } | Arg::Opt { .. } => {}
         }
-        let _ = before;
         keys.resize(fields.len(), None);
         declared.resize(fields.len(), None);
     }
@@ -3126,6 +3170,11 @@ pub(crate) fn record_build<H: Host>(
     Ok((record, provs))
 }
 
+/// Walk a filter condition for pattern comparisons and return the
+/// groups of the *last* successful match (Perl's rule) — the
+/// numbered groups, and the named ones as `(name, text)` pairs — or
+/// `None` when none matched. Non-participating groups capture as
+/// empty text.
 pub(crate) fn extract_captures<H: Host>(
     e: &PredExpr,
     host: &H,
@@ -3223,6 +3272,7 @@ fn eval_pred_expr_in<H: Host>(
             }
             let lhs = eval_operand(host, ext, l, trace, scope);
             let rhs = eval_operand(host, ext, r, trace, scope);
+            ordinal_below_one(l, &lhs, *op, r, &rhs);
             holds(l, &lhs, *op, r, &rhs, &|e| host.scale_of(e))
         }
         // Every operand once, then the adjacent pairs.
@@ -3253,7 +3303,7 @@ fn eval_pred_expr_in<H: Host>(
         // a list of booleans — a comparison that distributed over a
         // list — holds when any element does (ruling 2026-11-05)
         PredExpr::Truthy(o) => {
-            // a property alone is a test of presence: the name is
+            // a property alone is a flag predicate: the name is
             // the question, and a surface that lacks it is asked
             // nothing (the read is the same, the warning is not)
             let read = || eval_operand(host, ext, o, trace, scope);
@@ -3281,6 +3331,65 @@ fn eval_pred_expr_in<H: Host>(
             })
         }
     }
+}
+
+/// The warning of an ordinal word set equal to a number below one
+/// that the author wrote (ORDINAL_BELOW_ONE, rulings 2026-11-24:
+/// "ok, sounds good (literal only)"): `[$ord = -1]`, `[$THREAD = 0]`.
+/// An ordinal counts from one, so the comparison holds for nothing,
+/// and the warning says so once per comparison as written; for a
+/// negative number it names the bracket that counts from the end,
+/// `[-1]`. A number that is computed or read from the data is not
+/// told of: `[$ord = ::n]` holds for the nodes whose `n` is their
+/// ordinal, and one node's zero made the warning say the comparison
+/// holds for nothing.
+fn ordinal_below_one(l: &Operand, lhs: &[Value], op: CmpOp, r: &Operand, rhs: &[Value]) {
+    if op != CmpOp::Eq {
+        return;
+    }
+    let word = |o: &Operand| {
+        matches!(
+            o,
+            Operand::ThreadOrdinal | Operand::GroupOrdinal | Operand::LocalOrdinal
+        )
+    };
+    // a number literal, with or without its minus sign
+    let written = |o: &Operand| match o {
+        Operand::Lit(Value::Int(_) | Value::Float(_)) => true,
+        Operand::Neg(inner) => {
+            matches!(**inner, Operand::Lit(Value::Int(_) | Value::Float(_)))
+        }
+        _ => false,
+    };
+    let number = match (word(l), word(r)) {
+        (true, false) if written(r) => rhs,
+        (false, true) if written(l) => lhs,
+        _ => return,
+    };
+    let below = match number {
+        [Value::Int(n)] if *n < 1 => *n as f64,
+        [Value::Float(f)] if *f < 1.0 && f.fract() == 0.0 => *f,
+        _ => return,
+    };
+    let written = format!(
+        "{} = {}",
+        crate::syntax::unparse::operand_text(l),
+        crate::syntax::unparse::operand_text(r)
+    );
+    let message = if below < 0.0 {
+        format!(
+            "an ordinal counts from one, so '{written}' holds for nothing; '[{}]' counts from \
+             the end",
+            below as i64
+        )
+    } else {
+        format!("an ordinal counts from one, so '{written}' holds for nothing; the first is 1")
+    };
+    crate::value::ambient::record_warning_once(
+        crate::diagnostic::ORDINAL_BELOW_ONE,
+        &written,
+        message,
+    );
 }
 
 /// The literal `null` as an operand: `x = null`, `null != x`.
@@ -3388,9 +3497,10 @@ pub(crate) fn eval_join_condition<H: Host>(
 /// null where its row said nothing.
 pub(crate) fn record_array(
     header: &[String],
-    rows: &[Vec<(Option<String>, Operand)>],
+    rows: &[Vec<RowItem>],
     mut cell: impl FnMut(&Operand) -> Value,
 ) -> Result<Value, String> {
+    crate::stdlib::one_name_each("the record array's header", header)?;
     let mut names: Vec<String> = header.to_vec();
     let mut records: Vec<Vec<(String, Value)>> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
@@ -3401,10 +3511,16 @@ pub(crate) fn record_array(
             let v = cell(e);
             let name = match name {
                 Some(name) => {
-                    if !names.contains(name) {
+                    // the field's name is the key's text, quoted or
+                    // bare. (A quoted key's marker once stayed here:
+                    // the field was named by the byte and the text, a
+                    // read by the name missed it, and a header column
+                    // of the name stood beside it as a second field.)
+                    let name = name.text.clone();
+                    if !names.contains(&name) {
                         names.push(name.clone());
                     }
-                    name.clone()
+                    name
                 }
                 None => {
                     if next >= header.len() {
@@ -3460,7 +3576,7 @@ fn member_columns(
     mut cell: impl FnMut(&Operand) -> Value,
 ) -> Result<Option<Vec<crate::syntax::ast::TableRow>>, String> {
     use crate::syntax::ast::TableRow;
-    let items: Vec<(Option<String>, Value)> = match row {
+    let items: Vec<(Option<RowKey>, Value)> = match row {
         TableRow::List(items) => items.iter().map(|e| (None, cell(e))).collect(),
         TableRow::Record(items) => items.iter().map(|(n, e)| (n.clone(), cell(e))).collect(),
     };
@@ -3511,6 +3627,8 @@ fn member_columns(
     ))
 }
 
+/// Build the table a literal describes (spec: The Table Kind, the
+/// laws of the literal), `cell` evaluating one item.
 pub(crate) fn table_literal(
     mut header: Option<Vec<String>>,
     declared: &[Option<crate::ColumnType>],
@@ -3518,38 +3636,21 @@ pub(crate) fn table_literal(
     mut cell: impl FnMut(&Operand) -> Value,
 ) -> Result<crate::Table, String> {
     use crate::syntax::ast::TableRow;
+    if let Some(names) = &header {
+        crate::stdlib::one_name_each("the table's header", names)?;
+    }
     let mut out: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
     let mut width: Option<usize> = header.as_ref().map(Vec::len);
     for (i, row) in rows.iter().enumerate() {
         let n = i + 1;
-        // a quoted key's marker dropped: a row's names are column names
-        let unmarked: Vec<(Option<String>, Operand)>;
-        let row = match row {
-            TableRow::Record(items)
-                if items
-                    .iter()
-                    .any(|(n, _)| n.as_deref().is_some_and(|n| n.starts_with('\u{0}'))) =>
-            {
-                unmarked = items
-                    .iter()
-                    .map(|(n, e)| {
-                        (
-                            n.as_deref()
-                                .map(|n| crate::syntax::ast::row_key(n).0.to_string()),
-                            e.clone(),
-                        )
-                    })
-                    .collect();
-                &TableRow::Record(unmarked)
-            }
-            other => other,
-        };
+        // (a row's names are column names: a key's text, quoted or
+        // bare)
         let mut values: Vec<Value> = match row {
             TableRow::List(items) => items.iter().map(&mut cell).collect(),
             TableRow::Record(items) => {
                 // Without a header: named rows infer it from the
                 // first row's names; positional rows are the array
-                // face, the positions naming the columns.
+                // face, the ordinals naming the columns.
                 if header.is_none()
                     && out.is_empty()
                     && items.iter().any(|(name, _)| name.is_some())
@@ -3558,7 +3659,7 @@ pub(crate) fn table_literal(
                         .iter()
                         .enumerate()
                         .map(|(j, (name, _))| {
-                            name.clone().ok_or_else(|| {
+                            name.as_ref().map(|k| k.text.clone()).ok_or_else(|| {
                                 format!("row {n}: item {} has no name while the others name their columns", j + 1)
                             })
                         })
@@ -3569,8 +3670,8 @@ pub(crate) fn table_literal(
                 let Some(h) = header.as_ref() else {
                     if let Some((name, _)) = items.iter().find(|(name, _)| name.is_some()) {
                         return Err(format!(
-                            "row {n}: '{}' names no column of an array (its columns are positions); write the header first",
-                            name.as_deref().unwrap_or("")
+                            "row {n}: '{}' names no column of a headerless table (its columns go by ordinal); write the header first",
+                            name.as_ref().map_or("", |k| k.text.as_str())
                         ));
                     }
                     let values: Vec<Value> = items.iter().map(|(_, e)| cell(e)).collect();
@@ -3599,14 +3700,15 @@ pub(crate) fn table_literal(
                 for (name, e) in items {
                     let v = cell(e);
                     match name {
-                        Some(name) => match h.iter().position(|c| c == name) {
+                        Some(name) => match h.iter().position(|c| *c == name.text) {
                             Some(p) => {
                                 values[p] = v;
                                 taken[p] = true;
                             }
                             None => {
                                 return Err(format!(
-                                    "row {n}: '{name}' is not a column of the table (the header: {})",
+                                    "row {n}: '{}' is not a column of the table (the header: {})",
+                                    name.text,
                                     h.join(", ")
                                 ));
                             }
@@ -3670,15 +3772,6 @@ pub(crate) fn operand_value<H: Host>(
     }
 }
 
-/// The node-only view of [`navigate_paths`], for operand-position
-/// paths: their pattern registers have no result capsa to land on
-/// and are discarded.
-/// The scope a nested path's predicates see one scope out. Inside a
-/// capsa (a pipeline command's operand, `%(n = (^//p[:: < $.v]))`)
-/// the path forks from that capsa — its register is seeded from it
-/// and `_::x` / `$$…` read the capsa itself; in a navigation
-/// predicate (no capsa of its own) the invoking scope stays what it
-/// was.
 /// Whether a command heading a body reads each member of the thread
 /// it is given: a reducer under `--of=expr`, a keyed command
 /// (`sort_by(::n)`), an association (`corr(::x; ::y)`). In a body fed
@@ -3697,7 +3790,7 @@ fn reads_each_member(first: Option<&Command>) -> bool {
             || crate::stdlib::association(&c.name))
 }
 
-/// An expression's value on a capsa: its first value, or on a
+/// An expression's value on a thread: its first value, or on a
 /// group every member's value as a list — one row's
 /// worth per member, so `| ::lower` after a group is the members'
 /// forms.
@@ -3754,22 +3847,18 @@ fn holds(
         // 2026-11-21), never "some value lies outside"
         CmpOp::NotWithin => !holds(l, lhs, CmpOp::Within, r, rhs, scale),
         CmpOp::NotEncloses => !holds(l, lhs, CmpOp::Encloses, r, rhs, scale),
+        // and of the substring test (ruling 2026-11-23): `a !*= b`
+        // is `!(a *= b)`, never "some value does not contain"
+        CmpOp::NotContains => !holds(l, lhs, CmpOp::Contains, r, rhs, scale),
         _ => lhs
             .iter()
             .any(|a| rhs.iter().any(|b| compare(a, op, b, scale))),
     }
 }
 
-/// `#*` / `##*` — the context as a table (spec: Context Accessors):
-/// one row per thread in context order, one column per value (or
-/// node) regula named as `%..` (`%%..`) names them, a named push by
-/// its name at its first-push position, an anonymous one `.N`;
-/// cells absent on a thread are null; the columns are typed by the
-/// table rule as the literal's are. A view built when read: `$.n`
-/// keeps a pushed value's own type. Null where no context exists.
 /// `#_` — the context table: one row per thread in context order,
 /// the columns `topic` and `position` (spec: The Cursor); null
-/// where no context is at hand, as `#*` is.
+/// where no context is at hand, as `#.*` is.
 pub(crate) fn ctx_table<H: Host>(host: &H, scope: Scope<'_, H::Ext>) -> Vec<Value> {
     if scope.peers.is_none() {
         return vec![Value::Null];
@@ -3791,6 +3880,13 @@ pub(crate) fn ctx_table<H: Host>(host: &H, scope: Scope<'_, H::Ext>) -> Vec<Valu
     ))]
 }
 
+/// `#.*` / `##.*` — the context as a table (spec: Context Accessors):
+/// one row per thread in context order, one column per value (or
+/// node) regula named as `%..` (`%%..`) names them, a named push by
+/// its name at its first-push position, an anonymous one `.N`;
+/// cells absent on a thread are null; the columns are typed by the
+/// table rule as the literal's are. A view built when read: `$.n`
+/// keeps a pushed value's own type. Null where no context exists.
 pub(crate) fn matrix<X: crate::thread::Attachment>(
     scope: Scope<'_, X>,
     node: bool,

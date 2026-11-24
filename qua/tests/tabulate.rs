@@ -1,7 +1,7 @@
 //! `@| csv` and `@| pretty` (lang/TODO.md): the whole stream as one
 //! CSV document or one aligned table, with an optional column list.
 
-use quarb::{QueryResult, Value};
+use quarb::QueryResult;
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(

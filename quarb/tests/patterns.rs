@@ -114,8 +114,8 @@ fn group_predicates_round_trip() {
     ] {
         assert_eq!(canon(q), q, "not a fixpoint: {q}");
     }
-    assert!(refuse("/a(/b)+[1]").contains("expression predicates only"));
-    assert!(refuse("/a(/b)+[1..2]").contains("expression predicates only"));
+    assert!(refuse("/a(/b)+[1]").contains("conditional predicates only"));
+    assert!(refuse("/a(/b)+[1..2]").contains("conditional predicates only"));
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn context_and_piped_round_trip() {
     ] {
         assert_eq!(canon(q), q, "not a fixpoint: {q}");
     }
-    assert!(refuse("/a | .x((@_ | .bad))").contains("real capsae"));
+    assert!(refuse("/a | .x((@_ | .bad))").contains("a thread's capsa"));
 }
 
 #[test]
@@ -234,7 +234,7 @@ fn map_pipe_round_trip() {
     ] {
         assert_eq!(canon(q), q, "not a fixpoint: {q}");
     }
-    assert!(refuse("/a | @. $| .bad").contains("real capsae"));
+    assert!(refuse("/a | @. $| .bad").contains("a thread's capsa"));
 }
 
 #[test]
@@ -290,7 +290,7 @@ fn rounded_predicate_alias_canonicalizes() {
     // `(?…)` — the rounded predicate — is a permanent
     // typing-friendly alias of `[…]` in every bracket position:
     // predicate, index, range, map-pipe filter and slice. An
-    // index is a positional predicate — one bracket family, so
+    // index is an ordinal predicate — one bracket family, so
     // one alias covers it.
     assert_eq!(
         canon("//user(?::age >= 18)(?1)->profile/name"),

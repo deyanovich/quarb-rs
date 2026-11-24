@@ -64,8 +64,8 @@ fn a_list_fills_an_operand_as_a_list_literal() {
 fn a_literal_expansion_computes_once() {
     // a number computed from parameters stands as a literal node
     assert_eq!(
-        exp("macro &every($pct): q([$ORD mod ${100 idiv $pct} = 1]); /row&every(25)::title"),
-        "/row[$ORD mod 4 = 1]::title"
+        exp("macro &every($pct): q([$THREAD mod ${100 idiv $pct} = 1]); /row&every(25)::title"),
+        "/row[$THREAD mod 4 = 1]::title"
     );
     // a text answered through an expansion is a string literal
     assert_eq!(
@@ -121,7 +121,7 @@ fn expand_1_prints_the_filled_template() {
 #[test]
 fn two_holes_written_alike_fill_apart() {
     // the pivot's shape: a name hole and an operand hole, both `$_`,
-    // one push per value of the stage before
+    // one push per value of the command before
     assert_eq!(
         exp(
             "macro &pivot($col; @v): /v/literal | ::value | q(| .${$_}(^/row[$col = ${$_}] @| count)); \
@@ -158,5 +158,27 @@ fn a_list_value_fills_as_the_list_constructor() {
     assert_eq!(
         exp("macro &t: ^ | .pt(@(\"a\"; \"b\")) | q(//*[::k <<= ${$.pt}] @| count); &t"),
         "//*[::k <<= @(\"a\"; \"b\")] @| count"
+    );
+}
+
+/// A name expansion fills the projection written on the edge and on
+/// the context's positions, as it fills any projection (the review
+/// of 2026-11-23: the filler's walk ended in a wildcard, and these
+/// two were under it, so the expansion was refused as standing
+/// "where the template is not filled").
+#[test]
+fn a_name_expansion_fills_the_edges_and_the_positions_projection() {
+    assert_eq!(
+        exp("macro &ecol($c): ^ | q(| $-::${/c/*/projection::key}); /a->b | &ecol(::weight)"),
+        "/a->b | $-::weight"
+    );
+    assert_eq!(
+        exp("macro &col($c): ^ | q(| @@_::${/c/*/projection::key}); /row | &col(::title)"),
+        "/row | (@@_::title)"
+    );
+    // an ordinal computed in a step's bracket
+    assert_eq!(
+        exp("macro &nth($k): q(/row[${$k} + 0]); &nth(2)"),
+        "/row[2 + 0]"
     );
 }

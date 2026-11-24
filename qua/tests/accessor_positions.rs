@@ -91,7 +91,7 @@ fn the_context_topics_are_the_threads_topics() {
 }
 
 /// `%.` is an operand wherever `$.name` is: a field, a list item, a
-/// push body, a template hole, a side of `++`; as a stage it heads
+/// push body, a template hole, a side of `++`; as a command it heads
 /// an expression.
 #[test]
 fn the_named_view_is_an_operand() {

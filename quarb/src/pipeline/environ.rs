@@ -1,9 +1,9 @@
 //! Environment commands: `ALIAS:name(operands; options)` run by the
 //! environment the host mounted under the alias (spec: Environment
 //! Commands). The text kinds frame as `sh` does: after `|` once per
-//! capsa, the topic's text on stdin and stdout (one trailing newline
+//! thread, the topic's text on stdin and stdout (one trailing newline
 //! trimmed) the value; after `@|` once over the context, one line
-//! per capsa on stdin and every stdout line a value, each carrying
+//! per thread on stdin and every stdout line a value, each carrying
 //! the shared regulae.
 
 use crate::pipeline::env::{CallFailure, Environment};
@@ -140,7 +140,7 @@ fn node_record<H: Host>(host: &H, ext: &H::Ext) -> Value {
     Value::Record(fields.into())
 }
 
-/// `| LIB:name(…)` — a command library's command once per capsa:
+/// `| LIB:name(…)` — a command library's command once per thread:
 /// the topic the input (a node its record) unless `$_` places it.
 fn lib_command<H: Host>(
     lib: &dyn crate::pipeline::library::CommandLibrary,
@@ -162,7 +162,7 @@ fn lib_command<H: Host>(
     let mut out = Vec::with_capacity(caps.len());
     let mut warned = false;
     for (i, mut c) in caps.into_iter().enumerate() {
-        let scope = c.scope(Some(i + 1), peers, outer);
+        let scope = c.scope_at(i + 1, peers, outer);
         let ((operands, options), o) = capture(|| lib_values(call, host, &c.ext, trace, scope));
         // the syntax library builds like a node: a node reference, or
         // the cursor record standing at one, reaches it as the quarq
@@ -257,7 +257,7 @@ fn lib_command<H: Host>(
 }
 
 /// `@| LIB:name(…)` — once over the context, the stream the input:
-/// a returned list is one capsa per element, a scalar one capsa,
+/// a returned list is one thread per element, a scalar one thread,
 /// each carrying the shared regulae; a failed call refuses.
 fn lib_agg_command<H: Host>(
     lib: &dyn crate::pipeline::library::CommandLibrary,
@@ -277,7 +277,7 @@ fn lib_agg_command<H: Host>(
         }
     };
     let seed = seed_capsa(&caps, host);
-    let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
     let ((operands, options), o) = capture(|| lib_values(call, host, &seed.ext, trace, scope));
     let mut origins = o;
     for c in &caps {
@@ -329,19 +329,18 @@ fn lib_agg_command<H: Host>(
     };
     items
         .into_iter()
-        .map(|v| Thread::<H::Ext> {
-            prov: Prov::leaf(origins.clone()),
-            register: register.clone(),
-            topic: Some(v),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
-            ext: seed.ext.bare(),
+        .map(|v| {
+            Thread::reduced(
+                seed.ext.bare(),
+                register.clone(),
+                Some(v),
+                Prov::leaf(origins.clone()),
+            )
         })
         .collect()
 }
 
-/// `| ALIAS:name(…)` — once per capsa on the topic's text; a failed
+/// `| ALIAS:name(…)` — once per thread on the topic's text; a failed
 /// call yields null, an unknown name refuses. `apply_command`'s arm.
 pub(crate) fn env_command<H: Host>(
     call: &FnCall,
@@ -376,7 +375,7 @@ pub(crate) fn env_command<H: Host>(
     };
     let mut out = Vec::with_capacity(caps.len());
     for (i, mut c) in caps.into_iter().enumerate() {
-        let scope = c.scope(Some(i + 1), peers, outer);
+        let scope = c.scope_at(i + 1, peers, outer);
         let ((mut operands, options), o) = capture(|| words(call, host, &c.ext, trace, scope));
         // Headless, the first operand is the stdin slot (spec: The
         // stdin slot): a text callee reads it on its standard input.
@@ -402,8 +401,8 @@ pub(crate) fn env_command<H: Host>(
     out
 }
 
-/// `@| ALIAS:name(…)` — once over the context: one line per capsa on
-/// stdin, every stdout line a capsa carrying the shared regulae; a
+/// `@| ALIAS:name(…)` — once over the context: one line per thread on
+/// stdin, every stdout line a thread carrying the shared regulae; a
 /// failed call refuses, the whole stream having failed.
 /// `apply_command`'s arm.
 pub(crate) fn env_agg_command<H: Host>(
@@ -435,7 +434,7 @@ pub(crate) fn env_agg_command<H: Host>(
         return Vec::new();
     };
     let seed = seed_capsa(&caps, host);
-    let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
     let ((operands, options), o) = capture(|| words(call, host, &seed.ext, trace, scope));
     let argv = Environment::argv(&operands, &options);
     let mut origins = o;
@@ -460,14 +459,13 @@ pub(crate) fn env_agg_command<H: Host>(
     let register = shared_register(&caps);
     let node = seed.ext.bare();
     text.lines()
-        .map(|line| Thread::<H::Ext> {
-            prov: Prov::leaf(origins.clone()),
-            register: register.clone(),
-            topic: Some(Value::Str(line.trim_end_matches('\r').to_string())),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
-            ext: node.clone(),
+        .map(|line| {
+            Thread::reduced(
+                node.clone(),
+                register.clone(),
+                Some(Value::Str(line.trim_end_matches('\r').to_string())),
+                Prov::leaf(origins.clone()),
+            )
         })
         .collect()
 }

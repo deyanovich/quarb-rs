@@ -17,7 +17,7 @@
 //!
 //! The wrapper speaks scikit-learn's names (`n_components`, `random_state`,
 //! `max_features`), so its documentation is scikit-learn's; the
-//! results are rows the engine streams, one capsa per record.
+//! results are rows the engine streams, one thread per record.
 
 use quarb::Value;
 use quarb::library::{
@@ -405,7 +405,8 @@ impl CommandLibrary for Sklearn {
     }
 
     fn available(&self) -> Result<(), String> {
-        quarb_pyvalue::importable(&["numpy", "sklearn"], "scikit-learn")
+        // the library's own package first, as in the scipy library
+        quarb_pyvalue::importable(&["sklearn", "numpy"], "scikit-learn")
     }
 
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {

@@ -18,14 +18,76 @@ use crate::value::Value;
 /// position counted from one, as every position in Quarb is (ruling
 /// 2026-11-14: `/shelves/1` is the first shelf, and `:name` agrees
 /// with `:index`). Every adapter that names the items of a list by
-/// their position names them through this; a name the source itself
+/// their ordinal names them through this; a name the source itself
 /// writes (an object's key, a kaiv namepath's segment) is not one.
 pub fn item_name(index: usize) -> String {
     (index + 1).to_string()
 }
 
+/// The names of a tabular source's columns, from its header as
+/// written (rulings of 2026-11-23: "rename by place with a warning",
+/// and of the collision, "yes, that works"). The first column of a
+/// name keeps it, wherever it stands: the file's own names win. A
+/// column whose name is empty, or was used by a column before it,
+/// reads as `cN`, N its place counted from one; where the header
+/// itself names a column `cN`, the renamed one takes `cN_`, with one
+/// underscore more until the name is free (`x,x,c2` reads x, c2_, c2).
+/// Each renamed column raises COLUMN_RENAMED at the mount; `within`
+/// opens the message where a source holds several headers (a
+/// workbook's sheet).
+///
+/// One rule for the delimited files and the workbooks: the CSV
+/// adapter looked a row's cells up by name, so the second column of a
+/// name read the first one's cell, and the workbook renamed in
+/// silence, by a rule that could give the file's own `c2` away.
+pub fn header_names(header: &[String], within: Option<&str>) -> Vec<String> {
+    // the names the file gives itself: every first use of a name
+    let own: Vec<bool> = header
+        .iter()
+        .enumerate()
+        .map(|(i, name)| !name.is_empty() && !header[..i].contains(name))
+        .collect();
+    let mut taken: std::collections::HashSet<String> = header
+        .iter()
+        .zip(&own)
+        .filter(|(_, own)| **own)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut names = Vec::with_capacity(header.len());
+    for (i, written) in header.iter().enumerate() {
+        if own[i] {
+            names.push(written.clone());
+            continue;
+        }
+        let place = i + 1;
+        let mut given = format!("c{place}");
+        while taken.contains(&given) {
+            given.push('_');
+        }
+        taken.insert(given.clone());
+        let lead = match within {
+            Some(within) => format!("{within}: "),
+            None => String::new(),
+        };
+        let what = match header[..i].iter().position(|name| name == written) {
+            Some(first) if !written.is_empty() => format!(
+                "is named '{written}' in the header, as column {} is, and",
+                first + 1
+            ),
+            _ => "has no name in the header and".to_string(),
+        };
+        crate::value::ambient::raise_at_mount(crate::Diagnostic::warning(
+            crate::diagnostic::COLUMN_RENAMED,
+            "mount",
+            format!("{lead}column {place} {what} reads as '{given}'"),
+        ));
+        names.push(given);
+    }
+    names
+}
+
 /// The zero-based index a list item's name stands for, when the name
-/// is a position as [`item_name`] writes it (`"1"` the first; `"0"`,
+/// is an ordinal as [`item_name`] writes it (`"1"` the first; `"0"`,
 /// `"01"` and `"+1"` name nothing).
 pub fn item_index(name: &str) -> Option<usize> {
     let n: usize = name.parse().ok()?;
@@ -1694,8 +1756,9 @@ pub trait AstAdapter {
     }
 
     /// The quantifier bound N_max: the depth to which open-ended path
-    /// quantifiers (`+`, `*`, `{m,}`) expand, and the ceiling of any
-    /// explicit `{m,n}` (the effective upper bound is min(n, N_max)).
+    /// quantifiers (`+`, `*`, `{m;}`) expand, and the greatest ceiling
+    /// an explicit `{m;n}` may name (one past it is refused, not cut
+    /// to the bound).
     /// An adapter whose natural structures run deep may raise it; a
     /// run may override it (`Run::quantifier_bound`, the CLI's
     /// `--quantifier-bound`). The shell gate and the invocation
@@ -1705,7 +1768,8 @@ pub trait AstAdapter {
     }
 
     /// The frontier bound: the most expansion paths one round of a
-    /// quantified walk may hold in flight. A set walk (an open
+    /// quantified walk may hold in flight beyond one for each node
+    /// they stand at (ruling 2026-11-15). A set walk (an open
     /// quantifier with a floor of at most one, under all matches or
     /// the proximal reach, no push or mark) reaches each node once
     /// and never nears it; an exact walk keeps one acyclic walk per
@@ -1767,7 +1831,7 @@ pub trait AstAdapter {
     fn graph_measure(
         &self,
         _scope: &str,
-        _hop: &str,
+        _step: &str,
         _measure: &str,
         _nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
@@ -1780,7 +1844,7 @@ pub trait AstAdapter {
     fn store_graph_measure(
         &self,
         _scope: &str,
-        _hop: &str,
+        _step: &str,
         _measure: &str,
         _nodes: &[NodeId],
         _values: &[Value],
@@ -2246,13 +2310,13 @@ macro_rules! forward_ast_adapter {
         }
     };
     (@fwd [$i:tt] graph_measure) => {
-        fn graph_measure(&self, scope: &str, hop: &str, measure: &str, nodes: &[$crate::NodeId]) -> Option<Vec<$crate::Value>> {
-            $crate::forward_ast_adapter!(@target self $i).graph_measure(scope, hop, measure, nodes)
+        fn graph_measure(&self, scope: &str, step: &str, measure: &str, nodes: &[$crate::NodeId]) -> Option<Vec<$crate::Value>> {
+            $crate::forward_ast_adapter!(@target self $i).graph_measure(scope, step, measure, nodes)
         }
     };
     (@fwd [$i:tt] store_graph_measure) => {
-        fn store_graph_measure(&self, scope: &str, hop: &str, measure: &str, nodes: &[$crate::NodeId], values: &[$crate::Value]) {
-            $crate::forward_ast_adapter!(@target self $i).store_graph_measure(scope, hop, measure, nodes, values)
+        fn store_graph_measure(&self, scope: &str, step: &str, measure: &str, nodes: &[$crate::NodeId], values: &[$crate::Value]) {
+            $crate::forward_ast_adapter!(@target self $i).store_graph_measure(scope, step, measure, nodes, values)
         }
     };
     (@fwd [$i:tt] backlink_rows) => {

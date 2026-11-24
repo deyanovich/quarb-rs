@@ -1,6 +1,6 @@
 //! Where a session's durable state persists across runs.
 
-/// The persistable part of a session: the macro history and the line
+/// The persistable part of a session: the fragment history and the line
 /// counter. Frozen snapshots stay in memory for now — they regenerate
 /// on re-run, so persisting them is a later refinement.
 #[derive(Clone, Default)]
@@ -30,7 +30,7 @@ impl Store for MemStore {
     }
 }
 
-/// A store persisting the macro history to a file under `~/.quarb`,
+/// A store persisting the fragment history to a file under `~/.quarb`,
 /// keyed by the source set — so restarting `quai` over the same
 /// sources restores its `&N` history. (Native only; the wasm build
 /// persists to localStorage instead.)
@@ -75,7 +75,7 @@ fn base_dir() -> anyhow::Result<std::path::PathBuf> {
 #[cfg(feature = "native")]
 impl Store for FileStore {
     fn load(&self) -> Option<SessionState> {
-        // Line 1 is the counter; the rest is the macro table verbatim.
+        // Line 1 is the counter; the rest is the fragment table verbatim.
         let text = std::fs::read_to_string(&self.path).ok()?;
         let (first, rest) = text.split_once('\n')?;
         Some(SessionState {

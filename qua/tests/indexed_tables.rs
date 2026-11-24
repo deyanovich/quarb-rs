@@ -274,7 +274,7 @@ fn the_double_bracket_looks_a_label_up() {
         "{e}"
     );
     let e = refuse("= @(1; 2) | .l | $.l[[1]]");
-    assert!(e.contains("a list is indexed by position"), "{e}");
+    assert!(e.contains("a list is indexed by ordinal"), "{e}");
     // the pipe form beside `| [n]`
     assert_eq!(
         one(&format!("= {D} | $_[[2013-01-02]]")),

@@ -220,16 +220,6 @@ fn fetch_rows_where(
     Ok(out)
 }
 
-/// The rows of a table whose column — `col`, or the row key (the
-/// primary key, else `rowid`) — holds one of `values`, in rowid
-/// order: what a step reads instead of the table. Each value is
-/// bound in its own storage class and, where it reads as a number
-/// or is one, in the other too, so the comparison finds what the
-/// engine's text equality would under any column affinity; the
-/// statement can only return more, never less, and the model
-/// matches by text afterwards. A WITHOUT ROWID table is declined
-/// (its rows carry positional ids, which a keyed read cannot
-/// assign).
 /// Whether an index leads with column `col` of `spec`'s table: the
 /// primary key (the rowid's alias has no entry in the index list),
 /// or the first column of an index, a declared one or the one
@@ -267,6 +257,16 @@ fn leads_an_index(conn: &Connection, spec: &TableSpec, col: usize) -> Option<boo
     Some(false)
 }
 
+/// The rows of a table whose column — `col`, or the row key (the
+/// primary key, else `rowid`) — holds one of `values`, in rowid
+/// order: what a step reads instead of the table. Each value is
+/// bound in its own storage class and, where it reads as a number
+/// or is one, in the other too, so the comparison finds what the
+/// engine's text equality would under any column affinity; the
+/// statement can only return more, never less, and the model
+/// matches by text afterwards. A WITHOUT ROWID table is declined
+/// (its rows carry positional ids, which a keyed read cannot
+/// assign).
 fn fetch_rows_keyed(
     conn: &Connection,
     spec: &TableSpec,
@@ -575,33 +575,24 @@ impl SqliteAdapter {
     }
 }
 
-/// Execute pushed-down SQL directly (read-only): the column names
-/// and rows, ordered by `order_table`'s key when one is given (the
-/// pushdown contract: row order must match the adapter's document
-/// order, which is that key).
-/// Whether `cols` covers the primary key or a non-partial UNIQUE
-/// index of `table` — the soundness condition for executing a
-/// witness-JOIN pushdown (see `raw_query`).
-fn unique_key(conn: &Connection, table: &str, cols: &[String]) -> Result<bool, SqliteError> {
-    use std::collections::HashSet;
-    let want: HashSet<&str> = cols.iter().map(|s| s.as_str()).collect();
-    if want.is_empty() {
-        return Ok(false);
-    }
+/// The unique keys of `table` as its catalog lists them: the primary
+/// key, and every UNIQUE index that is not partial and is over plain
+/// columns (an index over an expression has a column with no name,
+/// and is no key a join's equalities can bind).
+fn unique_keys(conn: &Connection, table: &str) -> Result<Vec<Vec<String>>, SqliteError> {
+    let mut keys: Vec<Vec<String>> = Vec::new();
     // Primary key (pk ordinal > 0 in table_info).
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", quote_ident(table)))?;
-    let mut pk: HashSet<String> = HashSet::new();
+    let mut pk: Vec<String> = Vec::new();
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let name: String = r.get(1)?;
         let ord: i64 = r.get(5)?;
         if ord > 0 {
-            pk.insert(name);
+            pk.push(name);
         }
     }
-    if !pk.is_empty() && pk.iter().all(|c| want.contains(c.as_str())) {
-        return Ok(true);
-    }
+    keys.push(pk);
     // Non-partial UNIQUE indexes.
     let mut stmt = conn.prepare(&format!("PRAGMA index_list({})", quote_ident(table)))?;
     let mut uniques: Vec<String> = Vec::new();
@@ -616,16 +607,29 @@ fn unique_key(conn: &Connection, table: &str, cols: &[String]) -> Result<bool, S
     }
     for idx in uniques {
         let mut stmt = conn.prepare(&format!("PRAGMA index_info({})", quote_ident(&idx)))?;
-        let mut cols_of: Vec<String> = Vec::new();
+        let mut cols_of: Vec<Option<String>> = Vec::new();
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             cols_of.push(r.get(2)?);
         }
-        if !cols_of.is_empty() && cols_of.iter().all(|c| want.contains(c.as_str())) {
-            return Ok(true);
+        if let Some(plain) = cols_of.into_iter().collect::<Option<Vec<String>>>() {
+            keys.push(plain);
         }
     }
-    Ok(false)
+    Ok(keys)
+}
+
+/// Whether `cols` covers the primary key or a non-partial UNIQUE
+/// index of `table` — the soundness condition for executing a
+/// witness-JOIN pushdown (see `raw_query`): the shared test of every
+/// relational driver (this one restated it, comparing the names
+/// exactly where the others do not regard case, and raising an error
+/// on an index over an expression).
+fn unique_key(conn: &Connection, table: &str, cols: &[String]) -> Result<bool, SqliteError> {
+    Ok(quarb_relational::binds_unique_key(
+        &unique_keys(conn, table)?,
+        cols,
+    ))
 }
 
 /// The catalog for a pushed plan's column-type assumptions
@@ -636,9 +640,20 @@ fn unique_key(conn: &Connection, table: &str, cols: &[String]) -> Result<bool, S
 /// compares by storage class (`'150'` is not `150`, and any text
 /// is greater than any number), which the scan's comparison by
 /// value is not.
+///
+/// The affinity alone is no proof: SQLite keeps a text it cannot
+/// convert in a column of numeric affinity, and gives that affinity
+/// to `DATE`, `DATETIME`, `BOOLEAN` and `DECIMAL`, which commonly
+/// hold text. A column named in `numeric`, one the plan compares as
+/// a number, is numeric only where the table holds no text and no
+/// blob in it ([`holds_text`]). The affinity was taken at its word,
+/// and a pushed `[::qty > 2]` answered the rows whose `qty` is a
+/// text, any text being greater than any number to SQL; `max`
+/// answered the text.
 pub fn column_catalog(
     path: &std::path::Path,
     tables: &[&str],
+    numeric: &[String],
 ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
     let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut catalog = Vec::new();
@@ -669,10 +684,26 @@ pub fn column_catalog(
                 declared.trim().to_ascii_lowercase().as_str(),
                 "json" | "jsonb"
             );
-            catalog.push((name, numeric_affinity(&declared), json, !collated));
+            let holds_numbers = numeric_affinity(&declared)
+                && !(numeric.contains(&name) && holds_text(&conn, table, &name)?);
+            catalog.push((name, holds_numbers, json, !collated));
         }
     }
     Ok(catalog)
+}
+
+/// Whether a column holds a text or a blob in some row. SQLite
+/// orders every text and every blob above every number, so the
+/// values that are no numbers are the ones at or above the empty
+/// text: a range on the column, which an index on it answers by a
+/// seek and a table without one by a scan that stops at the first.
+fn holds_text(conn: &Connection, table: &str, column: &str) -> Result<bool, SqliteError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM {} WHERE {} >= '')",
+        quote_ident(table),
+        quote_ident(column)
+    );
+    Ok(conn.query_row(&sql, [], |r| r.get::<_, bool>(0))?)
 }
 
 /// SQLite's affinity rules (its "Datatypes" document, section 3.1),
@@ -708,6 +739,61 @@ pub fn plain_sum_refusal() -> Option<SqliteError> {
     })
 }
 
+/// Whether a sum or a mean of a pushed statement came back NULL.
+/// SQLite has no nan: its SUM of +inf and -inf is NULL, where the
+/// engine's sum is nan, and NULL is also its answer for no number at
+/// all. The caller asks the scan, which tells the two apart. `sums`
+/// are the reductions as the statement writes them (`SUM(qty)`,
+/// `AVG(t.price)`), found in its select list by their text.
+pub fn sum_answered_null(sql: &str, sums: &[&str], rows: &[Vec<Value>]) -> bool {
+    let summed: Vec<usize> = select_items(sql)
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| sums.iter().any(|s| item.contains(s)))
+        .map(|(i, _)| i)
+        .collect();
+    rows.iter().any(|row| {
+        summed
+            .iter()
+            .any(|&i| matches!(row.get(i), Some(Value::Null)))
+    })
+}
+
+/// The items of a statement's select list, as written: split at the
+/// commas that stand outside parentheses and quotes, up to the FROM
+/// that does.
+fn select_items(sql: &str) -> Vec<&str> {
+    let Some(list) = sql.strip_prefix("SELECT ") else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None::<char>, 0usize);
+    for (i, c) in list.char_indices() {
+        match (quote, c) {
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                items.push(list[start..i].trim());
+                start = i + 1;
+            }
+            (None, ' ') if depth == 0 && list[i..].starts_with(" FROM ") => {
+                items.push(list[start..i].trim());
+                return items;
+            }
+            _ => {}
+        }
+    }
+    items.push(list[start..].trim());
+    items
+}
+
+/// Execute pushed-down SQL directly (read-only): the column names
+/// and rows, ordered by `order_table`'s key when one is given (the
+/// pushdown contract: row order must match the adapter's document
+/// order, which is that key).
 pub fn raw_query(
     path: &std::path::Path,
     sql: &str,
@@ -732,14 +818,35 @@ pub fn raw_query(
     let sql = match order.table {
         Some(_) => {
             let catalog = specs(&conn, &[])?;
+            // The whole read's own key (`fetch`): the rowid of every
+            // table that has one, the primary key of a WITHOUT ROWID
+            // table. The plan took the declared primary key first, so
+            // on a rowid table whose key is text the plan and the
+            // scan ordered the rows differently, and a pushed
+            // `@| [..3]` answered other rows than the scan's.
+            // (An `INTEGER PRIMARY KEY` is the rowid under another
+            // name, and the plan goes on naming it: it is the one
+            // primary key SQLite keeps no index of its own for.)
             let key_of = |t: &str| {
-                Some(
-                    catalog
-                        .iter()
-                        .find(|s| s.name == t)
-                        .and_then(|s| s.pk.map(|i| s.columns[i].clone()))
-                        .unwrap_or_else(|| "rowid".to_string()),
-                )
+                let has_rowid = conn
+                    .prepare(&format!("SELECT rowid FROM {} LIMIT 0", quote_ident(t)))
+                    .is_ok();
+                let key_is_indexed = conn
+                    .query_row(
+                        "SELECT count(*) FROM pragma_index_list(?1) WHERE origin = 'pk'",
+                        [t],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .is_ok_and(|n| n > 0);
+                let declared = catalog
+                    .iter()
+                    .find(|s| s.name == t)
+                    .and_then(|s| s.pk.map(|i| s.columns[i].clone()));
+                Some(match (has_rowid, declared) {
+                    (true, Some(key)) if !key_is_indexed => key,
+                    (true, _) => "rowid".to_string(),
+                    (false, key) => key.unwrap_or_else(|| "rowid".to_string()),
+                })
             };
             let clause = quarb_relational::order_clause(order, &key_of, &|t, k| format!("{t}.{k}"))
                 .map_err(SqliteError::Plan)?;
@@ -770,4 +877,44 @@ impl AstAdapter for SqliteAdapter {
     // Every trait method, through the relational model: the search
     // fast paths, the plan and its estimate included.
     quarb::forward_ast_adapter!(model);
+}
+
+#[cfg(test)]
+mod select_list_tests {
+    use super::*;
+
+    #[test]
+    fn the_select_list_splits_outside_parentheses_and_quotes() {
+        assert_eq!(select_items("SELECT SUM(qty) FROM items"), ["SUM(qty)"]);
+        assert_eq!(
+            select_items(
+                "SELECT grp, SUM(CASE WHEN a = ',' THEN 1 ELSE qty END) AS t FROM items GROUP BY grp"
+            ),
+            ["grp", "SUM(CASE WHEN a = ',' THEN 1 ELSE qty END) AS t"]
+        );
+        assert_eq!(
+            select_items("SELECT (SELECT MAX(x) FROM u), AVG(t.price) FROM t"),
+            ["(SELECT MAX(x) FROM u)", "AVG(t.price)"]
+        );
+        assert!(select_items("WITH x AS (SELECT 1) SELECT 1").is_empty());
+    }
+
+    #[test]
+    fn a_null_sum_is_seen_in_its_own_column() {
+        let sql = "SELECT grp, SUM(qty) FROM items GROUP BY grp";
+        let rows = vec![
+            vec![Value::Null, Value::Int(5)],
+            vec![Value::Str("a".into()), Value::Int(17)],
+        ];
+        // a null key is no null sum
+        assert!(!sum_answered_null(sql, &["SUM(qty)"], &rows));
+        let rows = vec![vec![Value::Str("a".into()), Value::Null]];
+        assert!(sum_answered_null(sql, &["SUM(qty)"], &rows));
+        // a statement that holds no sum of the plan's
+        assert!(!sum_answered_null(
+            "SELECT MAX(qty) FROM items",
+            &[],
+            &[vec![Value::Null]]
+        ));
+    }
 }

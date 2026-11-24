@@ -63,11 +63,11 @@ fn a_table_warns_of_a_label_and_a_property_it_lacks() {
     assert_eq!(out, "");
     assert_eq!(warned, [NO_LABEL]);
     // the label is asked in every direction a step walks
-    for hop in ["<-manager_id", "--manager_id", "(->manager_id){1;3}"] {
-        let q = format!("/employees/*[2]{hop} | ::name");
+    for step in ["<-manager_id", "--manager_id", "(->manager_id){1;3}"] {
+        let q = format!("/employees/*[2]{step} | ::name");
         let (out, warned) = run(&d, &[&q, "org.db"]);
-        assert_eq!(out, "", "{hop}");
-        assert_eq!(warned, [NO_LABEL], "{hop}");
+        assert_eq!(out, "", "{step}");
+        assert_eq!(warned, [NO_LABEL], "{step}");
     }
     // the navop wildcard is not asked: its name may be a child's or
     // the parent's, which are data (here the cell `manager_id`)
@@ -280,7 +280,7 @@ fn two_tables(tag: &str) -> PathBuf {
 const ROOMS_NO_NAME: &str = "warning UNKNOWN_PROPERTY (/rooms): no property 'name' on /rooms; \
                              its properties: id, floor";
 
-/// A test of presence (the user's ruling of 2026-11-11): a predicate
+/// A flag predicate (the user's ruling of 2026-11-11): a predicate
 /// that is a property alone, `[::name]` or `[!::name]`, asks whether
 /// it is there. Its warning is kept and raised only when nothing the
 /// test asked has the name; every other read warns at once.

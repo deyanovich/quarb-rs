@@ -109,7 +109,7 @@ fn a_table_takes_rows_and_retypes() {
     // a table under the header rule (ruling 2026-11-05): headers that
     // overlap without being equal refused naming the shared column,
     // `++!` appending the columns with the right side's under it;
-    // disjoint headers append the columns, by position here
+    // disjoint headers append the columns, by ordinal here
     assert!(refuse("= #(@(a; b); %(1; 2)) ++ #(@(b; c); %(3; 4))").contains("share 'b'"));
     assert_eq!(
         one("= #(@(a; b); %(1; 2)) ++! #(@(b; c); %(3; 4)) | @"),
@@ -124,7 +124,7 @@ fn a_table_takes_rows_and_retypes() {
         one("= #(@(a; b); %(1; 2)) ++ #(@(b; a); %(9; 8)) | :a"),
         "@(1; 8)"
     );
-    // by position on an array
+    // by ordinal on an array
     assert_eq!(one("= #(%(1; 2)) ++ #(%(3; 4)) | dim"), "@(2; 2)");
     assert!(refuse("= #(%(1; 2)) ++ #(%(3; 4; 5))").contains("3 values"));
     // the columns re-type after
@@ -154,10 +154,10 @@ fn a_row_on_the_right_follows_the_literal_rules() {
         r#"@("a"; "b"; "c")"#
     );
     assert!(refuse(r#"= #(@(a; b); %(1; 2)) ++ %(3; 4; 5)"#).contains("more values"));
-    // the array face takes positions, not names
+    // the array face takes ordinals, not names
     assert_eq!(one(r#"= #(%(1; 2)) ++ %(3; 4) | dim"#), "@(2; 2)");
-    assert!(refuse(r#"= #(%(1; 2)) ++ %(a = 3)"#).contains("positions"));
-    // the items are evaluated per capsa
+    assert!(refuse(r#"= #(%(1; 2)) ++ %(a = 3)"#).contains("its columns go by ordinal"));
+    // the items are evaluated per thread
     assert_eq!(
         one(r#"/rows/*[1] | #(@(book; x); %("z"; 0)) ++ %(::book; ::x) | :x"#),
         "@(0; 1)"
@@ -328,7 +328,7 @@ fn the_question_mark_keeps_the_left() {
         one(&format!("= {t} ++! {w} | @")),
         "@%(@(a; b; c); %(1; 9; 30); %(5; 9; 40))"
     );
-    // by position where there is no index
+    // by ordinal where there is no index
     assert_eq!(
         one("= #(@(a; b); %(1; 2)) ++? #(@(b; c); %(3; 4)) | @"),
         "@(%(a = 1; b = 2; c = 4))"

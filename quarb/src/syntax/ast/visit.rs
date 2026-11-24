@@ -10,8 +10,8 @@
 //! not call the walk.
 
 use super::{
-    Anchor, Arg, Branch, Command, FnCall, InterpSeg, Operand, PathElem, PredExpr, Predicate,
-    PushBody, Query,
+    Anchor, Arg, Branch, Command, FnCall, IndexSpec, InterpSeg, Operand, PathElem, PredExpr,
+    Predicate, PushBody, Query,
 };
 
 /// Sees each node of the tree; every method descends by default.
@@ -43,6 +43,12 @@ pub trait Visitor {
     fn anchor(&mut self, a: &Anchor) {
         walk_anchor(self, a);
     }
+    /// One spec of a value's brackets, `v[…]`, the rows' or the
+    /// columns': an expression or a condition read where the value
+    /// is indexed.
+    fn index(&mut self, s: &IndexSpec) {
+        walk_index(self, s);
+    }
 }
 
 pub fn walk_query<V: Visitor + ?Sized>(v: &mut V, q: &Query) {
@@ -61,6 +67,31 @@ pub fn walk_branch<V: Visitor + ?Sized>(v: &mut V, b: &Branch) {
     v.anchor(&b.anchor);
     for e in &b.steps {
         v.elem(e);
+    }
+    // what the branch reads after its projection (`::tags[1]`,
+    // `::head:year`), kept on the branch where a union's branches
+    // differ: commands, as the same reads are over a pipe. No walk
+    // took them, so a read written there passed every check of the
+    // parse (the review of 2026-11-23).
+    for c in &b.fields {
+        v.command(c);
+    }
+}
+
+/// The specs of a value's brackets: a list of them each, an
+/// expression as an operand, a condition as one. No walk took them,
+/// so a read written in a value's brackets was seen by no check but
+/// the ordinals' own (the review of 2026-11-23).
+pub fn walk_index<V: Visitor + ?Sized>(v: &mut V, s: &IndexSpec) {
+    match s {
+        IndexSpec::List(items) | IndexSpec::Coords(items) => {
+            for i in items {
+                v.index(i);
+            }
+        }
+        IndexSpec::Expr(e) => v.operand(e),
+        IndexSpec::Cond(e) => v.pred(e),
+        IndexSpec::At(_) | IndexSpec::Range(..) | IndexSpec::Name(_) | IndexSpec::Unit(_) => {}
     }
 }
 
@@ -106,7 +137,7 @@ pub fn walk_command<V: Visitor + ?Sized>(v: &mut V, s: &Command) {
         Command::Select(p) => v.predicate(p),
         Command::Filter(e) => v.pred(e),
         Command::Nav(b) => v.branch(b),
-        Command::Map(inner)
+        Command::Iterate(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
         | Command::Fold { command: inner, .. } => v.command(inner),
@@ -153,7 +184,7 @@ pub fn walk_predicate<V: Visitor + ?Sized>(v: &mut V, p: &Predicate) {
         Predicate::Computed(o) => v.operand(o),
         Predicate::Positions(_)
         | Predicate::Index(_)
-        | Predicate::Range(_, _)
+        | Predicate::Range(..)
         | Predicate::RangeForm(_, _) => {}
     }
 }
@@ -240,9 +271,14 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
             }
         }
         Operand::Group(e) => v.pred(e),
-        Operand::Field { base, .. }
-        | Operand::ValueMeta { base, .. }
-        | Operand::Index { base, .. } => v.operand(base),
+        Operand::Field { base, .. } | Operand::ValueMeta { base, .. } => v.operand(base),
+        Operand::Index { base, rows, cols } => {
+            v.operand(base);
+            v.index(rows);
+            if let Some(cols) = cols {
+                v.index(cols);
+            }
+        }
         Operand::Coalesce { left, right } => {
             v.operand(left);
             v.operand(right);
@@ -281,10 +317,8 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
             }
         }
         Operand::Range { from, to, step } => {
-            v.operand(from);
-            v.operand(to);
-            if let Some(s) = step {
-                v.operand(s);
+            for bound in [from, to, step].into_iter().flatten() {
+                v.operand(bound);
             }
         }
         Operand::Piped { expr, commands } => {
@@ -330,7 +364,9 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         | Operand::Cursor
         | Operand::Seed
         | Operand::NamedCaptures
-        | Operand::Ordinal
+        | Operand::ThreadOrdinal
+        | Operand::GroupOrdinal
+        | Operand::LocalOrdinal
         | Operand::WalkFact { .. }
         | Operand::StepsTaken
         | Operand::Param(_)

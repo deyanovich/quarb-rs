@@ -54,7 +54,7 @@ pub enum AzlError {
          must name its table(s) and be bounded — give it since= \
          and/or limit=)"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One row, decoded against its table's columns.
@@ -118,14 +118,14 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>), AzlError> {
     let rest = target
         .strip_prefix("azl:")
         .or_else(|| target.strip_prefix("azlogs:"))
-        .ok_or_else(|| AzlError::Target(target.to_string()))?;
+        .ok_or_else(|| AzlError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//");
     let (workspace, query) = match rest.split_once('?') {
         Some((w, q)) => (w, Some(q)),
         None => (rest, None),
     };
     if workspace.is_empty() {
-        return Err(AzlError::Target(target.to_string()));
+        return Err(AzlError::Target(quarb::target::Quoted::of(target)));
     }
     let param = |k: &str| {
         query.and_then(|q| {
@@ -142,38 +142,41 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>), AzlError> {
         })
         .unwrap_or_default();
     if tables.is_empty() {
-        return Err(AzlError::Target(format!(
+        return Err(AzlError::Target(quarb::target::Quoted::of(&format!(
             "{target}: no table= — Log Analytics queries name a table \
              (AppRequests, AppTraces, AzureDiagnostics, …)"
-        )));
+        ))));
     }
     let since = param("since");
     if let Some(s) = &since
         && kql_ago(s).is_none()
         && parse_iso(s).is_none()
     {
-        return Err(AzlError::Target(format!(
+        return Err(AzlError::Target(quarb::target::Quoted::of(&format!(
             "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
-        )));
+        ))));
     }
     let until = param("until");
     if let Some(u) = &until
         && parse_iso(u).is_none()
     {
-        return Err(AzlError::Target(format!("until={u}: not an ISO instant")));
+        return Err(AzlError::Target(quarb::target::Quoted::of(&format!(
+            "until={u}: not an ISO instant"
+        ))));
     }
     let limit = match param("limit") {
         None => None,
-        Some(l) => Some(
-            l.parse::<u64>()
-                .map_err(|_| AzlError::Target(format!("limit={l}: not a number")))?,
-        ),
+        Some(l) => Some(l.parse::<u64>().map_err(|_| {
+            AzlError::Target(quarb::target::Quoted::of(&format!(
+                "limit={l}: not a number"
+            )))
+        })?),
     };
     if since.is_none() && limit.is_none() {
-        return Err(AzlError::Target(format!(
+        return Err(AzlError::Target(quarb::target::Quoted::of(&format!(
             "{target}: unbounded — a busy workspace holds more rows than \
              you want to snapshot"
-        )));
+        ))));
     }
     Ok((
         Target {
@@ -497,10 +500,13 @@ impl AzlAdapter {
                 .collect(),
             Plan::Items(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field(f),
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

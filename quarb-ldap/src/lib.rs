@@ -40,7 +40,7 @@ pub enum LdapError {
     #[error("ldap: bind failed: {0}")]
     Bind(String),
     #[error("ldap target: {0} (expected ldap://[USER:PASS@]HOST[:PORT]/BASE_DN)")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// Attributes whose values are DNs — followed as references.
@@ -136,17 +136,17 @@ fn parse_target(target: &str) -> Result<Target, LdapError> {
     } else if target.starts_with("ldap://") {
         "ldap"
     } else {
-        return Err(LdapError::Target(quarb::target::redact(target)));
+        return Err(LdapError::Target(quarb::target::Quoted::of(target)));
     };
     let rest = &target[scheme.len() + 3..];
     let (authority, base) = rest
         .split_once('/')
-        .ok_or_else(|| LdapError::Target(quarb::target::redact(target)))?;
+        .ok_or_else(|| LdapError::Target(quarb::target::Quoted::of(target)))?;
     let (creds, hostport) = match authority.rsplit_once('@') {
         Some((c, h)) => {
             let (u, p) = c
                 .split_once(':')
-                .ok_or_else(|| LdapError::Target(quarb::target::redact(target)))?;
+                .ok_or_else(|| LdapError::Target(quarb::target::Quoted::of(target)))?;
             (Some((pct_decode(u), pct_decode(p))), h)
         }
         None => (None, authority),
@@ -158,7 +158,7 @@ fn parse_target(target: &str) -> Result<Target, LdapError> {
         format!("{hostport}:{port}")
     };
     if base.is_empty() {
-        return Err(LdapError::Target(quarb::target::redact(target)));
+        return Err(LdapError::Target(quarb::target::Quoted::of(target)));
     }
     Ok((format!("{scheme}://{hostport}"), creds, pct_decode(base)))
 }

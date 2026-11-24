@@ -37,6 +37,7 @@
 //! property whose value names each node (`/Person/42` by internal
 //! id without it, `/Person/ada` with `?key=name`).
 
+use quarb::base64;
 use quarb::{AstAdapter, NodeId, Value};
 use quarb_cypher::bt;
 use serde_json::Value as Json;
@@ -49,7 +50,7 @@ pub enum Neo4jError {
     #[error("neo4j: {0}")]
     Api(String),
     #[error("neo4j target: {0} (expected neo4j://[USER:PASS@]HOST[:7474][/DBNAME][?key=PROP])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A parsed `neo4j://` target.
@@ -70,7 +71,7 @@ struct Target {
 }
 
 fn parse_target(target: &str) -> Result<Target, Neo4jError> {
-    let bad = || Neo4jError::Target(quarb::target::redact(target));
+    let bad = || Neo4jError::Target(quarb::target::Quoted::of(target));
     let (rest, tls) = match target
         .strip_prefix("neo4j://")
         .map(|r| (r, false))
@@ -124,30 +125,6 @@ fn parse_target(target: &str) -> Result<Target, Neo4jError> {
         key,
         tls,
     })
-}
-
-/// Standard base64 (RFC 4648, with padding) for the Basic-auth
-/// header — small enough to keep dependency-free.
-fn base64(input: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        let idx = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63];
-        for (i, &x) in idx.iter().enumerate() {
-            out.push(if i <= chunk.len() {
-                ABC[x as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
 }
 
 /// The HTTP transaction endpoint client: one auto-commit Cypher

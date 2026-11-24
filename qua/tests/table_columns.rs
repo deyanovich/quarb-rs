@@ -213,7 +213,7 @@ fn two_colons_off_the_rows_read_the_node() {
     );
 }
 
-/// On a table without a header the columns are positions.
+/// On a table without a header the columns go by ordinal.
 #[test]
 fn a_header_less_table_names_its_positions() {
     let t = "= @(@(1; 2); @(3; 4)) | #";
@@ -223,7 +223,7 @@ fn a_header_less_table_names_its_positions() {
         let e = refused(&format!("{t} | {tail}"));
         assert!(
             e.contains(
-                "'x' names no column: the table has no header, its columns are positions (1 to 2)"
+                "'x' names no column: the table has no header, its columns go by ordinal (1 to 2)"
             ),
             "{tail}: {e}"
         );
@@ -231,7 +231,7 @@ fn a_header_less_table_names_its_positions() {
 }
 
 /// A record's missing field is null, and a row that has left its
-/// table is a record: taken out by position, as the first row, or
+/// table is a record: taken out by ordinal, as the first row, or
 /// with the rows as a list. (The null is told of when no record has
 /// the field: unknown_field.rs.)
 #[test]

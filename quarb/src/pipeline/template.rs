@@ -42,10 +42,11 @@ pub(crate) fn fill_template<H: Host>(
     // An expansion the fill did not reach is refused by name (the
     // review of 2026-11-10, pipeline F9). The fill walks commands,
     // operands, path elements and arguments; an expansion written
-    // elsewhere (an index, a table's row, a fold's command) was left
-    // in the quarq, which then refused where it was applied, as
-    // "outside a quarq template", of a query that wrote it inside
-    // one.
+    // where none of them stands was left in the quarq, which then
+    // refused where it was applied, as "outside a quarq template", of
+    // a query that wrote it inside one. (A table's row, a fold's
+    // command and a computed selection are operands and commands, and
+    // are filled since the review of 2026-11-23.)
     if filler.refusal.is_none()
         && let Some(i) = filler.taken.iter().position(|t| !t)
         && let Some(hole) = q.holes.get(i)
@@ -263,12 +264,29 @@ impl Filler {
             | Command::AggPush { body: e, .. } => self.operand(e),
             Command::Subcontext { body, .. } => self.query(body),
             Command::Filter(e) => self.pred(e),
-            Command::Select(Predicate::Expr(e)) => self.pred(e),
+            // a selection, a computed one among them (`@| [${$.n}]`:
+            // where the retired piped ordinal sends its reader, and
+            // a template could not compute it)
+            Command::Select(p) => self.selection(p),
             Command::Nav(b) => self.branch(b),
-            Command::Map(inner)
+            Command::Iterate(inner)
             | Command::Repeat { command: inner, .. }
-            | Command::Attach { command: inner, .. } => self.command(inner),
-            _ => {}
+            | Command::Attach { command: inner, .. }
+            | Command::Fold { command: inner, .. } => self.command(inner),
+            // Nothing in these to fill (a hole in command position
+            // was filled by `commands`). Every variant is named: one
+            // added to the tree does not compile until it is placed
+            // here, where a wildcard let it pass unfilled.
+            Command::Push(_)
+            | Command::AggRecall(_)
+            | Command::Recall(_)
+            | Command::Splice(_)
+            | Command::SpliceAs { .. }
+            | Command::Param { .. }
+            | Command::Hole { .. }
+            | Command::SessionPush(_)
+            | Command::Spread { .. }
+            | Command::FieldsPush => {}
         }
         // a name expansion on the command's own name
         match c {
@@ -298,6 +316,8 @@ impl Filler {
             self.operand(op);
         }
         self.elems(&mut b.steps, &mut b.projection);
+        // what the branch reads after its projection
+        self.commands(&mut b.fields);
     }
 
     /// The elements of a walk with their holes filled: steps
@@ -420,9 +440,7 @@ impl Filler {
                     self.elems(alt, &mut none);
                 }
                 for p in &mut g.predicates {
-                    if let Predicate::Expr(e) = p {
-                        self.pred(e);
-                    }
+                    self.selection(p);
                 }
             }
             PathElem::Push { name, body } => {
@@ -442,9 +460,25 @@ impl Filler {
             self.name(n);
         }
         for p in &mut s.predicates {
-            if let Predicate::Expr(e) = p {
-                self.pred(e);
+            self.selection(p);
+        }
+    }
+
+    /// A bracket's reading: a condition, a computed ordinal, or a
+    /// list of either; a written ordinal or range holds nothing to
+    /// fill. One walk for a selection after `@|`, a step's bracket
+    /// and a group's (the step's and the group's walked a condition
+    /// alone).
+    fn selection(&mut self, p: &mut Predicate) {
+        match p {
+            Predicate::Expr(e) => self.pred(e),
+            Predicate::Computed(op) => self.operand(op),
+            Predicate::Positions(list) => {
+                for p in list {
+                    self.selection(p);
+                }
             }
+            Predicate::Index(_) | Predicate::Range(..) | Predicate::RangeForm(..) => {}
         }
     }
 
@@ -508,18 +542,26 @@ impl Filler {
             }
             match &mut a {
                 Arg::Expr(e) | Arg::Opt { value: Some(e), .. } => self.operand(e),
-                _ => {}
+                Arg::Pairs { keys, values } => {
+                    self.operand(keys);
+                    self.operand(values);
+                }
+                // a literal, a key, a range, a named value, a bare
+                // option (a hole was filled above)
+                Arg::Hole(_)
+                | Arg::Key(_)
+                | Arg::Lit(_)
+                | Arg::Range(..)
+                | Arg::Named { .. }
+                | Arg::Opt { value: None, .. } => {}
             }
             out.push(a);
         }
         *args = out;
     }
 
-    /// An operand with its holes filled: a literal expansion — one
-    /// value as its literal, several as a list literal, a reached
-    /// form as the operand it is.
     /// One index of a value's bracket: the expression of a computed
-    /// position, the condition, each item of a list of them.
+    /// ordinal, the condition, each item of a list of them.
     fn index_spec(&mut self, spec: &mut crate::syntax::ast::IndexSpec) {
         use crate::syntax::ast::IndexSpec;
         match spec {
@@ -530,11 +572,13 @@ impl Filler {
                     self.index_spec(i);
                 }
             }
-            IndexSpec::At(_) | IndexSpec::Range(_, _) | IndexSpec::Name(_) | IndexSpec::Unit(_) => {
-            }
+            IndexSpec::At(_) | IndexSpec::Range(..) | IndexSpec::Name(_) | IndexSpec::Unit(_) => {}
         }
     }
 
+    /// An operand with its holes filled: a literal expansion — one
+    /// value as its literal, several as a list literal, a reached
+    /// form as the operand it is.
     fn operand(&mut self, o: &mut Operand) {
         if let Operand::Hole(hole) = o {
             let hole = hole.clone();
@@ -656,15 +700,41 @@ impl Filler {
                     self.operand(i);
                 }
             }
+            // a table's and a record array's cells, the value a held
+            // quarq is applied to, a peer read's position: operands
+            // as any other, which the fill did not reach
+            Operand::Table { rows, .. } => {
+                for row in rows {
+                    match row {
+                        crate::syntax::ast::TableRow::List(items) => {
+                            for i in items {
+                                self.operand(i);
+                            }
+                        }
+                        crate::syntax::ast::TableRow::Record(items) => {
+                            for (_, i) in items {
+                                self.operand(i);
+                            }
+                        }
+                    }
+                }
+            }
+            Operand::RecordArray { rows, .. } => {
+                for row in rows {
+                    for (_, i) in row {
+                        self.operand(i);
+                    }
+                }
+            }
+            Operand::Apply { base, .. } => self.operand(base),
+            Operand::PeerReg { at: Some(at), .. } => self.operand(at),
             Operand::Range { from, to, step } => {
-                self.operand(from);
-                self.operand(to);
-                if let Some(s) = step {
-                    self.operand(s);
+                for bound in [from, to, step].into_iter().flatten() {
+                    self.operand(bound);
                 }
             }
             // (a value's bracket is filled as the piped one was: with
-            // the piped positions retired, `q(v[${$_}])` is where a
+            // the piped ordinals retired, `q(v[${$_}])` is where a
             // template computes an index)
             Operand::Index { base, rows, cols } => {
                 self.operand(base);
@@ -708,7 +778,37 @@ impl Filler {
                     }
                 }
             }
-            _ => {}
+            // a projection written on the edge, on the positions or
+            // on the edges takes a name expansion as any does
+            Operand::Edge { projection }
+            | Operand::Positions { projection }
+            | Operand::Edges { projection } => {
+                if let Some(p) = projection {
+                    self.projection(p);
+                }
+            }
+            // The leaves: nothing in them to fill (a hole was filled
+            // above). Named one by one, as the commands are.
+            Operand::Hole(_)
+            | Operand::Lit(_)
+            | Operand::PeerReg { at: None, .. }
+            | Operand::Pattern(_)
+            | Operand::Recall(_)
+            | Operand::Topic
+            | Operand::Cursor
+            | Operand::NamedCaptures
+            | Operand::ThreadOrdinal
+            | Operand::GroupOrdinal
+            | Operand::LocalOrdinal
+            | Operand::WalkFact { .. }
+            | Operand::StepsTaken
+            | Operand::Param(_)
+            | Operand::Capture(_)
+            | Operand::Topics
+            | Operand::Matrix { .. }
+            | Operand::CtxTable
+            | Operand::Seed
+            | Operand::Now => {}
         }
     }
 

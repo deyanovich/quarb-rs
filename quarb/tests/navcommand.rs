@@ -83,7 +83,7 @@ fn parenthesized_paths_stay_expressions() {
 }
 
 #[test]
-fn scalar_mode_refuses_hops() {
+fn scalar_mode_refuses_steps() {
     let e = refuse("/a::name | /kids/*");
     assert!(e.contains("value mode"), "unexpected message: {e}");
     assert!(e.contains("| ."), "the fix should be named: {e}");
@@ -92,7 +92,7 @@ fn scalar_mode_refuses_hops() {
 }
 
 #[test]
-fn context_pipes_refuse_hops() {
+fn context_pipes_refuse_steps() {
     let e = refuse("/a @| /kids/*");
     assert!(e.contains("per-thread"), "unexpected message: {e}");
     let e = refuse("/a | ... $| /kids/*");

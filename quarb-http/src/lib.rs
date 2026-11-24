@@ -130,11 +130,13 @@ pub fn refusal(mode: Offline, hosts: &[String]) -> Option<String> {
 }
 
 /// Whether a URL may be fetched under the switch: `Err` holds the
-/// refusal, the URL named.
+/// refusal's reason. The caller names the URL, with what is secret
+/// in it replaced (`quarb::target::redact`): this crate does not
+/// reach the engine, and quoted the URL whole.
 pub fn check_url(url: &str) -> Result<(), String> {
     match refusal(offline()?, &url_hosts(url)) {
         None => Ok(()),
-        Some(why) => Err(format!("{url}: {why}")),
+        Some(why) => Err(why),
     }
 }
 

@@ -32,23 +32,16 @@ pub enum CosmosError {
     #[error("cosmos: {0}")]
     Api(String),
     #[error("cosmos target: {0} (expected cosmos://ACCOUNT/DATABASE[?endpoint=URL])")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error("cosmos: AZURE_COSMOS_KEY is not set (the account's base64 key)")]
     NoKey,
 }
 
 enum Kind {
     Root,
-    Container {
-        name: String,
-    },
-    Doc {
-        container: String,
-        body: serde_json::Value,
-    },
-    Field {
-        value: serde_json::Value,
-    },
+    Container { name: String },
+    Doc { body: serde_json::Value },
+    Field { value: serde_json::Value },
 }
 
 struct Node {
@@ -72,7 +65,7 @@ impl CosmosAdapter {
     pub fn connect(target: &str) -> Result<Self, CosmosError> {
         let rest = target
             .strip_prefix("cosmos://")
-            .ok_or_else(|| CosmosError::Target(target.to_string()))?;
+            .ok_or_else(|| CosmosError::Target(quarb::target::Quoted::of(target)))?;
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
@@ -80,7 +73,7 @@ impl CosmosAdapter {
         let (account, database) = path
             .split_once('/')
             .filter(|(a, d)| !a.is_empty() && !d.is_empty())
-            .ok_or_else(|| CosmosError::Target(target.to_string()))?;
+            .ok_or_else(|| CosmosError::Target(quarb::target::Quoted::of(target)))?;
         let param = |k: &str| {
             query.and_then(|q| {
                 q.split('&')
@@ -305,10 +298,13 @@ impl CosmosAdapter {
                 .collect(),
             serde_json::Value::Array(a) => a
                 .iter()
-                .map(|val| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, val)| {
                     self.push(Node {
                         kind: Kind::Field { value: val.clone() },
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(parent),
                         children: RefCell::new(None),
                     })
@@ -357,10 +353,7 @@ impl CosmosAdapter {
                     .unwrap_or_default()
                     .to_string();
                 self.push(Node {
-                    kind: Kind::Doc {
-                        container: container.to_string(),
-                        body: d,
-                    },
+                    kind: Kind::Doc { body: d },
                     name: Some(id),
                     parent: Some(parent),
                     children: RefCell::new(None),
@@ -399,10 +392,7 @@ impl CosmosAdapter {
             .unwrap_or_default()
             .to_string();
         Some(self.push(Node {
-            kind: Kind::Doc {
-                container: container.to_string(),
-                body: doc,
-            },
+            kind: Kind::Doc { body: doc },
             name: Some(id),
             parent: None,
             children: RefCell::new(None),

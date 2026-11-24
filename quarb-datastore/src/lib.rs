@@ -31,7 +31,7 @@ pub enum DatastoreError {
     #[error("datastore: {0}")]
     Api(String),
     #[error("datastore target: {0} (expected datastore://PROJECT[/DATABASE][?account=EMAIL])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn gcp_token(account: Option<&str>) -> Result<String, String> {
@@ -177,7 +177,7 @@ impl DatastoreAdapter {
     pub fn connect(target: &str) -> Result<Self, DatastoreError> {
         let rest = target
             .strip_prefix("datastore://")
-            .ok_or_else(|| DatastoreError::Target(target.to_string()))?;
+            .ok_or_else(|| DatastoreError::Target(quarb::target::Quoted::of(target)))?;
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
@@ -187,7 +187,7 @@ impl DatastoreAdapter {
             None => (path, String::new()),
         };
         if project.is_empty() {
-            return Err(DatastoreError::Target(target.to_string()));
+            return Err(DatastoreError::Target(quarb::target::Quoted::of(target)));
         }
         let account = query.and_then(|q| {
             q.split('&')

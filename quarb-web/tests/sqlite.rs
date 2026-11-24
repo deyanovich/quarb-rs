@@ -4,7 +4,7 @@
 #![cfg(feature = "sqlite")]
 
 mod common;
-use common::{files, page, site};
+use common::{files, page};
 use quarb::{QueryResult, Value};
 use quarb_web::db::sqlite::SqliteStore;
 use quarb_web::db::{Dialect, SqlStore};
@@ -235,7 +235,7 @@ fn the_planner_names_its_rungs() {
             Rung::Scan,
             "correlation",
         ),
-        ("//page[2]::path", Rung::Scan, "positional"),
+        ("//page[2]::path", Rung::Scan, "an ordinal predicate"),
         (
             "//page[(^//page @| count) > 5]::path",
             Rung::Scan,

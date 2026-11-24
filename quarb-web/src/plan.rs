@@ -156,7 +156,6 @@ impl Q<'_> {
             .filter(|c| self.name(*c) == name)
             .collect()
     }
-    /// Every node below `n` (depth-first).
     /// Whether `n` stands inside a projection operator (`project`):
     /// the topic read there is the enumerated row's own.
     fn under_project(&self, n: NodeId) -> bool {
@@ -169,6 +168,7 @@ impl Q<'_> {
         }
         false
     }
+    /// Every node below `n` (depth-first).
     fn all_below(&self, n: NodeId) -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut stack = self.kids(n);
@@ -910,7 +910,7 @@ pub fn plan(query: &str, dialect: Dialect, model_in_force: bool) -> Plan {
     {
         return Plan::scan(
             Some(quarb::diagnostic::TAKE_NOT_PUSHED),
-            "a positional predicate on //page",
+            "an ordinal predicate on //page",
         );
     }
     for &p in &preds {

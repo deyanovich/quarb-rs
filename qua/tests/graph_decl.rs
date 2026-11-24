@@ -133,7 +133,7 @@ fn a_declared_graph_is_reported_and_decides_nothing() {
 }
 
 #[test]
-fn a_hop_takes_a_predicate_and_a_reference_reads_its_node() {
+fn a_step_takes_a_predicate_and_a_reference_reads_its_node() {
     let dir = fixture("draft191");
     // `$-` the edge: the two long stages
     let (out, err, ok) = qua(

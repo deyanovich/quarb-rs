@@ -54,7 +54,7 @@ pub enum CwlError {
         "cwlogs target: {0} (expected cwl:[GROUP]?since=1h&filter=…&limit=N; \
          a mount must be bounded — give it since= and/or limit=)"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One log event, decoded.
@@ -115,7 +115,7 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>, Option<String>)
     let rest = target
         .strip_prefix("cwl:")
         .or_else(|| target.strip_prefix("cloudwatch:"))
-        .ok_or_else(|| CwlError::Target(target.to_string()))?;
+        .ok_or_else(|| CwlError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//");
     let (group, query) = match rest.split_once('?') {
         Some((g, q)) => (g, Some(q)),
@@ -137,30 +137,35 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>, Option<String>)
         } else if let Some((secs, nanos, _)) = parse_iso(&s) {
             secs * 1000 + (nanos / 1_000_000) as i64
         } else {
-            return Err(CwlError::Target(format!(
+            return Err(CwlError::Target(quarb::target::Quoted::of(&format!(
                 "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
-            )));
+            ))));
         }),
     };
     let until_ms = match param("until") {
         None => None,
         Some(u) => match parse_iso(&u) {
             Some((secs, nanos, _)) => Some(secs * 1000 + (nanos / 1_000_000) as i64),
-            None => return Err(CwlError::Target(format!("until={u}: not an ISO instant"))),
+            None => {
+                return Err(CwlError::Target(quarb::target::Quoted::of(&format!(
+                    "until={u}: not an ISO instant"
+                ))));
+            }
         },
     };
     let limit = match param("limit") {
         None => None,
-        Some(l) => Some(
-            l.parse::<u64>()
-                .map_err(|_| CwlError::Target(format!("limit={l}: not a number")))?,
-        ),
+        Some(l) => Some(l.parse::<u64>().map_err(|_| {
+            CwlError::Target(quarb::target::Quoted::of(&format!(
+                "limit={l}: not a number"
+            )))
+        })?),
     };
     if since_ms.is_none() && limit.is_none() {
-        return Err(CwlError::Target(format!(
+        return Err(CwlError::Target(quarb::target::Quoted::of(&format!(
             "{target}: unbounded — a busy group holds more events than \
              you want to snapshot"
-        )));
+        ))));
     }
     Ok((
         Target {
@@ -515,10 +520,13 @@ impl CwlAdapter {
                 .collect(),
             Plan::Items(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field(f),
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

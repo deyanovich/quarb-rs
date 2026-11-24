@@ -1,4 +1,5 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! A node's subtree written out: as a JSON-shaped value and as
+//! XML, each built bottom-up on an explicit stack.
 
 use super::*;
 
@@ -86,16 +87,9 @@ pub(crate) fn node_to_json_text(adapter: &impl AstAdapter, node: NodeId) -> Stri
                     .to_json(),
             }
         } else {
-            if entries.len() > 1 && entries.iter().all(|(n, _)| n.parse::<usize>().is_ok()) {
-                entries.sort_by_key(|(n, _)| n.parse::<usize>().unwrap_or(usize::MAX));
-            }
-            // a list: every name is its item's position, from one,
+            // a list: every name is its item's ordinal, from one,
             // on a node that does not say it is a record
-            let is_array = entries
-                .iter()
-                .enumerate()
-                .all(|(i, (n, _))| n == &(i + 1).to_string())
-                && !says_record(adapter, done.node);
+            let is_array = listed(&mut entries, || says_record(adapter, done.node));
             if is_array {
                 let inner: Vec<&str> = entries.iter().map(|(_, t)| t.as_str()).collect();
                 format!("[{}]", inner.join(", "))
@@ -114,6 +108,33 @@ pub(crate) fn node_to_json_text(adapter: &impl AstAdapter, node: NodeId) -> Stri
             None => return text,
         }
     }
+}
+
+/// Whether a node's entries are a list: every name the place of its
+/// item, the places one to the count, on a node that does not say it
+/// is a record. A list's entries are then put in the order of their
+/// places (a mixed array comes back in the source's order). Entries
+/// that are no list keep the order they came in: a record keyed by
+/// numbers was sorted on the way out by the list's rule, asked before
+/// the node was (`{"10": 1, "2": 2, "1": 3}` left `| json` as 1, 2,
+/// 10 where `| %` kept 10, 2, 1). One decision for the two
+/// serializers.
+fn listed<V>(entries: &mut [(String, V)], says_record: impl FnOnce() -> bool) -> bool {
+    let mut places: Vec<usize> = Vec::with_capacity(entries.len());
+    for (name, _) in entries.iter() {
+        match name.parse::<usize>() {
+            // the place as it is written: `01` is a name
+            Ok(n) if *name == n.to_string() => places.push(n),
+            _ => return false,
+        }
+    }
+    let mut sorted = places.clone();
+    sorted.sort_unstable();
+    if !sorted.iter().enumerate().all(|(i, n)| *n == i + 1) || says_record() {
+        return false;
+    }
+    entries.sort_by_key(|(name, _)| name.parse::<usize>().unwrap_or(usize::MAX));
+    true
 }
 
 /// Whether a node says of itself that it is a record: the kind a
@@ -150,7 +171,7 @@ fn empty_container(adapter: &impl AstAdapter, node: NodeId) -> Option<bool> {
 /// The value of a node whose children are already built: the
 /// entries (children, then the enumerated properties a child does
 /// not shadow — a reading that keeps scalars off the tree) as a
-/// list when every name is its item's position (from one, as a
+/// list when every name is its item's ordinal (from one, as a
 /// list item is named: ruling 2026-11-14) and the node does not say
 /// it is a record ([`says_record`]), else a record; a node with no
 /// entries is the empty record or the empty list where its kind
@@ -173,16 +194,7 @@ pub(crate) fn node_value_from(
             None => adapter.default_value(node).unwrap_or(Value::Null),
         };
     }
-    // Entries whose names are all indexes come in index order, so a
-    // mixed array comes back in the source's order.
-    if entries.len() > 1 && entries.iter().all(|(n, _)| n.parse::<usize>().is_ok()) {
-        entries.sort_by_key(|(n, _)| n.parse::<usize>().unwrap_or(usize::MAX));
-    }
-    let is_array = entries
-        .iter()
-        .enumerate()
-        .all(|(i, (n, _))| n == &(i + 1).to_string())
-        && !says_record(adapter, node);
+    let is_array = listed(&mut entries, || says_record(adapter, node));
     if is_array {
         Value::list(entries.into_iter().map(|(_, v)| v).collect())
     } else {

@@ -200,7 +200,7 @@ fn a_word_that_names_no_command_is_refused_with_the_nearest() {
     // near nothing
     let err = refusal("= 1 | frobnicate");
     assert!(
-        err.contains("'frobnicate' is not a command ('man' lists the commands)"),
+        err.contains("'frobnicate' is not a command ('qua man' lists the commands)"),
         "{err}"
     );
     // never the words of a feature on its way

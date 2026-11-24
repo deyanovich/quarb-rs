@@ -1,5 +1,5 @@
 //! The rulings of the spec review's settle-first list (2026-11-06):
-//! a push body ends in a value, the proximal marker keeps one, the
+//! a push body ends in a value, the proximal selector keeps one, the
 //! refusal principle, a whole float keeps its point, `$$0` in the
 //! driver's pipeline, a forking interpolation, and the warning when
 //! a path restarts from the root after an aggregation pipe.
@@ -85,7 +85,7 @@ fn a_push_body_ends_in_a_value() {
 }
 
 #[test]
-fn the_reach_markers_keep_the_equidistant_set() {
+fn the_reach_selectors_keep_the_equidistant_set() {
     let d = fixture("proximal");
     // from Anhalter the first round reaches Borsig and Colonnaden:
     // the proximal walk keeps both (ruling 2026-11-07, the 0.53.0
@@ -398,7 +398,7 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     assert_eq!(
         ok(
             &d,
-            &["/books/* | .s(::shelf) @|{.s} %(i = $ORD)", "books.json"]
+            &["/books/* | .s(::shelf) @|{.s} %(i = $THREAD)", "books.json"]
         )
         .lines()
         .map(str::to_string)
@@ -410,17 +410,23 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     // aggregate push with a selector null.
     let numbers: Vec<String> = (1..=groups).map(|i| i.to_string()).collect();
     assert_eq!(
-        ok(&d, &["/books/* | .s(::shelf) @|{.s} ($ORD)", "books.json"])
-            .lines()
-            .map(str::to_string)
-            .collect::<Vec<_>>(),
+        ok(
+            &d,
+            &["/books/* | .s(::shelf) @|{.s} ($THREAD)", "books.json"]
+        )
+        .lines()
+        .map(str::to_string)
+        .collect::<Vec<_>>(),
         numbers
     );
-    // each book is filed its shelf's ordinal: A, A, B
+    // each book is pushed its shelf's ordinal: A, A, B
     assert_eq!(
         ok(
             &d,
-            &["/books/* | .s(::shelf) | .i@{.s}($ORD) | $.i", "books.json"]
+            &[
+                "/books/* | .s(::shelf) | .i@{.s}($THREAD) | $.i",
+                "books.json"
+            ]
         ),
         "1\n1\n2"
     );
@@ -428,28 +434,41 @@ fn the_ordinal_in_a_regula_folds_reducing_command_is_the_groups() {
     // there is: 1, in the record, the bare expression and the
     // aggregate push alike. (The record answered null.)
     assert_eq!(
-        ok(&d, &["/books/* @| %(i = $ORD)", "books.json"]),
+        ok(&d, &["/books/* @| %(i = $THREAD)", "books.json"]),
         "%(i = 1)"
     );
-    assert_eq!(ok(&d, &["/books/* @| ($ORD)", "books.json"]), "1");
+    assert_eq!(ok(&d, &["/books/* @| ($THREAD)", "books.json"]), "1");
     assert_eq!(
-        ok(&d, &["/books/* | .i@($ORD) | $.i", "books.json"]),
+        ok(&d, &["/books/* | .i@($THREAD) | $.i", "books.json"]),
         "1\n1\n1"
     );
     // a nested pipeline is its own ground: its reducing command
-    // stands for its own one group, not the enclosing fold's
+    // stands for its own one group, not the enclosing fold's, and
+    // `$thread` reads that (through 0.73 the one word, `$ORD`, did).
+    // `$THREAD` inside the parentheses stays the thread that entered,
+    // here the fold's group (ruling 2026-11-23).
     assert_eq!(
         ok(
             &d,
             &[
-                "/books/* | .s(::shelf) @|{.s} %(i = $ORD; j = (@(7; 8; 9) @| %(k = $ORD)))",
+                "/books/* | .s(::shelf) @|{.s} %(i = $THREAD; j = (@(7; 8; 9) @| %(k = $thread)))",
                 "books.json"
             ]
         ),
         "%(i = 1; j = %(k = 1))\n%(i = 2; j = %(k = 1))"
     );
+    assert_eq!(
+        ok(
+            &d,
+            &[
+                "/books/* | .s(::shelf) @|{.s} %(i = $THREAD; j = (@(7; 8; 9) @| %(k = $THREAD)))",
+                "books.json"
+            ]
+        ),
+        "%(i = 1; j = %(k = 1))\n%(i = 2; j = %(k = 2))"
+    );
     // the thread's own position is what a row-wise command reads
-    assert_eq!(ok(&d, &["/books/* | ($ORD)", "books.json"]), "1\n2\n3");
+    assert_eq!(ok(&d, &["/books/* | ($THREAD)", "books.json"]), "1\n2\n3");
 }
 
 #[test]

@@ -116,7 +116,7 @@ fn after_the_plain_pipe_once_per_capsa_on_the_topics_text() {
         vec!["PEAR", "APPLE", "FIG"]
     );
     // Operands are words in order; an expression operand evaluates
-    // per capsa.
+    // per thread.
     assert_eq!(
         run_with("/p/* | ::n | u:printf(\"%s-%s\"; $_; ::x)", vec![bin()]).unwrap(),
         vec!["a-2", "b-1"]
@@ -148,7 +148,7 @@ fn after_the_aggregation_pipe_once_over_the_context_as_lines() {
         run_with("/p/* | %(n = ::n; x = ::x) @| u:head(-n=1)", vec![bin()]).unwrap(),
         vec!["{\"n\": \"a\", \"x\": 2}"]
     );
-    // The shared regulae ride every returned capsa.
+    // The shared regulae ride every returned thread.
     assert_eq!(
         run_with(
             "/w/* | :: | .total@(count) @| u:sort @| [1] | %(w = $_; total = $.total)",

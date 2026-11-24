@@ -812,8 +812,6 @@ const SKIP: &[&str] = &[
     "index-marker",
 ];
 
-/// Inline apparatus collected while flattening a paragraph,
-/// emitted after its block in source order.
 /// One bibliogramma entry block, lowered: the sim's lemma is the
 /// citation key, its genos the genus, its `field` children the
 /// campi — every term canonicalized through the bibliogramma
@@ -921,6 +919,8 @@ pub fn parse_bibtex(source: &str) -> Result<TextModel, KoineError> {
     Ok(model)
 }
 
+/// Inline apparatus collected while flattening a paragraph,
+/// emitted after its block in source order.
 enum Pending {
     /// A note callout: the body's onym, its family, and the
     /// callout's offset in the block when the note was inline.

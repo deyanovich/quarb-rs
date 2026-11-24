@@ -17,7 +17,7 @@ pub struct GraphLibrary;
 
 pub static GRAPH: GraphLibrary = GraphLibrary;
 
-const HOP: OperandSpec = OperandSpec {
+const STEP: OperandSpec = OperandSpec {
     name: "step",
     doc: "the edges collected, as a step: ->link, <-link, --road, ->*, ~*, ->(a || b); ->* when left out",
     values: &[],
@@ -29,7 +29,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "pagerank",
         doc: "the rank of each node of the context over the induced subgraph by the step's edges: from 1/N, n rounds of (1 - d)/N + d times the in-neighbours' rank over their out-degree, the dangling mass spread evenly; a self-loop ignored, a repeated edge once (its weights added under --weight); the ranks sum to one",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-d"),
@@ -63,7 +63,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "distance",
         doc: "each node's shortest distance from the seed set along the step's edges: an integer in steps, a quantity in the unit with --weight=UNIT; a seed reads 0, a node no seed reaches null, a seed outside the context counts for nothing",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-f"),
@@ -85,7 +85,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "kcore",
         doc: "each node's core number: the largest k such that the node is in the subgraph where every node keeps at least k neighbours, a neighbour counted once over the step's edges in either direction; a node without neighbours is 0",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[],
         input: InputSlot::Context,
         returns: "int per node",
@@ -94,7 +94,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "betweenness",
         doc: "each node's betweenness centrality (Brandes): over every pair of other nodes, the share of the shortest paths between them that pass through the node, a pair with several shortest paths dividing its unit among them; each unordered pair once under an undirected step, each ordered pair under a directed one; a node on no path between others is 0",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-N"),
@@ -122,7 +122,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "conncomp",
         doc: "each node's connected component, numbered from 1 in the order in which the components' first nodes stand in the context: the strongly connected components under a directed step, the connected components under an undirected one (--*, ~*); a node without an edge is its own component",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[],
         input: InputSlot::Context,
         returns: "int per node",
@@ -131,7 +131,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "artpoints",
         doc: "true for each node whose removal disconnects the graph of the step (an articulation point), false for every other: the edges are read without their direction, a repeated edge counts once and a self-loop never, a node without an edge is false",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[],
         input: InputSlot::Context,
         returns: "bool per node",
@@ -140,7 +140,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "bridges",
         doc: "the table edges prints for the same operand, kept to the rows whose removal disconnects the graph, read without direction as artpoints reads it; an empty table where no edge is a bridge",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[],
         input: InputSlot::Context,
         returns: "the edges table, the bridges only",
@@ -149,7 +149,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "route",
         doc: "each node's shortest route from the seeds along the step's edges, the list of the nodes in order, the seed first and the node itself last, the seed's own route the list of itself; several seeds give the nearest, a node no seed reaches null, a seed outside the context counts for nothing; where several routes are shortest the one whose predecessor stands first in document order",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-f"),
@@ -171,7 +171,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "closeness",
         doc: "each node's closeness centrality along the step: with r the other nodes it reaches and n the context's nodes, r/(n-1) times r over the sum of the distances (Wasserman and Faust), 1 for a node adjacent to every other, 0 for one reaching none; the distances as distance measures them, in the step's direction",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-H"),
@@ -193,7 +193,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "communities",
         doc: "each node's community by the Leiden algorithm towards modularity, numbered from 1 in the order in which the communities' first nodes stand in the context: nodes moved in document order to the neighbouring community of the greatest gain, a tie to the earlier community, each community refined and the parts aggregated until nothing moves; the edges read without direction, a repeated edge adding its weight",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-r"),
@@ -215,7 +215,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "modularity",
         doc: "one float for the context: the modularity (Newman and Girvan) of the partition the attached regula named by --by gives, the share of the edges inside the parts minus the share a random graph of the same degrees would place there, in -1/2..1; a directed step takes Leicht and Newman's directed form; a node with nothing attached under the name is a part of its own",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[
             OptionSpec {
                 short: Some("-b"),
@@ -243,7 +243,7 @@ const COMMANDS: &[Synopsis] = &[
         name: "triangles",
         doc: "each node's triangles: the pairs of its neighbours along the step that are neighbours of each other, the edges read without direction, a repeated edge once and a self-loop never; the sum over the context is three times the graph's triangle count",
         pipes: Pipe::Agg,
-        operands: &[HOP],
+        operands: &[STEP],
         options: &[OptionSpec {
             short: Some("-c"),
             long: "coefficient",

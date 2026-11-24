@@ -50,7 +50,7 @@ pub enum CflError {
         "cflogs target: {0} (expected cfl:ZONE_ID?since=1h&limit=N; \
          Logpull wants a time range — since= is mandatory)"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 const DEFAULT_FIELDS: &str = "RayID,EdgeStartTimestamp,ClientRequestMethod,\
@@ -96,14 +96,14 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
     let rest = target
         .strip_prefix("cfl:")
         .or_else(|| target.strip_prefix("cflogs:"))
-        .ok_or_else(|| CflError::Target(target.to_string()))?;
+        .ok_or_else(|| CflError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//");
     let (zone, query) = match rest.split_once('?') {
         Some((z, q)) => (z, Some(q)),
         None => (rest, None),
     };
     if zone.is_empty() {
-        return Err(CflError::Target(target.to_string()));
+        return Err(CflError::Target(quarb::target::Quoted::of(target)));
     }
     let param = |k: &str| {
         query.and_then(|q| {
@@ -113,10 +113,10 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
     };
     let since_secs = match param("since") {
         None => {
-            return Err(CflError::Target(format!(
+            return Err(CflError::Target(quarb::target::Quoted::of(&format!(
                 "{target}: no since= — the edge keeps a rolling window, \
                  name the slice you want"
-            )));
+            ))));
         }
         Some(s) => {
             if let Some(d) = duration_secs(&s) {
@@ -124,9 +124,9 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
             } else if let Some((secs, ..)) = parse_iso(&s) {
                 secs
             } else {
-                return Err(CflError::Target(format!(
+                return Err(CflError::Target(quarb::target::Quoted::of(&format!(
                     "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
-                )));
+                ))));
             }
         }
     };
@@ -134,15 +134,20 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
         None => None,
         Some(u) => match parse_iso(&u) {
             Some((secs, ..)) => Some(secs),
-            None => return Err(CflError::Target(format!("until={u}: not an ISO instant"))),
+            None => {
+                return Err(CflError::Target(quarb::target::Quoted::of(&format!(
+                    "until={u}: not an ISO instant"
+                ))));
+            }
         },
     };
     let limit = match param("limit") {
         None => None,
-        Some(l) => Some(
-            l.parse::<u64>()
-                .map_err(|_| CflError::Target(format!("limit={l}: not a number")))?,
-        ),
+        Some(l) => Some(l.parse::<u64>().map_err(|_| {
+            CflError::Target(quarb::target::Quoted::of(&format!(
+                "limit={l}: not a number"
+            )))
+        })?),
     };
     Ok((
         Target {

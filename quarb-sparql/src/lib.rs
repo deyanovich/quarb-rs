@@ -37,11 +37,28 @@ pub enum SparqlError {
     #[error("sparql: {0}")]
     Api(String),
     #[error("sparql target: {0} (expected sparql:URL[#limit=N&key=PRED&lang=L])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> SparqlError {
     SparqlError::Api(e.to_string())
+}
+
+/// A failed request, told without its URL: ureq's own text leads
+/// with the URL, and an endpoint may carry a password
+/// (`sparql:https://ada:pw@host/sparql` printed it).
+fn request_failed(e: ureq::Error) -> SparqlError {
+    match e {
+        ureq::Error::Status(code, _) => SparqlError::Api(format!("status code {code}")),
+        ureq::Error::Transport(t) => {
+            let mut msg = t.kind().to_string();
+            if let Some(detail) = t.message() {
+                msg.push_str(": ");
+                msg.push_str(detail);
+            }
+            SparqlError::Api(msg)
+        }
+    }
 }
 
 /// The local name of an IRI: the fragment, else the last path
@@ -185,13 +202,13 @@ impl SparqlAdapter {
     pub fn connect(target: &str) -> Result<Self, SparqlError> {
         let rest = target
             .strip_prefix("sparql:")
-            .ok_or_else(|| SparqlError::Target(target.to_string()))?;
+            .ok_or_else(|| SparqlError::Target(quarb::target::Quoted::of(target)))?;
         let (url, frag) = match rest.split_once('#') {
             Some((u, f)) => (u, Some(f)),
             None => (rest, None),
         };
         if url.is_empty() {
-            return Err(SparqlError::Target(target.to_string()));
+            return Err(SparqlError::Target(quarb::target::Quoted::of(target)));
         }
         let param = |k: &str| {
             frag.and_then(|f| {
@@ -264,7 +281,7 @@ impl SparqlAdapter {
             .set("accept", "application/sparql-results+json")
             .set("user-agent", "quarb-sparql (https://quarb.org)")
             .send_string(&body)
-            .map_err(|e| api(e))?;
+            .map_err(request_failed)?;
         let json: Json = resp.into_json().map_err(|e| api(e))?;
         Ok(json
             .pointer("/results/bindings")

@@ -75,7 +75,7 @@ fn the_model_walks_back_what_it_declares() {
 }
 
 #[test]
-fn any_other_backward_hop_is_the_bases_and_refused() {
+fn any_other_backward_step_is_the_bases_and_refused() {
     let a = library("ref /books/*::author --> authors;");
     for q in [
         // a wildcard would need the base's own links walked back

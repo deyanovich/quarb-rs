@@ -478,7 +478,6 @@ impl Record {
             .is_some_and(|d| d.iter().any(Option::is_some))
     }
 
-    /// Field `i` declared `ty` (`None` undeclares it).
     /// Field `i`'s value replaced, its key and declaration kept.
     pub fn set_value(&mut self, i: usize, v: Value) {
         if let Some(f) = self.fields.get_mut(i) {
@@ -486,6 +485,7 @@ impl Record {
         }
     }
 
+    /// Field `i` declared `ty` (`None` undeclares it).
     pub fn declare(&mut self, i: usize, ty: Option<ColumnType>) {
         let d = self
             .declared
@@ -688,7 +688,7 @@ impl<'a> IntoIterator for &'a Record {
 
 /// A table: rows of one width, each cell a value, `null` the hole.
 /// With a header it is a frame (the columns named, `t:age` a
-/// column); without one an array (`#(%(1; 2); %(3; 4))`, the positions
+/// column); without one an array (`#(%(1; 2); %(3; 4))`, the ordinals
 /// its columns). One kind,
 /// two faces: an ndarray and a DataFrame are its two boundary forms.
 #[derive(Debug, Clone)]
@@ -1314,7 +1314,7 @@ impl TableBuilder {
         }
     }
 
-    /// A builder of a known shape: the rows pushed by position under
+    /// A builder of a known shape: the rows pushed by ordinal under
     /// `header` (`None`: an array, as wide as its first row), the
     /// columns declared as `declared` says (empty: none).
     pub fn shaped(header: Option<Vec<String>>, declared: Vec<Option<ColumnType>>) -> TableBuilder {
@@ -1353,7 +1353,7 @@ impl TableBuilder {
         }
     }
 
-    /// A row by position: a cell past the width is dropped, a width
+    /// A row by ordinal: a cell past the width is dropped, a width
     /// the row lacks is null; an array's first row sets its width.
     pub fn push_row(&mut self, row: Vec<Value>) {
         if self.header.is_none() && self.n == 0 {
@@ -1368,7 +1368,7 @@ impl TableBuilder {
         self.n += 1;
     }
 
-    /// A row of text cells by position (a CSV record): an empty text
+    /// A row of text cells by ordinal (a CSV record): an empty text
     /// is a cell the row lacks, null.
     pub fn push_text_row(&mut self, row: &[&str]) {
         if self.header.is_none() && self.n == 0 {
@@ -1866,7 +1866,7 @@ pub(crate) fn unit_reading(v: Value, unit: &str) -> Value {
 }
 
 /// A held value under a unit trait (ruling 2026-11-21, the split by
-/// position): the conversion alone. A quantity of the unit's
+/// ordinal): the conversion alone. A quantity of the unit's
 /// dimension is written in the unit; anything else is null, a bare
 /// number and numeric text among it, which [`unit_reading`] mints
 /// where data is read; a list item by item. What is neither null
@@ -1908,10 +1908,6 @@ pub fn offset_reading_at(v: Value, minutes: i16) -> Value {
     }
 }
 
-/// `v` cast to the declared column type `t`, `None` where it does
-/// not cast: the coercion of [`coerce_cell`], a whole-valued float
-/// under a declared integer (the cast is lossless), and under a
-/// tuple a list of the arity whose items cast each.
 /// Milliseconds from here up: 10^11 seconds is the year 5138, and
 /// 10^11 milliseconds is March 1973 — no stamp in seconds reaches
 /// the bound, and none in milliseconds falls under it for any date a
@@ -1948,6 +1944,10 @@ pub fn epoch_split_int(n: i64) -> (i64, u32) {
     }
 }
 
+/// `v` cast to the declared column type `t`, `None` where it does
+/// not cast: the coercion of [`coerce_cell`], a whole-valued float
+/// under a declared integer (the cast is lossless), and under a
+/// tuple a list of the arity whose items cast each.
 pub(crate) fn cast_cell(v: &Value, t: &ColumnType) -> Option<Value> {
     if let ColumnType::Unit(u) = t {
         return cast_unit(v, u);
@@ -2005,10 +2005,6 @@ pub(crate) fn held_text(c: &Value) -> String {
     }
 }
 
-/// `v` coerced to the column type `t`, `None` where it has no such
-/// reading. Text that reads as a type counts as that type; a
-/// boolean reads as 1 and 0 among integers, an integer as a float;
-/// every scalar has a text form.
 /// A text cell coerced to a column type (spec: The Table): what
 /// `coerce_cell` does for a text value, read off the text itself —
 /// the one-pass typed build parses a cell from its bytes, no value
@@ -2067,6 +2063,10 @@ pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
     }
 }
 
+/// `v` coerced to the column type `t`, `None` where it has no such
+/// reading. Text that reads as a type counts as that type; a
+/// boolean reads as 1 and 0 among integers, an integer as a float;
+/// every scalar has a text form.
 fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
     use ColumnType as T;
     if matches!(v, Value::Null) {
@@ -2215,7 +2215,7 @@ pub(crate) fn type_column(cells: Vec<Value>) -> (ColumnType, Vec<Value>) {
     unreachable!("text is the top: every scalar has a text form")
 }
 
-/// One row of a table, read by position (the columnar round,
+/// One row of a table, read by ordinal (the columnar round,
 /// 2026-11-06): a view, its cells made on read, so a row costs
 /// nothing to hand out whatever the table's storage.
 #[derive(Clone, Copy)]
@@ -2257,13 +2257,13 @@ impl<'a> Row<'a> {
 
 /// The refusal of a read naming a column a table lacks: the name
 /// and the columns there are; on a table without a header the
-/// columns are positions.
+/// columns go by ordinal.
 pub(crate) fn no_column(name: &str, columns: &[String], headed: bool) -> String {
     if headed {
         format!("no column '{name}' (the columns: {})", columns.join(", "))
     } else {
         format!(
-            "'{name}' names no column: the table has no header, its columns are positions (1 to {})",
+            "'{name}' names no column: the table has no header, its columns go by ordinal (1 to {})",
             columns.len()
         )
     }
@@ -2418,7 +2418,7 @@ impl Table {
     }
 
     /// A column prepended to the table as it stands — `autoindex`'s
-    /// labels, `-a`'s positions — the other columns untouched (an index
+    /// labels, `-a`'s ordinals — the other columns untouched (an index
     /// the table had becomes a plain column, as before: the caller sets
     /// the index), the new column declared as `declared` says.
     pub fn prepend_column(
@@ -2629,7 +2629,7 @@ impl Table {
     /// The table indexed by the named column (spec: The Table, "The
     /// index"): the column moved first, declared where the projector
     /// declares it, and marked the index; a name the table lacks
-    /// refuses. On the array face the name is a position.
+    /// refuses. On the array face the name is an ordinal.
     pub fn indexed_by(&self, name: &str, ty: Option<ColumnType>) -> Result<Table, String> {
         self.indexed_by_levels(&[(name.to_string(), ty)])
     }
@@ -3114,7 +3114,7 @@ impl Table {
     }
 
     /// The column's name for a message: the header's, or the
-    /// position on the array face.
+    /// ordinal on the array face.
     pub fn column_name(&self, j: usize) -> String {
         match &self.header {
             Some(h) => h.get(j).cloned().unwrap_or_else(|| (j + 1).to_string()),
@@ -3130,7 +3130,7 @@ impl Table {
     /// `| header` (spec: The Table, draft 166): the columns as typed
     /// projectors, a declared column with its type (`:A<int>`), an
     /// undeclared one with the star and the type inferred
-    /// (`:A<*; float>`); by position on a headerless table
+    /// (`:A<*; float>`); by ordinal on a headerless table
     /// (`:1<int>`). The list is a structured projector: applied to
     /// another table it narrows and casts it. A header with levels
     /// nests by level (ruling 2026-11-10), the columns under an outer
@@ -3155,7 +3155,7 @@ impl Table {
             .collect()
     }
 
-    /// `| fields`: the columns as bare projectors, by position on the
+    /// `| fields`: the columns as bare projectors, by ordinal on the
     /// array face, nested by level as `header` nests them.
     pub fn field_projectors(&self) -> Vec<Value> {
         let names: Vec<String> = (0..self.width()).map(|j| self.column_name(j)).collect();
@@ -3298,7 +3298,7 @@ impl Table {
     }
 
     /// The column reading: a record of lists, keyed by the header,
-    /// or by position (`1`, `2`, …) on the array face; on an indexed
+    /// or by ordinal (`1`, `2`, …) on the array face; on an indexed
     /// table a record of records, each column keyed by the labels
     /// (the index column itself left out).
     pub fn columns_value(&self) -> Value {
@@ -3400,12 +3400,12 @@ impl Table {
     }
 
     /// A column by name, as a list: the header's name on a frame, the
-    /// position's text (`"2"`) on the array face, where the positions
+    /// ordinal's text (`"2"`) on the array face, where the ordinals
     /// are the column names.
     pub fn column(&self, name: &str) -> Option<Value> {
         match &self.header {
             // By name first; a number that names no column is the
-            // position (`#*:2`, the second column; spec: Context
+            // ordinal (`#*:2`, the second column; spec: Context
             // Accessors).
             Some(h) => h
                 .iter()
@@ -3522,7 +3522,6 @@ impl std::fmt::Debug for ForeignValue {
 }
 
 impl Value {
-    /// A list value from its elements.
     /// A record of text keys from its fields.
     pub fn record(fields: Vec<(String, Value)>) -> Value {
         Value::Record(Record::new(fields))
@@ -3657,6 +3656,7 @@ impl Value {
         format!("{}{key}", ":".repeat(usize::from(ladder.clamp(1, 3))))
     }
 
+    /// A list value from its elements.
     pub fn list(items: Vec<Value>) -> Value {
         Value::List(std::sync::Arc::new(items))
     }
@@ -4007,8 +4007,6 @@ impl Value {
         }
     }
 
-    /// What a result line shows: a scalar bare (text unquoted), a
-    /// record or list in its Quarb form.
     /// A table a boundary would make implicitly — a library's frame
     /// or two-dimensional array, an adapter's tabular source — as the
     /// engine's value: the table when it is flat, else the list of
@@ -4032,6 +4030,8 @@ impl Value {
         }
     }
 
+    /// What a result line shows: a scalar bare (text unquoted), a
+    /// record or list in its Quarb form.
     pub fn display_form(&self) -> String {
         match self {
             // a bare null prints as `null` (spec: the default print,
@@ -4122,7 +4122,7 @@ impl Value {
                 }
                 // unit text compares by magnitude in its dimension
                 if let Value::Str(s) = self {
-                    let unit = |e: &str| crate::value::ambient::unit_scale(e).flatten();
+                    let unit = crate::value::quantity::scale_in_run;
                     if crate::value::quantity::parse_unit_text_with(s, &unit).is_some() {
                         return None;
                     }
@@ -4132,9 +4132,15 @@ impl Value {
             Value::Bool(b) => Some(format!("b:{b}")),
             Value::Null => Some("0:".to_string()),
             Value::Node(n) => Some(format!("node:{}", n.id)),
-            // a projection coerces to text as its bare key
-            Value::Projection { key, .. } => Some(format!("s:{key}")),
-            Value::Quarq(q) => Some(format!("q:{}", q.source)),
+            // A projection compares as its bare key's text and a quarq
+            // as its source (`stdlib::compare`), so each is keyed as
+            // that text is. (A projection was keyed `s:KEY` whatever
+            // the key read as, and a quarq under a prefix of its own:
+            // `:1` and 1, a quarq and the text of its source, equal
+            // under `=`, were keyed apart, and a search by the key
+            // missed the pair.)
+            Value::Projection { key, .. } => Value::Str(key.clone()).equality_key(),
+            Value::Quarq(q) => Value::Str(q.source.clone()).equality_key(),
             _ => None,
         }
     }
@@ -4544,13 +4550,13 @@ pub(crate) fn quantital_pair_with(
     }
 }
 
-/// Seconds as a float split into whole seconds and nanoseconds.
 /// Seconds as a float split into whole seconds and nanoseconds, for
 /// the bindings that hand a span to a host language.
 pub fn split_seconds_pub(f: f64) -> (i64, u32) {
     split_seconds(f)
 }
 
+/// Seconds as a float split into whole seconds and nanoseconds.
 pub(crate) fn split_seconds(f: f64) -> (i64, u32) {
     let secs = f.floor();
     let nanos = ((f - secs) * 1e9).round();
@@ -4584,17 +4590,6 @@ fn year_word(s: &str) -> Option<crate::period::Period> {
     )
 }
 
-/// Render a float the way `Display` does (no trailing `.0` for whole
-/// values). Arithmetic minted no infinity or NaN (an overflow is
-/// null); a source that carries one still renders here, as text.
-/// A float's text (spec: The Numeric Fragment): the shortest digit
-/// string that reads back to the same double, as Python, JavaScript,
-/// jq and PostgreSQL print it, in exponent form when the decimal
-/// exponent is below -4 or at least 16, exactly Python's repr
-/// (`2.89e-82`, `1e-05`, `1.2345678901234568e+29`), positional
-/// otherwise (`0.001`, `1234567890123456`); a whole double keeps
-/// its point (`3.0`), as every printer does since ruling 2026-11-06,
-/// release. NaN and the infinities as Rust spells them.
 /// A float as `pretty` draws it (spec: Output Commands, draft 166):
 /// at most `precision` digits after the point, trailing zeros
 /// dropped, a whole value bare (`-25.1988`, `-1.773333`, `506`);
@@ -4637,6 +4632,14 @@ pub(crate) fn format_magnitude(f: f64) -> String {
     }
 }
 
+/// A float's text (spec: The Numeric Fragment): the shortest digit
+/// string that reads back to the same double, as Python, JavaScript,
+/// jq and PostgreSQL print it, in exponent form when the decimal
+/// exponent is below -4 or at least 16, exactly Python's repr
+/// (`2.89e-82`, `1e-05`, `1.2345678901234568e+29`), positional
+/// otherwise (`0.001`, `1234567890123456`); a whole double keeps
+/// its point (`3.0`), as every printer does since ruling 2026-11-06,
+/// release. NaN and the infinities as Rust spells them.
 pub(crate) fn format_float(f: f64) -> String {
     if f.is_nan() {
         return "nan".to_string();
@@ -4714,6 +4717,84 @@ impl From<&str> for Value {
 
 #[cfg(test)]
 mod tests {
+    /// Two values that `=` holds for share their equality key where
+    /// each has one (the review of 2026-11-23): a projection compares
+    /// as its bare key's text and a quarq as its source, and each was
+    /// keyed by a rule of its own, apart from the value it equals.
+    #[test]
+    fn a_projection_and_a_quarq_are_keyed_as_the_text_they_compare_as() {
+        use super::Value;
+        let projection = |key: &str| Value::Projection {
+            ladder: 1,
+            key: key.to_string(),
+            typing: None,
+        };
+        for (key, same) in [
+            ("1", Value::Int(1)),
+            ("1", Value::Str("1.0".into())),
+            ("title", Value::Str("title".into())),
+        ] {
+            let p = projection(key);
+            assert!(
+                crate::stdlib::compare::compare(&p, crate::syntax::ast::CmpOp::Eq, &same, &|_| {
+                    None
+                }),
+                "{key} = {same}"
+            );
+            assert_eq!(p.equality_key(), same.equality_key(), "{key} and {same}");
+            assert!(p.equality_key().is_some());
+        }
+        let quarq = Value::quarq(Vec::new(), None);
+        let Value::Quarq(q) = &quarq else {
+            unreachable!()
+        };
+        assert_eq!(
+            quarq.equality_key(),
+            Value::Str(q.source.clone()).equality_key()
+        );
+    }
+
+    /// What the translators write of a name and of a text, the lexer
+    /// reads back as that name and that text (the review of
+    /// 2026-11-23: one writer for both, beside the lexer).
+    #[test]
+    fn a_quoted_name_and_a_quoted_text_read_back() {
+        use super::{quote_name, quote_text};
+        use crate::syntax::lexer::{Token, lex};
+        let texts = [
+            "title",
+            "first name",
+            "it's",
+            r#"say "hi""#,
+            r#"both ' and ""#,
+            r"back\slash",
+            "a${b}",
+            "n(_1)",
+            "dc:title",
+            "naïve",
+            "",
+        ];
+        for text in texts {
+            let written = quote_name(text);
+            let tokens = lex(&format!("/{written}")).unwrap_or_else(|e| panic!("{written}: {e}"));
+            assert!(
+                matches!(tokens.as_slice(), [_, Token::Name { text: t, .. }] if t == text),
+                "the name {text:?} written {written} read {tokens:?}"
+            );
+            let written = quote_text(text);
+            let tokens = lex(&format!("= {written}")).unwrap_or_else(|e| panic!("{written}: {e}"));
+            assert!(
+                matches!(tokens.as_slice(), [_, Token::Name { text: t, quoted: true, .. }] if t == text),
+                "the text {text:?} written {written} read {tokens:?}"
+            );
+        }
+        // a name that lexes bare stays bare, and a text is always quoted
+        assert_eq!(quote_name("title"), "title");
+        assert_eq!(quote_name("first name"), "'first name'");
+        assert_eq!(quote_text("title"), "\"title\"");
+        assert_eq!(quote_text(r#"say "hi""#), r#"'say "hi"'"#);
+    }
+
     #[test]
     fn a_key_prints_bare_when_it_reads_bare() {
         use super::quarb_key;
@@ -4835,6 +4916,48 @@ mod tests {
             Value::list(vec![Value::Str("a".into()), Value::Str("b".into())]).to_string(),
             "a, b"
         );
+    }
+}
+
+/// Whether a text stands between quotes as it is: nothing in it is
+/// an escape or an opener to the lexer.
+fn stands_plain(text: &str) -> bool {
+    let bare: String = text.chars().filter(|c| *c != '"').collect();
+    quarb_string(&bare).len() == bare.len() + 2
+}
+
+/// A name as a translator writes it into a query (a key of the
+/// source's: a JSON member, an element): bare where it lexes as a
+/// name, in single quotes where nothing in it needs an escape, and
+/// as a string is printed otherwise. One writer for the translators,
+/// beside the lexer that reads it (jq2quarb and xpath2quarb each had
+/// a copy, and a quote or a backslash in a name had been written as
+/// it stood by both).
+pub fn quote_name(name: &str) -> String {
+    let bare = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if bare {
+        name.to_string()
+    } else if !name.contains('\'') && stands_plain(name) {
+        format!("'{name}'")
+    } else {
+        quarb_string(name)
+    }
+}
+
+/// A text as a translator writes it into a query, reading back as
+/// the same text: between double quotes as it stands where nothing
+/// needs an escape, between single quotes where a double quote is
+/// all it holds, and escaped as a string is printed otherwise.
+pub fn quote_text(text: &str) -> String {
+    if !text.contains('"') && stands_plain(text) {
+        format!("\"{text}\"")
+    } else if !text.contains('\'') && stands_plain(text) {
+        format!("'{text}'")
+    } else {
+        quarb_string(text)
     }
 }
 

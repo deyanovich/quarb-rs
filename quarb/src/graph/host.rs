@@ -5,7 +5,7 @@
 use super::*;
 use crate::value::Table;
 
-/// A bare projection read in a body fed its context as a whole
+/// A bare projection read in a subcontext fed its context as a whole
 /// ([`Scope::whole`]; ruling 2026-11-20): the list of the members'
 /// properties, one item a member in the context's order, as
 /// `@@_::prop` answers it, with the members' origins. `None` for
@@ -44,7 +44,7 @@ impl<A: AstAdapter> Host for A {
     type Trace = Correlation;
 
     fn root_ext(&self) -> GraphExt {
-        GraphExt::at(self.root())
+        GraphExt::continuing(self.root())
     }
     fn unplaced_ext(&self) -> GraphExt {
         GraphExt::unplaced(self.root())
@@ -222,7 +222,7 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> Vec<(GraphExt, Option<Value>, Prov)> {
-        // at the head of a body fed its context as a whole: one
+        // at the head of a subcontext fed its context as a whole: one
         // thread, the list its topic, so `(::n | sum)` sums it as
         // `(:n | sum)` sums a field of the records
         if let Some((list, prov)) = whole_projection(self, steps, anchor, projection, &scope) {
@@ -249,7 +249,7 @@ impl<A: AstAdapter> Host for A {
             .into_iter()
             .map(|n| {
                 let topic = projection.map(|p| project(self, n, p));
-                let mut at = GraphExt::at(n);
+                let mut at = GraphExt::continuing(n);
                 at.steps = counts.get(&n.0).copied().or(ext.steps);
                 (
                     self.restate(&scope, &at),
@@ -348,7 +348,6 @@ impl<A: AstAdapter> Host for A {
             // the walk's facts are read by their own words since
             // 0.73 (`$iter`, `$steps`, `$total`, `@total`), and the
             // parser refuses them here
-            Some(Projection::CoreMeta(_)) => Value::Null,
             Some(_) => Value::Null,
         };
         vec![v]
@@ -416,7 +415,7 @@ impl<A: AstAdapter> Host for A {
         }
     }
     fn graft(&self, text: &str, notation: Option<&str>) -> Option<Result<GraphExt, String>> {
-        Some(self.graft_text(text, notation)?.map(GraphExt::at))
+        Some(self.graft_text(text, notation)?.map(GraphExt::continuing))
     }
     fn exists_binding(
         &self,
@@ -434,7 +433,7 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         outer: Option<&Scope<'_, GraphExt>>,
     ) -> (Value, Prov) {
-        // the body continues its thread's count of steps (`$STEPS`)
+        // the subcontext continues its thread's count of steps (`$STEPS`)
         crate::pipeline::with_steps_base(ext.steps, || {
             subcontext_traced(body, self, ext.node, trace, outer)
         })
@@ -448,13 +447,26 @@ impl<A: AstAdapter> Host for A {
         peers: Option<&Peers<GraphExt>>,
     ) -> Vec<Thread<GraphExt>> {
         let mut out = Vec::new();
-        for c in &caps {
+        // the threads are numbered across their walks, for `$THREAD` at
+        // a step: at the first step each thread's ordinal in the
+        // context, after it the threads in flight in their order
+        let mut before: Vec<usize> = vec![0];
+        // (a run of commands handed one thread counts from its place)
+        let first = crate::pipeline::ordinal_base();
+        for (k, c) in caps.iter().enumerate() {
             // The thread's own pockets; an unset anchor yields
             // nothing, like every anchor miss. `(@)` re-seeds
             // the thread from every pocket — one fork per
             // marked node, registers and marks carried.
-            let anchor_scope = c.scope(None, peers, outer);
+            let anchor_scope = c.scope_unnumbered(peers, outer);
             for from in anchor_nodes(self, &branch.anchor, c.ext.node, trace, &[], anchor_scope) {
+                // at the first step the thread's own ordinal in the
+                // context, whatever its anchor answered: a thread
+                // whose anchor missed is counted, and one whose
+                // anchor answered twice is one thread (the count was
+                // of the walks, so after a miss every thread read a
+                // number too low)
+                before[0] = first + k;
                 // the thread's captures are in reach of the predicates
                 // on its way, as its regulae are
                 let _from = crate::pipeline::SteppingBase::new(c.ext.steps);
@@ -473,6 +485,7 @@ impl<A: AstAdapter> Host for A {
                             &c.register,
                             false,
                             c.ext.trail.clone(),
+                            crate::graph::steps::StepOrdinals::Across(&mut before),
                         )
                     });
                 for (ext, register) in walked {
@@ -494,7 +507,7 @@ impl<A: AstAdapter> Host for A {
                         }
                         _ => ext.trail.clone(),
                     };
-                    out.push(Capsa {
+                    out.push(GraphThread {
                         prov: if branch.projection.is_some() {
                             Prov::at(ext.node.into(), command_now())
                         } else {
@@ -584,7 +597,7 @@ impl<A: AstAdapter> Host for A {
     ) -> Result<String, String> {
         let nodes: Vec<NodeId> = starts.iter().map(|e| e.node).collect();
         Ok(crate::graph::tree::render(self, &nodes, spec, &|n, op| {
-            column(&GraphExt::at(n), op)
+            column(&GraphExt::continuing(n), op)
         }))
     }
     fn graph_values(
@@ -676,7 +689,7 @@ impl<A: AstAdapter> Host for A {
         AstAdapter::graph_bound(self)
     }
     fn ext_at(&self, node: NodeId) -> GraphExt {
-        GraphExt::at(node)
+        GraphExt::continuing(node)
     }
     fn graph_declarations(&self) -> Vec<crate::graph::edges::GraphDeclaration> {
         AstAdapter::graph_declarations(self)
@@ -684,23 +697,23 @@ impl<A: AstAdapter> Host for A {
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         starts: &[GraphExt],
     ) -> Option<Vec<Value>> {
         let nodes: Vec<NodeId> = starts.iter().map(|e| e.node).collect();
-        AstAdapter::graph_measure(self, scope, hop, measure, &nodes)
+        AstAdapter::graph_measure(self, scope, step, measure, &nodes)
     }
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         starts: &[GraphExt],
         values: &[Value],
     ) {
         let nodes: Vec<NodeId> = starts.iter().map(|e| e.node).collect();
-        AstAdapter::store_graph_measure(self, scope, hop, measure, &nodes, values)
+        AstAdapter::store_graph_measure(self, scope, step, measure, &nodes, values)
     }
     fn graph_table(
         &self,
@@ -738,11 +751,11 @@ impl<A: AstAdapter> Host for A {
     }
 }
 
-/// Turn the final capsa context into a query result. `projected` is
+/// Turn the final thread context into a query result. `projected` is
 /// the query's static value-vs-node typing (see [`eval_query`]); it
-/// decides the empty case, where no capsa is left to inspect.
+/// decides the empty case, where no thread is left to inspect.
 pub(crate) fn to_result(
-    caps: Vec<Capsa>,
+    caps: Vec<GraphThread>,
     projected: bool,
     adapter: &impl AstAdapter,
 ) -> QueryResult {
@@ -764,7 +777,7 @@ pub(crate) fn to_result(
     }
 }
 
-/// A final capsa with its provenance: the node it stands at, its
+/// A final thread with its provenance: the node it stands at, its
 /// topic (`None` for a node result), and where the topic's value
 /// — per field, for a record — was read.
 #[derive(Clone, Debug)]
@@ -930,11 +943,6 @@ pub(crate) fn origin_entries(adapter: &impl AstAdapter, o: &Origins) -> (Vec<Pro
     (out, elided)
 }
 
-/// Evaluate `query` from the root.
-/// Refuse a query that uses the `sh(...)` command unless the adapter
-/// allows it (`qua --allow-shell`). Query text stays inert data by
-/// default — a `.quarb` file, a defs file, or a macro can never run
-/// a command without the explicit per-run opt-in.
 /// The quantifier bound in force: the run's, else the adapter's.
 pub(crate) fn quantifier_bound(adapter: &impl AstAdapter) -> usize {
     run_option(|o| o.quantifier_bound).unwrap_or_else(|| adapter.quantifier_bound())
@@ -945,6 +953,7 @@ pub(crate) fn frontier_bound(adapter: &impl AstAdapter) -> usize {
     run_option(|o| o.frontier_bound).unwrap_or_else(|| adapter.frontier_bound())
 }
 
+/// Evaluate `query` from the root.
 pub fn eval(query: &Query, adapter: &impl AstAdapter) -> QueryResult {
     eval_with(query, adapter, None)
 }
@@ -956,14 +965,47 @@ pub(crate) fn eval_with(
     adapter: &impl AstAdapter,
     options: Option<Run>,
 ) -> QueryResult {
-    let _run = enter(options);
-    // the lineage for `@| threads`, when the query asks for it
-    crate::graph::threads::begin(query);
-    // the mounted document's declared units reach every quantity
-    // coercion of the run, the table builder's included
-    crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), || {
+    in_run(query, adapter, options, || {
         eval_query(query, adapter, adapter.root(), &Correlation::default())
     })
+}
+
+/// What every door onto an arbor sets up before it evaluates: the run
+/// entered, the lineage for `@| threads` begun when the query asks
+/// for it, and the mounted document's declared units in reach of
+/// every quantity coercion of the run, the table builder's included.
+/// One place: the traced door once began no lineage, and `--kaiv … @|
+/// threads` drew the root alone.
+fn in_run<R>(
+    query: &Query,
+    adapter: &impl AstAdapter,
+    options: Option<Run>,
+    evaluate: impl FnOnce() -> R,
+) -> R {
+    let _run = enter(options);
+    crate::graph::threads::begin(query);
+    crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), evaluate)
+}
+
+/// A run's threads as the traced doors hand them: each with the node
+/// it stands on, its topic (null for a thread that projected and
+/// holds none) and the topic's provenance.
+fn traced<X: crate::thread::Attachment>(
+    threads: Vec<crate::thread::Thread<X>>,
+    projected: bool,
+    node: impl Fn(&X) -> NodeId,
+) -> Vec<Traced> {
+    threads
+        .into_iter()
+        .map(|c| Traced {
+            node: node(&c.ext),
+            topic: match projected {
+                true => Some(c.topic.unwrap_or(Value::Null)),
+                false => c.topic,
+            },
+            prov: c.prov,
+        })
+        .collect()
 }
 
 /// [`eval_traced`] with each value's provenance: where its topic —
@@ -979,25 +1021,10 @@ pub(crate) fn eval_traced_prov_with(
     adapter: &impl AstAdapter,
     options: Option<Run>,
 ) -> Vec<Traced> {
-    let _run = enter(options);
-    let (caps, projected) =
-        crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), || {
-            eval_query_caps(query, adapter, adapter.root(), &Correlation::default())
-        });
-    caps.into_iter()
-        .map(|c| {
-            let topic = if projected {
-                Some(c.topic.unwrap_or(Value::Null))
-            } else {
-                c.topic
-            };
-            Traced {
-                node: c.ext.node,
-                topic,
-                prov: c.prov,
-            }
-        })
-        .collect()
+    let (caps, projected) = in_run(query, adapter, options, || {
+        eval_query_caps(query, adapter, adapter.root(), &Correlation::default())
+    });
+    traced(caps, projected, |ext| ext.node)
 }
 
 /// The result of evaluating a query: a node set, or\,---\,after a
@@ -1294,40 +1321,29 @@ impl Host for Calc {
 /// query that is not bare (an anchor, a step, a correlation) runs as
 /// the pipeline over nothing and is refused where it names a node.
 pub fn eval_calc(query: &Query, options: Option<Run>) -> Vec<Value> {
-    let _run = enter(options);
-    if let Some(why) = calc_refuses(query) {
-        record_refusal(why);
-        return Vec::new();
-    }
-    let (caps, _) = eval_bare(query, &Calc, None);
+    let (caps, _) = calc_threads(query, options);
     caps.into_iter()
         .map(|c| c.topic.unwrap_or(Value::Null))
         .collect()
 }
 
-/// The traced form: every value with its provenance, for the kaiv
-/// output and the saved results.
-pub fn eval_calc_traced(query: &Query, options: Option<Run>) -> Vec<Traced> {
+/// The calculator's run: its threads and whether the pipeline
+/// projected; no thread, and the refusal recorded, for a query the
+/// calculator cannot run.
+fn calc_threads(query: &Query, options: Option<Run>) -> (Vec<crate::thread::Thread<()>>, bool) {
     let _run = enter(options);
     if let Some(why) = calc_refuses(query) {
         record_refusal(why);
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    let (caps, projected) = eval_bare(query, &Calc, None);
-    caps.into_iter()
-        .map(|c| {
-            let topic = if projected {
-                Some(c.topic.unwrap_or(Value::Null))
-            } else {
-                c.topic
-            };
-            Traced {
-                node: Origin::default().position.into(),
-                topic,
-                prov: c.prov,
-            }
-        })
-        .collect()
+    eval_bare(query, &Calc, None)
+}
+
+/// The traced form: every value with its provenance, for the kaiv
+/// output and the saved results.
+pub fn eval_calc_traced(query: &Query, options: Option<Run>) -> Vec<Traced> {
+    let (caps, projected) = calc_threads(query, options);
+    traced(caps, projected, |_| Origin::default().position.into())
 }
 
 /// A provenance entry as a record: `%(source; path; instant;

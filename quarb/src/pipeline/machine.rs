@@ -86,6 +86,11 @@ pub(crate) fn eval_bare<H: Host>(
         &trace,
         outer,
     );
+    // a query that ends in a session push answers nothing (ruling
+    // 2026-11-24, as the arbor's run: `eval_query_caps_outer`)
+    if top && matches!(query.pipeline.last(), Some(Command::SessionPush(_))) {
+        caps.clear();
+    }
     (caps, pipeline_projected(query))
 }
 
@@ -108,7 +113,7 @@ pub(crate) fn pipeline_projected(query: &Query) -> bool {
             }
             // `@| collapse` gathers node threads into node threads
             Command::Agg(call) if call.name == "collapse" => {}
-            // A navigation command rebuilds the capsae: without a
+            // A navigation command rebuilds the threads: without a
             // projection the context is node-typed again no matter
             // what came before; with one it is value-typed.
             Command::Nav(b) => projected = b.projection.is_some(),
@@ -118,9 +123,9 @@ pub(crate) fn pipeline_projected(query: &Query) -> bool {
     projected
 }
 
-/// Whether a pipeline command turns the context value-typed. Positional
-/// selection, per-capsa filters, and keyed aggregates reorder or
-/// filter capsae without producing values; every other command does.
+/// Whether a pipeline command turns the context value-typed. Selection
+/// by ordinal, per-thread filters, and keyed aggregates reorder or
+/// filter threads without producing values; every other command does.
 pub(crate) fn command_projects(command: &Command) -> bool {
     match command {
         Command::Select(_) | Command::Filter(_) => false,
@@ -144,7 +149,7 @@ pub(crate) fn command_projects(command: &Command) -> bool {
         // A spliced quarq is whatever it holds: the runtime
         // any-topic check types the result.
         Command::Splice(_) | Command::SpliceAs { .. } | Command::Param { .. } => false,
-        // the session push files the topic and leaves the cursor untouched
+        // the session push takes the topic and leaves the cursor untouched
         Command::SessionPush(_) => false,
         // A navigation command re-types by its own projection —
         // handled in the [`pipeline_projected`] fold (it can also

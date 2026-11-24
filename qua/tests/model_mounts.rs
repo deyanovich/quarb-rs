@@ -140,7 +140,9 @@ fn a_model_mount_keeps_a_name_with_a_dot() {
         );
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
-    assert_eq!(run("/* | :name"), "writers-1.0\nbooks.csv");
+    // in the order the model states them (the review of 2026-11-23:
+    // they stood last first, where a session has them as stated)
+    assert_eq!(run("/* | :name"), "books.csv\nwriters-1.0");
     assert_eq!(run("/books.csv/row[1]::title"), "The Iliad");
     assert_eq!(run("/writers-1.0/row[3]::name"), "Twain");
     // on the command line the same spelling names a file, as before

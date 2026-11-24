@@ -32,7 +32,7 @@ pub enum KuzuError {
     #[error("kuzu: {0}")]
     Api(String),
     #[error("kuzu target: {0} (expected kuzu:PATH)")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> KuzuError {
@@ -163,9 +163,9 @@ impl KuzuAdapter {
     pub fn open(target: &str) -> Result<Self, KuzuError> {
         let path = target
             .strip_prefix("kuzu:")
-            .ok_or_else(|| KuzuError::Target(target.to_string()))?;
+            .ok_or_else(|| KuzuError::Target(quarb::target::Quoted::of(target)))?;
         if path.is_empty() {
-            return Err(KuzuError::Target(target.to_string()));
+            return Err(KuzuError::Target(quarb::target::Quoted::of(target)));
         }
         let db = kuzu::Database::new(path, kuzu::SystemConfig::default().read_only(true))
             .map_err(api)?;

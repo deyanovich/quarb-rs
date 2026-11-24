@@ -465,6 +465,58 @@ fn raw_query_join_uniqueness_gate() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The gate asks the test every relational driver shares (the review
+/// of 2026-11-23): a key's column bound under another case binds it,
+/// as on PostgreSQL, MySQL and DuckDB, and a unique index over an
+/// expression is no key and no error (its column has no name, and
+/// the read of it failed the whole plan).
+#[test]
+fn the_uniqueness_gate_is_the_shared_one() {
+    let path = std::env::temp_dir().join(format!(
+        "quarb-sqlite-unique-shared-{}.db",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT, code TEXT);
+        CREATE UNIQUE INDEX a_lower ON a (lower(name));
+        CREATE UNIQUE INDEX a_code ON a (code);
+        CREATE TABLE b (id INTEGER PRIMARY KEY, a_code TEXT, a_name TEXT);
+        INSERT INTO a VALUES (1, 'one', 'x'), (2, 'two', 'y');
+        INSERT INTO b VALUES (10, 'x', 'one'), (11, 'x', 'one'), (12, 'y', 'two');
+        "#,
+    )
+    .unwrap();
+    drop(conn);
+    let order = quarb_relational::PlanOrder {
+        table: Some("b"),
+        ..Default::default()
+    };
+    // the unique index's column, named in another case
+    let bound = quarb_sqlite::raw_query(
+        &path,
+        "SELECT a.name, b.id FROM b JOIN a ON a.code = b.a_code",
+        &order,
+        Some(("a", &["CODE".to_string()][..])),
+    );
+    assert_eq!(bound.expect("a unique index binds the join").1.len(), 3);
+    // a column that only an expression index covers is no key: the
+    // join is refused by the gate's own words
+    let refused = quarb_sqlite::raw_query(
+        &path,
+        "SELECT a.id, b.id FROM b JOIN a ON a.name = b.a_name",
+        &order,
+        Some(("a", &["name".to_string()][..])),
+    );
+    let e = refused
+        .expect_err("an expression index is no key")
+        .to_string();
+    assert!(e.contains("does not bind a by a unique key"), "{e}");
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A database that never touched a filesystem: serialize the test
 /// db to bytes, reopen with from_bytes (the browser-upload path),
 /// and query — FK resolution included.
@@ -787,7 +839,7 @@ fn a_plans_own_order_is_the_scans() {
         INSERT INTO books VALUES
           (7, 'Emma', 320, 1815), (2, 'Iliad', NULL, -750), (5, 'Persuasion', 250, 1817),
           (1, 'Odyssey', 320, -725), (9, 'Aeneid', 250, -19), (4, 'Tom Sawyer', NULL, 1876),
-          (3, 'Histories', 700, -430), (8, 'Decline and Fall', 3000, 1776);
+          (3, 'Histories', 700, -430), (8, 'La divina commedia', 3000, 1320);
         CREATE TABLE loose (n INTEGER, t TEXT);
         INSERT INTO loose VALUES (3, 'c'), (1, 'a'), (2, 'b'), (1, 'd');
         "#,

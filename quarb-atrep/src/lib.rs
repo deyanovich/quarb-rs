@@ -1119,11 +1119,6 @@ impl AstAdapter for AtrepAdapter {
         Some(Value::Str(n.text.clone()))
     }
 
-    /// Root: `:::dialect`, `:::dialect-version`. Sim nodes:
-    /// `:::short-desc`, `:::long-desc`, `:::form`, `:::keyword`,
-    /// `:::bracket-matching`. References: `:::resolved`. Verbatim:
-    /// `:::lang`. Enmedia: `:::media`, `:::sha256`. Englossis:
-    /// `:::dialect`.
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
@@ -1137,6 +1132,11 @@ impl AstAdapter for AtrepAdapter {
         ]
     }
 
+    /// Root: `:::dialect`, `:::dialect-version`. Sim nodes:
+    /// `:::short-desc`, `:::long-desc`, `:::form`, `:::keyword`,
+    /// `:::bracket-matching`. References: `:::resolved`. Verbatim:
+    /// `:::lang`. Enmedia: `:::media`, `:::sha256`. Englossis:
+    /// `:::dialect`.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let n = self.node(node);
         match key {

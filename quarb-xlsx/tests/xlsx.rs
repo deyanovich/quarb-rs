@@ -143,3 +143,27 @@ fn a_sheet_that_cannot_be_read_is_told_of() {
     // run (qua/tests/workbook.rs, the session's test)
     assert!(quarb::take_at_mount().is_empty());
 }
+
+/// The workbook forwards every method of its relational model (the
+/// review of 2026-11-23): the forwarding was written out by hand and
+/// lacked the four the model had gained, `surface` among them, so a
+/// workbook did not say which properties its sheets lack. A property
+/// no row has is told now, as a delimited file tells it.
+#[test]
+fn a_workbook_says_what_its_sheets_lack() {
+    use quarb::AstAdapter as _;
+    let a = XlsxAdapter::open(&fixture()).unwrap();
+    let rows = match quarb::run("/expenses/*", &a).unwrap() {
+        quarb::QueryResult::Nodes(ns) => ns,
+        quarb::QueryResult::Values(_) => panic!("expected nodes"),
+    };
+    let surface = a.surface(rows[0]).expect("a row says what it has");
+    assert_eq!(
+        surface.properties,
+        Some(vec!["item".to_string(), "amount".to_string()])
+    );
+    // the kind's words are the workbook's own, still
+    assert_eq!(a.traits(rows[0])[0], "row");
+    assert!(a.has_trait(rows[0], "row"));
+    assert!(!a.has_trait(rows[0], "table"));
+}

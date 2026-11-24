@@ -13,8 +13,8 @@
 //! (`::tags[1]`, in its parenthesis too), and after a pipe a bracket
 //! is a condition on the thread. The piped value forms are retired
 //! and refused with the spelling without the pipe: `| [n]`, `|
-//! [a..b]`, `| [n; m]`, `| [@(…)]`, `| [[label]]` at the parse, a
-//! position held in a variable and a condition over a table topic at
+//! [a..b]`, `| [n; m]`, `| [@(…)]`, `| [[label]]` at the parse, an
+//! ordinal held in a variable and a condition over a table topic at
 //! the run. Until 0.73 they read inside a list, a table or a record
 //! topic.
 //!
@@ -272,11 +272,11 @@ fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
             "{q}\n  said: {said}\n  want: {want}"
         );
     };
-    // a position, a range, a position list, a list written out, a
+    // an ordinal, a range, an ordinal list, a list written out, a
     // label: the command before the pipe takes the bracket
     starts("/books/* @| # | [..2]", "#", "[..2]", true);
     starts("/books/* @| # | [@(1; 2)]", "#", "[@(1; 2)]", true);
-    // a position list is written on the value as the list of
+    // an ordinal list is written on the value as the list of
     // positions: two coordinates there are a table's cell
     assert!(refused("/books/1 | % | [2; 4]").starts_with(
         "parse error: '| [2; 4]' is retired: after a pipe a bracket is a condition on the \
@@ -305,11 +305,11 @@ fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
     starts("/books/1::price | [1]", "::price", "[1]", true);
     // anything else: the topic's own
     starts("/books/* | [2]", "$_", "[2]", true);
-    // at the run, where the kind is first known: a position held in a
+    // at the run, where the kind is first known: an ordinal held in a
     // variable, and a condition over a table topic
     assert_eq!(
         refused("= 2 | .k | /books/* @| # | [$.k]"),
-        "refused: '| [$.k]' holds a position here (2), and after a pipe a bracket is a \
+        "refused: '| [$.k]' holds an ordinal here (2), and after a pipe a bracket is a \
          condition on the thread: inside the value it is written without the pipe, '$_[$.k]'; \
          the threads are selected with '@| [$.k]'"
     );
@@ -455,7 +455,7 @@ fn outcome(q: &str) -> (Vec<String>, Vec<String>) {
 }
 
 /// The thread filter's canonical form stands after the aggregation
-/// pipe, beside the selections by position (ruling 2026-11-21: "make
+/// pipe, beside the selections by ordinal (ruling 2026-11-21: "make
 /// @| [...] the canonical form (making a complete set with the other
 /// @| ones), and accept | [...] as well (optionally with info pointing
 /// to the canonical form)"). Until 0.73 a condition after `@|` was
@@ -503,7 +503,7 @@ fn the_thread_filter_is_canonical_after_the_aggregation_pipe() {
     let (values, told) = outcome("/books/*::price @| @ $| [$_ > 10]");
     assert_eq!(values, ["@(12; 15; 20)"]);
     assert!(told.is_empty(), "{told:?}");
-    // a position after a condition takes its own pipe; a fold has no
+    // an ordinal predicate after a conditional predicate takes its own pipe; a fold has no
     // group for a condition to answer for
     assert!(
         refused("/books/*::price @| [> 10][1]").contains("'@| [cond] @| [n]'"),
@@ -579,14 +579,19 @@ fn the_iteration_pipe_never_drops_a_thread() {
         tagged(r#"/books/*::tags | ... | [$_ = "saga"] @| count"#),
         ["0"]
     );
-    // the ordinal inside counts the items, and is the thread's again
-    // in the next command
+    // the items are numbered by `$ord`, and `$THREAD` stays the
+    // thread's inside as in the next command (ruling 2026-11-23;
+    // through 0.73 the one word, `$ORD`, numbered the items there)
     assert_eq!(
-        tagged("/books/*::tags $| $ORD"),
+        tagged("/books/*::tags $| $ord"),
         ["@(1; 2; 3)", "@(1; 2)", "@(1)", "@(1; 2)"]
     );
     assert_eq!(
-        tagged("/books/*::tags $| upper | $ORD"),
+        tagged("/books/*::tags $| $THREAD"),
+        ["@(1; 1; 1)", "@(2; 2)", "@(3)", "@(4; 4)"]
+    );
+    assert_eq!(
+        tagged("/books/*::tags $| upper | $THREAD"),
         ["1", "2", "3", "4"]
     );
 }

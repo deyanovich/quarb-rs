@@ -62,7 +62,7 @@ root  (/; ∅)
 /// the walk; a thread exhausted at a step has no line under its last
 /// level.
 #[test]
-fn hops_within_a_branch_and_an_exhausted_thread() {
+fn steps_within_a_branch_and_an_exhausted_thread() {
     assert_eq!(
         text("/books/* .b /tags/* @| threads"),
         "\
@@ -107,7 +107,7 @@ root  (/; ∅)
 /// one tags node): the first continues with the count, the others
 /// end with the mark. A branch's elements are one step level.
 #[test]
-fn alike_threads_merge_at_a_hop() {
+fn alike_threads_merge_at_a_step() {
     assert_eq!(
         text("/books/1/tags/* | \\ @| threads"),
         "\

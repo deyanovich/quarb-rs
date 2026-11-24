@@ -14,12 +14,12 @@ fn fixture(tag: &str) -> PathBuf {
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, code TEXT, born INTEGER);
          INSERT INTO authors VALUES
            (1, 'Homer', '150', -800), (2, 'Austen', '150.0', 1775),
-           (3, 'Twain', ' 150', 1835), (4, 'Gibbon', '151', 1737),
+           (3, 'Twain', ' 150', 1835), (4, 'Dante', '151', 1265),
            (5, 'Herodotus', 'abc', 0);
          CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages);
          INSERT INTO books VALUES
            (1, 'Iliad', 300), (2, 'Emma', '300'), (3, 'Tom Sawyer', 300.0),
-           (4, 'Decline and Fall', 3000);",
+           (4, 'La divina commedia', 3000);",
     )
     .unwrap();
     dir
@@ -46,7 +46,7 @@ fn qua(dir: &Path, query: &str) -> (String, String) {
 fn a_typed_column_pushes() {
     let dir = fixture("typed");
     let (out, err) = qua(&dir, "/authors/*[::born > 1700]::name");
-    assert_eq!(out, "Austen\nTwain\nGibbon");
+    assert_eq!(out, "Austen\nTwain");
     assert!(
         err.contains("pushdown: SELECT name FROM authors WHERE born > 1700"),
         "{err}"
@@ -200,9 +200,14 @@ fn a_json_property_pushes_as_the_scan_answers() {
         ("/orders/*[/data::a = 'x']::id", "3 6 16"),
         ("/orders/*['x' = /data::a]::id", "3 6 16"),
         ("/orders/*[/data::a = '[1,2]']::id", "2"),
+        // row 16's array is `[null, "x"]`: its null item compares
+        // false, as every comparison of a null item does (spec, A
+        // list operand), and its other item is 'x'. The predicate
+        // took the null by the scalar rule, unequal to everything,
+        // and kept the row (the review of 2026-11-23).
         (
             "/orders/*[/data::a != 'x']::id",
-            "1 2 4 5 6 7 8 9 11 12 13 14 15 16 17 18",
+            "1 2 4 5 6 7 8 9 11 12 13 14 15 17 18",
         ),
         ("/orders/*[/data::a > 6]::id", "11 12 14"),
         ("/orders/*[/data::a = 7]::id", "11 12 14"),
@@ -367,4 +372,130 @@ fn a_reducer_after_a_glued_projection_is_pushed() {
     );
     assert_eq!(out, "21");
     assert_eq!(out, scan(q));
+}
+
+/// A bare projection read on a thread whose topic is null reads
+/// nothing (spec: Projectors, "a read on a null topic later in a
+/// pipeline is null"), and the statement says so row by row. It read
+/// the column on every row: `/items/*::grp | ::name` answered the name
+/// of a row whose grp is NULL, and a pushed sum counted the rows the
+/// scan leaves out. Found by the re-run of the review's reproductions
+/// (2026-11-24). A reducer over such a read is the scan's.
+#[test]
+fn a_read_after_a_null_value_is_null_in_the_statement_too() {
+    let dir = fixture("null-topic");
+    let db = rusqlite::Connection::open(dir.join("lib.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, qty INTEGER, name TEXT);
+         INSERT INTO items VALUES
+           (1, 'a', 10, 'Iliad'), (2, 'b', NULL, 'Odyssey'), (3, NULL, 5, 'Emma'),
+           (4, 'a', 7, 'Hamlet');",
+    )
+    .unwrap();
+    drop(db);
+    let scan = |query: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&dir)
+            .args(["--no-pushdown", query, "lib.db"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    // the glued projection and the piped one, a chain of three
+    for (query, sql, answer) in [
+        (
+            "/items/*::grp | ::name",
+            "SELECT CASE WHEN grp IS NULL THEN NULL ELSE name END FROM items",
+            "Iliad\nOdyssey\nnull\nHamlet",
+        ),
+        (
+            "/items/* | ::qty | ::name",
+            "SELECT CASE WHEN qty IS NULL THEN NULL ELSE name END FROM items",
+            "Iliad\nnull\nEmma\nHamlet",
+        ),
+        (
+            "/items/*::grp | ::qty | ::name",
+            "SELECT CASE WHEN CASE WHEN grp IS NULL THEN NULL ELSE qty END IS NULL THEN NULL \
+             ELSE name END FROM items",
+            "Iliad\nnull\nnull\nHamlet",
+        ),
+    ] {
+        let (out, err) = qua(&dir, query);
+        assert_eq!(out, answer, "{query}");
+        assert_eq!(out, scan(query), "{query}");
+        assert!(err.contains(&format!("pushdown: {sql}")), "{query}: {err}");
+    }
+    // an expression around the projection reads the node, a record is
+    // never null, and after a push the read is the node's: as before
+    for (query, sql) in [
+        ("/items/*::grp | ::qty + 1", "SELECT (qty + 1) FROM items"),
+        (
+            "/items/*::grp | %(n = ::name) | ::qty",
+            "SELECT qty FROM items",
+        ),
+        (
+            "/items/*::grp | .g(::qty) | ::name",
+            "SELECT name FROM items",
+        ),
+    ] {
+        let (out, err) = qua(&dir, query);
+        assert_eq!(out, scan(query), "{query}");
+        assert!(err.contains(&format!("pushdown: {sql}")), "{query}: {err}");
+    }
+    // a reducer over such a read is the scan's: 17, where the
+    // statement summed 22
+    let (out, err) = qua(&dir, "/items/*::grp | ::qty @| sum");
+    assert_eq!(out, "17");
+    assert!(
+        err.contains(
+            "info REDUCER_NOT_PUSHED (query): 'sum' over a read that is null where the value \
+             before it is ('| ::a | ::b': reduce the read alone, '| ::b @| sum'); scanning"
+        ),
+        "{err}"
+    );
+    // the count of the threads takes no value, and pushes
+    let (out, err) = qua(&dir, "/items/*::grp | ::name @| count");
+    assert_eq!(out, "4");
+    assert!(
+        err.contains("pushdown: SELECT COUNT(*) FROM items"),
+        "{err}"
+    );
+}
+
+/// SQLite has no nan: its SUM of +inf and -inf is NULL, where the
+/// engine's sum is nan. A sum or a mean that comes back NULL is
+/// asked of the scan, and the note says so; NULL is SQLite's answer
+/// for no number at all too, which the scan answers null. Found by
+/// the re-run of the review's reproductions (2026-11-24): the pushed
+/// sum printed null for nan.
+#[test]
+fn a_sum_sqlite_answers_null_is_the_scans() {
+    let dir = fixture("inf");
+    let db = rusqlite::Connection::open(dir.join("lib.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE heights (id INTEGER PRIMARY KEY, m REAL);
+         INSERT INTO heights VALUES (1, 9e999), (2, -9e999), (3, 0.5);
+         CREATE TABLE depths (id INTEGER PRIMARY KEY, m REAL);
+         INSERT INTO depths VALUES (1, 1.5), (2, 2.5);",
+    )
+    .unwrap();
+    drop(db);
+    let note = "info STATEMENT_NOT_PUSHED (query): the plan's answer was not taken (a sum came \
+                back NULL, which is SQLite's answer for no number and for the sum of +inf and \
+                -inf alike); scanning";
+    for (query, answer) in [
+        ("/heights/*::m @| sum", "nan"),
+        ("/heights/*::m @| mean", "nan"),
+        ("/depths/*[::id > 9]::m @| sum", "null"),
+    ] {
+        let (out, err) = qua(&dir, query);
+        assert_eq!(out, answer, "{query}");
+        assert!(err.contains(note), "{query}: {err}");
+    }
+    // a sum of numbers is the statement's, as before
+    let (out, err) = qua(&dir, "/depths/*::m @| sum");
+    assert_eq!(out, "4.0");
+    assert!(err.contains("pushdown: SELECT SUM(m) FROM depths"), "{err}");
 }

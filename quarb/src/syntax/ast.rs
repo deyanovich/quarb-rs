@@ -2,7 +2,7 @@
 //!
 //! A query is a root-anchored sequence of navigation steps. Each step
 //! is an axis (which direction to move), a matcher (which name to
-//! keep), and an optional leaf anchor.
+//! keep).
 
 pub mod visit;
 
@@ -21,9 +21,9 @@ pub struct Query {
     pub pipeline: Vec<Command>,
     /// Where the correlations bind: the number of the driver's
     /// pipeline commands written before the first `<=>`. Those commands
-    /// run first, the join binds against the capsae as they then
+    /// run first, the join binds against the threads as they then
     /// stand (register, marks, node), and the rest of the pipeline
-    /// follows — a join forks the capsa it leaves, as a step does.
+    /// follows — a join forks the thread it leaves, as a step does.
     pub join_at: usize,
     /// Meaningful on a correlation entry: `true` when the marker
     /// following it was `<=>?` — the outer join. The entry's
@@ -44,7 +44,7 @@ pub struct Query {
 /// Where a navigation (a branch, a navigation command, or an operand
 /// path) starts. The parenthesized mark anchors mirror the
 /// register's sigil law on the node side: `(name)` one mark by
-/// name, `(N)` one by 1-based position, `(.)` the latest, `(@)`
+/// name, `(N)` one by ordinal, `(.)` the latest, `(@)`
 /// ALL of the thread's marks — forking into one thread per marked
 /// node — and `(@name)` every node marked under one (possibly
 /// shadowed) name.
@@ -58,12 +58,12 @@ pub enum Anchor {
     /// `^` — navigate from the arbor root. At the top level the
     /// two coincide; inside a subcontext body the anchor reaches
     /// back to the root (`.t(^/row @| count)` — the whole-table
-    /// total from any capsa).
+    /// total from any thread).
     Root,
     /// `(name)` — the most recent mark under `name` in scope.
     Mark(String),
-    /// `(N)` — the mark at 1-based position `N` in the thread's
-    /// mark array (names never shift positions; they are
+    /// `(N)` — the mark of ordinal `N` in the thread's
+    /// mark array (names never shift ordinals; they are
     /// references layered on top).
     MarkIndex(usize),
     /// `(.)` — the most recent mark, named or not (the top of
@@ -139,7 +139,7 @@ impl Eq for Anchor {}
 
 /// The refusal of a mark read (`$$.name`, `((@name))`) of a name
 /// that holds a value (ruling 2026-11-11): the parser's where every
-/// push of the name files a value, the run's where the latest
+/// push of the name pushes a value, the run's where the latest
 /// regula under the name turns out to hold one.
 pub(crate) fn value_read_as_mark(name: &str) -> String {
     let shown = display_name(name);
@@ -191,14 +191,14 @@ impl Branch {
 }
 
 impl Query {
-    /// On a joined expression: the marks its witness is filed under
+    /// On a joined expression: the marks its witness is marked under
     /// (ruling 2026-11-14), the marks that END the expression, in
     /// the order written. With no pipeline of its own they are the
     /// path marks after the final step of its last branch (`D <=>
     /// J[cond] .al`); with one, the dots that close that pipeline
     /// (`D <=> J[cond] | /artist-> | .al <=> …`), since the witness
     /// is then what the pipeline leaves. The node the join binds is
-    /// filed under them on the driver's thread, read back as
+    /// marked under them on the driver's thread, read back as
     /// `$$.al`. Every other mark inside the expression is its own.
     pub(crate) fn join_marks(&self) -> Vec<Option<String>> {
         if !self.pipeline.is_empty() {
@@ -231,11 +231,11 @@ impl Query {
 
 /// A pipeline command.
 ///
-/// The execution unit here is the *capsa* — a node with a register
+/// The execution unit here is the *thread* — a node with a register
 /// (its breadcrumbs) and a current topic (the scalar being worked on).
 #[derive(Debug, Clone)]
 pub enum Command {
-    /// `| f` — a per-capsa scalar transform of the topic.
+    /// `| f` — a per-thread scalar transform of the topic.
     Func(FnCall),
     /// `| .` or `| .name` — push the topic onto the register.
     Push(Option<String>),
@@ -247,18 +247,18 @@ pub enum Command {
         body: Box<Query>,
     },
     /// `| ::a * ::b` — a value expression evaluated against the
-    /// capsa's node, set as the topic.
+    /// thread's node, set as the topic.
     Expr(Operand),
     /// `| .(::a * ::b)` or `| .name(::a * ::b)` — a value expression
-    /// evaluated against the capsa's node, set as the topic and
+    /// evaluated against the thread's node, set as the topic and
     /// pushed (a computed column).
     ExprPush { name: Option<String>, expr: Operand },
     /// `| .:name(body)` / `| .:name` / `| .:%` — the attaching push
-    /// (spec: Attached Regulae): the push it wraps files in the
+    /// (spec: Attached Regulae): the push it wraps pushes in the
     /// capsa exactly as `.name(body)` or `.%` does, and the same
     /// regulae are attached to the node the thread stands at, where
     /// `X:.name` reads them by the node's identity — the one named,
-    /// or every field the fields push filed (`name` is then `None`).
+    /// or every field the fields push pushed (`name` is then `None`).
     /// Takes the quantifier like any push.
     Attach {
         name: Option<String>,
@@ -266,22 +266,22 @@ pub enum Command {
     },
     /// `@| f` — reduce the whole context's topics to a new context.
     /// Keyed aggregates (`sort_by`, `unique_by`, `min_by`, `max_by`,
-    /// `top`, `bottom`) instead reorder or filter the capsae
+    /// `top`, `bottom`) instead reorder or filter the threads
     /// themselves, preserving nodes and registers.
     Agg(FnCall),
     /// The aggregate push: the body is a subcontext fed the context
     /// as a whole (its seed topic the list of the peers' topics, its
-    /// register the regulae every capsa shares), its value filed
+    /// register the regulae every thread shares), its value pushed
     /// under the name. Two spellings (ruling 2026-11-04): `@|
     /// .name(body)` (`keep` false) is the aggregation pipe's command
     /// like any other — the context collapses to the one thread the
     /// pipe answers, standing nowhere, its topic the list it was
-    /// handed, the regula filed on it (under a fold, one thread per
-    /// partition); `| .name@(body)` (`keep` true) files the value on
+    /// handed, the regula pushed on it (under a fold, one thread per
+    /// partition); `| .name@(body)` (`keep` true) pushes the value on
     /// EVERY thread and passes them on, so a later body reads the
-    /// same stream and the regula just filed, and `| .name@{.x}(body)`
+    /// same stream and the regula just pushed, and `| .name@{.x}(body)`
     /// runs the body per partition of the regulae in the braces (the
-    /// fold's selector, tuples included), filing each partition's
+    /// fold's selector, tuples included), pushing each partition's
     /// value on its members; `regs` is empty for the whole context.
     AggPush {
         name: Option<String>,
@@ -291,24 +291,24 @@ pub enum Command {
     },
     /// `@| %(…)` / `@| %%(…)` — the aggregate record: the
     /// constructor's fields are bodies fed the context as a whole,
-    /// and the result is one capsa whose topic is the record (the
+    /// and the result is one thread whose topic is the record (the
     /// enriched form opens with the shared named regulae).
     AggRecord { call: FnCall, enriched: bool },
     /// `@| @(0; $_)`, `@| 0`, `@| %(…) ++ %(…)` — a literal or a
     /// constructor after the aggregation pipe opens an expression
     /// over the context as a whole (spec: Literals and
     /// constructors): `$_` is the list of the topics, and the
-    /// result is one capsa holding the expression's value.
+    /// result is one thread holding the expression's value.
     AggExpr(Operand),
     /// `@| %.`, `@| $.name`, `@| @.` — a register accessor after the
-    /// aggregation pipe reads once: the regulae every capsa shares,
-    /// as one capsa.
+    /// aggregation pipe reads once: the regulae every thread shares,
+    /// as one thread.
     AggRecall(RegRef),
-    /// `@| [n]` / `@| [a..b]` — positional selection of capsae from
+    /// `@| [n]` / `@| [a..b]` — selection by ordinal of threads from
     /// the whole context, with the same numbering as the
     /// navigation-side index and range predicates.
     Select(Predicate),
-    /// `| [cond]` — a per-capsa filter: each capsa is kept iff the
+    /// `| [cond]` — a per-thread filter: each thread is kept iff the
     /// condition holds against its node.
     Filter(PredExpr),
     /// `| $.`, `| $.name`, `| @.` — recall a register value as the
@@ -347,8 +347,8 @@ pub enum Command {
     /// `@|` the aggregate form of what it brings.
     Hole { hole: Hole, agg: bool },
     /// `| ,name` — the SESSION PUSH (spec: Capsa Operations, "Session
-    /// memory", draft 166): the topic filed under the name for the
-    /// rest of the session; it gathers — one thread files its topic,
+    /// memory", draft 166): the topic pushed under the name for the
+    /// rest of the session; it gathers — one thread pushes its topic,
     /// several file the list of their topics — and the threads pass
     /// on untouched.
     SessionPush(String),
@@ -382,16 +382,16 @@ pub enum Command {
     /// `| .%` — the fields push: the topic is a record, and each of
     /// its fields is pushed as a named regula — the mirror image of
     /// `%.`, which reads the named regulae as a record. (`| .`
-    /// files the record as ONE regula; the bare `.%` spreads it.)
+    /// pushes the record as ONE regula; the bare `.%` spreads it.)
     FieldsPush,
     /// `| /path…` — a navigation command: resume navigation from each
-    /// capsa's node (or from `^` / a `(name)` mark), fanning out
-    /// into one capsa per result with registers and marks carried
+    /// thread's node (or from `^` / a `(name)` mark), fanning out
+    /// into one thread per result with registers and marks carried
     /// forward — the pipeline spelling of a path continuation. The
     /// steps behave in every respect (predicates, marks, groups,
     /// the navigation-predicate scope law) as if written in the
     /// path. Legal only in navigation mode — no live topic; after a
-    /// projection, a push (`| .`) files the topic and navigation
+    /// projection, a push (`| .`) pushes the topic and navigation
     /// resumes. A trailing projection moves the thread to scalar
     /// mode exactly like a branch projection. Refused under `@|`
     /// and `$|`: steps are per-thread.
@@ -399,14 +399,14 @@ pub enum Command {
     /// `$| command` — the iteration pipe, the scope-dual of `@|`: where
     /// `@|` hands its command ALL topics at once (the context), `$|`
     /// hands it ONE element at a time, within the topic — per
-    /// capsa, capsae unchanged. `$| f` maps, `$| [cond]` filters
+    /// thread, threads unchanged. `$| f` maps, `$| [cond]` filters
     /// elements (`$_` = the element; a comprehension's WHERE),
     /// `$| [a..b]` slices. Null maps to null; a non-list topic is
     /// a singleton; an expanding inner command flattens.
-    Map(Box<Command>),
+    Iterate(Box<Command>),
     /// `.v(body){N}` — a quantified push: the push
     /// applied to the context again and again, each round reading
-    /// the previous round's values (the snapshot rule) and filing
+    /// the previous round's values (the snapshot rule) and pushing
     /// one more regula on the same capsa — the iteration loop.
     /// `{N}` runs exactly N rounds; `{m;n}` at least m, then stops
     /// at a fixpoint (a round that repointed no name and changed
@@ -526,15 +526,41 @@ impl WalkFact {
     }
 }
 
-/// A row literal's key as `record_row` carries it: the text, and
-/// whether it was quoted (a quoted key stays text where a bare one
-/// reads as the literal it spells, `%(1 = …)`, `%(2013-01-01 = …)`).
-pub(crate) fn row_key(name: &str) -> (&str, bool) {
-    match name.strip_prefix('\u{0}') {
-        Some(text) => (text, true),
-        None => (name, false),
+/// A row literal's key: the text, and whether it was quoted (a
+/// quoted key stays text where a bare one reads as the literal it
+/// spells, `%(1 = …)`, `%(2013-01-01 = …)`).
+///
+/// The two travel as one value from the parser to the row's reader.
+/// (The quoting was a NUL written at the head of the name, which
+/// every reader had to remember to take off.)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowKey {
+    pub text: String,
+    pub quoted: bool,
+}
+
+impl RowKey {
+    /// A key written bare, or named by the item it stands for.
+    pub fn bare(text: impl Into<String>) -> Self {
+        RowKey {
+            text: text.into(),
+            quoted: false,
+        }
+    }
+
+    /// The key as it is written: in quotes where it was quoted
+    /// (`"2013-01-01" = 5`), bare otherwise.
+    pub fn written(&self) -> String {
+        if self.quoted {
+            crate::value::quarb_string(&self.text)
+        } else {
+            self.text.clone()
+        }
     }
 }
+
+/// One item of a row literal: named or positional.
+pub type RowItem = (Option<RowKey>, Operand);
 
 /// The core property names (spec: Core Properties), reserved on the
 /// adapter level: `:name` refuses with a pointer to `:name`.
@@ -572,13 +598,13 @@ pub const CORE_KEYS: &[&str] = &[
     "@origin",
 ];
 
-/// A reference into a capsa's register (spec: The Capsa). The
+/// A reference into a thread's register (spec: The Capsa). The
 /// register is one sequence of regulae, values and node references
 /// alike, under one name pool; the reads below number and view the
 /// two kinds apart: the value side (`$.`, `@.`, `%.`, `%..`) sees
 /// the regulae that are not references, the node side (`$$.`,
 /// `@@.`, `%%.`, `%%..`) the references. A name reads whatever was
-/// filed under it last.
+/// pushed under it last.
 #[derive(Debug, Clone)]
 pub enum RegRef {
     /// `$,name` — the session memory's value under the name (spec:
@@ -597,7 +623,7 @@ pub enum RegRef {
     /// `$.name` — the latest regula under the name, whatever its
     /// kind (a reference reads as its locator).
     Named(String),
-    /// `@.` — the value regulae in filing order, as a list.
+    /// `@.` — the value regulae in the order of the pushes, as a list.
     Whole,
     /// `%.` — the *named* view of the values, as a record: one
     /// field per name, in first-push order, carrying the latest
@@ -612,7 +638,7 @@ pub enum RegRef {
     /// pivot macro writes data-valued column names). Spelled `%%.`
     /// before draft 153 and `%..` before draft 163.
     FullRecord,
-    /// `@@.` — the node references in filing order, as a list.
+    /// `@@.` — the node references in the order of the pushes, as a list.
     NodeWhole,
     /// `%%.` — the named view of the references: the latest
     /// reference per name, as a record.
@@ -664,10 +690,6 @@ impl FnCall {
     }
 }
 
-/// One command operand: a literal, a value expression evaluated
-/// per capsa against its node (the key of a keyed aggregate like
-/// `sort_by(::age)`), or an offset range (`window(-2..0)`, either
-/// end optional).
 /// A template expansion (design paper: the quasiquote is a quarq
 /// with expansions): the hole's text as written and its expression,
 /// parsed at the definition and evaluated when the literal is, in
@@ -717,7 +739,7 @@ pub fn template_bare(name: &str) -> Option<&str> {
 /// paper: renamed unless invited): `\u{3}`, the expansion's number,
 /// `\u{3}` and the written name. Consistent across one expansion,
 /// absent from `%.` and `#.`, present in `%.*` and `#.*`, skipped by
-/// positional recalls.
+/// ordinalal recalls.
 pub fn fresh_name(name: &str, expansion: usize) -> String {
     format!("\u{3}{expansion}\u{3}{name}")
 }
@@ -739,6 +761,10 @@ pub fn display_name(name: &str) -> String {
     template_bare(name).unwrap_or(name).to_string()
 }
 
+/// One command operand: a literal, a value expression evaluated
+/// per thread against its node (the key of a keyed aggregate like
+/// `sort_by(::age)`), or an offset range (`window(-2..0)`, either
+/// end optional).
 #[derive(Debug, Clone)]
 pub enum Arg {
     /// `${…}` where a record field or a call argument stands inside
@@ -817,8 +843,15 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     {
         return Some(n);
     }
-    if matches!(op, Operand::Ordinal) {
-        return Some("ordinal");
+    // (a field is named by the word, as `$STEPS` names `STEPS`)
+    if matches!(op, Operand::ThreadOrdinal) {
+        return Some("THREAD");
+    }
+    if matches!(op, Operand::GroupOrdinal) {
+        return Some("thread");
+    }
+    if matches!(op, Operand::LocalOrdinal) {
+        return Some("ord");
     }
     if let Operand::WalkFact { fact, .. } = op {
         return Some(fact.word());
@@ -912,7 +945,7 @@ pub enum PathElem {
     /// body from the path's current node (with `$-` in scope after
     /// an edge step), reduce to a scalar, and push it onto the
     /// expansion path's register. A pattern that pushes yields one
-    /// result per path, the register carried into the result capsa.
+    /// result per path, the register carried into the result thread.
     Push {
         name: Option<String>,
         body: PushBody,
@@ -943,14 +976,14 @@ pub struct Group {
     pub quant: Quant,
     /// The braces stacked after the first (spec: Def. Walk, the
     /// braces stack): each a condition of its own — its own weight,
-    /// rule and bounds — a walk admitted when every brace admits it;
+    /// cost function and bounds — a walk admitted when every brace admits it;
     /// the reach selector after the predicates belongs to the last.
     pub more: Vec<Quant>,
-    /// `[...]` expression predicates on the group's matches,
+    /// `[...]` conditional predicates on the group's matches,
     /// applied per repetition count BEFORE reach — so
     /// `(...)+[P]?` is "the proximal satisfying P" (a shortest
     /// path search, stopping at the first tier with a survivor).
-    /// Positional predicates are refused (no ordering across
+    /// Ordinal predicates are refused (no ordering across
     /// tiers). Mirrors the axis rule: matcher before reach.
     pub predicates: Vec<Predicate>,
     /// `<...>` trait filters on the group's matches, tested with
@@ -969,7 +1002,7 @@ pub struct Group {
     /// and selects first; each earlier brace that carries one then
     /// selects among the walks still tied, from right to left. A
     /// brace without one orders nothing.
-    pub marks: Vec<Reach>,
+    pub selectors: Vec<Reach>,
 }
 
 /// `{m,n}`-style repetition. `max` is `None` for the open-ended
@@ -979,16 +1012,23 @@ pub struct Group {
 pub struct Quant {
     pub min: usize,
     pub max: Option<usize>,
-    /// The cost rule the brace names before its bounds, `{abs:2_km;3_km}`
-    /// (spec: Def. Cost Rule): the fold of the legs' weights the
+    /// The cost function the brace names before its bounds, `{abs:2_km;3_km}`
+    /// (spec: Def. Cost Function): the fold of the legs' weights the
     /// bounds measure; `None` is the signed sum.
-    pub rule: Option<CostRule>,
+    pub function: Option<CostFunction>,
     /// A budget instead of a count (spec: The budget quantifier):
     /// `{;100_km}`, `{10_km;100_km}`, `{2_h;}` — the floor and the
     /// ceiling as written, quantities the walk sums an edge weight
     /// against — or the star unit `{*_km}`, the dimension named and
     /// no bound. With a budget `min` is 0 and `max` is `None`.
     pub budget: Option<Budget>,
+}
+
+/// The refusal of a second brace of one dimension, in one wording
+/// at the parse and at the walk (a unit the run declares resolves
+/// only at the walk, where the same check runs on the bases).
+pub(crate) fn two_braces_of(dimension: &str) -> String {
+    format!("two braces measure {dimension}: one brace per dimension, each a condition of its own")
 }
 
 /// A budget quantifier's bounds, as written: each a signed quantity
@@ -1006,14 +1046,14 @@ pub struct Budget {
     pub unit: Option<String>,
 }
 
-/// A cost rule (spec: Def. Cost Rule, ruling 2026-11-07): how the
+/// A cost function (spec: Def. Cost Function, ruling 2026-11-07): how the
 /// legs' weights x_i of a brace's weight fold into the walk's cost
 /// under it. `Sum` is the signed sum, the unnamed default; `Abs` Σ|x|
 /// (total variation), `Rise` Σ max(x, 0) (total ascent), `Fall`
 /// Σ max(−x, 0) (total descent, positive), `Max` and `Min` the
 /// extreme leg.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CostRule {
+pub enum CostFunction {
     Sum,
     Abs,
     Rise,
@@ -1022,15 +1062,15 @@ pub enum CostRule {
     Min,
 }
 
-impl CostRule {
+impl CostFunction {
     /// The rule a brace names, or `None` for a name that is no rule.
-    pub fn parse(name: &str) -> Option<CostRule> {
+    pub fn parse(name: &str) -> Option<CostFunction> {
         Some(match name {
-            "abs" => CostRule::Abs,
-            "rise" => CostRule::Rise,
-            "fall" => CostRule::Fall,
-            "max" => CostRule::Max,
-            "min" => CostRule::Min,
+            "abs" => CostFunction::Abs,
+            "rise" => CostFunction::Rise,
+            "fall" => CostFunction::Fall,
+            "max" => CostFunction::Max,
+            "min" => CostFunction::Min,
             _ => return None,
         })
     }
@@ -1038,12 +1078,12 @@ impl CostRule {
     /// The rule's name as written in the brace.
     pub fn name(self) -> &'static str {
         match self {
-            CostRule::Sum => "",
-            CostRule::Abs => "abs",
-            CostRule::Rise => "rise",
-            CostRule::Fall => "fall",
-            CostRule::Max => "max",
-            CostRule::Min => "min",
+            CostFunction::Sum => "",
+            CostFunction::Abs => "abs",
+            CostFunction::Rise => "rise",
+            CostFunction::Fall => "fall",
+            CostFunction::Max => "max",
+            CostFunction::Min => "min",
         }
     }
 
@@ -1051,14 +1091,14 @@ impl CostRule {
     /// (`None` before the first leg).
     pub fn fold(self, so_far: Option<f64>, w: f64) -> f64 {
         match (self, so_far) {
-            (CostRule::Sum, c) => c.unwrap_or(0.0) + w,
-            (CostRule::Abs, c) => c.unwrap_or(0.0) + w.abs(),
-            (CostRule::Rise, c) => c.unwrap_or(0.0) + w.max(0.0),
-            (CostRule::Fall, c) => c.unwrap_or(0.0) + (-w).max(0.0),
-            (CostRule::Max, None) => w,
-            (CostRule::Max, Some(c)) => c.max(w),
-            (CostRule::Min, None) => w,
-            (CostRule::Min, Some(c)) => c.min(w),
+            (CostFunction::Sum, c) => c.unwrap_or(0.0) + w,
+            (CostFunction::Abs, c) => c.unwrap_or(0.0) + w.abs(),
+            (CostFunction::Rise, c) => c.unwrap_or(0.0) + w.max(0.0),
+            (CostFunction::Fall, c) => c.unwrap_or(0.0) + (-w).max(0.0),
+            (CostFunction::Max, None) => w,
+            (CostFunction::Max, Some(c)) => c.max(w),
+            (CostFunction::Min, None) => w,
+            (CostFunction::Min, Some(c)) => c.min(w),
         }
     }
 }
@@ -1080,8 +1120,6 @@ pub struct Step {
     pub traits: Vec<TraitClause>,
     /// `[...]` predicates. All must pass.
     pub predicates: Vec<Predicate>,
-    /// Trailing `$`: keep the match only if it is a leaf (no children).
-    pub leaf: bool,
 }
 
 /// A `[...]` filter on a step.
@@ -1090,25 +1128,36 @@ pub enum Predicate {
     /// `[n]` — keep the `n`-th node (1-based; negative counts from
     /// the end, `[-1]` is the last) of the step's result list from
     /// one source node, as filtered by the predicates to its left.
-    /// Position among the step's results, *not* sibling position —
+    /// Ordinal among the step's results, *not* sibling position —
     /// that is spelled `[:index = n]`. Out of range selects
     /// nothing.
     Index(i64),
-    /// `[a..b]` — keep the inclusive positional range of the step's
-    /// result list, under the same rules as `Index`. Either end may
-    /// be omitted (`[2..]`, `[..3]`) or negative (`[2..-1]`); ends
-    /// clamp to the list.
-    Range(Option<i64>, Option<i64>),
+    /// `[a..b]`, `[a..b..s]`, `[a..]`, `[..b]` — a range of ordinals
+    /// (rulings 2026-11-24). Closed, it is the numbers it lists, from
+    /// the first bound toward the second, by the stride where one is
+    /// written: each is looked up as `Index` looks one up and
+    /// answered in that order, so `[3..1]` is the third, the second,
+    /// the first, and `[2..-2]` the second, the first, nothing for
+    /// the zero, the last and the one before it. A number that names
+    /// nothing answers nothing; a stride that points away from the
+    /// second bound lists nothing, as the range value's does. With
+    /// one end omitted (`[2..]`, `[..3]`, `[..-2]`, `[-3..]`) it
+    /// names a side of the list and not a number: from that ordinal
+    /// to the end, or from the start to it, in the list's order. The
+    /// third field is the stride, written between two bounds only.
+    Range(Option<i64>, Option<i64>, Option<i64>),
     /// `[expr]` — keep nodes for which `expr` is truthy.
     Expr(PredExpr),
-    /// `[2; 4; 5]`, `[1; 3..4; -1]` — a position list (spec: Index
-    /// Predicates): positions and ranges, each read as `Index` /
-    /// `Range`, the selection kept in the step's order, a position
-    /// named twice kept once. The items are `Index` and `Range`.
+    /// `[2; 4; 5]`, `[1; 3..4; -1]` — a list of ordinals (spec: Ordinal
+    /// Predicates): ordinals and ranges, each read as `Index` /
+    /// `Range` and answered in the order written, as often as
+    /// written (rulings 2026-11-24: "$_[3;1] should return @($_[3];
+    /// $_[1])", "[1; 1] should return a list of two"). The items are
+    /// `Index` and `Range`.
     Positions(Vec<Predicate>),
     /// `[@(2; 4; 5)]`, `[$.pos]`, `[$.n]` — brackets that look at no
     /// node: an expression of literals and registers alone, read at
-    /// run time as a position (an integer) or a position list (a
+    /// run time as an ordinal (an integer) or an ordinal list (a
     /// list of integers); any other value is taken for its
     /// truthiness.
     Computed(Operand),
@@ -1158,21 +1207,23 @@ pub enum PatSeg {
     Lit(String),
 }
 
-/// An operand: a value relative to the current node, or a literal.
-/// One index of a value (spec: Indexing a Value): a position
-/// (1-based, negative from the end), a range with either end open,
-/// or a column's name.
+/// One index of a value (spec: Indexing a Value): an ordinal
+/// (1-based, negative from the end), a range, or a column's name.
 #[derive(Debug, Clone)]
 pub enum IndexSpec {
     At(i64),
-    Range(Option<i64>, Option<i64>),
+    /// A range of ordinals, as [`Predicate::Range`] reads one:
+    /// closed, the numbers it lists in their order, by the stride of
+    /// the third field where one is written; one end omitted, a side
+    /// of the value.
+    Range(Option<i64>, Option<i64>, Option<i64>),
     Name(String),
-    /// A position list: `v[2; 4; 5]`, the rows `t[@(2; 4)]`, read
-    /// in the value's order, a position named twice once.
+    /// A list of ordinals: `v[2; 4; 5]`, the rows `t[@(2; 4)]`, each
+    /// answered in the order written, as often as written.
     List(Vec<IndexSpec>),
     /// `[@(2; 4)]`, `[$.pos]`: an expression read when the value is
-    /// indexed, an integer the position, a list of integers the
-    /// position list; any other value a condition, judged once.
+    /// indexed, an integer the ordinal, a list of integers the
+    /// ordinal list; any other value a condition, judged once.
     Expr(Box<Operand>),
     /// `v[<_h>]` — the items of a list that are quantities of the
     /// unit's dimension, each as it is written (ruling 2026-11-21:
@@ -1185,7 +1236,7 @@ pub enum IndexSpec {
     /// Value, draft 166), each judged as the topic, as `| [cond]`
     /// judges them; the table keeps its header and index.
     Cond(Box<PredExpr>),
-    /// Three or more written coordinates, `v[2; 4; 5]`: a position
+    /// Three or more written coordinates, `v[2; 4; 5]`: an ordinal
     /// list on a list or a record; a table has two coordinates and
     /// refuses (its listed rows are `t[@(2; 4; 5)]`).
     Coords(Vec<IndexSpec>),
@@ -1203,7 +1254,7 @@ pub enum ProjShape {
     Columns {
         items: Vec<(Option<String>, Operand)>,
         index: Option<Box<Operand>>,
-        /// `-a|--autoindex` (ruling 2026-11-06): the positions
+        /// `-a|--autoindex` (ruling 2026-11-06): the rows' ordinals
         /// prepended as the index, as `| autoindex` does.
         autoindex: bool,
         /// `-c|--cast=:col<type>` (ruling 2026-11-06): the columns
@@ -1217,9 +1268,10 @@ pub enum ProjShape {
 #[derive(Debug, Clone)]
 pub enum TableRow {
     List(Vec<Operand>),
-    Record(Vec<(Option<String>, Operand)>),
+    Record(Vec<RowItem>),
 }
 
+/// An operand: a value relative to the current node, or a literal.
 #[derive(Debug, Clone)]
 pub enum Operand {
     /// `${…}` where an operand stands inside a quarq template: a
@@ -1270,7 +1322,7 @@ pub enum Operand {
     /// literal's rules, its items positional by the left side's
     /// header or named, resolved at run time; on a record or a list
     /// a named row is the record it spells. Nowhere else an operand.
-    Row(Vec<(Option<String>, Operand)>),
+    Row(Vec<RowItem>),
     /// Unary minus.
     Neg(Box<Operand>),
     /// A glued minus before a projector (`-::fare`): the
@@ -1312,7 +1364,7 @@ pub enum Operand {
     /// group in operand position is its truth value.
     Group(Box<PredExpr>),
     /// `$.name` / `$.` — a register recall as an operand. Null when
-    /// no capsa scope is in reach (e.g. navigation predicates).
+    /// no thread scope is in reach (e.g. navigation predicates).
     Recall(RegRef),
     /// `$_` — the topic: the current pipeline value.
     Topic,
@@ -1339,7 +1391,7 @@ pub enum Operand {
     /// by label (spec: Indexing a Value, draft 166): on an indexed
     /// table the rows carrying the label, on a record the field
     /// under the key, compared as values; a range takes both ends
-    /// in. Where the single bracket counts positions.
+    /// in. Where the single bracket counts ordinals.
     LabelIndex {
         base: Box<Operand>,
         labels: Vec<Operand>,
@@ -1421,18 +1473,20 @@ pub enum Operand {
     /// promised, the value is a plain list.
     RecordArray {
         header: Vec<String>,
-        rows: Vec<Vec<(Option<String>, Operand)>>,
+        rows: Vec<Vec<RowItem>>,
     },
     /// `a..b`, `a..b..step` — the range (spec: the calculator's
     /// range): every integer from `a` to `b`, one value at a time,
     /// as a path yields its matches; `5..1` counts down; a step
-    /// strides, the values always running from the first bound
-    /// toward the second, the step's sign saying where the stride
-    /// is anchored (`a..b..-n` strides from `b`). Bounds are integer
-    /// literals or parenthesized expressions.
+    /// strides, and its sign is the direction: a step that points
+    /// away from the second bound yields nothing. Bounds are integer
+    /// literals or parenthesized expressions. A bound is absent in
+    /// brackets alone, where a range open on one side names a side
+    /// of what the brackets pick from (`[..($.n)]`, `[($.n)..]`,
+    /// ruling 2026-11-24); as a value such a range is refused.
     Range {
-        from: Box<Operand>,
-        to: Box<Operand>,
+        from: Option<Box<Operand>>,
+        to: Option<Box<Operand>>,
         step: Option<Box<Operand>>,
     },
     /// `value[i]`, `value[a..b]`, `table[i; j]` — brackets glued to a
@@ -1445,11 +1499,36 @@ pub enum Operand {
         rows: IndexSpec,
         cols: Option<IndexSpec>,
     },
-    /// `$ordinal` / `$ORD` — the capsa's 1-based position in the
-    /// current context. Ephemeral order (it changes with every
-    /// sort, filter, and group), unlike the stable tree fact
-    /// `:index`.
-    Ordinal,
+    /// `$THREAD` — the ordinal of the thread at the top of the
+    /// query, a global read wherever a thread stands (ruling
+    /// 2026-11-23; `$ORD` in 0.73, `$ord` and `$ordinal` before).
+    /// After a pipe it is the thread's number in the context. At a
+    /// step it is the ordinal of the thread taking the step. Inside
+    /// parentheses, a group or a subcontext, and in a join condition
+    /// it is the ordinal of the thread that entered, at every step
+    /// and after a pipe inside, and through parentheses inside
+    /// parentheses it stays the top thread's. Ephemeral order (it
+    /// changes with every sort, filter, and group), unlike the stable
+    /// tree fact `:index`.
+    ThreadOrdinal,
+    /// `$thread` — the ordinal among the threads that parentheses
+    /// have in flight, a group or a subcontext, counted from one for
+    /// each thread that entered (ruling 2026-11-23): a subcontext's
+    /// own threads, one on its first step; inside a group the walks
+    /// of one repetition, the exact walk's, under a count and under
+    /// a cost budget alike. With no parentheses around it, it is
+    /// refused when the query is parsed (`syntax::local_ordinal`).
+    GroupOrdinal,
+    /// `$ord` — the ordinal within a construct (ruling 2026-11-23),
+    /// where `$THREAD` is the thread's. Inside a condition in brackets
+    /// it numbers what the condition is asked of, as a number
+    /// written in the same brackets counts them: at a step the nodes
+    /// the step reached from one origin and the predicates to its
+    /// left kept, on a value its items, after a pipe the threads.
+    /// Inside an iteration pipe's command it numbers the items. It
+    /// reads the nearest of these around it; with none the query is
+    /// refused when it is parsed (`syntax::local_ordinal`).
+    LocalOrdinal,
     /// `$iter`, `$steps`, `$total`, `@total` — a fact of a
     /// quantifier that encloses the read (rulings 2026-11-21; see
     /// [`WalkFact`]). `level` counts the enclosing quantifiers from
@@ -1462,7 +1541,7 @@ pub enum Operand {
     /// a quantified walk's steps with them, across pipes and into a
     /// subcontext's body; 0 before any step; refused after an
     /// aggregation, where a thread stands for many paths. A global
-    /// of the language, in capitals as `$ORD` is; the walk's own
+    /// of the language, in capitals as `$THREAD` is; the walk's own
     /// count is `$steps`.
     StepsTaken,
     /// `$name` — a fragment parameter, legal only inside a `def`
@@ -1470,9 +1549,9 @@ pub enum Operand {
     /// form. Never reaches the executor.
     Param(String),
     /// `$1` … `$9` — a regex capture: the group captured by the last
-    /// successful `=~` match in a per-capsa predicate command. Null until
+    /// successful `=~` match in a per-thread predicate command. Null until
     /// a filter has matched (and in navigation predicates, where no
-    /// capsa exists).
+    /// thread exists).
     Capture(usize),
     /// `$$__` — the invoking position (spec: The Cursor): the
     /// position at the last query-body invocation, the opener's
@@ -1499,7 +1578,7 @@ pub enum Operand {
     /// step are the defined scopes.
     Edge { projection: Option<Projection> },
     /// `@_` — the context's topics as a list, the plural of `$_`:
-    /// every capsa of the command's INPUT (the snapshot rule — a
+    /// every thread of the command's INPUT (the snapshot rule — a
     /// command is the transition, so "the context" during its
     /// evaluation is what it received). Null where no context
     /// exists (navigation predicates). Rounded `(*_)`.
@@ -1521,7 +1600,7 @@ pub enum Operand {
     /// so `#_:topic` is `@_` and `#_:position` is `@@_`; the
     /// aggregate input, beside `_` the cursor record.
     CtxTable,
-    /// The seed of a subcontext body: the enclosing capsa as the
+    /// The seed of a subcontext body: the enclosing thread as the
     /// control operator that feeds the body hands it to a command
     /// — the topic (`$_`) on its node, the register readable. It
     /// stands only as the head of a headless body pipeline:
@@ -1530,13 +1609,13 @@ pub enum Operand {
     Seed,
     /// `(expr | f @| g ...)` — an operand with a pipe tail. Command
     /// semantics mirror the pipeline exactly: each value rides a
-    /// pseudo-capsa (the enclosing node and register, the value as
+    /// pseudo-thread (the enclosing node and register, the value as
     /// topic) through the ordinary command machinery. `@|` aggregates
     /// the threads it is handed, a list held in one thread being one
     /// thread as at the top level (ruling 2026-11-22; the spread
     /// `| ...` opens it). Pushes and subcontexts refuse (a pipe
     /// inside an expression transforms a value; pushes belong to
-    /// real capsae).
+    /// real threads).
     Piped {
         expr: Box<Operand>,
         commands: Vec<Command>,
@@ -1577,11 +1656,11 @@ pub enum Operand {
         left: Box<Operand>,
         right: Box<Operand>,
     },
-    /// `@-` — ALL the edges that reached this capsa on the walk's
+    /// `@-` — ALL the edges that reached this thread on the walk's
     /// final step, as a list (the sigil law: `$` one, `@` all). Bare,
     /// the labels; projected (`@-::prop`), each edge's property.
     /// Aggregated, never forking: a node reached by three crossings
-    /// keeps one capsa whose `@-` has three elements. Empty where
+    /// keeps one thread whose `@-` has three elements. Empty where
     /// the walk's last element was not a step.
     Edges { projection: Option<Projection> },
     /// `"text ${expr} text"` — an interpolated string: text segments
@@ -1639,8 +1718,8 @@ pub enum ArithOp {
     /// `a -. b` is `a - b` where that is zero or more, and zero where
     /// it would be negative, a quantity's zero in its unit; null
     /// where a side is null, as arithmetic has it. Spaced on both
-    /// sides like `-`, at its precedence. A position computed with
-    /// it stops at the edge: `@_[$ORD -. 2]` is position 0, null, in
+    /// sides like `-`, at its precedence. An ordinal computed with
+    /// it stops at the edge: `@_[$THREAD -. 2]` is ordinal 0, null, in
     /// the first two threads.
     Monus,
     /// `*`
@@ -1671,6 +1750,24 @@ impl ArithOp {
             ArithOp::Mod => "mod",
             ArithOp::MatMul => "x",
         }
+    }
+
+    /// The operator a spelling names: the inverse of
+    /// [`ArithOp::symbol`], so what the reflection writes of a node
+    /// the constructor reads back.
+    pub fn from_symbol(spelling: &str) -> Option<ArithOp> {
+        [
+            ArithOp::Add,
+            ArithOp::Sub,
+            ArithOp::Monus,
+            ArithOp::Mul,
+            ArithOp::Div,
+            ArithOp::IDiv,
+            ArithOp::Mod,
+            ArithOp::MatMul,
+        ]
+        .into_iter()
+        .find(|op| op.symbol() == spelling)
     }
 }
 
@@ -1718,6 +1815,10 @@ pub enum CmpOp {
     NotMatch,
     /// `*=` — the left value contains the right as a substring.
     Contains,
+    /// `!*=` — the negation of `*=` as one operator (ruling
+    /// 2026-11-23): true wherever the substring test is false, a
+    /// null on either side among those cases, as `!(a *= b)` is.
+    NotContains,
     /// `<<=` — the left value lies within the right (spec:
     /// Containment): a member of a list or a range, an instant or a
     /// period inside a period.
@@ -1730,6 +1831,54 @@ pub enum CmpOp {
     NotWithin,
     /// `!>>=` — the negation of `>>=`.
     NotEncloses,
+}
+
+impl CmpOp {
+    /// The operator as written, in its canonical spelling: the one
+    /// table of it, which the printer, the reflection and the
+    /// parser's pointers read (each had its own).
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "=",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+            CmpOp::Match => "==",
+            CmpOp::NotMatch => "!==",
+            CmpOp::Contains => "*=",
+            CmpOp::NotContains => "!*=",
+            CmpOp::Within => "<<=",
+            CmpOp::Encloses => ">>=",
+            CmpOp::NotWithin => "!<<=",
+            CmpOp::NotEncloses => "!>>=",
+        }
+    }
+
+    /// The operator a spelling names: the inverse of
+    /// [`CmpOp::symbol`], so what the reflection writes of a node
+    /// the constructor reads back.
+    pub fn from_symbol(spelling: &str) -> Option<CmpOp> {
+        [
+            CmpOp::Eq,
+            CmpOp::Ne,
+            CmpOp::Lt,
+            CmpOp::Le,
+            CmpOp::Gt,
+            CmpOp::Ge,
+            CmpOp::Match,
+            CmpOp::NotMatch,
+            CmpOp::Contains,
+            CmpOp::NotContains,
+            CmpOp::Within,
+            CmpOp::Encloses,
+            CmpOp::NotWithin,
+            CmpOp::NotEncloses,
+        ]
+        .into_iter()
+        .find(|op| op.symbol() == spelling)
+    }
 }
 
 /// One `<...>` trait filter. Alternatives inside it are ORed; a
@@ -1955,9 +2104,9 @@ pub enum RefProp {
 pub enum Reach {
     /// All matches at any distance.
     All,
-    /// `?` — only the proximal (nearest) match(es) (minimum distance).
+    /// `?` — only the proximal match(es) (minimum distance).
     Proximal,
-    /// `!` — only the distal (farthest) match(es) (maximum distance).
+    /// `!` — only the distal match(es) (maximum distance).
     Distal,
 }
 

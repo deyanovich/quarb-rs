@@ -1,26 +1,14 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Part of the executor: see `pipeline/mod.rs`.
 
 use crate::pipeline::*;
 pub use crate::value::ambient::record_refusal;
 #[cfg(test)]
 pub(crate) use crate::value::ambient::take_refusal;
 
-/// The state of one run — what used to live in a thread-local
-/// each: the first refusal, the enclosing topics of the value
-/// capsae being navigated, the unresolved external references, the
-/// provenance read frames and the command counter, the scope memo,
-/// the last link lists, the children memo. One per run, on a stack:
-/// a query evaluated from inside another (an adapter that answers
-/// through the engine, as the model's tree identities do) gets its
-/// own state and gives the outer run's back on return, untouched.
-/// What a run is given: the options a front-end decides per run
-/// (`qua`'s flags, a session's settings), read by the executor from
-/// the run in progress — never from an adapter method or a global.
-/// Public as `quarb::Run`.
 /// The session memory (spec: Capsa Operations, "Session memory",
 /// draft 166): a value store that outlives the query, per session —
 /// the quai kernel, the qua REPL, a `.quai` read cell by cell; for a
-/// one-shot run the run itself. `| ,name` files the topic under the
+/// one-shot run the run itself. `| ,name` pushes the topic under the
 /// name, `$,name` reads it wherever a register stands, `%,` is the
 /// whole memory as a record. The host owns it and hands it to each
 /// run.
@@ -65,7 +53,7 @@ impl PrettyMode {
     }
 }
 
-/// The session's store: the filed values and the settings the
+/// The session's store: the pushed values and the settings the
 /// `session` command sets (draft 166).
 #[derive(Clone, Debug)]
 pub struct SessionStore {
@@ -124,6 +112,11 @@ pub fn session_memory() -> SessionMemory {
     std::rc::Rc::new(std::cell::RefCell::new(SessionStore::default()))
 }
 
+/// What a run is given: the options a front-end decides per run
+/// (`qua`'s flags, a session's settings), read by the executor from
+/// the run in progress — never from an adapter method or a global.
+/// (`quarb::Run` is the graph's, which holds these and the targets,
+/// the budget and the plan.)
 #[derive(Clone, Default)]
 pub struct RunOptions {
     /// The session memory the run reads and files into, if the host
@@ -165,20 +158,12 @@ pub struct RunOptions {
     /// reading) so the same source answers the same provenance run
     /// after run.
     pub reproducible: bool,
-    /// Mounted-document roots by external-reference identifier
-    /// (fragment-stripped), consulted when a property references
-    /// another document (`::href-->`).
     /// The collation `sort` uses when the query names no locale
     /// (the tool's output locale).
     pub collation: Option<String>,
     /// The session's sentence bonds (a `.desm` set), for
     /// `sentences` and `sc`.
     pub bonds: Option<std::rc::Rc<dyn crate::value::ambient::SentenceBonds>>,
-    /// A bound the static plan is held to before the run
-    /// ([`crate::graph::plan::Budget`]): a query whose estimate exceeds it
-    /// is refused without running.
-    /// Report the static plan in the [`crate::Outcome`] (always
-    /// reported when a budget is set).
     /// The topic the expression head's thread opens with: what a
     /// calculator front-end read from its pipe (`qc`'s standard
     /// input, as one text). `None` leaves the head's topic null.
@@ -222,16 +207,18 @@ impl RunOptions {
     }
 }
 
+/// The state of one run — what used to live in a thread-local
+/// each: the first refusal, the enclosing topics of the value
+/// threads being navigated, the unresolved external references, the
+/// provenance read frames and the command counter, the scope memo,
+/// the last link lists, the children memo. One per run, on a stack:
+/// a query evaluated from inside another (an adapter that answers
+/// through the engine, as the model's tree identities do) gets its
+/// own state and gives the outer run's back on return, untouched.
 #[derive(Default)]
 pub(crate) struct RunState {
     /// What this run was given.
     pub(crate) options: RunOptions,
-    /// The first execution refusal recorded during the run.
-    /// Evaluation is single-threaded per query and has no error
-    /// channel below the entry points; this carries a refusal
-    /// (e.g. a quantifier walk cut off at the bound) out to
-    /// [`eval`]'s callers, which convert it to an error. First
-    /// write wins.
     /// The topics of the value capsas whose path operands are
     /// being navigated, innermost last: what `$_` answers inside
     /// such a path's predicates, where the predicate scope has no
@@ -255,7 +242,7 @@ pub(crate) struct RunState {
     /// on a table, a keyed command over one, `--of=` read on its
     /// rows. A field read on such a record that names no column is
     /// refused ([`missing_row_column`]); the flag is whether the
-    /// table has a header (else its columns are positions).
+    /// table has a header (else its columns go by ordinal).
     pub(crate) row_headers: Vec<(Vec<String>, bool)>,
     /// The quantifiers at work that no scope carries, innermost last
     /// ([`QFrame`]): a quantified push making a round, a step inside
@@ -265,6 +252,25 @@ pub(crate) struct RunState {
     /// are being made, innermost last ([`with_steps_base`]): what a
     /// thread made there starts from (`$STEPS`).
     pub(crate) steps_base: Vec<Option<usize>>,
+    /// The ordinals of the threads taking an element of a path,
+    /// innermost last (`$THREAD` in a step's predicate, ruling
+    /// 2026-11-23: "the ordinal of the thread taking the step"):
+    /// pushed by the walk for each thread as it takes the element,
+    /// `None` where the walk was handed no ordinals, and read once
+    /// when the step's predicates build their scope
+    /// ([`stepping_ordinal`]).
+    pub(crate) step_ordinal: Vec<Option<usize>>,
+    /// Beside each of them, the number of the walk taking a step
+    /// inside a group's repetition (`$thread` there), `None` for a
+    /// step that stands in no group of its own.
+    pub(crate) group_walk: Vec<Option<usize>>,
+    /// The thread at the top of the query (`$THREAD`) for each step
+    /// whose predicates are being judged, innermost last. A path read
+    /// as an operand inside such a predicate walks with no scope
+    /// behind it (a navigation scope is not handed on), and its own
+    /// steps read the number here: it read its own first thread, 1
+    /// ([`judging_top`]).
+    pub(crate) judging_top: Vec<Option<usize>>,
     /// The step counts of the nodes an operand's path reached, where
     /// one is being gathered ([`gather_operand_steps`]): an operand
     /// answers nodes, and its threads are made from them afterwards.
@@ -279,7 +285,7 @@ pub(crate) struct RunState {
     /// lazily stops there, every other ignores it.
     pub(crate) prefix_limit: Option<usize>,
     /// The regex captures a navigation predicate made at a node
-    /// (`/books/*[::title == (/^The (\w+)/)]`), for the capsa made
+    /// (`/books/*[::title == (/^The (\w+)/)]`), for the thread made
     /// of that node to carry as `$1`… and `%+` (the review's row
     /// 9293, 2026-11-06); cleared when a top-level query starts.
     pub(crate) walk_captures: std::collections::HashMap<crate::NodeId, crate::pipeline::Captured>,
@@ -288,7 +294,7 @@ pub(crate) struct RunState {
     /// command runs; `None` outside a fold, where a reducing command
     /// stands for the one group there is. Read through
     /// [`group_ordinal`] when a reducing command builds its seed's
-    /// scope, never by `$ORD` itself, and set aside for the span of
+    /// scope, never by `$THREAD` itself, and set aside for the span of
     /// a nested pipeline ([`fresh_group`]), whose own commands
     /// reduce their own context.
     pub(crate) fold_ordinal: Option<usize>,
@@ -338,7 +344,7 @@ pub(crate) struct RunState {
     /// The position of the thread a reducing random command (`|
     /// sample`, `| shuffle`) is now applied to, set by the pipeline
     /// around the call; `None` where it reduces a whole context.
-    pub(crate) random_position: Option<u64>,
+    pub(crate) random_seat: Option<u64>,
 }
 
 thread_local! {
@@ -355,7 +361,7 @@ thread_local! {
 /// The ordinal of the group the reducing command now running stands
 /// for (spec: the fold by a regula; ruling 2026-11-10): the group's
 /// place in the fold's order under a fold, 1 where the command
-/// reduces the whole context. What `$ORD` reads in a reducing
+/// reduces the whole context. What `$THREAD` reads in a reducing
 /// command, in every position alike: the seed's scope carries it.
 pub(crate) fn group_ordinal() -> usize {
     with_run(|s| s.fold_ordinal).unwrap_or(1)
@@ -364,16 +370,95 @@ pub(crate) fn group_ordinal() -> usize {
 /// A nested pipeline's own ground: the enclosing fold's ordinal is
 /// set aside until the guard drops, so a reducing command inside
 /// the nested pipeline stands for its own one group.
-pub(crate) struct FreshGroup(Option<usize>);
+pub(crate) struct FreshGroup(Option<usize>, Option<usize>);
 
 pub(crate) fn fresh_group() -> FreshGroup {
-    FreshGroup(with_run(|s| s.fold_ordinal.take()))
+    FreshGroup(
+        with_run(|s| s.fold_ordinal.take()),
+        ITEMS_OF.with(|c| c.take()),
+    )
 }
 
 impl Drop for FreshGroup {
     fn drop(&mut self) {
         let before = self.0;
         with_run(|s| s.fold_ordinal = before);
+        let items = self.1;
+        ITEMS_OF.with(|c| c.set(items));
+    }
+}
+
+thread_local! {
+    /// The ordinal of the thread whose items the command now running
+    /// is handed (the iteration pipe, ruling 2026-11-23: under `$|`
+    /// `$THREAD` stays the thread's and the item's number is `$ord`).
+    /// Set by `iterate_command` over the span of its command, read where
+    /// a thread's scope is built, and set aside with the fold's group
+    /// for a nested pipeline ([`fresh_group`]), whose threads are
+    /// numbered in their own context. A cell of its own: the read
+    /// stands on every thread's way.
+    static ITEMS_OF: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The ordinal of the thread whose items are being visited, where an
+/// iteration pipe's command is running.
+pub(crate) fn items_of() -> Option<usize> {
+    ITEMS_OF.with(|c| c.get())
+}
+
+/// [`items_of`] over the span of a guard.
+pub(crate) struct ItemsOf(Option<usize>);
+
+pub(crate) fn items_of_thread(ordinal: usize) -> ItemsOf {
+    ItemsOf(ITEMS_OF.with(|c| c.replace(Some(ordinal))))
+}
+
+impl Drop for ItemsOf {
+    fn drop(&mut self) {
+        let before = self.0;
+        ITEMS_OF.with(|c| c.set(before));
+    }
+}
+
+thread_local! {
+    /// How many threads stand before the first thread of the run of
+    /// commands in progress, in the context its threads are numbered
+    /// in. Zero for a run of commands over a whole context; the
+    /// thread's place less one where a context is handed to its
+    /// commands one thread at a time (a held quarq applied per
+    /// thread), so the one thread there reads its own number and not
+    /// 1. Read where a thread's scope is built.
+    static ORDINAL_BASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The base handed to the next run of commands, taken by it as it
+    /// begins: a run nested inside (a subcontext) is handed none and
+    /// numbers its own threads from one.
+    static HANDED_BASE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The number of threads that stand before this run's first.
+pub(crate) fn ordinal_base() -> usize {
+    ORDINAL_BASE.with(|c| c.get())
+}
+
+/// Hand the next run of commands the place of the one thread it is
+/// given: `before` threads stand before it in the context.
+pub(crate) fn hand_ordinal_base(before: usize) {
+    HANDED_BASE.with(|c| c.set(Some(before)));
+}
+
+/// A run of commands numbers its threads from the base it was
+/// handed, or from one, until the guard drops.
+pub(crate) struct OwnNumbers(usize);
+
+pub(crate) fn own_numbers() -> OwnNumbers {
+    let handed = HANDED_BASE.with(|c| c.take()).unwrap_or(0);
+    OwnNumbers(ORDINAL_BASE.with(|c| c.replace(handed)))
+}
+
+impl Drop for OwnNumbers {
+    fn drop(&mut self) {
+        let before = self.0;
+        ORDINAL_BASE.with(|c| c.set(before));
     }
 }
 
@@ -394,6 +479,15 @@ pub(crate) fn with_run<R>(f: impl FnOnce(&mut RunState) -> R) -> R {
 /// executor leaves no stale frame under the next run.
 pub(crate) struct RunGuard {
     _ambient: crate::value::ambient::AmbientGuard,
+    /// What stood beside the enclosing run for its commands: the
+    /// holder of an iteration pipe's items, the ordinal base of the
+    /// run of commands in progress, the base handed to the next. Set
+    /// aside while this run lasts and put back when it ends: a run
+    /// begun inside another (an adapter answering through the engine,
+    /// a model's container built where it is first read) numbers its
+    /// own threads. It inherited the outer command's cells (the
+    /// review of 2026-11-23, pipeline R3).
+    beside: (Option<usize>, usize, Option<usize>),
 }
 
 /// Begin a run with `options`, or — for a run begun from inside
@@ -405,24 +499,12 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
         let options = options
             .or_else(|| runs.last().map(|r| r.options.clone()))
             .unwrap_or_default();
+        // what the run is given, and every tally at its start (the
+        // seventeen fields were written out, each new tally one more)
         let ambient = crate::value::ambient::Ambient {
             collation: options.collation.clone(),
             bonds: options.bonds.clone(),
-            refusal: None,
-            diagnostics: Vec::new(),
-            omitted: false,
-            keying: 0,
-            cells: false,
-            cells_next: false,
-            untaken: Vec::new(),
-            unconverted: Vec::new(),
-            unprojected: Vec::new(),
-            skipped_lists: Vec::new(),
-            lone_lists: Vec::new(),
-            surfaced: Default::default(),
-            presence: 0,
-            tested: Vec::new(),
-            fields: Vec::new(),
+            ..Default::default()
         };
         runs.push(RunState {
             options,
@@ -430,6 +512,11 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
         });
         RunGuard {
             _ambient: crate::value::ambient::enter(ambient),
+            beside: (
+                ITEMS_OF.with(|c| c.take()),
+                ORDINAL_BASE.with(|c| c.replace(0)),
+                HANDED_BASE.with(|c| c.take()),
+            ),
         }
     })
 }
@@ -437,24 +524,24 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
 /// The position random draws are derived by, set until the guard
 /// drops: the thread a command is applied to, where the pipeline
 /// knows it.
-pub(crate) struct RandomPosition(Option<u64>);
+pub(crate) struct RandomSeat(Option<u64>);
 
-pub(crate) fn random_position(position: u64) -> RandomPosition {
-    RandomPosition(with_run(|s| s.random_position.replace(position)))
+pub(crate) fn random_seat(position: u64) -> RandomSeat {
+    RandomSeat(with_run(|s| s.random_seat.replace(position)))
 }
 
-impl Drop for RandomPosition {
+impl Drop for RandomSeat {
     fn drop(&mut self) {
         let before = self.0;
-        with_run(|s| s.random_position = before);
+        with_run(|s| s.random_seat = before);
     }
 }
 
 /// The position a random command draws at: the thread's, where the
 /// pipeline set it; under a fold the group's ordinal; none where
 /// the command reduces a whole context.
-pub(crate) fn random_at() -> Option<u64> {
-    with_run(|s| s.random_position.or(s.fold_ordinal.map(|g| g as u64)))
+pub(crate) fn random_seat_now() -> Option<u64> {
+    with_run(|s| s.random_seat.or(s.fold_ordinal.map(|g| g as u64)))
 }
 
 /// The stream a random draw is made from (spec: Random Values).
@@ -551,6 +638,10 @@ impl Drop for RunGuard {
         if let Some(done) = RUNS.with(|runs| runs.borrow_mut().pop()) {
             FINISHED.with(|fin| *fin.borrow_mut() = done);
         }
+        let (items, base, handed) = self.beside;
+        ITEMS_OF.with(|c| c.set(items));
+        ORDINAL_BASE.with(|c| c.set(base));
+        HANDED_BASE.with(|c| c.set(handed));
     }
 }
 
@@ -669,19 +760,135 @@ pub(crate) fn note_operand_steps(node: u64, steps: Option<usize>) {
 
 /// [`with_steps_base`] as a guard, for a place that is no closure: the
 /// base stands until the guard is dropped.
-pub(crate) struct SteppingBase;
+pub(crate) struct SteppingBase {
+    /// Whether the guard holds the stepping thread's ordinal too.
+    ordinal: bool,
+}
 
 impl SteppingBase {
     pub(crate) fn new(steps: Option<usize>) -> SteppingBase {
         with_run(|s| s.steps_base.push(steps));
-        SteppingBase
+        SteppingBase { ordinal: false }
+    }
+
+    /// A thread taking a step: its count with the step, and its
+    /// ordinal among the threads taking it (`None` where the walk
+    /// was handed none), for the step's own predicates.
+    pub(crate) fn taking(steps: Option<usize>, ordinal: Option<usize>) -> SteppingBase {
+        with_run(|s| {
+            s.steps_base.push(steps);
+            s.step_ordinal.push(ordinal);
+            s.group_walk.push(None);
+        });
+        SteppingBase { ordinal: true }
     }
 }
 
 impl Drop for SteppingBase {
     fn drop(&mut self) {
+        let ordinal = self.ordinal;
         with_run(|s| {
             s.steps_base.pop();
+            if ordinal {
+                s.step_ordinal.pop();
+                s.group_walk.pop();
+            }
+        });
+    }
+}
+
+/// The ordinal of the thread taking the step in progress, for the
+/// step's own predicates and a group's guard: `None` outside a walk
+/// that numbers its threads.
+pub(crate) fn stepping_ordinal() -> Option<usize> {
+    with_run(|s| s.step_ordinal.last().copied().flatten())
+}
+
+/// The thread taking the step in progress, and the walk taking it
+/// where the step stands inside a group's repetition: the first is
+/// the thread's number among the threads of its level, the second
+/// the walk's among the walks of the repetition.
+pub(crate) fn stepping() -> (Option<usize>, Option<usize>) {
+    with_run(|s| {
+        (
+            s.step_ordinal.last().copied().flatten(),
+            s.group_walk.last().copied().flatten(),
+        )
+    })
+}
+
+/// The number of the walk taking a step inside a group's repetition,
+/// over the span of a guard.
+pub(crate) struct GroupWalk;
+
+pub(crate) fn walking_as(number: Option<usize>) -> GroupWalk {
+    with_run(|s| s.group_walk.push(number));
+    GroupWalk
+}
+
+impl Drop for GroupWalk {
+    fn drop(&mut self) {
+        with_run(|s| {
+            s.group_walk.pop();
+        });
+    }
+}
+
+/// The stepping thread's ordinal over the span of a guard, with no
+/// step count beside it: a thread entering a group, whose steps read
+/// it through every repetition; and `None`, to hide the one in force
+/// where a test stands on no thread (a trait's declaration, the
+/// graph library's edges).
+pub(crate) struct SteppingOrdinal {
+    /// Whether the guard hides the judged step's top thread too.
+    hides: bool,
+}
+
+pub(crate) fn stepping_as(ordinal: Option<usize>) -> SteppingOrdinal {
+    // where a test stands on no thread, none is at the top either
+    let hides = ordinal.is_none();
+    with_run(|s| {
+        s.step_ordinal.push(ordinal);
+        s.group_walk.push(None);
+        if hides {
+            s.judging_top.push(None);
+        }
+    });
+    SteppingOrdinal { hides }
+}
+
+impl Drop for SteppingOrdinal {
+    fn drop(&mut self) {
+        let hides = self.hides;
+        with_run(|s| {
+            s.step_ordinal.pop();
+            s.group_walk.pop();
+            if hides {
+                s.judging_top.pop();
+            }
+        });
+    }
+}
+
+/// The thread at the top of the query for the step whose predicates
+/// are being judged, where one is: what a walk with no scope behind
+/// it reads as `$THREAD`.
+pub(crate) fn judging_top() -> Option<usize> {
+    with_run(|s| s.judging_top.last().copied().flatten())
+}
+
+/// [`judging_top`] over the span of a guard.
+pub(crate) struct JudgingFor;
+
+pub(crate) fn judging_for(top: Option<usize>) -> JudgingFor {
+    with_run(|s| s.judging_top.push(top));
+    JudgingFor
+}
+
+impl Drop for JudgingFor {
+    fn drop(&mut self) {
+        with_run(|s| {
+            s.judging_top.pop();
         });
     }
 }
@@ -792,7 +999,7 @@ pub(crate) fn with_enclosing_topic<X: Attachment, R>(
 /// Run `f`, a navigation a thread makes, with the thread's captures
 /// in reach of the predicates on its way, and with a capture map of
 /// its own. The captures a step's pattern comparison makes are kept
-/// by node for the capsa made of the node; that map was one for the
+/// by node for the thread made of the node; that map was one for the
 /// run, so a nested predicate read the stale capture of its
 /// candidate node (`/books/*[::t == (/^(\w)/)] | (^/books/*[$1 =
 /// "O"] @| count)` counted 1 on every thread), and the captures of a
@@ -859,7 +1066,6 @@ pub(crate) fn note(position: Position) {
     });
 }
 
-/// Record a value's origins into the innermost frame, if any.
 /// A value being read came from a property the source withheld
 /// (spec: omitted data): the capture carries the mark.
 pub(crate) fn note_omitted() {
@@ -869,6 +1075,7 @@ pub(crate) fn note_omitted() {
         }
     });
 }
+/// Record a value's origins into the innermost frame, if any.
 pub(crate) fn note_all(o: &Origins) {
     with_run(|s| {
         if let Some(top) = s.reads.last_mut() {
@@ -887,9 +1094,6 @@ pub(crate) fn record_ref(id: String) {
     });
 }
 
-/// Drain the unresolved external references recorded since the
-/// last clear: the identifiers of documents queries referenced
-/// but could not reach.
 /// Record the HTML form of a drawing the run produced.
 pub(crate) fn set_drawing_html(html: String) {
     with_run(|s| s.drawing_html = Some(html));
@@ -900,6 +1104,9 @@ pub(crate) fn take_drawing_html() -> Option<String> {
     FINISHED.with(|f| f.borrow_mut().drawing_html.take())
 }
 
+/// Drain the unresolved external references recorded since the
+/// last clear: the identifiers of documents queries referenced
+/// but could not reach.
 pub(crate) fn take_refs() -> Vec<String> {
     FINISHED.with(|f| {
         std::mem::take(&mut f.borrow_mut().refs)
@@ -908,6 +1115,13 @@ pub(crate) fn take_refs() -> Vec<String> {
     })
 }
 
+/// What a query may reach outside the engine, held before the run.
+/// The `sh(...)` command is retired and refused by its successor's
+/// name. Every prefix a command carries names a linked library, whose
+/// commands are checked against their synopsis here, or a mounted
+/// environment: query text stays inert data by default, and a
+/// `.quarb` file, a defs file or a macro can never run a program the
+/// host did not mount.
 pub(crate) fn gate(query: &Query, run: &RunOptions) -> crate::Result<()> {
     if uses_shell_query(query) && !run.shell_allowed() {
         return Err(crate::QuarbError::unsupported(
@@ -985,4 +1199,33 @@ pub(crate) fn uses_shell_query(q: &Query) -> bool {
     let mut v = Shell(false);
     v.query(q);
     v.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A run begun inside another numbers its own threads: the cells
+    /// that stand beside a run are set aside while the inner one
+    /// lasts and put back when it ends, the base handed and not yet
+    /// taken among them.
+    #[test]
+    fn a_run_begun_inside_another_takes_none_of_its_cells() {
+        let _outer = begin_run(None);
+        let _items = items_of_thread(3);
+        hand_ordinal_base(4);
+        let _own = own_numbers();
+        hand_ordinal_base(7);
+        assert_eq!((items_of(), ordinal_base()), (Some(3), 4));
+        {
+            let _inner = begin_run(None);
+            assert_eq!((items_of(), ordinal_base()), (None, 0));
+            // the base handed outside is not the inner run's to take
+            let _numbers = own_numbers();
+            assert_eq!(ordinal_base(), 0);
+        }
+        assert_eq!((items_of(), ordinal_base()), (Some(3), 4));
+        let _next = own_numbers();
+        assert_eq!(ordinal_base(), 7);
+    }
 }

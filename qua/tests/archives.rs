@@ -136,17 +136,43 @@ fn a_lone_compressed_file_is_the_file_inside_it() {
         lines(&["//*<file> | :name-path", &f]),
         ["/notes.json", "/epic/iliad.txt"]
     );
-    // nothing is left behind where the file was unpacked
-    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(&format!("quarb-unpacked-{}-", std::process::id()))
-        })
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A lone compressed file is unpacked into a directory of the run's
+/// own under the temporary directory, and nothing is left there when
+/// the run ends. (The check looked for a name carrying the TEST's
+/// process id, which the unpacking process never had: it held for
+/// any outcome. Here the run has a temporary directory to itself.)
+#[test]
+fn nothing_is_left_where_a_lone_file_was_unpacked() {
+    let dir = scratch("unpacked");
+    let tmp = dir.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let f = put(&dir, "notes.json.gz", &gz(NOTES.as_bytes()));
+    let hymn = put(&dir, "hymn.md.gz", &gz(b"# Hymn\n\nSing, goddess.\n"));
+    let broken = put(&dir, "dump.gz", &gz(b"not json at all\n"));
+    for (query, target, answers) in [
+        ("/keeper::", f.clone(), true),
+        ("//section | ::lemma", format!("text:{hymn}"), true),
+        // a refusal leaves nothing either
+        ("//* @| count", broken, false),
+    ] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .env("TMPDIR", &tmp)
+            .args([query, target.as_str()])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), answers, "{target}");
+        let left: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "{target}: {left:?}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

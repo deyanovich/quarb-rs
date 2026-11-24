@@ -3,30 +3,30 @@
 //! of documentation — one table behind the parser's validation, the
 //! executor's dispatch, completion and highlighting.
 //!
-//! A name is *scalar* when it works per capsa on the plain pipe
+//! A name is *scalar* when it works per thread on the plain pipe
 //! (`| upper`), and an *aggregate* when it reads the whole context
-//! on `@|`. The aggregates divide by what they do with the capsae:
+//! on `@|`. The aggregates divide by what they do with the threads:
 //! a [`Agg::Reducing`] aggregate folds them to a value (and so also
 //! works per partition under a fold by a regula: `| .k(::k) @|{.k}
 //! mean`); a [`Agg::Context`] command reads the whole context only and
 //! never takes the plain pipe; a [`Agg::Keyed`] aggregate reorders or
-//! filters the capsae themselves by per-capsa keys; an
-//! [`Agg::Association`] reduces two per-capsa expressions to one
+//! filters the threads themselves by per-thread keys; an
+//! [`Agg::Association`] reduces two per-thread expressions to one
 //! number. A few names are both scalar and aggregate (`json` renders
 //! each topic, or the whole context as one document).
 
 use crate::syntax::ast::FnCall;
 
-/// What an aggregate does with the capsae.
+/// What an aggregate does with the threads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agg {
-    /// Folds the capsae to a value; per capsa on a list topic too.
+    /// Folds the threads to a value; per thread on a list topic too.
     Reducing,
     /// Reads the whole context only: `@|` and never `|`.
     Context,
-    /// Reorders or filters the capsae by per-capsa keys.
+    /// Reorders or filters the threads by per-thread keys.
     Keyed,
-    /// Reduces two per-capsa expressions to one number; an
+    /// Reduces two per-thread expressions to one number; an
     /// *agreement* measure reads them as labels, not numbers.
     Association { agreement: bool },
 }
@@ -72,11 +72,58 @@ pub enum Layer {
 pub enum OnNull {
     /// Null: the reading has nothing to read.
     Null,
-    /// Nothing: an expander yields no capsa.
+    /// Nothing: an expander yields no thread.
     Nothing,
     /// The command reads null on purpose (`default`, `type`, the
     /// serializers) and answers in its own arm.
     Keep,
+}
+
+/// What a numeric command takes. What such a command does with a
+/// value of another kind is one rule, decided where a scalar command
+/// broadcasts (`stdlib::apply_scalar`); the row says which commands
+/// it holds for, and how the warning names what they take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// A number.
+    Number,
+    /// A number, or a quantity in its written unit (the rounders,
+    /// `abs`, `neg`).
+    NumberOrQuantity,
+    /// `factorial`: a non-negative integer up to 20.
+    CountTo20,
+    /// `choose`: a non-negative integer.
+    Count,
+}
+
+impl Takes {
+    /// The words of the warning.
+    pub fn text(self) -> &'static str {
+        match self {
+            Takes::Number => "a number",
+            Takes::NumberOrQuantity => "a number or a quantity",
+            Takes::CountTo20 => "a non-negative integer up to 20",
+            Takes::Count => "a non-negative integer",
+        }
+    }
+}
+
+/// What a reducer's one answer is over a list topic on the plain
+/// pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListAnswer {
+    /// The value, handed over bare: `sum` answers a number.
+    Bare,
+    /// The list it was given, ordered or cut: a list of one member
+    /// as of several (ruling 2026-11-15: `@(5) | sort` is `@(5)`).
+    /// A topic that is no list is one value before and after.
+    Kept,
+    /// As [`ListAnswer::Kept`] where a count is written (`first(1)`
+    /// the list of one), the one value where none is.
+    KeptByCount,
+    /// A list by nature, however many members it holds: `@("a";
+    /// "b") | pairs` is `@(@("a"; "b"))`.
+    Always,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,7 +131,7 @@ pub struct FnSpec {
     pub name: &'static str,
     /// Where the command's answer comes from.
     pub layer: Layer,
-    /// Works per capsa on the plain pipe.
+    /// Works per thread on the plain pipe.
     pub scalar: bool,
     /// Works on `@|`, and how.
     pub agg: Option<Agg>,
@@ -94,6 +141,28 @@ pub struct FnSpec {
     pub doc: &'static str,
     /// The answer to a null topic on the plain pipe.
     pub null: OnNull,
+    /// A scalar command that reads a list, a record or a table whole
+    /// all the same, where the others read a structure item by item:
+    /// the constructors, the serializers of a value, the exchange
+    /// over a rates record, the anchor of a timex record, the
+    /// quantity word `dimension`, one per column on a table (spec:
+    /// Quantity Commands; `unit` reads a structure item by item as
+    /// `convert` does, ruling 2026-11-24), the table reshapers `stack`
+    /// and `unstack` and `map` itself, which take `|` alone (the
+    /// inventory's kind `scalar` since its 0.43.0 rows), and `rnd`,
+    /// which reads no topic: a list before it is one thread, one
+    /// draw. (`default(v)` broadcasts as `??` does, the substitution
+    /// `s/…/…/` as `lower`.)
+    pub whole: bool,
+    /// A numeric command, and what it takes.
+    pub numeric: Option<Takes>,
+    /// A reducer's one answer over a list topic on the plain pipe.
+    pub list: ListAnswer,
+    /// A numeric or statistical reducer over a structure (spec:
+    /// Aggregating Pipe, draft 164): over a record it reduces the
+    /// values, over a table each column into a record keyed by the
+    /// header.
+    pub by_column: bool,
 }
 
 const fn scalar(name: &'static str, doc: &'static str) -> FnSpec {
@@ -105,6 +174,10 @@ const fn scalar(name: &'static str, doc: &'static str) -> FnSpec {
         check: Check::None,
         doc,
         null: OnNull::Null,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
@@ -135,6 +208,10 @@ const fn reducing(name: &'static str, doc: &'static str) -> FnSpec {
         check: Check::None,
         doc,
         null: OnNull::Keep,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
@@ -147,6 +224,10 @@ const fn context(name: &'static str, doc: &'static str) -> FnSpec {
         check: Check::None,
         doc,
         null: OnNull::Keep,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
@@ -168,6 +249,10 @@ const fn keyed(name: &'static str, doc: &'static str) -> FnSpec {
         check: Check::Keyed,
         doc,
         null: OnNull::Keep,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
@@ -180,6 +265,10 @@ const fn assoc(name: &'static str, agreement: bool, doc: &'static str) -> FnSpec
         check: Check::Stat,
         doc,
         null: OnNull::Keep,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
@@ -192,11 +281,44 @@ const fn both(name: &'static str, doc: &'static str) -> FnSpec {
         check: Check::None,
         doc,
         null: OnNull::Null,
+        whole: false,
+        numeric: None,
+        list: ListAnswer::Bare,
+        by_column: false,
     }
 }
 
 const fn with_check(spec: FnSpec, check: Check) -> FnSpec {
     FnSpec { check, ..spec }
+}
+
+/// A scalar command that reads a structure whole.
+const fn whole(spec: FnSpec) -> FnSpec {
+    FnSpec {
+        whole: true,
+        ..spec
+    }
+}
+
+/// A numeric command, by what it takes.
+const fn numeric(spec: FnSpec, takes: Takes) -> FnSpec {
+    FnSpec {
+        numeric: Some(takes),
+        ..spec
+    }
+}
+
+/// A reducer whose one answer over a list is a list.
+const fn list(spec: FnSpec, list: ListAnswer) -> FnSpec {
+    FnSpec { list, ..spec }
+}
+
+/// A numeric or statistical reducer: over a table, each column.
+const fn by_column(spec: FnSpec) -> FnSpec {
+    FnSpec {
+        by_column: true,
+        ..spec
+    }
 }
 
 /// A command that reads the thread's position: the graph's.
@@ -229,23 +351,26 @@ pub const SPECS: &[FnSpec] = &[
     scalar("lc", "the count of lines"),
     scalar("sc", "the count of sentences"),
     with_null(
-        scalar("lines", "the lines of the text, one capsa each"),
+        scalar("lines", "the lines of the text, one thread each"),
         OnNull::Nothing,
     ),
     with_null(
-        scalar("words", "the words of the text, one capsa each"),
+        scalar("words", "the words of the text, one thread each"),
         OnNull::Nothing,
     ),
-    with_check(
-        with_null(
-            both(
-                "ngrams",
-                "the word n-grams of the text: ngrams(N); after the aggregation \
+    list(
+        with_check(
+            with_null(
+                both(
+                    "ngrams",
+                    "the word n-grams of the text: ngrams(N); after the aggregation \
              pipe, the adjacent N-windows of the stream, full windows only",
+                ),
+                OnNull::Nothing,
             ),
-            OnNull::Nothing,
+            Check::Command,
         ),
-        Check::Command,
+        ListAnswer::Always,
     ),
     scalar("levenshtein", "the edit distance to the operand"),
     scalar(
@@ -306,7 +431,7 @@ pub const SPECS: &[FnSpec] = &[
         scalar("default", "the operand where the topic is null"),
         OnNull::Keep,
     ),
-    with_check(
+    whole(with_check(
         scalar(
             "map",
             "the body applied to every value one level deep — the cells of a table, the items of a list, \
@@ -315,7 +440,7 @@ pub const SPECS: &[FnSpec] = &[
                  list of columns, restricts the mapping",
         ),
         Check::Command,
-    ),
+    )),
     // (`project` is retired at 0.42.0: the projection operator, see
     // `retired_command` in the parser)
     // Unicode, stress, transliteration, spelling.
@@ -347,15 +472,27 @@ pub const SPECS: &[FnSpec] = &[
         ),
         Check::Command,
     ),
-    scalar("round", "the number rounded to N digits"),
-    scalar("floor", "the number rounded down"),
-    scalar("ceil", "the number rounded up"),
-    scalar("abs", "the absolute value"),
-    scalar("neg", "the number negated"),
-    scalar("factorial", "the factorial of a non-negative integer"),
+    numeric(
+        scalar("round", "the number rounded to N digits"),
+        Takes::NumberOrQuantity,
+    ),
+    numeric(
+        scalar("floor", "the number rounded down"),
+        Takes::NumberOrQuantity,
+    ),
+    numeric(
+        scalar("ceil", "the number rounded up"),
+        Takes::NumberOrQuantity,
+    ),
+    numeric(scalar("abs", "the absolute value"), Takes::NumberOrQuantity),
+    numeric(scalar("neg", "the number negated"), Takes::NumberOrQuantity),
+    numeric(
+        scalar("factorial", "the factorial of a non-negative integer"),
+        Takes::CountTo20,
+    ),
     // it reads no topic, null included: the pipe before it says how
     // many threads draw
-    with_null(
+    whole(with_null(
         with_check(
             scalar(
                 "rnd",
@@ -364,19 +501,25 @@ pub const SPECS: &[FnSpec] = &[
             Check::Command,
         ),
         OnNull::Keep,
+    )),
+    numeric(
+        scalar("choose", "the number of ways to choose K of the number"),
+        Takes::Count,
     ),
-    scalar("choose", "the number of ways to choose K of the number"),
     // null is false, and its negation true: `not` reads it
     with_null(
         scalar("not", "the negation of the value's truth"),
         OnNull::Keep,
     ),
-    scalar("log", "the natural logarithm"),
-    scalar("log2", "the base-2 logarithm"),
-    scalar("log10", "the base-10 logarithm"),
-    scalar("exp", "e to the power of the number"),
-    scalar("sqrt", "the square root"),
-    scalar("pow", "the number to the power of the operand"),
+    numeric(scalar("log", "the natural logarithm"), Takes::Number),
+    numeric(scalar("log2", "the base-2 logarithm"), Takes::Number),
+    numeric(scalar("log10", "the base-10 logarithm"), Takes::Number),
+    numeric(scalar("exp", "e to the power of the number"), Takes::Number),
+    numeric(scalar("sqrt", "the square root"), Takes::Number),
+    numeric(
+        scalar("pow", "the number to the power of the operand"),
+        Takes::Number,
+    ),
     scalar(
         "loglik",
         "the log-likelihood keyness of a count against a reference",
@@ -392,7 +535,10 @@ pub const SPECS: &[FnSpec] = &[
     scalar("haversine", "the great-circle distance to a point"),
     scalar("quantity", "the text read as a quantity with a unit"),
     scalar("convert", "the quantity converted to a unit"),
-    scalar("exchange", "the currency exchanged by a rates record"),
+    whole(scalar(
+        "exchange",
+        "the currency exchanged by a rates record",
+    )),
     scalar(
         "scale",
         "the quantity in the prefix of its unit that brings the magnitude to one or more",
@@ -409,10 +555,10 @@ pub const SPECS: &[FnSpec] = &[
         "magnitude",
         "the number in the written unit; with (U), the number in U",
     ),
-    scalar(
+    whole(scalar(
         "dimension",
         "the dimension of a quantity over the base dimensions",
-    ),
+    )),
     // The two readings of a table (spec: Command Libraries, "A
     // library value") and the reshapes that need no algorithm.
     with_null(
@@ -432,7 +578,7 @@ pub const SPECS: &[FnSpec] = &[
     ),
     both(
         "#",
-        "the table reading: a list of records as a frame, a list of lists as an array, a list of values as a sample",
+        "the table reading: a list of records as a frame, a list of lists as a headerless table, a list of values as a sample",
     ),
     with_null(
         both(
@@ -447,7 +593,7 @@ pub const SPECS: &[FnSpec] = &[
     ),
     both(
         "header",
-        "a table's header, the list of column names (null on the array face)",
+        "a table's header, the list of column names (null where the table has none)",
     ),
     both("dim", "a table's shape, @(rows; columns)"),
     both(
@@ -460,7 +606,7 @@ pub const SPECS: &[FnSpec] = &[
     ),
     both(
         "values",
-        "a record's values as a list, in order; a table's rows as an array, columns and types kept",
+        "a record's values as a list, in order; a table's rows as a headerless table, columns and types kept",
     ),
     with_null(
         both(
@@ -478,47 +624,45 @@ pub const SPECS: &[FnSpec] = &[
     ),
     both(
         "[]",
-        "the bracket after a pipe: '@| [cond]' keeps the threads that hold ('| [cond]' is accepted), '@| [n]' and '@| [a..b]' select threads by position; inside a value the bracket is written on it, 'v[n]', '#[a..b]'",
+        "the bracket after a pipe: '@| [cond]' keeps the threads that hold ('| [cond]' is accepted), '@| [n]' and '@| [a..b]' select threads by ordinal; inside a value the bracket is written on it, 'v[n]', '#[a..b]'",
     ),
     both(
         "cell",
-        "one cell of a table: cell(i; j), the row by position, the column by position or name",
+        "one cell of a table: cell(i; j), the row by ordinal, the column by ordinal or name",
     ),
     both("row-to-header", "the first row lifted into the header"),
     both(
         "header-to-row",
-        "the header lowered into the first row (as text), the table then an array",
+        "the header lowered into the first row (as text), the table then headerless",
     ),
     both(
         "pivot",
         "long to wide: pivot(row; column; value) makes one record per row key with a field per column key",
     ),
-    FnSpec {
-        name: "melt",
-        null: OnNull::Nothing,
-        layer: Layer::Value,
-        scalar: true,
-        agg: Some(Agg::Reducing),
-        check: Check::None,
-        doc: "wide to long: melt(id; …) makes one record per other field, as name and value",
-    },
+    with_null(
+        both(
+            "melt",
+            "wide to long: melt(id; …) makes one record per other field, as name and value",
+        ),
+        OnNull::Nothing,
+    ),
     // Serializations.
     with_null(
-        both("json", "the topic (per capsa) or the context (@|) as JSON"),
+        both("json", "the topic (per thread) or the context (@|) as JSON"),
         OnNull::Keep,
     ),
     with_null(
         both(
             "jsonl",
-            "the topic (per capsa) or the context (@|) as JSON Lines",
+            "the topic (per thread) or the context (@|) as JSON Lines",
         ),
         OnNull::Keep,
     ),
     with_null(
-        both("kaiv", "the topic (per capsa) or the context (@|) as kaiv"),
+        both("kaiv", "the topic (per thread) or the context (@|) as kaiv"),
         OnNull::Keep,
     ),
-    on_node(scalar("link", "the node's link address")),
+    whole(on_node(scalar("link", "the node's link address"))),
     with_null(
         scalar(
             "graft",
@@ -526,23 +670,23 @@ pub const SPECS: &[FnSpec] = &[
         ),
         OnNull::Keep,
     ),
-    scalar("xml", "the node as XML"),
-    scalar("markdown", "the node as Markdown"),
-    scalar("html", "the node as HTML"),
-    scalar("atrep", "the node as atrep text"),
-    scalar("conllu", "the node as CoNLL-U"),
+    whole(scalar("xml", "the node as XML")),
+    whole(scalar("markdown", "the node as Markdown")),
+    whole(scalar("html", "the node as HTML")),
+    whole(scalar("atrep", "the node as atrep text")),
+    whole(scalar("conllu", "the node as CoNLL-U")),
     scalar("bibref", "the reference parsed into its fields"),
-    with_check(
+    whole(with_check(
         with_null(
             scalar("record", "retired: the record is %(…)"),
             OnNull::Keep,
         ),
         Check::Record,
-    ),
-    with_check(
+    )),
+    whole(with_check(
         with_null(scalar("rec", "retired: the record is %(…)"), OnNull::Keep),
         Check::Record,
-    ),
+    )),
     // The temporal fragment.
     scalar("datetime", "the instant read from text"),
     scalar("epoch", "the instant as seconds since the epoch"),
@@ -594,10 +738,10 @@ pub const SPECS: &[FnSpec] = &[
         scalar("timex", "the time expressions of the text"),
         OnNull::Nothing,
     ),
-    scalar(
+    whole(scalar(
         "time_anchor",
         "the time expression resolved against an anchor",
-    ),
+    )),
     scalar("period", "the period a time expression denotes"),
     scalar("grain", "the granularity of a time expression"),
     // Encodings and the shell.
@@ -618,7 +762,7 @@ pub const SPECS: &[FnSpec] = &[
         "count",
         "how many; --values (-v) the non-null values alone, --nulls (-n) the nulls alone",
     ),
-    reducing("sum", "the sum"),
+    by_column(reducing("sum", "the sum")),
     reducing(
         "any",
         "true when any element is true (false on an empty list; null counts false)",
@@ -627,10 +771,10 @@ pub const SPECS: &[FnSpec] = &[
         "all",
         "true when every element is true (true on an empty list; null counts false)",
     ),
-    reducing("prod", "the product"),
-    reducing("min", "the least"),
-    reducing("max", "the greatest"),
-    reducing("mean", "the arithmetic mean"),
+    by_column(reducing("prod", "the product")),
+    by_column(reducing("min", "the least")),
+    by_column(reducing("max", "the greatest")),
+    by_column(reducing("mean", "the arithmetic mean")),
     reducing(
         "describe",
         "the summary statistics: count, mean, std, min, the quartiles, max",
@@ -645,40 +789,43 @@ pub const SPECS: &[FnSpec] = &[
             "the session's settings: --pretty=always|structures|off prints the results through pretty, --precision=n sets its digits; alone, the settings as a record",
         )
     },
-    scalar("stack", "the header's innermost level moved into the index"),
-    scalar(
+    whole(scalar(
+        "stack",
+        "the header's innermost level moved into the index",
+    )),
+    whole(scalar(
         "unstack",
         "the index's innermost level moved into the header",
-    ),
-    scalar(
+    )),
+    whole(scalar(
         "autoindex",
         "the implicit index made explicit: a column `index` of consecutive labels, one per row, prepended and named the index; --start=x where to begin (a number, a quantity, an instant), --step=d the step (1 for a number; required for a quantity of the start's dimension, a duration for an instant)",
-    ),
-    scalar(
+    )),
+    whole(scalar(
         "autocast",
         "the columns typed again from the cells present, by the rule of the build: every undeclared column, or the columns named (autocast(:a; :b)); a declared column stays as declared",
-    ),
-    scalar(
+    )),
+    whole(scalar(
         "clean",
         "a scraped table's text columns cleaned into values: cells trimmed, footnote marks dropped, the null words null (--null=list; the dashes, n/a, N/A, NA by default), a percent the quantity (12 % → 12_%, the percent unit), a scale suffix applied (330.5 k → 330500; M, G, bn), numbers read under --locale=\"tag\"; every text column, or the columns named (clean(:a; :b)); a text or a list of texts likewise",
-    ),
-    scalar(
+    )),
+    whole(scalar(
         "correlate",
         "the foreign-key join: the topic's rows with the operand table's columns appended where the topic's key (--on=:col, or its own index) matches the operand's index as = matches; the topic's order and index kept, an unmatched row keeping nulls (--inner drops it), a clashing title landing as title_2; a label repeated in the argument's index refuses unless --first-wins or --last-wins take one row or --many every one",
-    ),
-    reducing("median", "the median"),
-    reducing("percentile", "the Nth percentile"),
-    with_check(
+    )),
+    by_column(reducing("median", "the median")),
+    by_column(reducing("percentile", "the Nth percentile")),
+    by_column(with_check(
         reducing(
             "std",
             "the standard deviation (std(--sample) divides by n−1)",
         ),
         Check::Stat,
-    ),
-    with_check(
+    )),
+    by_column(with_check(
         reducing("var", "the variance (n − 1 with --sample)"),
         Check::Stat,
-    ),
+    )),
     reducing(
         "entropy",
         "the Shannon entropy, bits: of a stream of counts, or of the \
@@ -689,12 +836,15 @@ pub const SPECS: &[FnSpec] = &[
         "hapax",
         "the values that occur once, in first-occurrence order",
     ),
-    with_check(
-        reducing(
-            "skipgrams",
-            "the n-grams with up to k skipped positions: skipgrams(n; k)",
+    list(
+        with_check(
+            reducing(
+                "skipgrams",
+                "the n-grams with up to k skipped positions: skipgrams(n; k)",
+            ),
+            Check::Command,
         ),
-        Check::Command,
+        ListAnswer::Always,
     ),
     reducing(
         "jaccard",
@@ -705,22 +855,31 @@ pub const SPECS: &[FnSpec] = &[
         "mtld",
         "the measure of textual lexical diversity over tokens",
     ),
-    with_check(
-        reducing("bigrams", "the adjacent pairs of the stream (ngrams(2))"),
-        Check::Command,
+    list(
+        with_check(
+            reducing("bigrams", "the adjacent pairs of the stream (ngrams(2))"),
+            Check::Command,
+        ),
+        ListAnswer::Always,
     ),
-    with_check(
-        reducing("trigrams", "the adjacent triples of the stream (ngrams(3))"),
-        Check::Command,
+    list(
+        with_check(
+            reducing("trigrams", "the adjacent triples of the stream (ngrams(3))"),
+            Check::Command,
+        ),
+        ListAnswer::Always,
     ),
-    with_check(
-        reducing(
-            "frequencies",
-            "each distinct value with its count, most frequent first, as \
+    list(
+        with_check(
+            reducing(
+                "frequencies",
+                "each distinct value with its count, most frequent first, as \
                  records (value, n); frequencies(K) keeps the top K; --nulls (-n) adds a \
                  row for the nulls",
+            ),
+            Check::Command,
         ),
-        Check::Command,
+        ListAnswer::Kept,
     ),
     with_check(
         reducing(
@@ -740,38 +899,68 @@ pub const SPECS: &[FnSpec] = &[
         ),
         Check::Command,
     ),
-    with_check(
-        reducing("combinations", "every combination of N capsae"),
-        Check::Command,
-    ),
-    with_check(
-        reducing(
-            "permutations",
-            "every ordering of the capsae, or of N of them",
+    list(
+        with_check(
+            reducing("combinations", "every combination of N threads"),
+            Check::Command,
         ),
-        Check::Command,
+        ListAnswer::Always,
     ),
-    with_check(reducing("pairs", "every pair of capsae"), Check::Command),
-    with_check(
-        reducing("sample", "N of the capsae at random, in their order"),
-        Check::Command,
-    ),
-    reducing("shuffle", "the capsae in a random order"),
-    with_check(
-        reducing("triples", "every triple of capsae"),
-        Check::Command,
-    ),
-    with_check(
-        reducing(
-            "sort",
-            "the capsae sorted by value (sort(LOCALE), sort(-a) a tergo); --desc (-d) descending",
+    list(
+        with_check(
+            reducing(
+                "permutations",
+                "every ordering of the threads, or of N of them",
+            ),
+            Check::Command,
         ),
-        Check::Keyed,
+        ListAnswer::Always,
     ),
-    reducing("unique", "the distinct values"),
-    reducing("reverse", "the capsae in reverse order"),
-    reducing("first", "the first N (one unless given)"),
-    reducing("last", "the last N (one unless given)"),
+    list(
+        with_check(reducing("pairs", "every pair of threads"), Check::Command),
+        ListAnswer::Always,
+    ),
+    list(
+        with_check(
+            reducing("sample", "N of the threads at random, in their order"),
+            Check::Command,
+        ),
+        ListAnswer::Always,
+    ),
+    list(
+        reducing("shuffle", "the threads in a random order"),
+        ListAnswer::Always,
+    ),
+    list(
+        with_check(
+            reducing("triples", "every triple of threads"),
+            Check::Command,
+        ),
+        ListAnswer::Always,
+    ),
+    list(
+        with_check(
+            reducing(
+                "sort",
+                "the threads sorted by value (sort(LOCALE), sort(-a) a tergo); --desc (-d) descending",
+            ),
+            Check::Keyed,
+        ),
+        ListAnswer::Kept,
+    ),
+    list(reducing("unique", "the distinct values"), ListAnswer::Kept),
+    list(
+        reducing("reverse", "the threads in reverse order"),
+        ListAnswer::Kept,
+    ),
+    list(
+        reducing("first", "the first N (one unless given)"),
+        ListAnswer::KeptByCount,
+    ),
+    list(
+        reducing("last", "the last N (one unless given)"),
+        ListAnswer::KeptByCount,
+    ),
     reducing("join", "the values joined with a separator"),
     // Associations.
     assoc("corr", false, "Pearson correlation of two expressions"),
@@ -800,7 +989,7 @@ pub const SPECS: &[FnSpec] = &[
     with_check(
         context(
             "window",
-            "each capsa with its neighbours: window(-2..0), window(3)",
+            "each thread with its neighbours: window(-2..0), window(3)",
         ),
         Check::Command,
     ),
@@ -809,7 +998,7 @@ pub const SPECS: &[FnSpec] = &[
         // indexed table's values moved, the keys and labels kept
         FnSpec {
             scalar: true,
-            ..context("shift", "each capsa's value from N capsae back")
+            ..context("shift", "each thread's value from N threads back")
         },
         Check::Command,
     ),
@@ -887,13 +1076,13 @@ pub const SPECS: &[FnSpec] = &[
     // Keyed aggregates.
     keyed(
         "sort_by",
-        "the capsae sorted by keys; --desc (-d) descending",
+        "the threads sorted by keys; --desc (-d) descending",
     ),
-    keyed("unique_by", "the first capsa per distinct key"),
-    keyed("min_by", "the capsa with the least key"),
-    keyed("max_by", "the capsa with the greatest key"),
-    keyed("top", "the N capsae with the greatest key"),
-    keyed("bottom", "the N capsae with the least key"),
+    keyed("unique_by", "the first thread per distinct key"),
+    keyed("min_by", "the thread with the least key"),
+    keyed("max_by", "the thread with the greatest key"),
+    keyed("top", "the N threads with the greatest key"),
+    keyed("bottom", "the N threads with the least key"),
 ];
 
 /// The canonical name of a command written by an alias, the name
@@ -911,8 +1100,114 @@ pub fn canonical(name: &str) -> &str {
 
 /// The registered command called `name`; an alias answers with its
 /// command's entry.
+/// Whether the operand at `place` (among a call's positional
+/// operands, from zero) of a command that reduces, orders or reads a
+/// context is a VALUE the command takes once: a count, a size, a
+/// share, a separator, a list. Such an operand takes an expression
+/// (ruling 2026-11-24: "every operand that takes a number takes an
+/// expression … 0.74 should have no silent case"), read before the
+/// command runs. Every other operand of these commands is read on
+/// each item: a key, a body. (A command of one value reads all its
+/// operands on its thread, and `--of` is read on each item.)
+pub fn value_operand(name: &str, place: usize) -> bool {
+    match name {
+        "first" | "last" | "top" | "bottom" | "shift" | "window" | "sample" | "frequencies"
+        | "bins" | "histogram" | "percentile" | "ngrams" | "combinations" | "permutations"
+        | "join" | "mtld" | "flatten" | "jaccard" => place == 0,
+        "skipgrams" | "cell" => place <= 1,
+        _ => false,
+    }
+}
+
+/// The long spelling of an option of a command as written, short or
+/// long (`-d` of `tree` is `--depth`, of `graph:pagerank`
+/// `--damping`); the spelling itself where the command has no such
+/// option.
+pub fn long_option<'a>(command: &str, written: &'a str) -> &'a str {
+    match crate::syntax::man::signatures(command)
+        .and_then(|forms| forms.iter().find_map(|f| f.option(written)))
+        .and_then(|o| o.long.as_deref())
+    {
+        Some(long) => long,
+        // (a library's rows are not among the parsed signatures: the
+        // graph measures' short spellings are named here)
+        None => match (command, written) {
+            ("graph:pagerank", "-d") => "--damping",
+            ("graph:pagerank", "-n") => "--rounds",
+            ("graph:communities" | "graph:modularity", "-r") => "--resolution",
+            _ => written,
+        },
+    }
+}
+
+/// Whether an option of such a command holds a number it takes once,
+/// which an expression may write: `sample(--share=x --seed=n)`,
+/// `shuffle(--seed=n)`, `histogram(--width=cells)`, `tree(--depth=n
+/// --sample=n)`, `threads(--depth=n)`, `pretty(--precision=n)`, and
+/// the graph measures' `--damping`, `--rounds`, `--resolution`. By
+/// the option as written, short or long.
+pub fn value_option(command: &str, written: &str) -> bool {
+    let long = long_option(command, written);
+    match command {
+        "sample" => matches!(long, "--share" | "--seed"),
+        "shuffle" => long == "--seed",
+        "histogram" => long == "--width",
+        "tree" => matches!(long, "--depth" | "--sample"),
+        "threads" => long == "--depth",
+        "pretty" => long == "--precision",
+        "graph:pagerank" => matches!(long, "--damping" | "--rounds"),
+        "graph:communities" | "graph:modularity" => long == "--resolution",
+        _ => false,
+    }
+}
+
+/// Whether an option holds a count: a whole number, zero or more.
+/// (The others hold a number whose bounds their command checks.)
+pub fn count_option(command: &str, written: &str) -> bool {
+    matches!(
+        (command, long_option(command, written)),
+        ("tree", "--depth" | "--sample") | ("threads", "--depth") | ("pretty", "--precision")
+    )
+}
+
+/// Whether the operand at `place` (among a call's positional
+/// operands, from zero) is an INTEGER: a count, a size, a number of
+/// places, an ordinal. Such an operand takes a whole float as its
+/// integer and refuses a float with a fraction (ruling 2026-11-24:
+/// "commands that expect an integer operand should cast to int and
+/// refuse in case of fractional floats"): `first(4 div 2)` and
+/// `first(2.0)` are `first(2)`, and `first(2.5)` is refused, the
+/// value named.
+pub fn integer_operand(name: &str, place: usize) -> bool {
+    match name {
+        "first" | "last" | "top" | "bottom" | "shift" | "window" | "sample" | "frequencies"
+        | "bins" | "histogram" | "ngrams" | "combinations" | "permutations" | "flatten" | "pad"
+        | "lpad" | "rpad" | "repeat" | "indent" | "round" | "stress" | "choose" => place == 0,
+        "skipgrams" | "cell" => place <= 1,
+        _ => false,
+    }
+}
+
+/// Whether an option holds an integer, cast the same way: the counts
+/// ([`count_option`]), a seed, the cells of a histogram's bars, the
+/// rounds of a ranking.
+pub fn integer_option(command: &str, written: &str) -> bool {
+    count_option(command, written)
+        || matches!(
+            (command, long_option(command, written)),
+            ("sample" | "shuffle", "--seed")
+                | ("histogram", "--width")
+                | ("graph:pagerank", "--rounds")
+        )
+}
+
 pub fn spec(name: &str) -> Option<&'static FnSpec> {
-    let own = |name: &str| SPECS.iter().find(|s| s.name == name);
+    // (by a table made once: the evaluator asks a row's facts for
+    // every thread a command reads)
+    static BY_NAME: std::sync::OnceLock<std::collections::HashMap<&'static str, &'static FnSpec>> =
+        std::sync::OnceLock::new();
+    let rows = BY_NAME.get_or_init(|| SPECS.iter().map(|s| (s.name, s)).collect());
+    let own = |name: &str| rows.get(name).copied();
     own(name).or_else(|| own(crate::syntax::man::alias_of(name)?))
 }
 
@@ -1025,7 +1320,7 @@ pub fn known_keyed(name: &str) -> bool {
 }
 
 /// Whether an argument of the command names a column of the topic
-/// table rather than a value to read on the capsa: every operand of
+/// table rather than a value to read on the thread: every operand of
 /// `autocast`, `melt`, `clean` and `pivot`, and `correlate`'s `--on`.
 /// The pipe and a parenthesised pipe tail both resolve a scalar
 /// command's expression arguments, and both ask this, so a command
@@ -1123,7 +1418,7 @@ fn edits(a: &str, b: &str) -> usize {
     row[b.len()]
 }
 
-/// Whether `name` is a per-capsa scalar command (for `|`).
+/// Whether `name` is a per-thread scalar command (for `|`).
 pub fn known_scalar(name: &str) -> bool {
     spec(name).is_some_and(|s| s.scalar)
 }

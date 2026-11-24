@@ -116,3 +116,37 @@ fn differential_against_jq() {
         assert_eq!(quarb_lines, jq_lines, "differential mismatch for: {quarb}");
     }
 }
+
+/// A literal is written as jq reads it (the review of 2026-11-23): a
+/// string through the JSON string encoding, the null as the word. A
+/// text stood between quotes as it was, so a quote ended it and a
+/// backslash escaped what followed; the null was written as nothing.
+#[test]
+fn literals_are_written_as_jq_reads_them() {
+    assert_eq!(
+        x("/books/*[/price:: != null]/title::"),
+        ".books[] | select(.price != null).title"
+    );
+    assert_eq!(
+        x(r#"/books/*[/title:: = "a\\b"]/p::"#),
+        r#".books[] | select(.title == "a\\b").p"#
+    );
+    assert_eq!(
+        x(r#"/books/*[/title:: = "say \"hi\""]/p::"#),
+        r#".books[] | select(.title == "say \"hi\"").p"#
+    );
+    // a regex's backslash stays a backslash to jq's regex
+    assert_eq!(
+        x(r#"/books/*[/title:: == (/a\\b/)]/p::"#),
+        r#".books[] | select((.title | test("a\\\\b"))).p"#
+    );
+}
+
+/// A Quarb query that does not parse is told as that, not as a
+/// syntax error of jq.
+#[test]
+fn a_query_that_does_not_parse_is_the_parsers_error() {
+    let e = export("/books/*[").unwrap_err().to_string();
+    assert!(e.starts_with("parse error: "), "{e}");
+    assert!(!e.contains("jq syntax error"), "{e}");
+}

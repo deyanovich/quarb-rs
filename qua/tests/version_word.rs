@@ -42,9 +42,11 @@ fn a_dev_build_says_its_commit_and_every_build_what_it_has() {
     let lines: Vec<&str> = word.lines().collect();
     let commit = lines.iter().find(|l| l.starts_with("commit "));
     if env!("CARGO_PKG_VERSION").ends_with("-dev") {
-        // built in the repository: eight hexadecimal digits
+        // built in the repository: eight hexadecimal digits, and a
+        // `+` after them where the tree had changes
         if let Some(line) = commit {
             let hash = line.trim_start_matches("commit ");
+            let hash = hash.strip_suffix('+').unwrap_or(hash);
             assert!(
                 hash.len() == 8 && hash.chars().all(|c| c.is_ascii_hexdigit()),
                 "{line}"

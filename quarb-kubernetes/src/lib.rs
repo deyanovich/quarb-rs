@@ -44,7 +44,7 @@ pub enum KubernetesError {
     #[error("kubectl: {0}")]
     Kubectl(String),
     #[error("kubernetes target: {0} (expected k8s: or k8s:CONTEXT)")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One discovered resource type.
@@ -329,7 +329,7 @@ impl KubernetesAdapter {
         let ctx = target
             .strip_prefix("k8s:")
             .or_else(|| target.strip_prefix("kubernetes:"))
-            .ok_or_else(|| KubernetesError::Target(target.to_string()))?;
+            .ok_or_else(|| KubernetesError::Target(quarb::target::Quoted::of(target)))?;
         let context = (!ctx.is_empty()).then(|| ctx.to_string());
         let kubectl = std::env::var("QUARB_KUBECTL").unwrap_or_else(|_| "kubectl".to_string());
         let mut adapter = KubernetesAdapter {
@@ -739,15 +739,15 @@ impl AstAdapter for KubernetesAdapter {
         }
     }
 
-    /// `:::path`, `:::n-fields` (an object's top-level field
-    /// count), and `:::length` (element count for an array or
-    /// map, character count for a string).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["path", "n-fields", "length"]
     }
 
+    /// `:::path`, `:::n-fields` (an object's top-level field
+    /// count), and `:::length` (element count for an array or
+    /// map, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
             "path" => Some(Value::Str(self.locator(node))),

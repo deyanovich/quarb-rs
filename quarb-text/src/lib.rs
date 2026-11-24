@@ -267,7 +267,7 @@ pub enum Block {
 /// One table cell as an adapter hands it over: the text, plus the
 /// label a row-shaped dialect attaches directly (an infobox row's
 /// `th`). Grid dialects leave `label` empty and let the lowering
-/// zip the header row on by position.
+/// zip the header row on by ordinal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
     pub label: Option<String>,
@@ -632,7 +632,6 @@ struct Node {
     ref_cites: Vec<NodeId>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
-    /// The corpus reading's annotation, on token nodes.
     /// A sentence the corpus reading derived at mount (ruling
     /// #64) — from the segmentation in force, never declared by
     /// the source — as against a treebank's declared one.
@@ -2308,13 +2307,6 @@ impl TextModel {
         out
     }
 
-    /// The citation in force at a node: the value of
-    /// the last milestone under the citation scheme at or before
-    /// the node's point in the document — a token's or a span's
-    /// offset in its block, a sentence's first token, a flow
-    /// block's start; a container (a section, the document) cites
-    /// as the first milestone inside it. Null where no milestone
-    /// governs.
     /// The nodes changed: whatever was derived from them is stale.
     fn mutated(&mut self) {
         self.caches = Default::default();
@@ -2342,6 +2334,13 @@ impl TextModel {
         })
     }
 
+    /// The citation in force at a node: the value of
+    /// the last milestone under the citation scheme at or before
+    /// the node's point in the document — a token's or a span's
+    /// offset in its block, a sentence's first token, a flow
+    /// block's start; a container (a section, the document) cites
+    /// as the first milestone inside it. Null where no milestone
+    /// governs.
     fn cite(&self, node: NodeId) -> Option<String> {
         let caches = self.caches();
         let table = &caches.cite_table;
@@ -2748,14 +2747,6 @@ fn cursor(sections: &[NodeId], containers: &[NodeId], root: NodeId) -> NodeId {
 }
 
 impl TextModel {
-    /// The corpus reading: give every prose block its
-    /// tokens as children. Segmentation is UAX #29 word boundaries
-    /// (the standard `sentences` already follows): `don’t`, `Tom’s`
-    /// and `3,000` are one token each, an em dash is its own, and
-    /// whitespace is none. Positions and sentence ordinals count
-    /// through the document in reading order. The block's own
-    /// `::` is unchanged; the tokens sit after any children it
-    /// already had (an inline ref, a callout).
     /// The literary reading's cast layer: declare the
     /// characters a cast table names (those the source did not),
     /// annotate every word token a row's pattern matches with the
@@ -3021,6 +3012,14 @@ impl TextModel {
         }
     }
 
+    /// The corpus reading: give every prose block its
+    /// tokens as children. Segmentation is UAX #29 word boundaries
+    /// (the standard `sentences` already follows): `don’t`, `Tom’s`
+    /// and `3,000` are one token each, an em dash is its own, and
+    /// whitespace is none. Positions and sentence ordinals count
+    /// through the document in reading order. The block's own
+    /// `::` is unchanged; the tokens sit after any children it
+    /// already had (an inline ref, a callout).
     pub fn tokenize(&mut self) {
         self.mutated();
         self.tokenize_with(None)
@@ -3376,12 +3375,6 @@ impl TextModel {
         }
     }
 
-    /// One sentence of the corpus reading's sentence tier (ruling
-    /// #64), under `block`: a `sentence` node the segmentation in
-    /// force derived, its `::` the span's text, its ordinal the
-    /// document-wide sentence count. Annotation, never a block:
-    /// the block's own prose is unchanged and the renderers never
-    /// see it.
     /// A heading's sentence on a stored tier (a CoNLL-U sidecar's, a
     /// parsing pack's): headings are sentences under every
     /// segmentation, so each heading gets one derived sentence under
@@ -3410,6 +3403,12 @@ impl TextModel {
         }
     }
 
+    /// One sentence of the corpus reading's sentence tier (ruling
+    /// #64), under `block`: a `sentence` node the segmentation in
+    /// force derived, its `::` the span's text, its ordinal the
+    /// document-wide sentence count. Annotation, never a block:
+    /// the block's own prose is unchanged and the renderers never
+    /// see it.
     fn push_derived_sentence(&mut self, block: NodeId, text: &str, ordinal: u32) -> NodeId {
         self.mutated();
         let node = push(&mut self.nodes, Kind::Sentence, block);
@@ -4737,14 +4736,14 @@ impl AstAdapter for TextModel {
         &["level", "lang", "form", "n"]
     }
 
-    /// `:::level` on sections (the source heading level) and
-    /// `:::lang` on verbatim blocks (the declared language).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["level", "lang", "n", "at"]
     }
 
+    /// `:::level` on sections (the source heading level) and
+    /// `:::lang` on verbatim blocks (the declared language).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         if let Some(v) = tier::virt(node) {
             return self.v_metadata(v, key);

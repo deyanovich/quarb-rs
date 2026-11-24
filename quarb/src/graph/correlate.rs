@@ -1,4 +1,7 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! The run of a query over an arbor: its branches navigated, its
+//! correlations (`<=>`) evaluated and bound, its pipeline applied,
+//! with the short cuts an adapter answers (a count, a prefix, a
+//! table built as the walk goes).
 
 use super::*;
 use crate::graph::adapter::{Conjunct, PlanAxis, StepPlan};
@@ -15,8 +18,8 @@ pub(crate) fn eval_query(
     eval_query_outer(query, adapter, start, base, None)
 }
 
-/// [`eval_query`] with the invoking capsa's scope, when evaluating
-/// a subcontext body — what `$.name` / `$$_` / `$$ORD` reach.
+/// [`eval_query`] with the invoking thread's scope, when evaluating
+/// a subcontext's body — what `$.name` / `$$_` / `$THREAD` reach.
 pub(crate) fn eval_query_outer(
     query: &Query,
     adapter: &impl AstAdapter,
@@ -29,14 +32,12 @@ pub(crate) fn eval_query_outer(
     // values. This must not depend on how many nodes matched\,---\,
     // `//a::text` over a document with no `<a>` is still an (empty)
     // list of values, not a node set. Node-preserving commands
-    // (positional selection, keyed aggregates) keep a node context a
+    // (selection by ordinal, keyed aggregates) keep a node context a
     // node context.
     let (caps, projected) = eval_query_caps_outer(query, adapter, start, base, outer);
     to_result(caps, projected, adapter)
 }
 
-/// [`eval_query`]'s capsa-level form: the final capsae plus the
-/// static value-vs-node typing, before reduction to a result.
 /// The count an adapter answers for a query that is a chain of
 /// bare child steps from `start` (or the root) ending in one step (a literal name or `*`, at
 /// most one leading equality, no other predicates, no traits, no
@@ -72,20 +73,19 @@ fn counted(query: &Query, adapter: &impl AstAdapter, start: NodeId) -> Option<us
         if !matches!(step.axis, Axis::Child)
             || !step.predicates.is_empty()
             || !step.traits.is_empty()
-            || step.leaf
         {
             return None;
         }
-        let mut hops = adapter.children_named(adapter.child_host(from), name);
-        if hops.len() != 1 {
+        let mut found = adapter.children_named(adapter.child_host(from), name);
+        if found.len() != 1 {
             return None;
         }
-        from = hops.pop()?;
+        from = found.pop()?;
     }
     let PathElem::Step(step) = last else {
         return None;
     };
-    if !step.traits.is_empty() || step.leaf {
+    if !step.traits.is_empty() {
         return None;
     }
     let axis = match step.axis {
@@ -136,7 +136,7 @@ impl Drop for PrefixClear {
 /// (ruling 2026-11-05): `@| [n]`, `@| [..n]`, `@| [1..n]`, `@| first`,
 /// `@| first(n)` as the pipeline's first command, over a branch of
 /// plain steps whose last carries no test of its own (a predicate, a
-/// trait, a label, the leaf mark would thin what the adapter cut).
+/// trait or a label would thin what the adapter cut).
 fn prefix_limit(query: &Query) -> Option<usize> {
     if !query.correlations.is_empty() || query.branches.len() != 1 {
         return None;
@@ -149,14 +149,18 @@ fn prefix_limit(query: &Query) -> Option<usize> {
     if !last.predicates.is_empty()
         || !last.traits.is_empty()
         || !last.labels.is_empty()
-        || last.leaf
         || !b.steps.iter().all(|e| matches!(e, PathElem::Step(_)))
     {
         return None;
     }
     let n = match query.pipeline.first()? {
         Command::Select(Predicate::Index(n)) => *n,
-        Command::Select(Predicate::Range(a, Some(e))) if a.is_none_or(|a| a >= 1) => *e,
+        Command::Select(Predicate::Range(None, Some(e), None)) => *e,
+        // a closed range of ordinals counted from the start reaches
+        // as far as its larger bound, whichever it is written first
+        // (`[3..1]` is the third, the second, the first: it read the
+        // end as the count, and would stop the walk after one)
+        Command::Select(Predicate::Range(Some(a), Some(e), _)) if *a >= 1 && *e >= 1 => *a.max(e),
         Command::Agg(call) if call.name == "first" => match call.args.first() {
             None => 1,
             Some(crate::syntax::ast::Arg::Lit(Value::Int(n))) => *n,
@@ -169,7 +173,7 @@ fn prefix_limit(query: &Query) -> Option<usize> {
 
 /// `@| count` over a plain path, counted as the walk goes: a query
 /// that is one anchored branch of child and descendant steps (any
-/// name, traits and per-node predicates; no positional predicate,
+/// name, traits and per-node predicates; no ordinal predicate,
 /// no mark; a projection allowed, since `count` counts its inputs
 /// and a null value is one) closed by `@| count` alone. The lead
 /// steps keep a frontier of node ids; the last step's matches are
@@ -241,7 +245,7 @@ fn streamed_table(
         // options alone (`-i=:col`, `--name=…`) are applied to the
         // built table as the table command applies them
         // an option holding an expression (`-c=$.cols`) reads it in a
-        // capsa's scope, which is the thread path's
+        // thread's scope, which is the thread path's
         Command::Agg(call)
             if call.name == "#"
                 && call.args.iter().all(|a| {
@@ -328,7 +332,7 @@ fn streamed_table(
 /// The nodes a plain path's last step keeps, visited as the walk
 /// goes — the engine behind the counted walk and the streamed table:
 /// one anchored branch of child and descendant steps (any name,
-/// traits and per-node predicates; no positional predicate, no
+/// traits and per-node predicates; no ordinal predicate, no
 /// mark), no correlation, at the top level. `None` where the query is
 /// not that shape, before any node is visited.
 fn streamed_nodes(
@@ -340,7 +344,7 @@ fn streamed_nodes(
     visit: &mut dyn FnMut(NodeId),
 ) -> Option<()> {
     // A nested query (a record's field, a predicate's operand)
-    // evaluates under the invoking capsa's register, marks and
+    // evaluates under the invoking thread's register, marks and
     // witness; only a top-level count streams.
     if outer.is_some() || !trace.contexts.is_empty() {
         return None;
@@ -369,7 +373,7 @@ fn streamed_nodes(
         })
         .collect::<Option<_>>()?;
     let (last, lead) = steps.split_last()?;
-    let streamable = |step: &Step, _last: bool| {
+    let streamable = |step: &Step| {
         // A descendant lead step walks its subtree for the frontier
         // (the adapter's name index where it has one); nested bases
         // are deduplicated there, and the last step's tally
@@ -378,9 +382,20 @@ fn streamed_nodes(
             && step
                 .predicates
                 .iter()
-                .all(|p| matches!(p, Predicate::Expr(_)))
+                // (a condition that reads an ordinal is asked in a
+                // list and for a thread, which the ordinary walk has;
+                // one that reads the count of steps or the arriving
+                // edge is asked of a thread that walked)
+                .all(|p| {
+                    matches!(
+                        p,
+                        Predicate::Expr(e)
+                            if !crate::syntax::local_ordinal::reads_an_ordinal(e)
+                                && !crate::graph::steps::condition_reads_walk(e)
+                    )
+                })
     };
-    if !lead.iter().all(|s| streamable(s, false)) || !streamable(last, true) {
+    if !lead.iter().all(|s| streamable(s)) || !streamable(last) {
         return None;
     }
     let edge_of = |n: NodeId| {
@@ -400,7 +415,7 @@ fn streamed_nodes(
             let host = adapter.child_host(at);
             let found: Vec<NodeId> = match step.axis {
                 Axis::Child => match &step.matcher {
-                    Matcher::Name(name) if step.traits.is_empty() && !step.leaf => {
+                    Matcher::Name(name) if step.traits.is_empty() => {
                         adapter.children_named(host, name)
                     }
                     _ => adapter
@@ -416,7 +431,7 @@ fn streamed_nodes(
                 // a million-token subtree costs the walk.
                 _ => {
                     let indexed = match &step.matcher {
-                        Matcher::Name(name) if step.traits.is_empty() && !step.leaf => adapter
+                        Matcher::Name(name) if step.traits.is_empty() => adapter
                             .descendants_named(host, name)
                             .map(|v| v.into_iter().map(|(n, _)| n).collect::<Vec<_>>()),
                         _ => None,
@@ -448,7 +463,7 @@ fn streamed_nodes(
                 trace,
                 outer,
                 &[],
-                &GraphExt::at(adapter.root()),
+                &GraphExt::continuing(adapter.root()),
                 &[],
                 |&n| n,
                 |&n| edge_of(n),
@@ -482,7 +497,7 @@ fn streamed_nodes(
                 trace,
                 outer,
                 &[],
-                &GraphExt::at(adapter.root()),
+                &GraphExt::continuing(adapter.root()),
                 &[],
                 |&n| n,
                 |&n| edge_of(n),
@@ -572,12 +587,14 @@ fn streamed_nodes(
     Some(())
 }
 
+/// [`eval_query`]'s thread-level form: the final threads plus the
+/// static value-vs-node typing, before reduction to a result.
 pub(crate) fn eval_query_caps(
     query: &Query,
     adapter: &impl AstAdapter,
     start: NodeId,
     base: &Trace,
-) -> (Vec<Capsa>, bool) {
+) -> (Vec<GraphThread>, bool) {
     eval_query_caps_outer(query, adapter, start, base, None)
 }
 
@@ -587,14 +604,36 @@ pub(crate) fn eval_query_caps_outer(
     start: NodeId,
     base: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
-) -> (Vec<Capsa>, bool) {
+) -> (Vec<GraphThread>, bool) {
+    let (caps, projected) = run_query_caps(query, adapter, start, base, outer);
+    // A query that ends in a session push answers nothing, in every
+    // host (ruling 2026-11-24: "nothing everywhere"): the push has
+    // the value, and no thread is left to print. (`qua` and the
+    // quai prompt printed the value, the notebook runner no line.)
+    // In the middle of a pipeline the push passes the topic on, and
+    // a body in parentheses that ends in one hands its value to what
+    // stands around it: only the query's own last command is asked.
+    if outer.is_none() && matches!(query.pipeline.last(), Some(Command::SessionPush(_))) {
+        return (Vec::new(), projected);
+    }
+    (caps, projected)
+}
+
+/// The run behind [`eval_query_caps_outer`].
+fn run_query_caps(
+    query: &Query,
+    adapter: &impl AstAdapter,
+    start: NodeId,
+    base: &Trace,
+    outer: Option<&Scope<'_, GraphExt>>,
+) -> (Vec<GraphThread>, bool) {
     // `/name @| count` and `//name @| count` over one bare step: an
     // adapter that counts (a table's `COUNT(*)`, an index bucket)
     // answers without the nodes being made.
     if let Some(n) = counted(query, adapter, start) {
         return (
-            vec![Capsa::bare(
-                GraphExt::at(adapter.root()),
+            vec![GraphThread::bare(
+                GraphExt::continuing(adapter.root()),
                 Some(Value::Int(n as i64)),
             )],
             true,
@@ -603,7 +642,10 @@ pub(crate) fn eval_query_caps_outer(
     // Any other `@| count` over a plain path: counted as the walk
     // goes, the matches never collected.
     if let Some((n, origins)) = streamed_count(query, adapter, start, base, outer) {
-        let mut c = Capsa::bare(GraphExt::at(adapter.root()), Some(Value::Int(n as i64)));
+        let mut c = GraphThread::bare(
+            GraphExt::continuing(adapter.root()),
+            Some(Value::Int(n as i64)),
+        );
         if !origins.is_empty() {
             c.prov = Prov::leaf(origins);
         }
@@ -615,7 +657,7 @@ pub(crate) fn eval_query_caps_outer(
         && base.contexts.is_empty()
         && let Some((table, origins)) = streamed_table(query, adapter, start, base, outer)
     {
-        let mut c = Capsa::bare(GraphExt::at(adapter.root()), Some(table));
+        let mut c = GraphThread::bare(GraphExt::continuing(adapter.root()), Some(table));
         if !origins.is_empty() {
             c.prov = Prov::leaf(origins);
         }
@@ -659,7 +701,7 @@ pub(crate) fn eval_query_caps_outer(
     // expression materializes as a context, its correlated final-
     // step predicates (the ON clause) lifted out for the gate below.
     let mut on_preds: Vec<Vec<PredExpr>> = Vec::new();
-    // the marks each joined expression files its witness under
+    // the marks each joined expression marks its witness under
     // (ruling 2026-11-14)
     let marks: Vec<Vec<Option<String>>> =
         query.correlations.iter().map(Query::join_marks).collect();
@@ -701,7 +743,7 @@ pub(crate) fn eval_query_caps_outer(
     // The expression head's thread opens with the topic the run was
     // given (`qc` reading its pipe): the top-level query only, and
     // only the head's shape — one row from the root anchor with no
-    // navigation — so a `^` anchor inside a body keeps a null topic.
+    // navigation — so a `^` anchor inside a subcontext keeps a null topic.
     if outer.is_none()
         && query.correlations.is_empty()
         && !query.branches.is_empty()
@@ -717,11 +759,11 @@ pub(crate) fn eval_query_caps_outer(
     }
     // The join binds where it was written: the driver's commands
     // before the first `<=>` run first, the gate binds against the
-    // capsae as they then stand, and the rest of the pipeline
+    // threads as they then stand, and the rest of the pipeline
     // follows.
     let at = query.join_at.min(query.pipeline.len());
     // The command ordinal is the origin coordinate: set at the top
-    // level only (a body's commands inherit the command that runs it).
+    // level only (a subcontext's commands inherit the command that runs it).
     let top = outer.is_none();
     // the mode the pipeline enters in is static (spec: Execution
     // Modes): a projected branch in value mode, plain navigation in
@@ -771,9 +813,9 @@ pub(crate) fn eval_query_caps_outer(
 /// the join filtering: it asks whether a witness was bound, the
 /// anti-join's question, and its answer is the same whichever
 /// candidate was (lang's finding on the candidate, 2026-11-11). A
-/// property of the slot tested for null is a read. A witness filed
-/// as a mark is read by the mark's name too (`$$.al`), and by any
-/// read of the node side by position or whole.
+/// property of the slot tested for null is a read. A witness marked
+/// under a name is read by that name too (`$$.al`), and by any
+/// read of the node side by ordinal or whole.
 fn witnesses_read(
     tail: &[Command],
     on_preds: &[Vec<PredExpr>],
@@ -782,7 +824,7 @@ fn witnesses_read(
     struct Reads<'a>(Vec<WitnessRead>, &'a [Vec<Option<String>>]);
     impl Reads<'_> {
         /// A read of the mark `name`: of the joined expression that
-        /// files its witness under it.
+        /// marks its witness under it.
         fn named(&mut self, name: &str) {
             for (slot, names) in self.0.iter_mut().zip(self.1) {
                 if *slot == WitnessRead::No && names.iter().any(|n| n.as_deref() == Some(name)) {
@@ -790,8 +832,8 @@ fn witnesses_read(
                 }
             }
         }
-        /// A read of the node side by position or whole (`$$.2`,
-        /// `@@.`, `%%.`, `((@))`): of every witness filed as a mark.
+        /// A read of the node side by ordinal or whole (`$$.2`,
+        /// `@@.`, `%%.`, `((@))`): of every witness that is marked.
         fn any(&mut self) {
             for (slot, names) in self.0.iter_mut().zip(self.1) {
                 if *slot == WitnessRead::No && !names.is_empty() {
@@ -860,7 +902,7 @@ fn witnesses_read(
 
 /// How the query reads a joined expression's witness after it
 /// binds: not at all, by its number (`$$k`), or as the mark the
-/// expression files it under (`$$.al`).
+/// expression marks it under (`$$.al`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WitnessRead {
     No,
@@ -868,8 +910,8 @@ pub(crate) enum WitnessRead {
     Mark,
 }
 
-/// The register with a joined expression's witness filed under its
-/// marks: what the conditions joined after it read, and what the
+/// The register with a joined expression's witness marked under its
+/// names: what the conditions joined after it read, and what the
 /// thread carries once the join has bound.
 fn with_marks(
     adapter: &impl AstAdapter,
@@ -878,7 +920,7 @@ fn with_marks(
     names: &[Option<String>],
 ) {
     // no witness, no mark (`<=>?`): the name then reads as any name
-    // the thread never filed
+    // the thread never pushed
     if let Some(node) = witness {
         for name in names {
             register.push(crate::graph::navigate::mark_reg(
@@ -892,7 +934,7 @@ fn with_marks(
 
 /// Split a joined expression into its plain navigation and its ON
 /// clause: the final-step predicates that mention `$*k` or `$$…`
-/// are lifted out, to be evaluated per driving capsa by
+/// are lifted out, to be evaluated per driving thread by
 /// [`correlate_gate`]; everything else materializes once.
 pub(crate) fn split_on(entry: &Query) -> (Query, Vec<PredExpr>) {
     let mut nav = entry.clone();
@@ -916,7 +958,7 @@ pub(crate) fn split_on(entry: &Query) -> (Query, Vec<PredExpr>) {
     (nav, on)
 }
 
-/// The join gate: for each driving capsa, search the joined
+/// The join gate: for each driving thread, search the joined
 /// contexts for the tuples satisfying every ON clause — entry `i`'s
 /// predicates evaluated against entry `i`'s candidate node, with
 /// the driver reachable as `$$…` and earlier entries as `$*k`. A
@@ -927,10 +969,10 @@ pub(crate) fn split_on(entry: &Query) -> (Query, Vec<PredExpr>) {
 /// which the rest of the chain binds, in document order: one
 /// witness, the driver's cardinality unchanged. A starred entry
 /// (`<=>*`, ruling 2026-11-11) keeps every such candidate, and the
-/// capsa forks into one thread per tuple, entry by entry in each
+/// thread forks into one thread per tuple, entry by entry in each
 /// context's order: the SQL JOIN. An outer entry (`<=>?`, `<=>*?`)
 /// offers a null binding where it has no candidate, its own ON
-/// vacuous under it. A capsa no tuple admits is dropped.
+/// vacuous under it. A thread no tuple admits is dropped.
 ///
 /// `read` says, per entry, whether the query reads its witness
 /// after the join: a plain entry that binds the first of several
@@ -940,19 +982,19 @@ pub(crate) fn split_on(entry: &Query) -> (Query, Vec<PredExpr>) {
 /// [`SEVERAL_WITNESSES`]: crate::diagnostic::SEVERAL_WITNESSES
 pub(crate) fn correlate_gate(
     adapter: &impl AstAdapter,
-    caps: Vec<Capsa>,
+    caps: Vec<GraphThread>,
     trace: &Trace,
     first_new: usize,
     on_preds: &[Vec<PredExpr>],
     marks: &[Vec<Option<String>>],
     outer: Option<&Scope<'_, GraphExt>>,
     read: &[WitnessRead],
-) -> Vec<Capsa> {
+) -> Vec<GraphThread> {
     // per entry: the drivers for which a plain `<=>` chose among
     // several candidates
     let mut chosen = vec![0usize; on_preds.len()];
     let mut out = Vec::with_capacity(caps.len());
-    for c in caps {
+    for (k, c) in caps.into_iter().enumerate() {
         let tuples = {
             // The driver's state as the ON clause sees it: its
             // marks and arrivals, borrowed, under no witness (that
@@ -964,7 +1006,17 @@ pub(crate) fn correlate_gate(
                 register: &c.register,
                 members: &c.members,
                 topic: c.topic.as_ref(),
-                ordinal: None,
+                // a join condition reads the driver's ordinal
+                // (ruling 2026-11-23): `$THREAD` at the top of the
+                // query, and inside a subcontext the entering
+                // thread's, the driver's own number being `$thread`
+                group_ordinal: Some(k + 1),
+                thread_ordinal: match outer {
+                    Some(by) => by.thread_ordinal,
+                    None => Some(k + 1),
+                },
+                local_ordinal: None,
+                seat: None,
                 captures: &c.captures,
                 named: &c.named,
                 peers: None,
@@ -1027,16 +1079,7 @@ pub(crate) fn correlate_gate(
                         .any(|cand| {
                             let mut probe = before.to_vec();
                             probe.push(Some(cand));
-                            let scope = Scope {
-                                prov: None,
-                                register: driver.register,
-                                topic: driver.topic,
-                                captures: driver.captures,
-                                named: driver.named,
-                                driver: Some(&driver),
-                                outer: driver.outer,
-                                ..Scope::at(driver.ext)
-                            };
+                            let scope = candidate_scope(&driver);
                             on.iter().all(|e| {
                                 eval_join_condition_at(adapter, cand, e, trace, &probe, scope)
                             })
@@ -1059,7 +1102,7 @@ pub(crate) fn correlate_gate(
         let last = tuples.len() - 1;
         let mut c = Some(c);
         for (n, tuple) in tuples.into_iter().enumerate() {
-            // the last tuple takes the capsa itself
+            // the last tuple takes the thread itself
             let mut thread = if n == last {
                 c.take().expect("one capsa per tuple")
             } else {
@@ -1078,7 +1121,7 @@ pub(crate) fn correlate_gate(
     for (i, n) in chosen.into_iter().enumerate() {
         if n > 0 {
             // the witness as the query reads it: by its number, or
-            // by the mark it is filed under
+            // by the mark it stands under
             let named = marks[i].iter().flatten().next();
             let witness = match (read.get(i), named) {
                 (Some(WitnessRead::Mark), Some(name)) => {
@@ -1099,6 +1142,25 @@ pub(crate) fn correlate_gate(
         }
     }
     out
+}
+
+/// The scope a join's candidate is judged in: the driver's register,
+/// topic, captures and names and its numbers, the driver itself as
+/// `_`, standing where the driver stands. Written once: it was three
+/// literals, and each new field of a scope was added to each by hand.
+fn candidate_scope<'a>(driver: &'a Scope<'a, GraphExt>) -> Scope<'a, GraphExt> {
+    Scope {
+        prov: None,
+        register: driver.register,
+        topic: driver.topic,
+        captures: driver.captures,
+        named: driver.named,
+        driver: Some(driver),
+        group_ordinal: driver.group_ordinal,
+        thread_ordinal: driver.thread_ordinal,
+        outer: driver.outer,
+        ..Scope::at(driver.ext)
+    }
 }
 
 /// The candidates of joined context `ctx_idx` worth testing for
@@ -1171,16 +1233,7 @@ pub(crate) fn join_candidates(
     let Some((prop, own_side, driver_side)) = on.iter().find_map(equality) else {
         return context.clone();
     };
-    let scope = Scope {
-        prov: None,
-        register: driver.register,
-        topic: driver.topic,
-        captures: driver.captures,
-        named: driver.named,
-        driver: Some(driver),
-        outer: driver.outer,
-        ..Scope::at(driver.ext)
-    };
+    let scope = candidate_scope(driver);
     let at = driver.view.node.unwrap_or_else(|| adapter.root());
     // A null key matches nothing (ruling 2026-11-10): the equality
     // is a conjunct of the condition, so a driver with no key has no
@@ -1210,7 +1263,7 @@ pub(crate) fn join_candidates(
                     own_side,
                     trace,
                     &[],
-                    Scope::at(&GraphExt::at(cand)),
+                    Scope::at(&GraphExt::continuing(cand)),
                 );
                 let ks: Option<Vec<String>> = values.iter().map(Value::equality_key).collect();
                 match ks {
@@ -1270,19 +1323,10 @@ pub(crate) fn bind_entries(
     let mut found = false;
     for cand in candidates {
         bound.push(Some(cand));
-        // One capsa, two nodes: the condition reads the driver's
+        // One thread, two nodes: the condition reads the driver's
         // register, marks and captures with the candidate as the
         // current node; `_` is the driver.
-        let scope = Scope {
-            prov: None,
-            register: driver.register,
-            topic: driver.topic,
-            captures: driver.captures,
-            named: driver.named,
-            driver: Some(driver),
-            outer: driver.outer,
-            ..Scope::at(driver.ext)
-        };
+        let scope = candidate_scope(driver);
         let ok = on_preds[i]
             .iter()
             .all(|e| eval_join_condition_at(adapter, cand, e, trace, bound, scope))
@@ -1323,7 +1367,7 @@ pub(crate) fn bind_entries(
 }
 
 /// Navigate every branch from `start`, projecting where asked, and
-/// union the resulting capsae (deduped by node).
+/// union the resulting threads (deduped by node).
 pub(crate) fn union_branches(
     branches: &[Branch],
     adapter: &impl AstAdapter,
@@ -1331,21 +1375,21 @@ pub(crate) fn union_branches(
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
     node_level: bool,
-) -> Vec<Capsa> {
+) -> Vec<GraphThread> {
     let mut caps = Vec::new();
     for branch in branches {
         // the threads of this branch, before they join the union
-        let mut own: Vec<Capsa> = Vec::new();
+        let mut own: Vec<GraphThread> = Vec::new();
         // A root-anchored branch (`^` / `()`) navigates from the
         // root — the same node at the top level, the reach-back
-        // from inside a subcontext body. The mark anchors navigate
+        // from inside a subcontext. The mark anchors navigate
         // from the invoking thread's marked node(s) — the plural
         // forms fork one navigation per pocket; the invoker's
         // register (references included) also seeds the navigation,
         // so nested predicates and deeper anchors keep seeing them.
-        // A body forks the capsa it serves, as a step does: the same
+        // A subcontext forks the thread it serves, as a step does: the same
         // register and captures ride in; the node is new.
-        let top = GraphExt::at(start);
+        let top = GraphExt::continuing(start);
         let seed_register: &[Reg] = outer.map(|s| s.register).unwrap_or(&[]);
         // The scope an id anchor's expression evaluates in: the
         // invoker's, at the top level none.
@@ -1364,9 +1408,14 @@ pub(crate) fn union_branches(
                 seed_register,
                 node_level && branch.projection.is_none(),
                 None,
+                // The walk numbers the threads that take its steps
+                // (ruling 2026-11-23): on the main path the number
+                // is `$THREAD`; on a subcontext's own path it is
+                // `$thread`, and `$THREAD` the entering thread's.
+                crate::graph::steps::StepOrdinals::Own,
             ) {
                 let walked = crate::pipeline::with_run(|s| s.walk_captures.get(&ext.node).cloned());
-                own.push(Capsa {
+                own.push(GraphThread {
                     prov: if branch.projection.is_some() {
                         Prov::at(ext.node.into(), command_now())
                     } else {
@@ -1430,7 +1479,7 @@ pub(crate) fn union_branches(
 /// answer a node set, one thread per node however many contexts
 /// climbed, descended or stepped sideways to it.
 pub(crate) type ArrivalKey = (
-    Vec<(NodeId, String, NodeId, Option<NodeId>)>,
+    Vec<crate::graph::navigate::EdgeKey>,
     Option<(usize, Option<u64>, u64)>,
 );
 
@@ -1440,23 +1489,27 @@ pub(crate) fn arrival_key(ext: &GraphExt) -> ArrivalKey {
             .iter()
             .filter(|e| !matches!(e.label.as_str(), CHILD | PARENT | NEXT | PREV))
             // the edge's row keeps two rows on one leg two threads
-            .map(|e| (e.source, e.label.clone(), e.target, e.row))
+            .map(|e| e.key())
             .collect(),
         // the round is no part of it: one sequence of edges is one
         // walk however a nested group divides it into repetitions
         // (until 0.73 the round was the step count, and stood here
         // beside it)
-        ext.walk
-            .as_ref()
-            .map(|w| (w.hops, w.total.as_ref().map(|(v, ..)| v.to_bits()), w.trail)),
+        ext.walk.as_ref().map(|w| {
+            (
+                w.steps_taken,
+                w.total.as_ref().map(|(v, ..)| v.to_bits()),
+                w.trail,
+            )
+        }),
     )
 }
 
-/// Dedup capsae by (node, arrival, register), first-seen order,
+/// Dedup threads by (node, arrival, register), first-seen order,
 /// merging a dropped duplicate's origins into the survivor: the
 /// same value reached the same way was read there too.
-pub(crate) fn dedup_merge(caps: Vec<Capsa>) -> Vec<Capsa> {
-    let mut kept: Vec<Capsa> = Vec::new();
+pub(crate) fn dedup_merge(caps: Vec<GraphThread>) -> Vec<GraphThread> {
+    let mut kept: Vec<GraphThread> = Vec::new();
     // threads at one node, by arrival and register; among them, one
     // per topic — a union's node and the value another branch reads
     // at that node (`/b/1 || /b/*::title`) are two answers
@@ -1488,7 +1541,7 @@ pub(crate) fn dedup_merge(caps: Vec<Capsa>) -> Vec<Capsa> {
 }
 
 /// Fold `other`'s origins (topic and regulae) into `into`.
-pub(crate) fn merge_prov(into: &mut Capsa, other: &Capsa) {
+pub(crate) fn merge_prov(into: &mut GraphThread, other: &GraphThread) {
     into.prov.origins.union(&other.prov.origins);
     for (a, b) in into.register.iter_mut().zip(&other.register) {
         a.prov.origins.union(&b.prov.origins);

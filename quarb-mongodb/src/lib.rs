@@ -43,7 +43,7 @@ pub enum MongodbError {
     #[error("mongodb: {0}")]
     Driver(#[from] mongodb::error::Error),
     #[error("mongodb target: {0} (expected mongodb://HOST[:PORT]/DATABASE[?options])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// What a node is.
@@ -176,14 +176,14 @@ impl MongodbAdapter {
     /// Connect to `mongodb://HOST[:PORT]/DATABASE[?options]`.
     pub fn connect(target: &str) -> Result<Self, MongodbError> {
         if !target.starts_with("mongodb://") && !target.starts_with("mongodb+srv://") {
-            return Err(MongodbError::Target(quarb::target::redact(target)));
+            return Err(MongodbError::Target(quarb::target::Quoted::of(target)));
         }
         let mut opts = ClientOptions::parse(target).run()?;
         let Some(dbname) = opts.default_database.clone() else {
-            return Err(MongodbError::Target(format!(
+            return Err(MongodbError::Target(quarb::target::Quoted::of(&format!(
                 "{}: no database in path",
                 quarb::target::redact(target)
-            )));
+            ))));
         };
         if opts.server_selection_timeout.is_none() {
             opts.server_selection_timeout = Some(Duration::from_secs(5));
@@ -468,15 +468,15 @@ impl AstAdapter for MongodbAdapter {
         }
     }
 
-    /// `:::path`, `:::n-fields` (a document's top-level field
-    /// count), and `:::length` (element count for an array or
-    /// embedded document, character count for a string).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["path", "n-fields", "length"]
     }
 
+    /// `:::path`, `:::n-fields` (a document's top-level field
+    /// count), and `:::length` (element count for an array or
+    /// embedded document, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
             "path" => Some(Value::Str(self.locator(node))),

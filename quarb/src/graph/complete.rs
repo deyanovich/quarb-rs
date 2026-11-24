@@ -43,7 +43,7 @@ pub enum Kind {
     Command,
     /// A command after `@|`, the context pipe (plain or keyed).
     ContextCommand,
-    /// A capsa accessor (`$.`, `@.`, `%.`, …).
+    /// A thread accessor (`$.`, `@.`, `%.`, …).
     Accessor,
     /// A child step name from the mounted arbor.
     Child,
@@ -86,7 +86,7 @@ enum Cx {
     Pipe,
     Projection,
     Register,
-    Hop,
+    Step,
     Trait,
     Other,
 }
@@ -122,13 +122,13 @@ fn context(text: &str, word_start: usize) -> Cx {
         || head.ends_with(";-")
         || head.ends_with("-;")
     {
-        return Cx::Hop;
+        return Cx::Step;
     }
     Cx::Other
 }
 
 /// Register spellings offered after a bare `$`.
-const REGISTERS: &[&str] = &["$_", "$.", "$$", "$-", "$ORD"];
+const REGISTERS: &[&str] = &["$_", "$.", "$$", "$-", "$THREAD", "$thread", "$ord"];
 
 /// Syntax-tier completion: candidates from the text alone.
 pub fn complete(text: &str, cursor: usize) -> Vec<Candidate> {
@@ -147,7 +147,7 @@ pub fn complete(text: &str, cursor: usize) -> Vec<Candidate> {
         Cx::Pipe => {
             push_all(&mut out, &stdlib::scalar_names(), Kind::Command, word);
             // Keyed and reducing aggregates also ride the plain
-            // pipe (per capsa on a group's members).
+            // pipe (per thread on a group's members).
             push_all(&mut out, &stdlib::keyed_names(), Kind::ContextCommand, word);
         }
         Cx::Register => {
@@ -171,7 +171,7 @@ pub fn complete_with(text: &str, cursor: usize, adapter: &dyn AstAdapter) -> Vec
     let (word, start) = word_before(text, cursor);
     let mut out = complete(text, cursor);
     match context(text, start) {
-        Cx::Hop => {
+        Cx::Step => {
             let at = resolve_prefix(text, start, adapter);
             let mut seen = std::collections::BTreeSet::new();
             for node in at {
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn dollar_offers_registers() {
         let c = complete("/x[::a = $", 10);
-        assert!(texts(&c).contains(&"$ORD"));
+        assert!(texts(&c).contains(&"$THREAD"));
     }
 
     #[test]

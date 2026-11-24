@@ -37,7 +37,7 @@ fn the_rungs_on_a_record_a_list_and_a_table() {
     assert_eq!(rows("/a | % | :::dim"), ["@(1; 2)"]);
     assert_eq!(rows("/a | % | :::zzz"), ["null"]);
     // a list of records reads through for `:` and `:::`; `::a` is
-    // the position's, and a value capsa has none
+    // the position's, and a value thread has none
     let l = "= @(%(a = 1); %(a = 2))";
     assert_eq!(rows(&format!("{l} | ::a")), ["null"]);
     assert_eq!(rows(&format!("{l} | :a")), ["@(1; 2)"]);

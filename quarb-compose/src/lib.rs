@@ -913,7 +913,6 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         Ok(id)
     }
 
-    /// Decode a composite id.
     /// The graft's fill for a node inside a grafted document: the
     /// outer leaf's provenance (the file's path and mtime) with the
     /// mtime re-labelled as the source rung, and the node's path
@@ -935,6 +934,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         }
     }
 
+    /// Decode a composite id.
     fn split(&self, node: NodeId) -> Option<(usize, NodeId)> {
         if node.0 & GRAFT_BIT == 0 {
             return None;
@@ -1856,27 +1856,27 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
         if nodes.iter().any(|&n| self.split(n).is_some()) {
             return None;
         }
-        self.outer.graph_measure(scope, hop, measure, nodes)
+        self.outer.graph_measure(scope, step, measure, nodes)
     }
 
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
         values: &[Value],
     ) {
         if nodes.iter().all(|&n| self.split(n).is_none()) {
             self.outer
-                .store_graph_measure(scope, hop, measure, nodes, values);
+                .store_graph_measure(scope, step, measure, nodes, values);
         }
     }
 

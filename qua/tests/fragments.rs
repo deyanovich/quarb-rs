@@ -105,7 +105,7 @@ fn a_predicate_fragment_after_a_pipe_is_its_brackets_written_there() {
         rows("def &mid: [::pages > 500][::pages < 600]; /rows/* @| &mid | ::name"),
         vec!["Odyssey"]
     );
-    // a position selects threads after `@|`
+    // an ordinal predicate selects threads after `@|`
     assert_eq!(
         rows("def &second: [2]; /rows/* @| &second | ::name"),
         vec!["Emma"]
@@ -125,14 +125,14 @@ fn a_predicate_fragment_after_a_pipe_is_its_brackets_written_there() {
         e.contains("the threads are selected after the aggregation pipe: '@| &second'"),
         "{e}"
     );
-    // a position beside other brackets is refused after either pipe,
+    // an ordinal predicate beside other brackets is refused after either pipe,
     // as `@| [cond][n]` is; at a step it refines as it did
     for pipe in ["@|", "|"] {
         let e = err(&format!(
             "def &mix: [::pages > 500][2]; /rows/* {pipe} &mix | ::name"
         ));
         assert!(
-            e.contains("holds a position beside other brackets ('[::pages > 500][2]')"),
+            e.contains("is an ordinal predicate beside other brackets ('[::pages > 500][2]')"),
             "{e}"
         );
     }
@@ -164,7 +164,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
             .unwrap_err()
             .to_string()
     };
-    // a literal is the position: in a predicate fragment at a step
+    // a literal is the ordinal: in a predicate fragment at a step
     // and after `@|`, in a query fragment, in a pipeline fragment
     assert_eq!(
         rows("def &nth($n): [$n]; /rows/*&nth(2)::name"),
@@ -199,7 +199,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
         rows("def &f($c): | [$c] | ::name; /rows/* | &f(::pages < 500)"),
         vec!["Emma"]
     );
-    // a position after the plain pipe is refused as the written one
+    // an ordinal predicate after the plain pipe is refused as the written one
     // is, in a predicate fragment and in a pipeline fragment
     let e = err("def &nth($n): [$n]; /rows/* | &nth(2) | ::name");
     assert!(
@@ -208,7 +208,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
     );
     let e = err("def &f($n): | [$n]; /rows/* | &f(2)");
     assert!(
-        e.contains("'&f' puts a position after the plain pipe ('| [2]')"),
+        e.contains("'&f' puts an ordinal predicate after the plain pipe ('| [2]')"),
         "{e}"
     );
     // on the iteration pipe it is the slice the written bracket is

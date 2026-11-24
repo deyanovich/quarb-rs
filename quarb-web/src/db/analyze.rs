@@ -202,14 +202,12 @@ pub fn index(store: &dyn SqlStore) -> Result<Vec<String>, String> {
     }
 }
 
-/// Pre-order ranks for a tree given as (id, parent, name): siblings
-/// in byte order of their names, depth from 1. Returns
-/// (id, parent, depth, rank).
 /// The tree's pre-order with siblings by pagerank descending, ties
 /// by name (spec: Quarb Readings, the web reading): a site's document
 /// order puts the most linked pages first at every level, so
 /// `//page[..10]` and every search result come most-linked first.
-/// Each node is (id, parent, name, pagerank).
+/// Each node is (id, parent, name, pagerank); depth counts from 1.
+/// Returns (id, parent, depth, rank).
 pub fn rank_tree(nodes: &[(i64, Option<i64>, String, f64)]) -> Vec<(i64, Option<i64>, i64, i64)> {
     let mut kids: HashMap<Option<i64>, Vec<usize>> = HashMap::new();
     for (i, (_, parent, _, _)) in nodes.iter().enumerate() {

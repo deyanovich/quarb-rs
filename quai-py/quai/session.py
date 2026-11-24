@@ -1,4 +1,4 @@
-"""The interactive session: a macro table where each accepted line
+"""The interactive session: a fragment table where each accepted line
 becomes ``def &N: <line> ;``, evaluated through the :mod:`quarb`
 engine.
 
@@ -18,7 +18,7 @@ import quarb
 class Session:
     def __init__(self, doc: "quarb.Document"):
         self.doc = doc
-        # The macro table as definition text, prepended to each query
+        # The fragment table as definition text, prepended to each query
         # so ``&N`` history resolves inline.
         self.defs_text = ""
         # Each line's output, captured at commit — what ``&N#`` replays.
@@ -32,7 +32,7 @@ class Session:
         return f"{self.defs_text}\n{line}"
 
     def eval(self, line: str) -> list:
-        """Run a line against the source with the current macro table
+        """Run a line against the source with the current fragment table
         prepended. Node results come back as locator strings, value
         results as typed Python values (dicts for records)."""
         return self.doc.values(self._combined(line))
@@ -40,7 +40,7 @@ class Session:
     def commit(self, line: str, snapshot: list) -> bool:
         """Register an accepted line as ``&N`` and capture its output as
         the frozen footprint for ``&N#``. Returns whether the line's
-        shape can be a macro body (so ``&N`` will resolve); either way
+        shape can be a fragment body (so ``&N`` will resolve); either way
         the line number advances so labels track what the user saw."""
         self.snapshots[self.line_no] = list(snapshot)
         # A space before the ``;`` terminator: a line ending in a ``::``
@@ -54,7 +54,7 @@ class Session:
 
     def _defs_ok(self, candidate: str) -> bool:
         # Validate by running the candidate table plus a reference to
-        # the new line; a parse error means it cannot be a macro body.
+        # the new line; a parse error means it cannot be a fragment body.
         try:
             self.doc.values(f"{candidate}&{self.line_no}")
             return True
@@ -67,7 +67,7 @@ class Session:
 
     def record_frozen(self, snapshot: list) -> None:
         """Record a frozen-recall line: it takes the next number and
-        keeps its own snapshot, but is not a referenceable macro body."""
+        keeps its own snapshot, but is not a referenceable fragment body."""
         self.snapshots[self.line_no] = list(snapshot)
         self.line_no += 1
 

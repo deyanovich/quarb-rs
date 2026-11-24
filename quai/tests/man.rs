@@ -72,12 +72,15 @@ fn man_is_a_line_of_the_session() {
     );
     // the one query of the session is line 1
     assert!(out.contains("def &1: = 1 + 1 ;"), "{out}");
-    // a word the manual lacks is told of, and the session goes on
+    // a word the manual lacks is told of as an error, on the error
+    // stream (it went to the output with no word before it), and the
+    // session goes on
     let (out, err, ok) = quai(&[], "man qqqq\n= 2 + 2\n:quit\n");
     assert!(
-        ok && out.contains("no command 'qqqq'") && out.contains("4"),
+        ok && err.contains("error: no command 'qqqq'") && out.contains("4"),
         "{out}{err}"
     );
+    assert!(!out.contains("qqqq"), "{out}");
 }
 
 /// The root word `version` (ruling 2026-11-21): from the shell and

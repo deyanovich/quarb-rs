@@ -72,7 +72,9 @@ pub enum Token {
     Caret,
     /// `#(` — the table literal's sigil (spec: The Table Kind).
     Hash,
-    /// `$` — leaf anchor.
+    /// `$` — the sigil of what a thread holds (`$.`, `$_`, `$THREAD`),
+    /// and the head of the iteration pipe, `$|`. (After a step it was the
+    /// leaf anchor, retired in 0.74.)
     Dollar,
     /// `::` — property projection.
     ColonColon,
@@ -144,6 +146,9 @@ pub enum Token {
     NotMatchEq,
     /// `*=` — substring containment.
     Contains,
+    /// `!*=` — the negated substring test, text does not contain
+    /// (ruling 2026-11-23).
+    NotContains,
     /// `->` — outgoing crosslink.
     ArrowOut,
     /// `<-` — incoming crosslink; `rounded` for the tail-colon
@@ -231,9 +236,9 @@ pub enum Token {
     Quant {
         min: usize,
         max: Option<usize>,
-        /// `{abs:2;3}` — a cost rule named before the bounds (spec:
-        /// Def. Cost Rule); `None` is the signed sum.
-        rule: Option<String>,
+        /// `{abs:2;3}` — a cost function named before the bounds (spec:
+        /// Def. Cost Function); `None` is the signed sum.
+        function: Option<String>,
     },
     /// `{.g}` glued to the aggregation pipe: the fold's selector
     /// (spec: The Pipeline, the fold by a regula), its text as
@@ -251,14 +256,14 @@ pub enum Token {
         /// `{*_km}` — the unit after the star's underscore, no
         /// bounds.
         unit: Option<String>,
-        /// `{abs:2_km;3_km}` — a cost rule named before the bounds.
-        rule: Option<String>,
+        /// `{abs:2_km;3_km}` — a cost function named before the bounds.
+        function: Option<String>,
     },
     /// `~(...)` — the inner regex pattern.
     Regex(String),
     /// `s/pat/repl/mods` — a substitution, lexed only in pipeline
-    /// position (directly after `|`), like the `/.../` regex literal
-    /// after `=~`. Elsewhere `s` is an ordinary name character run.
+    /// position (directly after `|`) and at the head of a call's
+    /// body. Elsewhere `s` is an ordinary name character run.
     Subst {
         pattern: String,
         replacement: String,
@@ -406,7 +411,7 @@ fn paren_unit(chars: &[char], i: usize) -> Option<(Vec<Token>, usize)> {
             b if !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit()) => {
                 vec![Token::Dollar, Token::Dollar, name(b)]
             }
-            // `((.N))` — the mark at position N (the push dot, as in
+            // `((.N))` — the mark of ordinal N (the push dot, as in
             // `$.N`); `((N))` is its heritage spelling.
             b if b.starts_with('.')
                 && b.len() > 1
@@ -535,6 +540,7 @@ impl Token {
             Token::MatchEq => spelled("=="),
             Token::NotMatchEq => spelled("!=="),
             Token::Contains => spelled("*="),
+            Token::NotContains => spelled("!*="),
             Token::ArrowOut => spelled("->"),
             Token::ArrowIn { .. } => spelled("<-"),
             Token::DashDash => spelled("--"),
@@ -565,7 +571,8 @@ impl Token {
             Token::Quant { .. } => "a quantifier".to_string(),
             Token::FoldSel { text, .. } => spelled(&format!("{{{text}}}")),
             Token::Budget { .. } => "a budget quantifier".to_string(),
-            Token::Regex(body) => spelled(&format!("~({body})")),
+            // (as it is written: `~(…)` is no regex since draft 166)
+            Token::Regex(body) => spelled(&format!("(/{body}/)")),
             Token::Subst { .. } => "a substitution".to_string(),
             Token::Name {
                 text, quoted: true, ..
@@ -791,7 +798,7 @@ fn regex_designator(chars: &[char], i: usize) -> Result<(String, usize)> {
 /// closing slash that is followed (when `mods` is allowed) by Perl
 /// modifiers and the closing paren; any other slash is literal, and
 /// `\/` is a literal slash. Modifiers fold into an inline flag
-/// group, as after `=~`. Returns the body and the index past the
+/// group. Returns the body and the index past the
 /// paren, or `None` when no such closer exists (the parens are then
 /// ordinary).
 fn regex_paren(chars: &[char], i: usize, mods: bool) -> Option<(String, usize)> {
@@ -1098,8 +1105,6 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 });
                 i += len;
             }
-            // A `/.../` regex literal on the right of `=~` / `!~`,
-            // where `/` cannot be a step. Elsewhere `/` is navigation.
             // `s/pat/repl/mods` directly after a pipe — the
             // substitution command — or at the head of a call's body,
             // after its `(` or an argument separator (`map(s/, m$//)`,
@@ -1562,6 +1567,16 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 });
                 i += 4;
             }
+            // `!*=` — the negated substring test (ruling 2026-11-23:
+            // "add !*="), one operator, as `!<<=` stands beside `<<=`.
+            // Nothing that lexed held the three characters: `*=`
+            // takes a space on both sides, so `!` before it was an
+            // error.
+            '!' if at(i + 1) == Some('*') && at(i + 2) == Some('=') => {
+                binary("!*=", glued && !opens, at(i + 3))?;
+                tokens.push(Token::NotContains);
+                i += 3;
+            }
             '!' if at(i + 1) == Some('~') => {
                 return Err(QuarbError::lex(
                     "'!~' is retired: the pattern comparison is '!==' ('!== (/…/)')",
@@ -1938,7 +1953,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             // none). The digraph lexes as `[` and the `)` that
             // balances it as `]`, so the parser sees one predicate
             // syntax and unparse prints the canonical brackets —
-            // the index forms included: an index is a positional
+            // the index forms included: an index is an ordinal
             // predicate, one bracket family. The digraph is never
             // two tokens today: no expression
             // begins with `?`, and the conditional's `?=` always
@@ -1967,7 +1982,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             }
             // `.n*(.x)(body)` / `.n@(.x)(body)` — the partition push's
             // selector in its rounded form: the parenthesis after the
-            // sigil whose content is a capsa reference and which a
+            // sigil whose content is a thread reference and which a
             // second parenthesis, the body's, follows
             '(' if matches!(tokens.as_slice(), [.., Token::PushAt])
                 && at(i + 1) == Some('.')
@@ -2123,7 +2138,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 tokens.push(Token::Quant {
                     min,
                     max,
-                    rule: None,
+                    function: None,
                 });
                 i = next;
             }
@@ -2480,17 +2495,18 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 i += len + 2;
             }
             '{' => {
-                // a cost rule named before the bounds: `{abs:2_km;3_km}`
-                // (spec: Def. Cost Rule)
-                let (rule, body) = read_cost_rule(&chars, i + 1)?;
-                if let Some((unit, next)) = read_star_unit(&chars, body, '}', rule.as_deref())? {
+                // a cost function named before the bounds: `{abs:2_km;3_km}`
+                // (spec: Def. Cost Function)
+                let (function, body) = read_cost_function(&chars, i + 1)?;
+                if let Some((unit, next)) = read_star_unit(&chars, body, '}', function.as_deref())?
+                {
                     // the star-unit brace `{*_km}` / `{min:*_m}` (ruling
                     // 2026-11-08): the dimension named, no bounds
                     tokens.push(Token::Budget {
                         floor: None,
                         ceiling: None,
                         unit: Some(unit),
-                        rule,
+                        function,
                     });
                     i = next;
                 } else if budget_body(&chars, body, '}') {
@@ -2499,18 +2515,20 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                         floor,
                         ceiling,
                         unit: None,
-                        rule,
+                        function,
                     });
                     i = next;
                 } else {
                     let (min, max, next) = read_quantifier(&chars, body, '}')?;
-                    tokens.push(Token::Quant { min, max, rule });
+                    tokens.push(Token::Quant { min, max, function });
                     i = next;
                 }
             }
+            // (a character the language has no reading of: it was
+            // "not yet supported", the words of a feature on its way)
             other => {
-                return Err(QuarbError::unsupported(format!(
-                    "operator '{other}' is not implemented yet"
+                return Err(QuarbError::lex(format!(
+                    "'{other}' is no character of the query language: quote it inside a string"
                 )));
             }
         }
@@ -2923,14 +2941,14 @@ fn read_interpolated(chars: &[char], start: usize) -> Result<(Vec<InterpPart>, u
 /// number of", as in `(->road)*`). Returns the unit and the index
 /// past the closer; `None` for any other body. Refused, with the
 /// pointer: the bare unit of draft.219 (`{_km}` → `{*_km}`; with
-/// `rule`, `{min:_m}` → `{min:*_m}`), the star alone (`{*}` is the
+/// `function`, `{min:_m}` → `{min:*_m}`), the star alone (`{*}` is the
 /// step's star), a star beside a `;` (a star takes no bound, since a
 /// bound's own unit names the dimension), and a star naming no unit.
 fn read_star_unit(
     chars: &[char],
     start: usize,
     close: char,
-    rule: Option<&str>,
+    function: Option<&str>,
 ) -> Result<Option<(String, usize)>> {
     let mut k = start;
     let mut body = String::new();
@@ -2949,7 +2967,7 @@ fn read_star_unit(
     if !sides.iter().any(opens) {
         return Ok(None);
     }
-    let prefix = rule.map(|r| format!("{r}:")).unwrap_or_default();
+    let prefix = function.map(|r| format!("{r}:")).unwrap_or_default();
     let starred = sides.iter().find(|s| s.starts_with('*'));
     let Some(star) = starred else {
         // `{_km}` — the bare unit of draft.219, respelled
@@ -3006,11 +3024,11 @@ fn read_star_unit(
 /// `_` or a space and a unit's letters — on at least one side,
 /// nothing else (`;100_km`, `10_km;100_km`, `2_h;`, `-200_m;`). A
 /// bare count body is not.
-/// A cost rule's name and colon at the start of a brace body
-/// (`abs:`, `rise:`, `fall:`, `max:`, `min:`): the rule and where the
-/// bounds begin; no rule, the body as it stands. `::` is a projection,
-/// never a rule.
-fn read_cost_rule(chars: &[char], start: usize) -> Result<(Option<String>, usize)> {
+/// A cost function's name and colon at the start of a brace body
+/// (`abs:`, `rise:`, `fall:`, `max:`, `min:`): the function and where the
+/// bounds begin; no function, the body as it stands. `::` is a projection,
+/// never a function.
+fn read_cost_function(chars: &[char], start: usize) -> Result<(Option<String>, usize)> {
     let mut k = start;
     let mut name = String::new();
     while let Some(&c) = chars.get(k) {
@@ -3024,7 +3042,7 @@ fn read_cost_rule(chars: &[char], start: usize) -> Result<(Option<String>, usize
     if name.is_empty() || chars.get(k) != Some(&':') || chars.get(k + 1) == Some(&':') {
         return Ok((None, start));
     }
-    if crate::syntax::ast::CostRule::parse(&name).is_none() {
+    if crate::syntax::ast::CostFunction::parse(&name).is_none() {
         return Err(QuarbError::lex(format!(
             "'{name}:' names no cost function: a brace takes abs (the total variation), rise (the \
              total ascent), fall (the total descent), max or min before its bounds, \
@@ -3427,7 +3445,7 @@ mod quant_tests {
         // a bound is a signed quantity (ruling 2026-11-07)
         assert!(matches!(
             lex("{min:-200_m;}").unwrap().as_slice(),
-            [Token::Budget { floor: Some(f), ceiling: None, unit: None, rule: Some(r) }]
+            [Token::Budget { floor: Some(f), ceiling: None, unit: None, function: Some(r) }]
                 if f == "-200_m" && r == "min"
         ));
         assert!(matches!(
@@ -3439,11 +3457,11 @@ mod quant_tests {
         // draft.219 and the star alone are refused with pointers
         assert!(matches!(
             lex("{*_km}").unwrap().as_slice(),
-            [Token::Budget { floor: None, ceiling: None, unit: Some(u), rule: None }] if u == "km"
+            [Token::Budget { floor: None, ceiling: None, unit: Some(u), function: None }] if u == "km"
         ));
         assert!(matches!(
             lex("{min:*_t}").unwrap().as_slice(),
-            [Token::Budget { floor: None, ceiling: None, unit: Some(u), rule: Some(r) }]
+            [Token::Budget { floor: None, ceiling: None, unit: Some(u), function: Some(r) }]
                 if u == "t" && r == "min"
         ));
         assert!(matches!(
@@ -3477,7 +3495,7 @@ mod quant_tests {
                 Token::Quant {
                     min: 2,
                     max: Some(2),
-                    rule: None
+                    function: None
                 }
             ]
         );
@@ -3688,7 +3706,7 @@ mod glued_operator_tests {
         );
         // The spellings do not mix within one pair.
         assert!(lex("/x(?::a = 1]").is_err());
-        // An index is a positional predicate: the alias covers it.
+        // An index is an ordinal predicate: the alias covers it.
         assert_eq!(lex("(?1)").unwrap().len(), 3);
         // A regex body is raw: `(?i)` is an inline flag, not a
         // predicate.
@@ -3945,7 +3963,7 @@ mod glued_operator_tests {
             vec![Token::Quant {
                 min: 2,
                 max: Some(3),
-                rule: None
+                function: None
             }]
         );
         assert_eq!(
@@ -3953,7 +3971,7 @@ mod glued_operator_tests {
             vec![Token::Quant {
                 min: 2,
                 max: Some(2),
-                rule: None
+                function: None
             }]
         );
         assert_eq!(
@@ -3961,7 +3979,7 @@ mod glued_operator_tests {
             vec![Token::Quant {
                 min: 2,
                 max: None,
-                rule: None
+                function: None
             }]
         );
         assert!(lex("(+2;3}").is_err());

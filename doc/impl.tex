@@ -1379,7 +1379,8 @@ root-anchored sequence of steps, each an axis followed by a name:
     and XPath following/preceding-sibling \\
 \texttt{//?}, \texttt{//!}, \texttt{\textbackslash\textbackslash?}, \texttt{\textbackslash\textbackslash!}
   & \live proximal (nearest) / distal (farthest) reach \\
-\texttt{\textasciicircum}, \texttt{name\$} & \live root anchor / leaf anchor \\
+\texttt{\textasciicircum} & \live root anchor (the leaf anchor
+  \texttt{name\$} is retired in 0.74: the test \texttt{[:is-leaf]}) \\
 \texttt{*}, \texttt{*.rs}, \texttt{\textasciitilde(re)}
   & \live wildcard, glob, and regex name matching \\
 \texttt{<code>}, \texttt{<a|b>}, \texttt{<a><b>}
@@ -1439,24 +1440,40 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{min\_by}/\texttt{max\_by}, \texttt{top}/\texttt{bottom};
     capsa-preserving, missing keys do not compete), whole-context
     positional selection, and per-capsa filters \\
-\texttt{| .k(::k) @|{.k} top(2, ::v)}, \texttt{\$ORD}
+\texttt{| .k(::k) @|{.k} top(2, ::v)}, \texttt{\$THREAD}
   & \live the fold by a regula (one partition per value of the
     pushed key, the command per partition; nothing is pushed on the
     folded thread, the folding regula stays where it was pushed and
     a reduction keeps it with what its inputs share, each member
     holding the group's value there, ruling 2026-11-10;
     \texttt{group} retired 2026-11-04),
-    \texttt{ungroup} for windows, and the ordinal operand
-    (\texttt{\$ORD}, \texttt{\$ord} until 0.73: the position in the
-    current context, scope-threaded into filters; in a value's
-    brackets it may stand in arithmetic, \texttt{@\_[\$ORD - 1]},
-    which \texttt{position\_expr} reads as a position before any
-    other index form) \\
+    \texttt{ungroup} for windows, and the three ordinal operands
+    (ruling 2026-11-23; one word until 0.74, \texttt{\$ORD} in 0.73
+    and \texttt{\$ord} before): \texttt{\$THREAD}, the ordinal of
+    the thread at the top of the query (\texttt{Scope::top}; at a
+    step the thread taking it, which the walk numbers and
+    \texttt{apply\_predicates} reads once); \texttt{\$thread}, the
+    thread's number among those that parentheses have in flight
+    (\texttt{Scope::ordinal}; inside a group the walks of one
+    repetition, the exact walk's, under a count and under a cost
+    budget alike: a group whose body reads the word,
+    \texttt{local\_ordinal::group\_reads\_thread}, is walked in
+    none of the shorter forms, the set walk, the merge under an
+    acyclic promise, the search by total, each of which has fewer
+    walks in flight; a push inside a group reads both thread
+    ordinals); \texttt{\$ord}, the ordinal within
+    a condition in brackets or an iteration pipe
+    (\texttt{Scope::ord}, read outward through \texttt{outer}).
+    The two in lower case are checked after the parse
+    (\texttt{syntax::local\_ordinal}). In a value's brackets an
+    ordinal may stand in arithmetic,
+    \texttt{@\_[\$THREAD - 1]}, which \texttt{position\_expr}
+    reads as a position before any other index form) \\
 \texttt{| \%.}, \texttt{qua q.quarb}
   & \live the register record view (named regs as a record: the
     row-wise table view, subsuming the planned \texttt{@.|}) and
     reflection: \texttt{.quarb} files open as the query's own arbor
-    (\texttt{quarb::reflect}; vocabulary locked v1, enforced by the
+    (\texttt{quarb::reflect}; vocabulary locked, v5 with 0.74, enforced by the
     conformance corpus in \texttt{tests/vocabulary.rs}, version on
     the root as \texttt{:::vocabulary}) \\
 \texttt{def \&f(\$x): ...;}, \texttt{\&f(::age)},
@@ -1715,8 +1732,9 @@ root-anchored sequence of steps, each an axis followed by a name:
 \texttt{.c(\^{}/row[::k = \$\$.k] @| count)},
 \texttt{| \%(\$\$1/name::; /amt::)}
   & \live correlated subqueries: the capsa is shared, so
-    \texttt{\$.name}, \texttt{\$\_} and \texttt{\$ORD} read the same
-    register inside a body; \texttt{\$\$\_\_} is the invoking
+    \texttt{\$.name} and \texttt{\$\_} read the same register inside
+    a body (and \texttt{\$THREAD} the thread that entered, the top
+    one through nested bodies); \texttt{\$\$\_\_} is the invoking
     position (\texttt{\$\$\_\_::prop}, \texttt{\$\$\_\_/child::x}),
     one query body out and no further, \texttt{\$\$\_} the position
     and \texttt{\$\$0} the driver of a join condition (2026-10-18;
@@ -2518,7 +2536,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{with\_steps\_base}); refused after an aggregation or a
     fold, where a thread stands for many paths
     (\texttt{lose\_path}). The globals of the language are in
-    capitals (\texttt{\$ORD}, \texttt{\$STEPS}), so a parameter in
+    capitals (\texttt{\$THREAD}, \texttt{\$STEPS}), so a parameter in
     capitals is refused where it is declared
     (\texttt{refuse\_capitals}) and an unknown one where it is
     read. \texttt{-.} is the monus, the subtraction that stops at
@@ -2589,7 +2607,13 @@ root-anchored sequence of steps, each an axis followed by a name:
     opening bracket. The negated containments \texttt{!<<=} and
     \texttt{!>>=} are tokens and comparison operators of their own
     (\texttt{CmpOp::NotWithin}, \texttt{NotEncloses}), the negation
-    of the whole containment in \texttt{operand::holds}. The node
+    of the whole containment in \texttt{operand::holds}. The
+    negated substring test \texttt{!*=} is one more
+    (\texttt{CmpOp::NotContains}, ruling 2026-11-23): the negation
+    of the whole \texttt{*=} in \texttt{compare} and in
+    \texttt{holds}, printed as \texttt{!== *"x"*} under
+    \texttt{--expand} where the right side is a literal, and not
+    pushed to a source. The node
     overwrite takes \texttt{++?} (\texttt{Form::rewrite}): a
     property the node carries ends its arm before anything is
     written \\

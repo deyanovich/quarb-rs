@@ -31,7 +31,7 @@ pub struct Item {
     pub label: String,
     /// "command" | "accessor" | "child" | "property" | "trait": the
     /// word an editor shows beside the label (ruling 2026-11-10: what
-    /// stands after a pipe is a command, whichever pipe; a capsa
+    /// stands after a pipe is a command, whichever pipe; a thread
     /// accessor is an accessor)
     pub kind: &'static str,
 }
@@ -164,7 +164,7 @@ mod tests {
     }
 
     /// Ruling 2026-11-10: what stands after a pipe is a command,
-    /// whichever pipe, and a capsa accessor is an accessor; no item
+    /// whichever pipe, and a thread accessor is an accessor; no item
     /// says "function", "aggregate" or "register".
     #[test]
     fn completions_are_labelled_by_the_ruled_words() {

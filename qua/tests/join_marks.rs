@@ -86,7 +86,7 @@ fn the_mark_names_the_witness() {
 
 #[test]
 fn a_join_mark_is_a_mark() {
-    // it takes the next position after the driver's marks, the
+    // it takes the next ordinal after the driver's marks, the
     // joined expressions in their order; `$$.` is the latest
     assert_eq!(
         values(
@@ -105,7 +105,7 @@ fn a_join_mark_is_a_mark() {
         ),
         ["%(n = 2; y = 1928)"]
     );
-    // a condition reads an earlier joined expression by position too
+    // a condition reads an earlier joined expression by ordinal too
     assert_eq!(
         values(
             "/tracks/*[::secs > 1000] .t \
@@ -118,7 +118,7 @@ fn a_join_mark_is_a_mark() {
     // the parse-time count includes the join marks
     assert!(
         refused("/tracks/* .t <=> /albums/*[::id = $$.t::album_id] .al | %(n = $$.3::title)")
-            .contains("no mark at position '.3'; the query marks 2 nodes")
+            .contains("no mark has the ordinal '.3'; the query marks 2 nodes")
     );
     // a bare mark files the witness with no name
     assert_eq!(
@@ -231,7 +231,7 @@ fn the_plain_join_tells_of_the_mark_it_chose() {
         outcome("/albums/* .al <=> /tracks/*[::album_id = $$.al::id] .t @| [$$.t] | $$.al::title");
     assert_eq!(rows.len(), 4);
     assert!(told.is_empty(), "{told:?}");
-    // a read of the node side by position reads every marked witness
+    // a read of the node side by ordinal reads every marked witness
     let (_, told) = outcome("/albums/* .al <=> /tracks/*[::album_id = $$.al::id] .t | $$.2::title");
     assert!(told[0].contains("SEVERAL_WITNESSES ($$.t)"), "{told:?}");
 }
@@ -257,7 +257,7 @@ fn the_mark_that_ends_the_expression_is_the_join_mark() {
                <=> /artists/*[::id = $$.w::id] \
              | $$.x::title",
         )
-        .contains("'.x' is filed inside joined expression #1 and is that expression's own"),
+        .contains("'.x' is pushed inside joined expression #1 and is that expression's own"),
     );
     // which its own pipeline reads
     assert_eq!(
@@ -286,7 +286,7 @@ fn what_a_join_mark_refuses() {
     // the name is new
     assert!(
         refused("/tracks/* .t <=> /albums/*[::id = $$.t::album_id] .t | count").contains(
-            "the mark '.t' of joined expression #1 is already filed before it: \
+            "the mark '.t' of joined expression #1 is already pushed before it: \
              a joined node's mark takes a name of its own"
         )
     );
@@ -295,12 +295,12 @@ fn what_a_join_mark_refuses() {
             "/tracks/* .t <=> /albums/*[::id = $$.t::album_id] .al \
              <=> /artists/*[::id = $$.al::artist_id] .al | count"
         )
-        .contains("the mark '.al' of joined expression #2 is already filed before it")
+        .contains("the mark '.al' of joined expression #2 is already pushed before it")
     );
     // a name pushed before the join counts, one pushed after does not
     assert!(
         refused("/tracks/* | .al(::title) <=> /albums/*[::id = $$0::album_id] .al | count")
-            .contains("is already filed before it")
+            .contains("is already pushed before it")
     );
     assert_eq!(
         values(
@@ -335,8 +335,9 @@ fn what_a_join_mark_refuses() {
         "/tracks/* .t <=> /albums .x /*[::id = $$.t::album_id && $$.x] | count",
     ] {
         assert!(
-            refused(q)
-                .contains("'.x' is filed inside joined expression #1 and is that expression's own"),
+            refused(q).contains(
+                "'.x' is pushed inside joined expression #1 and is that expression's own"
+            ),
             "{q}"
         );
     }

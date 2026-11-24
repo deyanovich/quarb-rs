@@ -1,5 +1,5 @@
 //! The session memory (spec: Capsa Operations, "Session memory",
-//! draft 166): `| ,name` files the topic for the rest of the session,
+//! draft 166): `| ,name` pushes the topic for the rest of the session,
 //! `$,name` reads it wherever a register stands, `%,` is the whole
 //! memory as a record; the push gathers; an unknown name refuses
 //! saying which memory it looked in.
@@ -47,7 +47,7 @@ impl Session {
 #[test]
 fn a_session_push_files_a_value_the_session_reads_back() {
     let s = Session::new();
-    // one thread files its topic; the push leaves the cursor untouched
+    // one thread pushes its topic; the push leaves the cursor untouched
     assert_eq!(s.one("= 41 | ,a | $_ + 1"), "42");
     assert_eq!(s.one("= $,a"), "41");
     assert_eq!(s.one("= $,a + 1"), "42");
@@ -58,14 +58,14 @@ fn a_session_push_files_a_value_the_session_reads_back() {
         vec!["@(1; 2; 3)"; 3]
     );
     assert_eq!(s.one("= $,ns | sum"), "6");
-    // the whole memory as a record, in the order filed; a reassignment
+    // the whole memory as a record, in the order pushed; a reassignment
     // replaces
     assert_eq!(s.one("= %,"), "%(a = 41; ns = @(1; 2; 3))");
     assert_eq!(s.one("= 7 | ,a | %, | :a"), "7");
-    // a quarq filed is recalled with the splice; the rounded read
+    // a quarq pushed is recalled with the splice; the rounded read
     assert_eq!(s.one("= q(* 101.2) | ,g | @(1; 2) | map(&$,g)[2]"), "202.4");
     assert_eq!(s.one("= (,a) + 1"), "8");
-    // a table filed keeps its index, and the register memory is apart
+    // a table pushed keeps its index, and the register memory is apart
     assert_eq!(
         s.one("= #(@(date; A); %(2013-01-01; 1); %(2013-01-02; 2)) | #(-i=:date) | ,df | $,df:A"),
         "%(2013-01-01 = 1; 2013-01-02 = 2)"

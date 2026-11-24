@@ -93,10 +93,6 @@ pub(crate) fn site_path(url: &url::Url, base: &url::Url) -> Option<String> {
     Some(p.to_string())
 }
 
-/// Every hyperlink in the page's body, in document order, with
-/// its anchor text and the lemma of the nearest preceding
-/// heading — the crawler's view, complete where the text level's
-/// prose refs are selective.
 /// One anchor as the walk found it.
 pub(crate) struct Found {
     pub href: String,
@@ -314,6 +310,10 @@ pub(crate) fn redirect_target(doc: &scraper::Html) -> Option<String> {
     None
 }
 
+/// Every hyperlink in the page's body, in document order, with
+/// its anchor text and the lemma of the nearest preceding
+/// heading — the crawler's view, complete where the text level's
+/// prose refs are selective.
 pub(crate) fn dom_links(html: &str) -> (Option<String>, Vec<Found>) {
     use scraper::{Html, Node, Selector};
     let doc = Html::parse_document(html);

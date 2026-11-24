@@ -138,7 +138,7 @@ pub struct CalendarDate {
     /// The era's code (`reiwa`, `ce`, `ah`), None where the calendar
     /// has no eras.
     pub era: Option<String>,
-    /// The month's ordinal position in its year, from 1.
+    /// The month's ordinal in its year, from 1.
     pub month: u8,
     /// The CLDR month code: `M01`…`M13`, `M05L` for a leap month.
     pub code: String,
@@ -231,7 +231,7 @@ pub fn days_from_code(
     icu::days_from_code(calendar, era, year, code, day)
 }
 
-/// [`days_from_code`] by the month's ordinal position instead of
+/// [`days_from_code`] by the month's ordinal instead of
 /// its code: the month of that position in that year, leap months
 /// counted in their place.
 pub fn days_from_ordinal(

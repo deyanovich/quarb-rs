@@ -46,7 +46,7 @@ pub enum RedisError {
     #[error("redis: {0}")]
     Api(String),
     #[error("redis target: {0} (expected redis://[USER:PASS@]HOST[:PORT][/DB])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> RedisError {
@@ -168,7 +168,7 @@ impl RedisAdapter {
     /// namespace tree (sorted — SCAN order is not deterministic).
     pub fn connect(target: &str) -> Result<Self, RedisError> {
         if !target.starts_with("redis://") && !target.starts_with("rediss://") {
-            return Err(RedisError::Target(quarb::target::redact(target)));
+            return Err(RedisError::Target(quarb::target::Quoted::of(target)));
         }
         let (url, scan) = match target.split_once('?') {
             Some((u, q)) => (

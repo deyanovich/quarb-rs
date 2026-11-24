@@ -196,7 +196,7 @@ impl PlannedStep {
     /// A bare step: one child by its literal name, nothing tested —
     /// the way into a container, which costs nothing to price and
     /// which no store estimates on its own.
-    pub fn is_bare_hop(&self) -> bool {
+    pub fn is_bare_step(&self) -> bool {
         self.axis == Some(PlanAxis::Child)
             && self.name.is_some()
             && self.predicates == 0
@@ -225,14 +225,14 @@ pub struct BranchPlan {
 impl BranchPlan {
     /// The branch's cost: its steps' estimates composed in order
     /// ([`Estimate::then`]); unknown when a step that reads has no
-    /// estimate. A bare step ([`PlannedStep::is_bare_hop`]) with
+    /// estimate. A bare step ([`PlannedStep::is_bare_step`]) with
     /// none is free: the way into a container is not a read.
     pub fn estimate(&self) -> Option<Estimate> {
         let mut acc: Option<Estimate> = None;
         for s in &self.steps {
             let e = match &s.estimate {
                 Some(e) => e,
-                None if s.is_bare_hop() => continue,
+                None if s.is_bare_step() => continue,
                 None => return None,
             };
             acc = Some(match acc {
@@ -394,8 +394,6 @@ fn write_estimate(w: &mut String, e: &Estimate) {
     );
 }
 
-/// A kaiv string literal: quoted when it holds anything a bare
-/// value would misread.
 /// A value line's text. The payload is a verbatim document
 /// (`.!verbatim`): what stands between `=` and end-of-line is the
 /// value, no quoting, no escapes, `$` a plain character. A value is

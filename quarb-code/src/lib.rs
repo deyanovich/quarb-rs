@@ -359,9 +359,6 @@ impl CodeModel {
     }
 }
 
-/// The trailing identifier of a callee text — `Type::method`,
-/// `obj.method`, and `path.to.f` all resolve by their last
-/// segment.
 /// The segment before the callee's last one (`Type` in
 /// `Type::new`, `obj` in `obj.method`), when the callee is
 /// qualified; the receiver keywords (`self`, `this`, `super`,
@@ -379,6 +376,9 @@ fn qualifier(callee: &str) -> Option<&str> {
     (!matches!(q, "self" | "this" | "super" | "crate" | "Self")).then_some(q)
 }
 
+/// The trailing identifier of a callee text — `Type::method`,
+/// `obj.method`, and `path.to.f` all resolve by their last
+/// segment.
 fn trailing_ident(callee: &str) -> Option<&str> {
     let end = callee.trim_end_matches(['!', '?']);
     let start = end

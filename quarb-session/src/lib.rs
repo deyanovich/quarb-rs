@@ -1,6 +1,6 @@
 //! The backend-agnostic interactive Quarb session.
 //!
-//! The session logic — the `&N` / `&N!` / `&N#` macro history, its
+//! The session logic — the `&N` / `&N!` / `&N#` fragment history, its
 //! resolution, and rendering coordination — is pure and depends on
 //! two pluggable seams:
 //!
@@ -70,7 +70,31 @@ impl MountSpec {
     }
 }
 pub use local::LocalExecutor;
-pub use session::Session;
+pub use session::{Session, history_head};
+
+/// What this build of the session reads, by the features it was
+/// built with: the words a host's `version` says. (The browser's
+/// session wrote the sentence by hand, where a change of its
+/// features would not move it.)
+pub fn readers() -> Vec<&'static str> {
+    let mut readers = vec!["the text formats"];
+    if cfg!(feature = "sqlite") {
+        readers.push("SQLite");
+    }
+    if cfg!(feature = "xlsx") {
+        readers.push("workbooks");
+    }
+    if cfg!(feature = "archives") {
+        readers.push("archives");
+    }
+    if cfg!(feature = "docx") {
+        readers.push("docx");
+    }
+    if cfg!(feature = "odt") {
+        readers.push("odt");
+    }
+    readers
+}
 pub use source::Source;
 #[cfg(feature = "native")]
 pub use store::FileStore;
@@ -117,7 +141,7 @@ impl Cell {
 /// The materialization + query substrate. Implementations run a query
 /// against a standing arbor and return rendered [`Cell`]s.
 ///
-/// `query` is the whole text to run — the session prepends its macro
+/// `query` is the whole text to run — the session prepends its fragment
 /// table (`def &N: …;`) so history resolves inline, which also lets it
 /// cross a process boundary (the daemon) as plain text.
 pub trait Executor {

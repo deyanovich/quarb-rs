@@ -29,7 +29,7 @@ pub enum FalkorError {
     #[error("falkordb: {0}")]
     Api(String),
     #[error("falkordb target: {0} (expected falkor://[USER:PASS@]HOST[:PORT]/GRAPH[?key=PROP])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> FalkorError {
@@ -159,7 +159,7 @@ impl FalkorAdapter {
         } else if let Some(r) = target.strip_prefix("falkors://") {
             ("rediss", r)
         } else {
-            return Err(FalkorError::Target(target.to_string()));
+            return Err(FalkorError::Target(quarb::target::Quoted::of(target)));
         };
         let (rest, query) = match rest.split_once('?') {
             Some((r, q)) => (r, Some(q)),
@@ -168,7 +168,7 @@ impl FalkorAdapter {
         let (hostpart, graph) = rest
             .rsplit_once('/')
             .filter(|(_, g)| !g.is_empty())
-            .ok_or_else(|| FalkorError::Target(target.to_string()))?;
+            .ok_or_else(|| FalkorError::Target(quarb::target::Quoted::of(target)))?;
         let key = query.and_then(|q| {
             q.split('&')
                 .find_map(|kv| kv.strip_prefix("key=").map(str::to_string))

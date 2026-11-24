@@ -84,7 +84,9 @@ fn a_list_of_one_structure_is_not_opened() {
 }
 
 /// The rows of a table and of a record of columns are a list, of one
-/// row too; a record that is no columns has no row reading, as before.
+/// row too; a record that is no columns is the list of that one
+/// record (spec, Lists: "a value that is no list is the list of that
+/// one value"; it was refused until the review of 2026-11-23).
 #[test]
 fn the_rows_of_a_structure_are_a_list_of_one_row_too() {
     assert_eq!(values("= #(@(a; b); %(1; 2)) | @"), ["@(%(a = 1; b = 2))"]);
@@ -93,10 +95,7 @@ fn the_rows_of_a_structure_are_a_list_of_one_row_too() {
         ["@(%(a = 1; b = 3))"]
     );
     assert_eq!(values("= %(a = @(1; 2); b = @(3; 4)) | @ | count"), ["2"]);
-    assert!(
-        refusal("= %(a = 1; b = 2) | @")
-            .contains("a record reads as rows when every field is a list"),
-    );
+    assert_eq!(values("= %(a = 1; b = 2) | @"), ["@(%(a = 1; b = 2))"]);
     assert!(refusal("/*[1] | @").contains("a node has no row reading"));
 }
 

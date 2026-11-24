@@ -17,14 +17,14 @@ fn shop() -> JsonAdapter {
               {"id": 2,   "name": "Twain",  "tags": ["novel", "river"]},
               {"id": "3", "name": "Homer",  "tags": ["epic"]},
               {"id": 2,   "name": "Clemens","tags": []},
-              {"id": 4.0, "name": "Gibbon", "tags": ["history"]}],
+              {"id": 4.0, "name": "Dante",  "tags": ["poem"]}],
             "books": [
               {"title": "Emma",        "author_id": 1,    "tag": "novel"},
               {"title": "Tom Sawyer",  "author_id": 2,    "tag": "river"},
               {"title": "The Iliad",   "author_id": 3,    "tag": "epic"},
               {"title": "Anonymous",   "author_id": null, "tag": "none"},
               {"title": "Orphan",      "author_id": 99,   "tag": "novel"},
-              {"title": "Decline",     "author_id": "4",  "tag": "history"}]}"#,
+              {"title": "Commedia",    "author_id": "4",  "tag": "poem"}]}"#,
     )
     .unwrap()
 }
@@ -73,7 +73,7 @@ fn the_inner_join_keeps_the_first_witness_in_document_order() {
             r#"%(title = "Emma"; a = "Austen")"#,
             r#"%(title = "Tom Sawyer"; a = "Twain")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
-            r#"%(title = "Decline"; a = "Gibbon")"#,
+            r#"%(title = "Commedia"; a = "Dante")"#,
         ]
     );
 }
@@ -91,7 +91,7 @@ fn the_equality_may_stand_either_way_round_and_beside_other_conditions() {
             r#"%(title = "Emma"; a = "Austen")"#,
             r#"%(title = "Tom Sawyer"; a = "Clemens")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
-            r#"%(title = "Decline"; a = "Gibbon")"#,
+            r#"%(title = "Commedia"; a = "Dante")"#,
         ]
     );
 }
@@ -109,7 +109,7 @@ fn the_outer_join_keeps_the_unmatched_with_a_null_witness() {
             r#"%(title = "The Iliad"; a = "Homer")"#,
             r#"%(title = "Anonymous"; a = null)"#,
             r#"%(title = "Orphan"; a = null)"#,
-            r#"%(title = "Decline"; a = "Gibbon")"#,
+            r#"%(title = "Commedia"; a = "Dante")"#,
         ]
     );
 }
@@ -127,7 +127,7 @@ fn a_list_valued_property_joins_by_membership() {
             r#"%(title = "Tom Sawyer"; a = "Twain")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
             r#"%(title = "Orphan"; a = "Austen")"#,
-            r#"%(title = "Decline"; a = "Gibbon")"#,
+            r#"%(title = "Commedia"; a = "Dante")"#,
         ]
     );
 }

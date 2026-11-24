@@ -30,10 +30,18 @@ pub struct Run {
     /// Raise the debug diagnostics (`--diagnostics=debug`).
     pub debug: bool,
     pub reproducible: bool,
+    /// Mounted-document roots by external-reference identifier
+    /// (fragment-stripped), consulted when a property references
+    /// another document (`::href-->`).
     pub ref_targets: HashMap<String, NodeId>,
     pub collation: Option<String>,
     pub bonds: Option<Rc<dyn crate::value::ambient::SentenceBonds>>,
+    /// A bound the static plan is held to before the run
+    /// ([`crate::graph::plan::Budget`]): a query whose estimate exceeds it
+    /// is refused without running.
     pub budget: Option<Budget>,
+    /// Report the static plan in the [`crate::Outcome`] (always
+    /// reported when a budget is set).
     pub plan: bool,
     pub topic: Option<Value>,
     pub environments: Vec<crate::pipeline::env::Environment>,

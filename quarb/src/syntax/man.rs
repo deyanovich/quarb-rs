@@ -81,7 +81,6 @@ pub fn declares_long(written: &str, long: &str) -> bool {
         .is_some_and(|longs| longs.iter().any(|l| l == long))
 }
 
-/// Whether the built-in's rows list `--of`, under the notation.
 /// Whether the command always spreads one value into several
 /// (`words`, `split`, `lines`): every signature of its row answers
 /// `…`. A bracket written on such a command reads the list of what
@@ -97,6 +96,7 @@ pub fn always_spreads(name: &str) -> bool {
     })
 }
 
+/// Whether the built-in's rows list `--of`, under the notation.
 pub fn takes_of_by_signature(name: &str) -> Option<bool> {
     options_of(name).map(|opts| opts.iter().any(|o| o.long.as_deref() == Some("--of")))
 }
@@ -419,9 +419,19 @@ impl Glyph {
             /// `⟨5⟩_⟨km⟩`) opens with a digit: `t_score` is a
             /// command's name, no quantity (`man sort_by` printed
             /// the quantity literal's page under its own).
+            ///
+            /// A part that stands first or last in the glyph, with
+            /// no mark of the glyph on one side of it, is one word:
+            /// it holds no white space and no pipe (`edge`). It took
+            /// any text, so `$THREAD + 1` was the page of the
+            /// fragment parameter `$⟨p⟩`, and `| [cond]` that of a
+            /// command's brackets, `⟨cmd⟩[⟨i⟩]`. A part between two
+            /// marks is an expression and takes any text, as the
+            /// condition of `@| [⟨cond⟩]` does.
             Var {
                 digits: bool,
                 number: bool,
+                edge: bool,
             },
             /// An open body (`␣`): anything, nothing included.
             Body,
@@ -434,7 +444,11 @@ impl Glyph {
                 ('⟩', Some(n)) => {
                     let digits = matches!(n.as_str(), "N" | "n" | "k" | "m");
                     let number = !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
-                    parts.push(Part::Var { digits, number });
+                    parts.push(Part::Var {
+                        digits,
+                        number,
+                        edge: false,
+                    });
                     name = None;
                 }
                 (c, Some(n)) => n.push(c),
@@ -448,6 +462,12 @@ impl Glyph {
         if parts.iter().all(|p| matches!(p, Part::Run(_))) {
             return false;
         }
+        let last = parts.len() - 1;
+        for at in [0, last] {
+            if let Part::Var { edge, .. } = &mut parts[at] {
+                *edge = true;
+            }
+        }
         // backtracking over the parts: the glyphs are short
         fn fits(parts: &[Part], text: &str) -> bool {
             match parts.split_first() {
@@ -460,7 +480,14 @@ impl Glyph {
                     .map(|(at, _)| at)
                     .chain([text.len()])
                     .any(|at| fits(rest, &text[at..])),
-                Some((Part::Var { digits, number }, rest)) => {
+                Some((
+                    Part::Var {
+                        digits,
+                        number,
+                        edge,
+                    },
+                    rest,
+                )) => {
                     let mut ends = text
                         .char_indices()
                         .map(|(at, _)| at)
@@ -469,7 +496,8 @@ impl Glyph {
                     !text.is_empty()
                         && (!*number || text.starts_with(|c: char| c.is_ascii_digit()))
                         && ends.any(|at| {
-                            (!*digits || text[..at].chars().all(|c| c.is_ascii_digit()))
+                            !(*edge && text[..at].contains(|c: char| c.is_whitespace() || c == '|'))
+                                && (!*digits || text[..at].chars().all(|c| c.is_ascii_digit()))
                                 && fits(rest, &text[at..])
                         })
                 }
@@ -482,6 +510,23 @@ impl Glyph {
 /// The rows of the syntax index, in the file's order. The header is
 /// the file's first line, written as a comment.
 pub fn glyphs() -> Vec<Glyph> {
+    // a row without an entry is stale syntax, kept for the spec's
+    // index alone: the door does not show it
+    index_rows()
+        .iter()
+        .filter(|g| g.entry != "-")
+        .cloned()
+        .collect()
+}
+
+/// Every row of the index, the stale ones among them: read once (one
+/// `man WORD` read the file up to four times).
+fn index_rows() -> &'static [Glyph] {
+    static ROWS: std::sync::OnceLock<Vec<Glyph>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(read_index)
+}
+
+fn read_index() -> Vec<Glyph> {
     let mut lines = SYNTAX.lines();
     let header: Vec<&str> = lines
         .next()
@@ -521,10 +566,49 @@ pub fn glyphs() -> Vec<Glyph> {
                 kind: cell(kind),
             }
         })
-        // a row without an entry is stale syntax, kept for the
-        // spec's index alone: the door does not show it
-        .filter(|g| g.entry != "-")
         .collect()
+}
+
+/// The page of a retired word that names its successor: a row of
+/// kind `retired` whose anchor is `see:ID` (`$ORD`, retired for
+/// `$THREAD`). The word is found by its exact glyph, and only where
+/// no live row is written that way; the page is the word's line, its
+/// kind, the successor, then the successor's own page. A retired row
+/// that names none stays out of the door: the word reads as whatever
+/// is written that way today. (Until 0.74 a
+/// retired word fell to the row its letters fit: `man '$ORD'`
+/// answered the fragment parameter, `$⟨p⟩`, where the parser's
+/// refusal names `$THREAD`.)
+fn retired_page(word: &str, ru: bool) -> Option<String> {
+    let all = index_rows();
+    let old = all
+        .iter()
+        .find(|g| g.glyph == word && g.kind == "retired" && g.entry == "-")?;
+    let successor = old
+        .anchor
+        .strip_prefix("see:")
+        .and_then(|id| all.iter().find(|c| c.id == id && c.entry != "-"))?;
+    if all.iter().any(|g| g.glyph == word && g.entry != "-") {
+        return None;
+    }
+    let name = |g: &Glyph| -> String {
+        if ru {
+            g.name_ru.clone()
+        } else {
+            g.name_en.clone()
+        }
+    };
+    Some(format!(
+        "{} — {}\n  {:<9} {}\n  {:<9} {} — {}\n\n{}",
+        old.glyph,
+        name(old),
+        "kind",
+        old.kind,
+        "see",
+        successor.glyph,
+        name(successor),
+        glyph_page(successor, ru)
+    ))
 }
 
 /// The rows a word of syntax names, nearest reading first: the glyph
@@ -813,6 +897,11 @@ pub fn man(args: &[&str]) -> Result<String, String> {
         [name] if !crate::diagnostic::rows_of(name).is_empty() => {
             Ok(code_page(&crate::diagnostic::rows_of(name), ru))
         }
+        // a retired word that names its successor, before any row
+        // its letters happen to fit
+        [name] if entry(name).is_none() && retired_page(name, ru).is_some() => {
+            Ok(retired_page(name, ru).unwrap_or_default())
+        }
         [name] => {
             let rows = glyphs_of(name);
             match (entry(name), rows.is_empty()) {
@@ -1047,7 +1136,7 @@ pub fn registry_tsv() -> String {
             (true, Some(Agg::Context)) if spec.name == "tree" => "context",
             (true, Some(Agg::Context)) => "rendering",
             (false, Some(Agg::Reducing)) => "reducing",
-            // `collapse` and the positional selections by key are the
+            // `collapse` and the selections by key are the
             // inventory's thread commands (threads in, threads out),
             // its kind word for the family (lang c1e56732)
             (false, Some(Agg::Context)) if spec.name == "collapse" => "thread",
@@ -1401,6 +1490,104 @@ mod tests {
         assert_eq!(operand_bound("morph:pos"), None);
         // a row that is no call has no bound
         assert_eq!(operand_bound("#"), None);
+    }
+
+    /// A retired word that names its successor answers with both:
+    /// `$ORD` (0.73) and `$ordinal` (before it) point to `$THREAD`.
+    #[test]
+    fn a_retired_word_names_its_successor() {
+        for old in ["$ORD", "$ordinal"] {
+            let p = man(&[old]).unwrap();
+            let mut lines = p.lines();
+            assert_eq!(
+                lines.next(),
+                Some(format!("{old} — thread ordinal").as_str()),
+                "{p}"
+            );
+            assert_eq!(lines.next(), Some("  kind      retired"), "{p}");
+            assert_eq!(
+                lines.next(),
+                Some("  see       $THREAD — thread ordinal"),
+                "{p}"
+            );
+            assert_eq!(lines.next(), Some(""), "{p}");
+            // then the successor's own page, whole
+            let rest: Vec<&str> = lines.collect();
+            assert_eq!(rest.join("\n"), man(&["$THREAD"]).unwrap(), "{p}");
+            assert!(!p.contains("fragment parameter"), "{p}");
+        }
+        let ru = man(&["--ru", "$ORD"]).unwrap();
+        assert!(ru.starts_with("$ORD — ординал нити\n"), "{ru}");
+        // the live words are their own pages
+        assert!(
+            man(&["$THREAD"])
+                .unwrap()
+                .starts_with("$THREAD — thread ordinal\n")
+        );
+        assert!(man(&["$ord"]).unwrap().starts_with("$ord — ordinal\n"));
+        // any other word after `$` is still a fragment's parameter
+        assert!(man(&["$limit"]).unwrap().contains("fragment parameter"));
+        // the leaf anchor, retired in 0.74, names the test that
+        // says the same
+        assert!(
+            man(&["$"]).unwrap().starts_with(
+                "$ — leaf anchor\n  kind      retired\n  see       : — core field projection\n"
+            ),
+            "{}",
+            man(&["$"]).unwrap()
+        );
+        // a retired row that names no successor stays out of the door
+        assert!(!man(&["$$"]).unwrap().contains("retired"));
+        // and the list of the glyphs shows live rows alone
+        let listed = man(&["syntax"]).unwrap();
+        assert!(!listed.lines().any(|l| l.starts_with("$ORD ")), "{listed}");
+        assert!(!kinds().iter().any(|k| k == "retired"));
+    }
+
+    #[test]
+    /// A typed form is answered by the row of the parser's reading,
+    /// or by none (the review of 2026-11-23). A glyph's first or
+    /// last variable part is one word, so an expression is not the
+    /// fragment parameter's page (`$⟨p⟩`) and a piped bracket not a
+    /// command's brackets (`⟨cmd⟩[⟨i⟩]`). The rows the index gained
+    /// with it answer the rest: the two filters after their pipes,
+    /// a walk fact at a level, the walk total in a unit, and the
+    /// edge facts retired for the walk's own words.
+    fn a_typed_form_is_the_row_of_the_parsers_reading() {
+        let first = |w: &str| man(&[w]).map(|p| p.lines().next().unwrap_or("").to_string());
+        let e = first("$THREAD + 1").unwrap_err();
+        assert!(e.contains("and no glyph"), "{e}");
+        for (w, row) in [
+            ("@| [cond]", "@| [⟨cond⟩] — thread filter"),
+            ("| [cond]", "| [⟨cond⟩] — thread filter"),
+            ("$| [cond]", "$| [⟨cond⟩] — element filter"),
+            ("$total2", "$total⟨N⟩ — outer walk total"),
+            ("$steps3", "$steps⟨N⟩ — outer walk steps"),
+            ("@total2", "@total⟨N⟩ — outer walk totals"),
+            ("$iter2", "$iter⟨N⟩ — outer iteration counter"),
+            ("$total<_h>", "$total<_⟨unit⟩> — walk total in a unit"),
+            ("$-:steps", "$-:steps — walk steps"),
+            ("$-:hops", "$-:hops — walk steps"),
+            // the forms that were right stay
+            ("$-:label", "$-:⟨fact⟩ — edge fact"),
+            ("::p<_km>", "⟨::p⟩<_⟨km⟩> — typed weight"),
+            ("$THREAD", "$THREAD — thread ordinal"),
+            ("$.total", "$.⟨name⟩ — named reg"),
+            ("1..5", "⟨a⟩..⟨b⟩ — range"),
+            ("5_km", "⟨5⟩_⟨km⟩ — quantity literal"),
+            ("a ?? b", "⟨a⟩ ?? ⟨b⟩ — null default"),
+            ("v[$.k + 1]", "⟨cmd⟩[⟨i⟩] — command indexing"),
+            ("upper[1]", "⟨cmd⟩[⟨i⟩] — command indexing"),
+            ("$p", "$⟨p⟩ — fragment parameter"),
+        ] {
+            assert_eq!(first(w).as_deref(), Ok(row), "{w}");
+        }
+        // a retired edge fact names the walk's word for it
+        let page = man(&["$-:round"]).unwrap();
+        assert!(
+            page.contains("retired") && page.contains("$iter — iteration counter"),
+            "{page}"
+        );
     }
 
     #[test]

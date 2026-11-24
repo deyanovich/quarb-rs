@@ -12,8 +12,24 @@
 //!
 //! Scope (what the corpus needed): one branch, no correlations, no
 //! marks or pushes; steps on every axis, one-alternative groups
-//! (quantified walks), projections, per-capsa pipeline commands, whole-
+//! (quantified walks), projections, per-thread pipeline commands, whole-
 //! context aggregates. Anything else is [`QuarbError::unsupported`].
+//!
+//! TODO (the user, 2026-11-23): this replay is to give way to the
+//! engine's own record of an evaluation. It is a second evaluator
+//! with a thread model of its own (threads on one node merge, a walk
+//! is a distance film, a command is run on one thread at a time), so
+//! it follows the language only where it is taught to. It numbers no
+//! thread: a query that reads `$THREAD` at a step or in a thread
+//! filter fails the check at the end, "trace diverges from
+//! evaluation" (`$ord` at a step traces). It is left as it is. The
+//! payload should be derived from what the evaluator records as it
+//! runs, the lineage behind `@| threads` (`graph::threads`)
+//! and the drawing behind `tree`, through an interface still to be
+//! defined, with the parts the lineage lacks supplied by the engine
+//! (the next step's candidates and their verdicts, a walk's
+//! repetitions, a staged step, a window). quarbopsis is then a front
+//! end; its README carries the same note.
 
 use std::collections::{HashMap, HashSet};
 
@@ -66,7 +82,7 @@ fn unsupported(what: impl Into<String>) -> QuarbError {
 // The plan: the query as a flat step list.
 
 enum PKind {
-    Hop(Step),
+    Step(Step),
     Group(Group),
     Projection(Projection),
     Command(Command),
@@ -100,7 +116,7 @@ fn plan(q: &Query) -> Result<Vec<PStep>> {
     for e in &branch.steps {
         match e {
             PathElem::Step(s) => out.push(PStep {
-                kind: PKind::Hop(s.clone()),
+                kind: PKind::Step(s.clone()),
                 expr: unparse::step(s),
             }),
             PathElem::Group(g) => out.push(PStep {
@@ -187,7 +203,7 @@ fn stage_record(i: usize, p: &PStep, staged: bool) -> qt::Stage {
         ..Default::default()
     };
     match &p.kind {
-        PKind::Hop(s) => {
+        PKind::Step(s) => {
             r.kind = "step".into();
             r.axis = Some(axis_text(&s.axis).into());
             if s.labels.is_empty() {
@@ -338,6 +354,10 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
             &[],
             false,
             None,
+            // (the tracer walks element by element and numbers no
+            // thread: `$THREAD` at a step reads null here, and the
+            // check at the end refuses the trace; the module's TODO)
+            crate::graph::steps::StepOrdinals::None,
         )
         .into_iter()
         .map(|(e, _reg)| (e.node, e.arrived))
@@ -361,7 +381,13 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
 
     /// The edges a step from `from` to `to` contributes to a thread's
     /// history (NOTES 002: walked traversal history, not root paths).
-    fn hop_edges(&self, from: NodeId, to: NodeId, step: &Step, arrived: &[EdgeCtx]) -> Vec<Walked> {
+    fn step_edges(
+        &self,
+        from: NodeId,
+        to: NodeId,
+        step: &Step,
+        arrived: &[EdgeCtx],
+    ) -> Vec<Walked> {
         match &step.axis {
             Axis::Child | Axis::Descendant(_) | Axis::Universal => self.tree_path(from, to, false),
             Axis::Parent | Axis::Ancestor(_) => self.tree_path(to, from, true),
@@ -392,7 +418,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                     )
                 })
                 .collect(),
-            // The navop star: a tree edge by the pair's parenthood,
+            // The navop wildcard: a tree edge by the pair's parenthood,
             // a crosslink in its stored direction, against when
             // walked from its target.
             Axis::Any | Axis::AnyDeep(_) => {
@@ -448,7 +474,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
     }
 
     /// A step: every live thread forks over its candidates.
-    fn hop(&mut self, at: i64, prev: &[Th], step: &Step) -> Result<Vec<Th>> {
+    fn take_step(&mut self, at: i64, prev: &[Th], step: &Step) -> Result<Vec<Th>> {
         let bare = PathElem::Step(Step {
             predicates: Vec::new(),
             ..step.clone()
@@ -486,7 +512,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                     continue;
                 }
                 let edges =
-                    Self::union_edges(th.edges.clone(), self.hop_edges(u, *n, step, arrived));
+                    Self::union_edges(th.edges.clone(), self.step_edges(u, *n, step, arrived));
                 let child = Th {
                     id: th.id.clone(),
                     node: Some(*n),
@@ -505,7 +531,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                     continue;
                 }
                 let edges =
-                    Self::union_edges(th.edges.clone(), self.hop_edges(u, *n, step, arrived));
+                    Self::union_edges(th.edges.clone(), self.step_edges(u, *n, step, arrived));
                 let child = Th {
                     id,
                     node: Some(*n),
@@ -608,7 +634,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                         let mut out = Vec::new();
                         for (c, e) in &cur {
                             for (landing, arrived) in self.nav(*c, &elem) {
-                                let more = self.hop_edges(*c, landing, s, &arrived);
+                                let more = self.step_edges(*c, landing, s, &arrived);
                                 out.push((landing, Self::union_edges(e.clone(), more)));
                             }
                         }
@@ -698,7 +724,7 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                     let Some(u) = th.node else {
                         return Err(unsupported("a filter after the aggregation pipe"));
                     };
-                    let caps = vec![Capsa::bare(GraphExt::at(u), th.topic.clone())];
+                    let caps = vec![GraphThread::bare(GraphExt::continuing(u), th.topic.clone())];
                     let out = apply_command(st, caps, self.adapter, &trace, None);
                     let kept = !out.is_empty();
                     self.look.push(Look {
@@ -721,12 +747,12 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                 Ok(next)
             }
             // The aggregate push reads the whole context once and
-            // files on every thread; the threads go on unchanged.
+            // pushes on every thread; the threads go on unchanged.
             Command::AggPush { .. } => {
-                let caps: Vec<Capsa> = prev
+                let caps: Vec<GraphThread> = prev
                     .iter()
                     .map(|th| match th.node {
-                        Some(u) => Ok(Capsa::bare(GraphExt::at(u), th.topic.clone())),
+                        Some(u) => Ok(GraphThread::bare(GraphExt::continuing(u), th.topic.clone())),
                         None => Err(unsupported("an aggregate push after the aggregation pipe")),
                     })
                     .collect::<Result<_>>()?;
@@ -752,10 +778,10 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                     Command::AggRecall(r) => unparse::reg(r),
                     _ => unreachable!(),
                 };
-                let caps: Vec<Capsa> = prev
+                let caps: Vec<GraphThread> = prev
                     .iter()
                     .map(|th| match th.node {
-                        Some(u) => Ok(Capsa::bare(GraphExt::at(u), th.topic.clone())),
+                        Some(u) => Ok(GraphThread::bare(GraphExt::continuing(u), th.topic.clone())),
                         None => Err(unsupported("a second aggregation pipe")),
                     })
                     .collect::<Result<_>>()?;
@@ -786,13 +812,13 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
                 }])
             }
             other => {
-                // A per-capsa transform: one in, one out.
+                // A per-thread transform: one in, one out.
                 let mut next = Vec::new();
                 for th in prev {
                     let Some(u) = th.node else {
                         return Err(unsupported("a command after the aggregation pipe"));
                     };
-                    let caps = vec![Capsa::bare(GraphExt::at(u), th.topic.clone())];
+                    let caps = vec![GraphThread::bare(GraphExt::continuing(u), th.topic.clone())];
                     let out = apply_command(other, caps, self.adapter, &trace, None);
                     match out.len() {
                         0 => self.end(&th.id, at, "filtered"),
@@ -852,7 +878,7 @@ fn node_kind<A: AstAdapter>(adapter: &A, family: &str, node: NodeId, depth: usiz
                 "value".into()
             } else if !crate::graph::serialize::says_record(adapter, node)
                 && kids.iter().enumerate().all(|(i, &c)| {
-                    // a list's items are named by their position: from
+                    // a list's items are named by their ordinal: from
                     // one, and from zero in a kaiv file, whose namepaths
                     // write the names themselves
                     let from = usize::from(family != "kaiv");
@@ -989,7 +1015,7 @@ pub fn trace<A: AstAdapter>(
     for (i, p) in plan_f.iter().enumerate() {
         let at = i as i64 + 1;
         live = match &p.kind {
-            PKind::Hop(s) => tr.hop(at, &live, s)?,
+            PKind::Step(s) => tr.take_step(at, &live, s)?,
             PKind::Group(g) => tr.group(at, &live, g)?,
             PKind::Projection(pr) => tr.projection(&live, pr)?,
             PKind::Command(st) => tr.command(at, &live, st)?,

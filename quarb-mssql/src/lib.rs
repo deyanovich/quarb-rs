@@ -43,7 +43,7 @@ pub enum MssqlError {
     #[error("mssql: {0}")]
     Mssql(#[from] tiberius::error::Error),
     #[error("mssql target: {0} (expected mssql://USER:PASS@HOST[:PORT]/DATABASE)")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error("{0}")]
     Plan(String),
     #[error("mssql runtime: {0}")]
@@ -141,18 +141,18 @@ fn parse_target(target: &str) -> Result<Config, MssqlError> {
     if let Some(rest) = target.strip_prefix("mssql://") {
         let (auth, hostpart) = rest
             .split_once('@')
-            .ok_or_else(|| MssqlError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| MssqlError::Target(quarb::target::Quoted::of(target)))?;
         let (user, pass) = auth
             .split_once(':')
-            .ok_or_else(|| MssqlError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| MssqlError::Target(quarb::target::Quoted::of(target)))?;
         let (host, db) = hostpart
             .split_once('/')
-            .ok_or_else(|| MssqlError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| MssqlError::Target(quarb::target::Quoted::of(target)))?;
         let (host, port) = match host.split_once(':') {
             Some((h, p)) => (
                 h,
                 p.parse::<u16>()
-                    .map_err(|_| MssqlError::Target(quarb::target::redact(target)))?,
+                    .map_err(|_| MssqlError::Target(quarb::target::Quoted::of(target)))?,
             ),
             None => (host, 1433),
         };
@@ -168,7 +168,7 @@ fn parse_target(target: &str) -> Result<Config, MssqlError> {
         config.trust_cert();
         Ok(config)
     } else {
-        Err(MssqlError::Target(quarb::target::redact(target)))
+        Err(MssqlError::Target(quarb::target::Quoted::of(target)))
     }
 }
 

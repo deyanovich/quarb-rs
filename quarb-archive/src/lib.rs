@@ -1791,6 +1791,23 @@ impl TreeBuilder {
 
     fn file(&mut self, path: &str, entry: usize, size: Option<i64>, compressed: Option<i64>) {
         let path = normalize(path);
+        // A member whose path names the archive's own root, or climbs
+        // out of it (`d/..`), names no file: it became a child of the
+        // root with no name.
+        if path.is_empty() {
+            return;
+        }
+        // A member named twice is one file, the later member's (a tar
+        // appended to: what extracting it leaves). A tar listed two
+        // nodes of one name where a zip lists one.
+        if let Some(&at) = self.by_path.get(&path)
+            && self.nodes[at].entry.is_some()
+        {
+            self.nodes[at].entry = Some(entry);
+            self.nodes[at].size = size;
+            self.nodes[at].compressed = compressed;
+            return;
+        }
         let (parent, name) = match path.rsplit_once('/') {
             Some((p, n)) => (self.dir(p), n.to_string()),
             None => (0, path.clone()),
@@ -1865,7 +1882,6 @@ impl AstAdapter for ArchiveAdapter {
         self.content(entry).map(Value::Str)
     }
 
-    /// `:::size`, `:::compressed` (zip), `:::n-entries` (root).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
@@ -1882,6 +1898,7 @@ impl AstAdapter for ArchiveAdapter {
         &["size", "compressed", "n-entries"]
     }
 
+    /// `:::size`, `:::compressed` (zip), `:::n-entries` (root).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
         if matches!(key, "encoding" | "replaced")
@@ -1921,6 +1938,30 @@ mod tests {
         assert_eq!(normalize("a/./b"), "a/b");
         assert_eq!(normalize("a/../b"), "b");
         assert_eq!(normalize("../x"), "x");
+    }
+
+    /// A member named twice is one node, the later member's, and a
+    /// member whose path comes to nothing is none (the review of
+    /// 2026-11-23): a tar listed `x.json` twice where a zip lists it
+    /// once, and `d/..` was a child of the root with no name.
+    #[test]
+    fn a_repeated_member_is_one_node_and_an_empty_path_none() {
+        let mut b = TreeBuilder::new();
+        b.file("x.json", 0, Some(3), None);
+        b.file("d/y.json", 1, Some(4), None);
+        b.file("./x.json", 2, Some(5), None);
+        b.file("d/..", 3, Some(0), None);
+        b.file("..", 4, Some(0), None);
+        let root = &b.nodes[0];
+        let names: Vec<&str> = root
+            .children
+            .iter()
+            .map(|c| b.nodes[c.0 as usize].name.as_str())
+            .collect();
+        assert_eq!(names, ["x.json", "d"]);
+        let x = &b.nodes[root.children[0].0 as usize];
+        assert_eq!((x.entry, x.size), (Some(2), Some(5)));
+        assert!(b.nodes.iter().skip(1).all(|n| !n.name.is_empty()));
     }
 
     #[test]

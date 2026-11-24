@@ -29,7 +29,7 @@ pub enum MemgraphError {
     #[error("memgraph: {0}")]
     Api(String),
     #[error("memgraph target: {0} (expected memgraph://[USER:PASS@]HOST[:7687][?key=PROP])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> MemgraphError {
@@ -118,7 +118,7 @@ impl MemgraphAdapter {
     pub fn connect(target: &str) -> Result<Self, MemgraphError> {
         let rest = target
             .strip_prefix("memgraph://")
-            .ok_or_else(|| MemgraphError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| MemgraphError::Target(quarb::target::Quoted::of(target)))?;
         let (rest, query) = match rest.split_once('?') {
             Some((r, q)) => (r, Some(q)),
             None => (rest, None),
@@ -128,7 +128,7 @@ impl MemgraphAdapter {
             None => (None, rest),
         };
         if hostport.is_empty() {
-            return Err(MemgraphError::Target(quarb::target::redact(target)));
+            return Err(MemgraphError::Target(quarb::target::Quoted::of(target)));
         }
         let (user, pass) = match creds.map(|c| c.split_once(':')) {
             Some(Some((u, p))) => (u.to_string(), p.to_string()),

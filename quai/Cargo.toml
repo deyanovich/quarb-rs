@@ -1,6 +1,6 @@
 [package]
 name = "quai"
-description = "Interactive Quarb — a session REPL with query-macro history"
+description = "Interactive Quarb — a session REPL whose lines are labelled fragments"
 keywords = ["query", "repl", "interactive", "quarb"]
 categories = ["command-line-utilities"]
 readme = "README.md"
@@ -18,14 +18,14 @@ name = "quai"
 path = "src/main.rs"
 
 [dependencies]
-quarb-http = { path = "../quarb-http", version = "0.73.1" }
-quarb = { path = "../quarb", version = "0.73.1" }
-quarb-session = { path = "../quarb-session", version = "0.73.1" }
+quarb-http = { path = "../quarb-http", version = "0.74.0" }
+quarb = { path = "../quarb", version = "0.74.0" }
+quarb-session = { path = "../quarb-session", version = "0.74.0" }
 syndesmos = { version = "0.3.1", default-features = false, features = ["uax29"] }
-quarb-model = { path = "../quarb-model", version = "0.73.1" }
-quarb-relational = { path = "../quarb-relational", version = "0.73.1" }
+quarb-model = { path = "../quarb-model", version = "0.74.0" }
+quarb-relational = { path = "../quarb-relational", version = "0.74.0" }
 # The full mounting dispatch — quai opens every target qua opens.
-qua = { path = "../qua", version = "0.73.1" }
+qua = { path = "../qua", version = "0.74.0" }
 clap.workspace = true
 anyhow.workspace = true
 rustyline = "14"

@@ -289,7 +289,8 @@ pub fn set_manual_door(door: &'static str) {
     }
 }
 
-fn manual_door() -> &'static str {
+/// The words that open the manual where this run's reader stands.
+pub(crate) fn manual_door() -> &'static str {
     MANUAL_DOOR.read().map(|d| *d).unwrap_or("qua man")
 }
 
@@ -333,7 +334,7 @@ codes! {
     /// Warning: a unit trait on a value the query holds (`$.d<_h>`)
     /// met values that are no quantity (a bare number, text, a
     /// boolean): it only converts there (ruling 2026-11-21, the split
-    /// by position), so each answered null; one warning per spelling,
+    /// by ordinal), so each answered null; one warning per spelling,
     /// counting them and naming the spelling that reads them. Quiet
     /// on null and on a quantity of another dimension.
     NOT_A_QUANTITY,
@@ -358,11 +359,11 @@ codes! {
     /// itself (`sum`), and at the top level, where a list in one
     /// thread was always one thread.
     LONE_LIST,
-    /// Warning: a stage that reads a value (a value command, an
-    /// operator at the head of a stage, a reducer of values) met
+    /// Warning: a command that reads a value (a value command, an
+    /// operator at the head of a command, a reducer of values) met
     /// threads standing on a node with nothing projected: each
     /// answered null, or false to a comparison (ruling 2026-11-21);
-    /// one warning per stage, counting them, naming the first node
+    /// one warning per command, counting them, naming the first node
     /// and the projection to write before it.
     NOT_A_VALUE,
     /// Warning: a step names a label that the surface its source
@@ -386,6 +387,20 @@ codes! {
     /// at the mount, and told with the first run. Sheets that hold no
     /// table (a chart sheet, a macro sheet) are left out without it.
     UNREADABLE_SHEET,
+    /// Warning: the header of a tabular source (a delimited file, a
+    /// worksheet) named one column twice or left a name empty, and the
+    /// column reads under a name made of its place, `c3` (ruling
+    /// 2026-11-23: "rename by place with a warning"). Raised once per
+    /// renamed column, at the mount: the place, the header as written
+    /// and the name given.
+    COLUMN_RENAMED,
+    /// Warning: an ordinal word (`$ord`, `$THREAD`, `$thread`) was
+    /// compared for equality with zero or a negative number (ruling
+    /// 2026-11-24: "$ord can never be negative or zero"). An ordinal
+    /// counts from one, so the comparison holds for nothing; a reader
+    /// who wrote `[$ord = -1]` meant `[-1]`, the number alone, which
+    /// counts from the end. Raised once per comparison as written.
+    ORDINAL_BELOW_ONE,
     /// Warning: a plain correlation (`<=>`, `<=>?`) bound the first of
     /// several satisfying candidates for some driver, and the query
     /// reads that witness: the answer depends on which one was bound.
@@ -458,7 +473,7 @@ codes! {
     FOLD_NOT_PUSHED,
     /// `unique`: DISTINCT returns rows in no stated order.
     UNIQUE_NOT_PUSHED,
-    /// A selection by position.
+    /// A selection by ordinal.
     TAKE_NOT_PUSHED,
     /// A regular expression or a substring test.
     PATTERN_NOT_PUSHED,
@@ -515,6 +530,17 @@ codes! {
     FUNCTION_NOT_TRANSLATED,
     /// jq, SQL: a sort (`--lenient` translates jq's by-key ones).
     SORT_NOT_TRANSLATED,
+    /// jq: `keys`, whose translation answers differently on an
+    /// array (jq answers its indices from zero) and has no exact
+    /// form, the query not saying an array from an object (ruling
+    /// 2026-11-24: "a differing answer is a refusal unless
+    /// `--lenient`", the line saying what differs and naming the
+    /// flag). `--lenient` translates it and tells the difference.
+    KEYS_NOT_TRANSLATED,
+    /// XPath: `sum`, which is NaN there where an element holds no
+    /// number; `--lenient` translates it to Quarb's sum, which
+    /// leaves the element out, and tells the difference.
+    SUM_NOT_TRANSLATED,
     /// jq, XPath: a literal.
     LITERAL_NOT_TRANSLATED,
     /// XPath: a path (`--lenient` reads a relative one from the root).

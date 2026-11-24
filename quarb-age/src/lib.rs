@@ -36,7 +36,7 @@ pub enum AgeError {
     #[error("age: {0}")]
     Api(String),
     #[error("age target: {0} (expected age://[USER[:PASS]@]HOST[:PORT]/DB/GRAPH[?key=PROP])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> AgeError {
@@ -56,7 +56,7 @@ struct Target {
 }
 
 fn parse_target(target: &str) -> Result<Target, AgeError> {
-    let bad = || AgeError::Target(quarb::target::redact(target));
+    let bad = || AgeError::Target(quarb::target::Quoted::of(target));
     let rest = target.strip_prefix("age://").ok_or_else(bad)?;
     let (rest, query) = match rest.split_once('?') {
         Some((r, q)) => (r, Some(q)),

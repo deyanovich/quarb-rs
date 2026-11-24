@@ -334,9 +334,6 @@ impl AstAdapter for FsAdapter {
         }
     }
 
-    /// Filesystem metadata (`:::key`): `size`, `modified`,
-    /// `extension`, `is-dir`, `is-file`, and (on Unix) `mode` and
-    /// `permissions`.
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
@@ -351,6 +348,9 @@ impl AstAdapter for FsAdapter {
         ]
     }
 
+    /// Filesystem metadata (`:::key`): `size`, `modified`,
+    /// `extension`, `is-dir`, `is-file`, and (on Unix) `mode` and
+    /// `permissions`.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let path = &self.paths[node.0 as usize];
         let md = std::fs::metadata(path).ok()?;

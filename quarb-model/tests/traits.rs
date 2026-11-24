@@ -101,7 +101,7 @@ fn refusals() {
     assert!(parse_model("trait <x>: /a;").is_err());
     assert!(parse_model("trait <x>: a | count;").is_err());
     assert!(parse_model("trait <x>: a/b;").is_err());
-    // A positional predicate has no meaning at a single node.
+    // An ordinal predicate has no meaning at a single node.
     assert!(parse_model("trait <x>: a[1];").is_err());
     assert!(parse_model("trait <x>: a[2..3];").is_err());
     // A built-in trait, and a derived container's trait.

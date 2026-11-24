@@ -384,11 +384,6 @@ fn format_of(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// A parsed document: parse once with [`loads`] / [`load`], query
-/// many times. Query errors raise `ValueError`.
-///
-/// `unsendable`: the HTML adapter's DOM is not thread-safe, so a
-/// Document is bound to the thread that created it.
 thread_local! {
     /// The diagnostics of the last run on this thread (spec:
     /// Diagnostics), as (severity, code, site, message) — read by
@@ -414,11 +409,16 @@ fn set_last_diagnostics(ds: &[quarb::Diagnostic]) {
     });
 }
 
+/// A parsed document: parse once with [`loads`] / [`load`], query
+/// many times. Query errors raise `ValueError`.
+///
+/// `unsendable`: the HTML adapter's DOM is not thread-safe, so a
+/// Document is bound to the thread that created it.
 #[pyclass(frozen, unsendable, module = "quarb")]
 struct Document {
     doc: Doc,
     fmt: String,
-    /// The session memory the document's queries run with: the filed
+    /// The session memory the document's queries run with: the pushed
     /// values and the settings `session(--pretty=…)` sets. A notebook
     /// opens at `structures` (the rendering rule, 2026-11-09): a table
     /// value and a drawing render rich by default.
@@ -952,9 +952,6 @@ fn render_lines(doc: &Doc, query: &str, session: &quarb::SessionMemory) -> PyRes
     }
 }
 
-/// Whether `query` closes in `@| pretty` — the rule under which a
-/// result renders as the HTML grid in every browser host, and the
-/// notebook's rich display switches on the same condition.
 /// The stylesheet of every rich form (the grid, the drawings, the
 /// diagnostics block): `quarb::rich::css`.
 #[pyfunction]
@@ -991,6 +988,9 @@ fn diagnostics_html(diagnostics: Vec<(String, String, String, String)>, level: &
     quarb::rich::diagnostics_html(&ds, level)
 }
 
+/// Whether `query` closes in `@| pretty` — the rule under which a
+/// result renders as the HTML grid in every browser host, and the
+/// notebook's rich display switches on the same condition.
 #[pyfunction]
 fn closes_with_table(query: &str) -> bool {
     quarb::closes_with_table(query)

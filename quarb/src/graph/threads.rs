@@ -38,7 +38,9 @@ pub(crate) enum TrailEvent {
     /// landing thread) or a pipe command — and its cursor after it.
     Step {
         text: String,
-        hop: bool,
+        /// Whether the move is a step of a path, the event one of
+        /// its landings; a pipe command otherwise.
+        landing: bool,
         /// A step's literal part — its leading elements up to the
         /// first wildcard (`/books` of `/books/*`): what `…` stands
         /// for on the landings' lines, with the position above.
@@ -49,14 +51,14 @@ pub(crate) enum TrailEvent {
         /// at the step.
         merged: Vec<Link>,
     },
-    /// An aggregation the thread came out of: the stage's text (`@|
-    /// sum`, `@|{.g} count`), its ordinal among the query's
+    /// An aggregation the thread came out of: the command's text
+    /// (`@| sum`, `@|{.g} count`), its ordinal among the query's
     /// commands, the answer's label (a fold's regulae; empty
     /// otherwise), its cursor, and the trails of the threads that
-    /// fed the stage — the paragraph above.
+    /// fed it — the paragraph above.
     Agg {
         text: String,
-        stage: u32,
+        command: u32,
         label: String,
         node: Option<NodeId>,
         topic: Option<Value>,
@@ -122,7 +124,7 @@ pub(crate) fn wants_threads(query: &Query) -> bool {
 pub(crate) fn step(
     prev: &Link,
     text: &str,
-    hop: bool,
+    landing: bool,
     node: Option<NodeId>,
     topic: Option<&Value>,
 ) -> Link {
@@ -132,7 +134,7 @@ pub(crate) fn step(
     link(
         TrailEvent::Step {
             text: text.trim().to_string(),
-            hop,
+            landing,
             lead: String::new(),
             node,
             topic: topic.cloned(),
@@ -162,15 +164,18 @@ pub(crate) fn literal_elem(text: &str) -> bool {
 /// — one level for `/books/*`, not one per element — its merges
 /// carried; `first` marks the run's first element, which starts the
 /// step instead.
-pub(crate) fn hop(parent: &Link, first: bool, text: &str, lead: &str, node: NodeId) -> Link {
+pub(crate) fn landing(parent: &Link, first: bool, text: &str, lead: &str, node: NodeId) -> Link {
     if !recording() {
         return parent.clone();
     }
     let (base, merged) = match parent.as_deref() {
         Some(Trail {
-            event: TrailEvent::Step {
-                hop: true, merged, ..
-            },
+            event:
+                TrailEvent::Step {
+                    landing: true,
+                    merged,
+                    ..
+                },
             prev,
             ..
         }) if !first => (prev.clone(), merged.clone()),
@@ -179,7 +184,7 @@ pub(crate) fn hop(parent: &Link, first: bool, text: &str, lead: &str, node: Node
     link(
         TrailEvent::Step {
             text: text.trim().to_string(),
-            hop: true,
+            landing: true,
             lead: lead.to_string(),
             node: Some(node),
             topic: None,
@@ -198,7 +203,7 @@ pub(crate) fn ended(trail: &Link, first: bool) {
     }
     let kept = match trail.as_deref() {
         Some(Trail {
-            event: TrailEvent::Step { hop: true, .. },
+            event: TrailEvent::Step { landing: true, .. },
             prev,
             ..
         }) if !first => prev.clone(),
@@ -222,7 +227,7 @@ pub(crate) fn merge_into(kept: &mut Link, dropped: Link) {
     let rebuilt = match &head.event {
         TrailEvent::Step {
             text,
-            hop,
+            landing,
             lead,
             node,
             topic,
@@ -233,7 +238,7 @@ pub(crate) fn merge_into(kept: &mut Link, dropped: Link) {
             Trail {
                 event: TrailEvent::Step {
                     text: text.clone(),
-                    hop: *hop,
+                    landing: *landing,
                     lead: lead.clone(),
                     node: *node,
                     topic: topic.clone(),
@@ -271,13 +276,13 @@ pub(crate) fn record_step(
         command,
         Command::Filter(_) | Command::Select(crate::syntax::ast::Predicate::Expr(_))
     );
-    let stage = full.starts_with("@|") && !filter;
+    let aggregates = full.starts_with("@|") && !filter;
     let text = match filter {
         true => full.strip_prefix("@| ").unwrap_or(&full),
         false => full.strip_prefix("| ").unwrap_or(&full),
     }
     .to_string();
-    if stage {
+    if aggregates {
         let ordinal = with_run(|s| s.command);
         let members: Vec<Link> = inputs.iter().map(|e| e.trail.clone()).collect();
         let regs = match command {
@@ -300,7 +305,7 @@ pub(crate) fn record_step(
             t.ext.trail = link(
                 TrailEvent::Agg {
                     text: text.clone(),
-                    stage: ordinal,
+                    command: ordinal,
                     label: label.join("; "),
                     node: (!t.ext.unplaced).then_some(t.ext.node),
                     topic: t.topic.clone(),
@@ -361,7 +366,7 @@ pub(crate) struct ThreadsSpec {
     /// Steps drawn within a paragraph; None draws all.
     pub(crate) depth: Option<usize>,
     /// Every live leaf's capsa after its cursor, the regulae in
-    /// filing order.
+    /// the order of the pushes.
     pub(crate) capsa: bool,
 }
 
@@ -467,13 +472,13 @@ enum Kind {
     Merged,
 }
 
-/// The stage a trail belongs to: 0 before any aggregation, else the
-/// ordinal of the aggregation its chain starts at.
-fn stage_of(trail: &Link) -> u32 {
+/// The paragraph a trail belongs to: 0 before any aggregation, else
+/// the ordinal of the aggregating command its chain starts at.
+fn paragraph_of(trail: &Link) -> u32 {
     let mut cur = trail.clone();
     while let Some(t) = cur {
-        if let TrailEvent::Agg { stage, .. } = &t.event {
-            return *stage;
+        if let TrailEvent::Agg { command, .. } = &t.event {
+            return *command;
         }
         cur = t.prev.clone();
     }
@@ -491,7 +496,7 @@ struct Drawer<'a, A: AstAdapter> {
 
 enum Item {
     /// Landings of one step under its line.
-    Hop(String, Vec<usize>),
+    Step(String, Vec<usize>),
     Node(usize),
 }
 
@@ -585,10 +590,12 @@ impl<A: AstAdapter> Drawer<'_, A> {
         for &c in children {
             match trie.event(c) {
                 Some(TrailEvent::Step {
-                    text, hop: true, ..
+                    text,
+                    landing: true,
+                    ..
                 }) => match items.last_mut() {
-                    Some(Item::Hop(t, ids)) if t == text => ids.push(c),
-                    _ => items.push(Item::Hop(text.clone(), vec![c])),
+                    Some(Item::Step(t, ids)) if t == text => ids.push(c),
+                    _ => items.push(Item::Step(text.clone(), vec![c])),
                 },
                 _ => items.push(Item::Node(c)),
             }
@@ -621,7 +628,7 @@ impl<A: AstAdapter> Drawer<'_, A> {
         let (line, here) = match trie.event(id) {
             Some(TrailEvent::Step {
                 text,
-                hop,
+                landing,
                 lead,
                 node,
                 topic,
@@ -629,7 +636,7 @@ impl<A: AstAdapter> Drawer<'_, A> {
             }) => {
                 let cursor = self.cursor(*node, topic.as_ref(), above, lead);
                 (
-                    if *hop {
+                    if *landing {
                         cursor
                     } else {
                         format!("{text}  {cursor}")
@@ -674,7 +681,7 @@ impl<A: AstAdapter> Drawer<'_, A> {
             let last = i + 1 == n;
             match item {
                 Item::Node(c) => self.draw_node(trie, c, prefix, last, level, above),
-                Item::Hop(text, landings) => {
+                Item::Step(text, landings) => {
                     let (tee, below) = Self::tees(last);
                     self.out.push(format!("{prefix}{tee}{text}"));
                     let under = format!("{prefix}{below}");
@@ -747,12 +754,13 @@ pub(crate) fn render<A: AstAdapter>(
     let live: Vec<Link> = threads.iter().map(|t| t.ext.trail.clone()).collect();
     let registers: Vec<&[Reg]> = threads.iter().map(|t| t.register.as_slice()).collect();
     let all = gather(&live);
-    // the paragraphs: stage 0, then each aggregation by its ordinal
-    let mut stages: Vec<u32> = all.iter().map(|(t, _)| stage_of(t)).collect();
-    stages.sort_unstable();
-    stages.dedup();
-    if stages.first() != Some(&0) {
-        stages.insert(0, 0);
+    // the paragraphs: 0, what stands before any aggregation, then
+    // each aggregation by its command's ordinal
+    let mut paragraphs: Vec<u32> = all.iter().map(|(t, _)| paragraph_of(t)).collect();
+    paragraphs.sort_unstable();
+    paragraphs.dedup();
+    if paragraphs.first() != Some(&0) {
+        paragraphs.insert(0, 0);
     }
     let mut drawer = Drawer {
         adapter,
@@ -763,11 +771,11 @@ pub(crate) fn render<A: AstAdapter>(
         out: Vec::new(),
     };
     let _ = drawer.scalar;
-    for stage in stages {
+    for paragraph in paragraphs {
         let members: Vec<usize> = all
             .iter()
             .enumerate()
-            .filter(|(_, (t, _))| stage_of(t) == stage)
+            .filter(|(_, (t, _))| paragraph_of(t) == paragraph)
             .map(|(i, _)| i)
             .collect();
         let trails: Vec<Link> = members.iter().map(|&i| all[i].0.clone()).collect();
@@ -785,7 +793,7 @@ pub(crate) fn render<A: AstAdapter>(
                 .collect(),
         };
         let mut above = None;
-        if stage == 0 {
+        if paragraph == 0 {
             let root = adapter.root();
             let cursor = drawer.cursor(Some(root), None, None, "");
             drawer

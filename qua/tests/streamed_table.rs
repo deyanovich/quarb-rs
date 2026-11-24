@@ -1,7 +1,7 @@
 //! The streamed table build (ruling 2026-11-06, the columnar round):
 //! `@| #` right after a plain path builds the table as the walk goes,
 //! no thread and no record held per row, and answers what the thread
-//! path answers — the thread path forced here by a positional
+//! path answers — the thread path forced here by an ordinal
 //! predicate (`[1..]`), which the streamed walk does not take.
 //! `@| #(::a; ::b)` is a one-row literal, not this build; the per-row
 //! projector is `@| # | #(:a; :b)` over the streamed table.

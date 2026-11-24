@@ -74,10 +74,10 @@ fn chain_navigation() {
     assert_eq!(values(&a, "/head::previous-->:::seq"), ["5"]);
     // The successor, from the linear chain.
     assert_eq!(values(&a, "/states/'~1'<-previous:::seq"), ["6"]);
-    // Reach ?: the nearest ancestor state where img.png still
+    // Reach ?: the proximal ancestor state where img.png still
     // existed — the state just before the rm.
-    let nearest = values(&a, "/head(->previous)+[/paths/img.png]? | :::short");
-    assert_eq!(nearest, values(&a, "/states/'~2':::short"));
+    let proximal = values(&a, "/head(->previous)+[/paths/img.png]? | :::short");
+    assert_eq!(proximal, values(&a, "/states/'~2':::short"));
 }
 
 #[test]

@@ -46,7 +46,7 @@ pub enum ObjstoreError {
     #[error(
         "objstore target: {0} (expected gs://BUCKET[/PREFIX], s3://BUCKET[/PREFIX], or az://ACCOUNT/CONTAINER[/PREFIX])"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 enum Backend {
@@ -138,7 +138,7 @@ impl ObjstoreAdapter {
         } else if let Some(r) = target.strip_prefix("az://") {
             ("az", r)
         } else {
-            return Err(ObjstoreError::Target(target.to_string()));
+            return Err(ObjstoreError::Target(quarb::target::Quoted::of(target)));
         };
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
@@ -148,7 +148,7 @@ impl ObjstoreAdapter {
         let (azure_account, path) = if backend == "az" {
             match path.split_once('/') {
                 Some((a, rest)) if !a.is_empty() => (Some(a.to_string()), rest),
-                _ => return Err(ObjstoreError::Target(target.to_string())),
+                _ => return Err(ObjstoreError::Target(quarb::target::Quoted::of(target))),
             }
         } else {
             (None, path)
@@ -158,7 +158,7 @@ impl ObjstoreAdapter {
             None => (path.to_string(), String::new()),
         };
         if bucket.is_empty() {
-            return Err(ObjstoreError::Target(target.to_string()));
+            return Err(ObjstoreError::Target(quarb::target::Quoted::of(target)));
         }
         let param = |k: &str| {
             query.and_then(|q| {
@@ -585,13 +585,13 @@ impl AstAdapter for ObjstoreAdapter {
         self.content_of(node).map(Value::Str)
     }
 
-    /// `:::size`, `:::updated`, `:::key`.
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["size", "updated", "key"]
     }
 
+    /// `:::size`, `:::updated`, `:::key`.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let nodes = self.nodes.borrow();
         let n = &nodes[node.0 as usize];

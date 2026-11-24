@@ -1,10 +1,33 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! The steps of a path: navigation from a frontier of nodes, axis
+//! by axis, the path-pattern groups and their walks, and the
+//! predicates applied to what a step reached.
 
 use super::*;
 use crate::diagnostic::{FRONTIER_BOUND, QUANTIFIER_BOUND, WALK};
 use crate::graph::adapter::{Conjunct, PlanAxis, StepPlan, reference_label};
-use crate::syntax::ast::{CostRule, Quant};
+use crate::syntax::ast::{CostFunction, Quant};
 use crate::value::ambient::{record_debug, record_refusal_coded};
+
+/// How a walk numbers the threads that take its elements, for `$THREAD`
+/// in a step's predicate (rulings 2026-11-23: "the ordinal of the
+/// thread taking the step"; a node under test is no thread until the
+/// predicates have passed it).
+pub(crate) enum StepOrdinals<'a> {
+    /// No thread is numbered: `$THREAD` reads null at its steps.
+    None,
+    /// One walk by itself: the threads in flight at each element,
+    /// from one. The main path, where the number is `$THREAD` (from
+    /// the root one thread steps), and a subcontext's own path, where
+    /// it is `$thread` (one on its first step, which the thread that
+    /// entered takes) and `$THREAD` is that thread's.
+    Own,
+    /// One of the walks of a navigation resumed after a pipe, which
+    /// walks thread by thread: the threads that stood before each
+    /// element in the walks before this one. The threads in flight
+    /// are numbered across the walks, as the same path written
+    /// without the pipe numbers them.
+    Across(&'a mut Vec<usize>),
+}
 
 /// Run the navigation path starting from `start`, per-path: each
 /// result carries the register its expansion path's pushes built.
@@ -22,51 +45,47 @@ pub(crate) fn navigate_paths(
     seed_register: &[Reg],
     node_level: bool,
     trail: Option<std::sync::Arc<crate::graph::threads::Trail>>,
+    mut ordinals: StepOrdinals<'_>,
 ) -> Vec<(GraphExt, Vec<Reg>)> {
     // The frontier: one attachment per path (its node, its marks, the
     // edges it arrived by) with the path's register beside it. The
     // witness rides in the scope's slot, shared by every path.
     let mut ctx: Vec<(GraphExt, Vec<Reg>)> = vec![(
         GraphExt {
-            node: start,
-            // the thread navigating, or 0 at the query's start
-            steps: crate::pipeline::steps_base(),
-            bindings: Vec::new(),
-            arrived: Vec::new(),
-            unplaced: false,
-            walk: None,
             trail,
+            // the thread navigating, or 0 at the query's start
+            ..GraphExt::continuing(start)
         },
         seed_register.to_vec(),
     )];
     // the lineage's step in progress: the elements since the last
     // mark, one level of the thread tree
     let recording = crate::graph::threads::recording();
-    let mut hop_text = String::new();
-    let mut hop_lead = String::new();
-    let mut hop_lead_open = true;
-    let mut hop_first = true;
-    for elem in elems {
+    let mut step_text = String::new();
+    let mut step_lead = String::new();
+    let mut step_lead_open = true;
+    let mut step_first = true;
+    for (at_elem, elem) in elems.iter().enumerate() {
         let elem_text = if recording {
             crate::syntax::unparse::elem(elem)
         } else {
             String::new()
         };
         if recording && matches!(elem, PathElem::Step(_) | PathElem::Group(_)) {
-            hop_text.push_str(&elem_text);
+            step_text.push_str(&elem_text);
             // the literal part: the elements up to the first wildcard
-            if hop_lead_open && crate::graph::threads::literal_elem(&elem_text) {
-                hop_lead.push_str(&elem_text);
+            if step_lead_open && crate::graph::threads::literal_elem(&elem_text) {
+                step_lead.push_str(&elem_text);
             } else {
-                hop_lead_open = false;
+                step_lead_open = false;
             }
         }
-        // A mark files a reference to each in-flight path's node.
+        // A mark pushes a reference to each in-flight path's node.
         if let PathElem::Mark(name) = elem {
-            hop_text.clear();
-            hop_lead.clear();
-            hop_lead_open = true;
-            hop_first = true;
+            step_text.clear();
+            step_lead.clear();
+            step_lead_open = true;
+            step_first = true;
             for (ext, register) in &mut ctx {
                 register.push(mark_reg(adapter, ext.node, name.clone()));
                 ext.trail = crate::graph::threads::step(
@@ -90,8 +109,24 @@ pub(crate) fn navigate_paths(
         if let PathElem::Step(step) = elem {
             prefetch_hint(adapter, step, ctx.iter().map(|c| c.0.node));
         }
+        // how many threads stood before this element in the walks
+        // before this one (this walk's are counted in for the next)
+        let before = match &mut ordinals {
+            StepOrdinals::None => None,
+            StepOrdinals::Own => Some(0),
+            StepOrdinals::Across(o) => {
+                if o.len() <= at_elem {
+                    o.resize(at_elem + 1, 0);
+                }
+                let before = o[at_elem];
+                o[at_elem] += ctx.len();
+                Some(before)
+            }
+        };
         for (i, (ext, register)) in ctx.iter().enumerate() {
             let node = ext.node;
+            // the number of this thread as it takes the element
+            let taking = before.map(|b| b + i + 1);
             match elem {
                 // a template hole never reaches a walk: the fill
                 // replaces it before anything runs
@@ -102,7 +137,10 @@ pub(crate) fn navigate_paths(
                     // both ways)
                     // the step's own predicates read the count with
                     // the step being taken (`$STEPS`)
-                    let _stepping = crate::pipeline::SteppingBase::new(ext.steps.map(|n| n + 1));
+                    // and its ordinal (`$THREAD`), the stepping
+                    // thread's: a node under test is no thread yet
+                    let _stepping =
+                        crate::pipeline::SteppingBase::taking(ext.steps.map(|n| n + 1), taking);
                     let succs: Vec<(NodeId, Option<EdgeCtx>)> = if let Some(edges) =
                         link_edges(adapter, node, step, trace, outer, witness, ext, register)
                     {
@@ -130,7 +168,7 @@ pub(crate) fn navigate_paths(
                             .collect()
                     };
                     if succs.is_empty() {
-                        crate::graph::threads::ended(&ext.trail, hop_first);
+                        crate::graph::threads::ended(&ext.trail, step_first);
                     }
                     next.extend(succs.into_iter().map(|(s, edge)| {
                         let arrived = edge.into_iter().collect();
@@ -145,8 +183,8 @@ pub(crate) fn navigate_paths(
                                 arrived,
                                 unplaced: false,
                                 walk: None,
-                                trail: crate::graph::threads::hop(
-                                    &ext.trail, hop_first, &hop_text, &hop_lead, s,
+                                trail: crate::graph::threads::landing(
+                                    &ext.trail, step_first, &step_text, &step_lead, s,
                                 ),
                             },
                             register.clone(),
@@ -155,37 +193,34 @@ pub(crate) fn navigate_paths(
                 }
                 PathElem::Group(group) => {
                     let anchor = GPath {
-                        ext: GraphExt {
-                            node,
-                            steps: ext.steps,
-                            bindings: Vec::new(),
-                            arrived: Vec::new(),
-                            unplaced: false,
-                            walk: None,
-                            trail: None,
-                        },
+                        ext: GraphExt::standing(node, ext.steps),
                         visited: vec![node],
                         register: register.clone(),
                         last_edge: None,
                         set_walk: true,
                         node_level,
-                        hops: 0,
+                        steps_taken: 0,
                         rounds: Vec::new(),
                         starts: Vec::new(),
                         total: 0.0,
                         costs: Vec::new(),
                     };
+                    // the steps inside read the ordinal of the thread
+                    // that entered the group, the same through every
+                    // repetition, and so does the group's own guard
+                    // (ruling 2026-11-23)
+                    let _entering = crate::pipeline::stepping_as(taking);
                     let walks = expand_group(adapter, group, anchor, trace, outer, witness);
                     if walks.is_empty() {
-                        crate::graph::threads::ended(&ext.trail, hop_first);
+                        crate::graph::threads::ended(&ext.trail, step_first);
                     }
                     next.extend(walks.into_iter().map(|p| {
                         let arrived = p.last_edge.clone().into_iter().collect();
                         // the walk's facts ride the exit; one
                         // thread per walk, none merged; the
                         // whole walk one step of the lineage
-                        let trail = crate::graph::threads::hop(
-                            &ext.trail, hop_first, &hop_text, &hop_lead, p.ext.node,
+                        let trail = crate::graph::threads::landing(
+                            &ext.trail, step_first, &step_text, &step_lead, p.ext.node,
                         );
                         (
                             None,
@@ -206,7 +241,7 @@ pub(crate) fn navigate_paths(
         type Key = (
             usize,
             NodeId,
-            Option<(NodeId, String, NodeId, Option<NodeId>)>,
+            Option<crate::graph::navigate::EdgeKey>,
             Vec<(Option<String>, String)>,
         );
         let mut index: HashMap<Key, usize> = HashMap::new();
@@ -215,10 +250,7 @@ pub(crate) fn navigate_paths(
                 merged.push((ext, r));
                 continue;
             };
-            let edge = ext
-                .arrived
-                .first()
-                .map(|e| (e.source, e.label.clone(), e.target, e.row));
+            let edge = ext.arrived.first().map(|e| e.key());
             match index.entry((from, ext.node, edge, reg_key(&r))) {
                 std::collections::hash_map::Entry::Occupied(e) => {
                     let kept = &mut merged[*e.get()];
@@ -241,7 +273,7 @@ pub(crate) fn navigate_paths(
         }
         ctx = merged;
         if matches!(elem, PathElem::Step(_) | PathElem::Group(_)) {
-            hop_first = false;
+            step_first = false;
         }
         if ctx.is_empty() {
             break;
@@ -250,6 +282,12 @@ pub(crate) fn navigate_paths(
     ctx
 }
 
+/// The scope a nested path's predicates see one scope out. Inside a
+/// thread (a pipeline command's operand, `%(n = (^//p[:: < $.v]))`)
+/// the path forks from that thread — its register is seeded from it
+/// and `_::x` / `$$…` read the thread itself; in a navigation
+/// predicate (no thread of its own) the invoking scope stays what it
+/// was.
 pub(crate) fn nested_outer<'a>(scope: &'a Scope<'a, GraphExt>) -> Option<&'a Scope<'a, GraphExt>> {
     if scope.view.node.is_some() {
         Some(scope)
@@ -275,6 +313,9 @@ pub(crate) fn without_predicates(elems: &[PathElem]) -> Vec<PathElem> {
         .collect()
 }
 
+/// The node-only view of [`navigate_paths`], for operand-position
+/// paths: their pattern registers have no result thread to land on
+/// and are discarded.
 pub(crate) fn navigate_from(
     elems: &[PathElem],
     adapter: &impl AstAdapter,
@@ -326,6 +367,8 @@ pub(crate) fn navigate_from_level(
         seed_register,
         node_level,
         None,
+        // an operand's path numbers its own threads (`$thread`)
+        StepOrdinals::Own,
     )
     .into_iter()
     .filter(|(e, r)| seen.insert((adapter.intrinsic(e.node), arrival_key(e), reg_key(r))))
@@ -338,16 +381,17 @@ pub(crate) fn navigate_from_level(
     .collect()
 }
 
-/// One in-flight expansion path through a path-pattern group: the
-/// current node, every node the path has traversed (the group's
-/// anchor included), the breadcrumbs its pushes have made, and the
-/// edge it most recently walked (the `$-` a pattern command sees).
-/// Simple-path semantics: a step whose target is already in `visited`
-/// is not taken — which is what makes open quantifiers terminate on
-/// cyclic crosslink data. `visited` is kept sorted (traversal order
-/// carries no meaning for the cycle check), so two paths that cover
-/// the same ground — and pushed the same breadcrumbs — compare equal
-/// and dedup.
+/// The refusal of a walk past the frontier bound, the exact walk's
+/// and the search by total's.
+fn frontier_exceeded(f_max: usize, round: usize, paths: usize, nodes: usize) -> String {
+    format!(
+        "the frontier bound ({f_max}) is exceeded at round {round}: {paths} expansion paths in \
+         flight over {nodes} node{}; give the quantifier a ceiling, {{;M}}, or raise \
+         --frontier-bound",
+        if nodes == 1 { "" } else { "s" }
+    )
+}
+
 /// Whether the paths in flight are past the frontier bound: more
 /// than `f_max` of them BEYOND one for each node they stand at
 /// (ruling 2026-11-15). The bound is there for routes that
@@ -371,6 +415,16 @@ fn past_the_frontier<'a>(
     (held - nodes.len() > f_max).then_some(nodes.len())
 }
 
+/// One in-flight expansion path through a path-pattern group: the
+/// current node, every node the path has traversed (the group's
+/// anchor included), the breadcrumbs its pushes have made, and the
+/// edge it most recently walked (the `$-` a pattern command sees).
+/// Simple-path semantics: a step whose target is already in `visited`
+/// is not taken — which is what makes open quantifiers terminate on
+/// cyclic crosslink data. `visited` is kept sorted (traversal order
+/// carries no meaning for the cycle check), so two paths that cover
+/// the same ground — and pushed the same breadcrumbs — compare equal
+/// and dedup.
 #[derive(Clone)]
 pub(crate) struct GPath {
     /// The path's node and marks, as the attachment a scope borrows.
@@ -390,7 +444,7 @@ pub(crate) struct GPath {
     /// Expansion paths, Acyclic links).
     pub(crate) node_level: bool,
     /// The steps the walk has taken to reach this path's node.
-    pub(crate) hops: usize,
+    pub(crate) steps_taken: usize,
     /// The rounds of the quantified walks this path is in, the
     /// outermost group's first: for each, the repetition of the
     /// group that is being walked, or was last walked through; one
@@ -406,7 +460,7 @@ pub(crate) struct GPath {
     pub(crate) starts: Vec<usize>,
     /// The cost so far under every budget brace, in budget order
     /// (spec: Def. Walk, the braces stack); `None` before the first
-    /// leg (a `max`/`min` rule has no zero).
+    /// leg (a `max`/`min` function has no zero).
     pub(crate) costs: Vec<Option<f64>>,
     /// Under a budget, the weight summed so far, in the budget's base
     /// unit (spec: The budget quantifier).
@@ -426,9 +480,9 @@ pub(crate) struct BudgetBounds {
     pub(crate) unit: String,
     pub(crate) scale: f64,
     pub(crate) written: String,
-    /// The cost rule the brace named (spec: Def. Cost Rule); the
+    /// The cost function the brace named (spec: Def. Cost Function); the
     /// signed sum by default.
-    pub(crate) rule: CostRule,
+    pub(crate) function: CostFunction,
 }
 
 impl BudgetBounds {
@@ -438,7 +492,7 @@ impl BudgetBounds {
     /// two dimensions, refuse by name.
     pub(crate) fn resolve(
         b: &crate::syntax::ast::Budget,
-        rule: Option<CostRule>,
+        function: Option<CostFunction>,
     ) -> Result<BudgetBounds, String> {
         let read = |text: &str| -> Result<(f64, String, f64, String), String> {
             crate::value::quantity::parse_unit_text(&text.replace('_', " ")).ok_or_else(|| {
@@ -527,7 +581,7 @@ impl BudgetBounds {
             unit: wunit,
             scale,
             written,
-            rule: rule.unwrap_or(CostRule::Sum),
+            function: function.unwrap_or(CostFunction::Sum),
         })
     }
 
@@ -541,10 +595,6 @@ impl BudgetBounds {
         }
     }
 
-    /// The weight an edge carries for this budget: the one property
-    /// of the budget's dimension, read as a quantity under the run's
-    /// units. `Ok(None)` is an edge without the property — not
-    /// crossed; two properties of the dimension refuse naming both.
     /// The edge's weight of the budget's dimension, read from the
     /// edge's declared weights (spec: the edge model, ruling
     /// 2026-11-07) — never from its properties; `None` where the
@@ -574,10 +624,6 @@ impl BudgetBounds {
     }
 }
 
-/// The walk's facts at `path`: round and steps, the total under the
-/// last brace where it is a budget (spec: Def. Walk), and the costs
-/// under every brace in brace order (the braces stack): a count
-/// brace's step count, a budget brace's cost as a quantity.
 pub(crate) struct WalkBraces<'a> {
     /// The group's braces in writing order.
     pub(crate) braces: &'a [&'a Quant],
@@ -589,6 +635,8 @@ pub(crate) struct WalkBraces<'a> {
     /// The number of rounds the walk's start carries: those of the
     /// groups around this one.
     pub(crate) base: usize,
+    /// The node the walk began at, for a refusal that names it.
+    pub(crate) from: NodeId,
 }
 
 /// Set the round of the walk whose start carries `base` rounds: the
@@ -607,6 +655,10 @@ impl WalkBraces<'_> {
     }
 }
 
+/// The walk's facts at `path`: round and steps, the total under the
+/// last brace where it is a budget (spec: Def. Walk), and the costs
+/// under every brace in brace order (the braces stack): a count
+/// brace's step count, a budget brace's cost as a quantity.
 pub(crate) fn walk_facts(
     path: &GPath,
     braces: &[&Quant],
@@ -623,23 +675,25 @@ pub(crate) fn walk_facts(
             // value before a leg (max, min) at nothing
             costs.push(match path.costs.get(j).copied().flatten() {
                 Some(c) => b.quantity(c),
-                None if !matches!(b.rule, CostRule::Max | CostRule::Min) => b.quantity(0.0),
+                None if !matches!(b.function, CostFunction::Max | CostFunction::Min) => {
+                    b.quantity(0.0)
+                }
                 None => Value::Null,
             });
             j += 1;
         } else {
             // a count brace's cost: the steps of this walk
             let from = path.starts.last().copied().unwrap_or(0);
-            costs.push(Value::Int(path.hops.saturating_sub(from) as i64));
+            costs.push(Value::Int(path.steps_taken.saturating_sub(from) as i64));
         }
     }
     WalkFacts {
         rounds: path.rounds.clone(),
         starts: path.starts.clone(),
-        hops: path.hops,
+        steps_taken: path.steps_taken,
         total: primary.and_then(|i| {
             let b = &budgets[i];
-            if matches!(b.rule, CostRule::Max | CostRule::Min)
+            if matches!(b.function, CostFunction::Max | CostFunction::Min)
                 && path.costs.get(i).copied().flatten().is_none()
             {
                 return None;
@@ -684,7 +738,7 @@ impl GPath {
             last_edge: edge,
             set_walk: self.set_walk,
             node_level: self.node_level,
-            hops: self.hops + 1,
+            steps_taken: self.steps_taken + 1,
             rounds: self.rounds.clone(),
             starts: self.starts.clone(),
             total: self.total,
@@ -700,23 +754,30 @@ impl GPath {
         h.finish()
     }
 
-    /// The dedup key: node, ground covered, breadcrumbs made, and
-    /// the arrived-by edge (it feeds future pushes).
+    /// The dedup key: node, ground covered, breadcrumbs made, the
+    /// arrived-by edge (it feeds future pushes), and under a budget
+    /// the costs so far (spec: two threads are one "at the same total
+    /// under a budget"). Two walks over one ground that arrive by one
+    /// edge may cost differently, the ground crossed in another
+    /// order: they were folded, and a higher ceiling lost the cheaper
+    /// one (`{;11_EUR}` answered a walk of 4 EUR that `{;12_EUR}` did
+    /// not).
+    #[allow(clippy::type_complexity)]
     fn key(
         &self,
     ) -> (
         NodeId,
         Vec<NodeId>,
         Vec<(Option<String>, String)>,
-        Option<(NodeId, String, NodeId, Option<NodeId>)>,
+        Option<crate::graph::navigate::EdgeKey>,
+        Vec<Option<u64>>,
     ) {
         (
             self.ext.node,
             self.visited.clone(),
             reg_key(&self.register),
-            self.last_edge
-                .as_ref()
-                .map(|e| (e.source, e.label.clone(), e.target, e.row)),
+            self.last_edge.as_ref().map(|e| e.key()),
+            self.costs.iter().map(|c| c.map(f64::to_bits)).collect(),
         )
     }
 }
@@ -857,7 +918,7 @@ pub(crate) fn arrived_edge(
                 }
             }
         }
-        // The navop star: the edge of `from` that reaches `succ`
+        // The navop wildcard: the edge of `from` that reaches `succ`
         // (the matching label first, as `link_property` reads it).
         // A deep walk's last step is not recorded: the edge into
         // `succ` from its parent, else its first backlink.
@@ -923,11 +984,11 @@ pub(crate) fn arrived_edge(
 /// bound `N_max`); each repetition is the union over the group's
 /// alternatives; results collect at every count `>= min`, with
 /// count 0 contributing the anchor itself when the quantifier
-/// admits zero repetitions (`*`, `{0,n}`). The group's reach then
+/// admits zero repetitions (`*`, `{0;n}`). The group's reach then
 /// keeps all matches, or only those at the smallest (`?`) or
 /// largest (`!`) repetition count.
 ///
-/// The bound is a refusal, not an ellipsis: an explicit `{m,n}`
+/// The bound is a refusal, not an ellipsis: an explicit `{m;n}`
 /// beyond `N_max` refuses up front, and an open-ended walk that
 /// still has edges to take when `N_max` rounds are spent refuses
 /// rather than passing off its first `N_max` rounds as the
@@ -957,20 +1018,20 @@ pub(crate) fn expand_group(
             min: 0,
             max: None,
             budget: None,
-            rule: None,
+            function: None,
         });
     if braces.iter().filter(|q| q.budget.is_none()).count() > 1 {
         record_refusal_coded(
             crate::diagnostic::REFUSED,
             "the quantifier",
-            "two braces count steps: one brace per dimension".to_string(),
+            crate::syntax::ast::two_braces_of("the step count"),
         );
         return Vec::new();
     }
     let mut budgets: Vec<BudgetBounds> = Vec::new();
     for q in &braces {
         if let Some(b) = &q.budget {
-            match BudgetBounds::resolve(b, q.rule) {
+            match BudgetBounds::resolve(b, q.function) {
                 Ok(bounds) => budgets.push(bounds),
                 Err(e) => {
                     record_refusal_coded(crate::diagnostic::REFUSED, "the quantifier", e);
@@ -978,6 +1039,29 @@ pub(crate) fn expand_group(
                 }
             }
         }
+    }
+    // A budget weighs the legs of its own group's steps. The legs a
+    // group nested inside walks are weighed by that group's braces
+    // alone, and the nested walk begins its costs anew: the outer
+    // budget bounded nothing and `$total` read the first leg
+    // (`A((->x){1}){;15_EUR}` answered every node at 0_EUR). Until
+    // the nested legs are weighed under every budget around them,
+    // the form is refused and no wrong total is answered.
+    if !budgets.is_empty()
+        && group
+            .alts
+            .iter()
+            .flatten()
+            .any(|e| matches!(e, PathElem::Group(_)))
+    {
+        record_refusal_coded(
+            crate::diagnostic::REFUSED,
+            "the quantifier",
+            "a cost budget on a group that holds a group does not weigh the inner group's \
+             steps yet: write the steps in one group, or put the budget on the inner group"
+                .to_string(),
+        );
+        return Vec::new();
     }
     let primary: Option<usize> = braces
         .last()
@@ -989,8 +1073,10 @@ pub(crate) fn expand_group(
                 crate::diagnostic::REFUSED,
                 "the quantifier",
                 format!(
-                    "two braces measure {}: '{{…{}}}' and '{{…{}}}'; one brace per dimension",
-                    a.base, b.written, a.written
+                    "{} ('{{…{}}}' and '{{…{}}}')",
+                    crate::syntax::ast::two_braces_of(&a.base),
+                    b.written,
+                    a.written
                 ),
             );
             return Vec::new();
@@ -1005,6 +1091,7 @@ pub(crate) fn expand_group(
         budgets: &budgets,
         primary,
         base,
+        from: anchor.ext.node,
     };
     if let Some(n) = count_quant.max {
         if n > n_max {
@@ -1037,7 +1124,7 @@ pub(crate) fn expand_group(
     anchor.costs = vec![None; budgets.len()];
     // this walk counts its steps from here
     anchor.starts.truncate(base);
-    anchor.starts.push(anchor.hops);
+    anchor.starts.push(anchor.steps_taken);
     // The SET WALK (spec: Expansion paths): a group with no push and
     // no mark, under an open quantifier whose floor is at most one,
     // for all matches or the proximal reach — the forms whose answer
@@ -1058,14 +1145,36 @@ pub(crate) fn expand_group(
     // walk by node (every node reachable at all is reachable by an
     // acyclic walk), the exact forms under the acyclic promise.
     let node_level = anchor.node_level || group.reach != Reach::All;
+    // A body that reads `$thread` reads the number of each walk among
+    // those in flight in its repetition, the exact walk's, one per
+    // history (ruling 2026-11-23). Each shorter form has fewer in
+    // flight and would number those: the group is walked exactly.
+    // (Asked last and once, where a shorter form would otherwise
+    // run: the question walks the group's own syntax.)
+    let reads_thread = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(|| crate::syntax::local_ordinal::group_reads_thread(group))
+    };
+    // What the group reads of its walk, asked like the thread's
+    // number: last, once, where a shorter form would otherwise run.
+    let reads = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(|| group_reads(group))
+    };
     let set_walk = anchor.set_walk
         && group_is_plain(group)
         && set_form(group)
-        // a guard that reads the walk tells two arrivals at a node
-        // apart, and the set walk keeps the first alone
-        && !guard_reads_walk(group)
         && (group.reach == Reach::Proximal || (group.reach == Reach::All && node_level))
-        && budgets.is_empty();
+        && budgets.is_empty()
+        // a guard that reads the walk tells two arrivals at a node
+        // apart, and the set walk keeps the first alone; so does a
+        // step's condition that reads the repetition or the count
+        // (`(->*[$iter != 2 || P])+` lost a node the counted form
+        // answers)
+        && !reads().guard_facts
+        && !reads().guard_edge
+        && !reads().body_facts
+        && !reads_thread();
     let anchor_was_set = anchor.set_walk;
     let anchor_ground = anchor.visited.clone();
     // The acyclic promise (spec: Model Files, Acyclic links): every
@@ -1088,9 +1197,21 @@ pub(crate) fn expand_group(
     let alive = std::cell::Cell::new(links_only);
     // The promise changes no answer (spec: Acyclic links): it merges
     // the histories only where nothing read could tell them apart —
-    // a node-level reading, and no budget (the totals would tell);
+    // a node-level reading, no budget (the totals would tell) and
+    // no read of `$thread` in the body (the merged histories are
+    // walks of their own in the next repetition's numbers);
     // its cycle refusal fires on every form, the budgeted too.
-    let merge_ok = node_level && budgets.is_empty();
+    // Nor where the guard or a step's condition reads a fact of the
+    // walk: two histories at one node by one edge may differ in
+    // their count of steps (a group nested inside makes them), and
+    // `((->x){1;2}){2}[$steps = 3]` answered under a plain model and
+    // not under the promise. The one arriving edge is the merge's
+    // own key and may be read.
+    let merge_ok = node_level
+        && budgets.is_empty()
+        && !reads().guard_facts
+        && !reads().body_facts
+        && !reads_thread();
     anchor.set_walk = set_walk;
     let hi = if set_walk {
         usize::MAX
@@ -1113,7 +1234,7 @@ pub(crate) fn expand_group(
     };
     // The set walk's frontier: a position already reached — the
     // anchor at round 0 — is not expanded again, so the frontier is
-    // a set of positions (times capsae), never of histories, and the
+    // a set of positions (times threads), never of histories, and the
     // walk ends on its own when a round reaches nothing new. The
     // exact walk keeps one path per history (`GPath::blocks`).
     let mut seen: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
@@ -1126,6 +1247,9 @@ pub(crate) fn expand_group(
     let mut advance = |frontier: &[GPath], round: usize| -> Vec<GPath> {
         let mut next = Vec::new();
         let current = promise.borrow().clone();
+        // the walks of this repetition, numbered alternative by
+        // alternative as each element takes them (`$thread`)
+        let mut walks: Vec<Vec<usize>> = vec![Vec::new(); group.alts.len()];
         for path in frontier {
             // the repetition about to be walked: every path it
             // reaches carries this round. A group nested in this
@@ -1135,7 +1259,7 @@ pub(crate) fn expand_group(
             // that walk's, after it this one's.
             let mut seed = path.clone();
             at_round(&mut seed, base, round);
-            for alt in &group.alts {
+            for (a, alt) in group.alts.iter().enumerate() {
                 next.extend(
                     expand_elems(
                         adapter,
@@ -1146,6 +1270,7 @@ pub(crate) fn expand_group(
                         witness,
                         &shape,
                         current.as_deref(),
+                        Some(&mut walks[a]),
                     )
                     .into_iter()
                     .map(|mut p| {
@@ -1158,7 +1283,7 @@ pub(crate) fn expand_group(
         let next = dedup_paths(next);
         // Under the acyclic promise no history can meet itself, so
         // the exact walk expands by node and round: the paths at one
-        // position, one capsa and one arriving edge merge, their
+        // position, one thread and one arriving edge merge, their
         // grounds united (a return to any of them is a cycle).
         if alive.get() {
             let mut decl: Option<String> = None;
@@ -1245,9 +1370,12 @@ pub(crate) fn expand_group(
     // least total, is
     // exact where one brace bounds the walk and nothing can prefer a
     // dearer arrival: no count brace and no second budget, no floor,
-    // a cost that never falls along a walk (every rule but `min`),
-    // alternatives of one step each, and a guard that reads the node
-    // alone. A group that records its way (`(->* .(::code))`) is
+    // a cost that never falls along a walk (every function but `min`),
+    // alternatives of one step each, a guard that reads the node
+    // alone, and a body that does not read `$thread` (the search
+    // takes its walks one at a time by cost and never makes the
+    // dearer ones, which the number counts). A group that records
+    // its way (`(->* .(::code))`) is
     // searched too: the routes answered are those of the lightest
     // walks, every one that ties. Weights are non-negative there (a
     // negative one refuses on the step). Any other form runs the
@@ -1260,15 +1388,25 @@ pub(crate) fn expand_group(
         && braces.len() == 1
         && budgets.len() == 1
         && budgets[0].floor.is_none()
-        && budgets[0].rule != CostRule::Min
-        && one_hop_alternatives(group)
-        && !guard_reads_walk(group);
+        && budgets[0].function != CostFunction::Min
+        && one_recorded_step_alternatives(group)
+        && !reads().guard_facts
+        && !reads().guard_edge
+        // a step's condition that reads the repetition or the count
+        // (`(->*[$iter <= 2]){;300_EUR}[P]?` answered nothing)
+        && !reads().body_facts
+        // the search settles a node at its least total whatever the
+        // capsa: a guard that reads what the walk recorded would
+        // never be asked of the dearer walk it holds for
+        && !(reads().guard_capsa && !group_is_plain(group))
+        && !reads_thread();
     if by_total {
         // the answer's total, once a survivor is met (the start
         // itself, where the walk admits no step and the guard it)
         let mut least: Option<f64> = matches.first().map(|(p, _)| p.total);
-        // the least total at which a walk stood at the quantifier
-        // bound with a step still to take
+        // the least total a walk cut at the quantifier bound would
+        // have gone on to: the least among the steps it had still to
+        // take
         let mut cut: Option<f64> = None;
         // Each node settles at its least total, and EVERY walk that
         // arrives at that total is kept and walked on from: under a
@@ -1308,6 +1446,9 @@ pub(crate) fn expand_group(
                 witness,
                 &shape,
                 promise.borrow().as_deref(),
+                // (walks taken one at a time by cost have no order to
+                // number: a body that reads `$thread` is not searched)
+                None,
             ) {
                 // after a nested walk's rounds, this walk's again
                 at_round(&mut p, base, 1);
@@ -1319,7 +1460,9 @@ pub(crate) fn expand_group(
         while !pending.is_empty() {
             rounds += 1;
             // no silent end: the search answers, or says why not
-            if rounds > n_max * f_max {
+            // (the two bounds are given by the caller: their product
+            // wrapped past 2^64 and refused a search at round one)
+            if rounds > n_max.saturating_mul(f_max) {
                 record_refusal_coded(
                     FRONTIER_BOUND,
                     format!("round {rounds}"),
@@ -1387,6 +1530,7 @@ pub(crate) fn expand_group(
                         witness,
                         &shape,
                         promise.borrow().as_deref(),
+                        None,
                     )
                     .into_iter()
                     .map(|mut p| {
@@ -1398,12 +1542,25 @@ pub(crate) fn expand_group(
             if crate::value::ambient::refusal_pending() {
                 return Vec::new();
             }
-            // at the quantifier bound a walk is not taken further;
-            // the walks come least total first, so the first one cut
-            // is the least
-            if path.hops >= n_max {
-                if !next.is_empty() && cut.is_none() {
-                    cut = Some(path.total);
+            // At the quantifier bound a walk is not taken further.
+            // What it would have gone on to is kept: the least total
+            // among its next steps, those the search would have
+            // taken (a step to a node settled lighter is no walk of
+            // the search).
+            if path.steps_taken >= n_max {
+                let onward = next
+                    .iter()
+                    .filter(|p| {
+                        settled
+                            .get(&adapter.intrinsic(p.ext.node))
+                            .is_none_or(|&least| p.total <= least)
+                    })
+                    .map(|p| p.total)
+                    .fold(None, |least: Option<f64>, t| {
+                        Some(least.map_or(t, |l| l.min(t)))
+                    });
+                if let Some(t) = onward {
+                    cut = Some(cut.map_or(t, |c| c.min(t)));
                 }
                 continue;
             }
@@ -1428,23 +1585,23 @@ pub(crate) fn expand_group(
                 record_refusal_coded(
                     FRONTIER_BOUND,
                     format!("round {rounds}"),
-                    format!(
-                        "the frontier bound ({f_max}) is exceeded at round {rounds}: {} \
-                         expansion paths in flight over {nodes} node{}; give the quantifier \
-                         a ceiling, {{;M}}, or raise --frontier-bound",
-                        pending.len(),
-                        if nodes == 1 { "" } else { "s" }
-                    ),
+                    frontier_exceeded(f_max, rounds, pending.len(), nodes),
                 );
                 return Vec::new();
             }
         }
-        // A walk cut at the bound below the answer's total could have
-        // gone on to a lighter survivor: refused, as the exact walk
-        // refuses a closure it could not finish (the search ended in
-        // silence there).
+        // A walk cut at the bound whose next step stands at or below
+        // the answer's total could have gone on to a survivor as
+        // light or lighter: refused, as the exact walk refuses a
+        // closure it could not finish (the search ended in silence
+        // there). At the answer's own total too: a walk that ties is
+        // an answer alike, and one cut there left the tie unsaid.
+        // The total judged is the next step's, not the one the walk
+        // stood at: judged where it stood, a tie could not be told
+        // from the answer itself, whose own next steps are all
+        // heavier and undercut nothing.
         if let Some(c) = cut
-            && least.is_none_or(|l| c < l)
+            && least.is_none_or(|l| c <= l)
         {
             record_refusal_coded(
                 QUANTIFIER_BOUND,
@@ -1486,13 +1643,7 @@ pub(crate) fn expand_group(
             record_refusal_coded(
                 FRONTIER_BOUND,
                 format!("round {count}"),
-                format!(
-                    "the frontier bound ({f_max}) is exceeded at round {count}: {} \
-                     expansion paths in flight over {nodes} node{}; give the quantifier \
-                     a ceiling, {{;M}}, or raise --frontier-bound",
-                    frontier.len(),
-                    if nodes == 1 { "" } else { "s" }
-                ),
+                frontier_exceeded(f_max, count, frontier.len(), nodes),
             );
             return Vec::new();
         }
@@ -1556,14 +1707,14 @@ pub(crate) fn expand_group(
             .filter(|&(_, c)| extreme.is_none_or(|e| c == e))
             .collect()
     };
-    // A marker per brace (ruling 2026-11-10: "last brace first, first
-    // brace tie-breaker"): the last brace's marker has selected; each
+    // A reach selector per brace (ruling 2026-11-10: "last brace first,
+    // first brace tie-breaker"): the last brace's has selected; each
     // earlier brace that carries one then selects among the walks
     // still tied, from right to left, the least of its own cost under
     // `?` and the greatest under `!` (a count brace by its rounds). A
     // brace without a selector orders nothing.
-    for (k, mark) in group.marks.iter().enumerate().rev() {
-        if *mark == Reach::All || kept.len() < 2 {
+    for (k, selector) in group.selectors.iter().enumerate().rev() {
+        if *selector == Reach::All || kept.len() < 2 {
             continue;
         }
         let Some(brace) = braces.get(k) else {
@@ -1581,7 +1732,7 @@ pub(crate) fn expand_group(
             }
         };
         let costs = kept.iter().map(|(p, c)| cost(p, *c));
-        let extreme = if *mark == Reach::Distal {
+        let extreme = if *selector == Reach::Distal {
             costs.fold(f64::NEG_INFINITY, f64::max)
         } else {
             costs.fold(f64::INFINITY, f64::min)
@@ -1654,7 +1805,12 @@ fn exit_walk(mut out: Vec<GPath>, shape: &WalkBraces) -> Vec<GPath> {
 /// (`/towns/S(->a->b)+ @| collapse` answered Q, P, U where the exact
 /// walk answers Q).
 pub(crate) fn set_form(group: &Group) -> bool {
-    group.quant.min <= 1
+    // one brace, a count: a budget asks about a cost, which the set
+    // walk does not keep (the bounds were read off the first brace
+    // whatever it was, and the one caller asked for no budget beside)
+    group.more.is_empty()
+        && group.quant.budget.is_none()
+        && group.quant.min <= 1
         && group.quant.max.is_none()
         && group.reach != Reach::Distal
         && one_step_alternatives(group)
@@ -1663,7 +1819,7 @@ pub(crate) fn set_form(group: &Group) -> bool {
 /// Whether every alternative of the group is one step, and
 /// beside it nothing but the pushes and marks that record the way.
 /// A repetition then moves by one edge, with no node in between.
-fn one_hop_alternatives(group: &Group) -> bool {
+fn one_recorded_step_alternatives(group: &Group) -> bool {
     group.alts.iter().all(|alt| {
         alt.iter()
             .filter(|e| matches!(e, PathElem::Step(_)))
@@ -1686,21 +1842,14 @@ fn one_step_alternatives(group: &Group) -> bool {
         .all(|alt| matches!(alt.as_slice(), [PathElem::Step(_)]))
 }
 
-/// Whether the group's guard reads the walk: the edge it arrived by
-/// (`$-`, `@-`) or a fact of the walk (`$iter`, `$steps`, `$total`,
-/// `@total`). A guard that reads the node
-/// alone answers alike for every walk that ends there; one that
-/// reads the walk tells two arrivals apart, so a search that keeps
-/// one arrival per node cannot run it (spec: Expansion paths, the
-/// predicates filter the matches before the reach selects;
-/// `/airports/FRA(->*)+[$-::code = "CA016"]?` answered nothing where
-/// `{1;3}` answers SIN).
-fn guard_reads_walk(group: &Group) -> bool {
+/// Whether a step's condition reads an arriving edge or a fact of
+/// the walk (`$STEPS` among them): the streamed walk tests its nodes
+/// with no thread behind them and no count of steps, and read
+/// `$STEPS` as zero (`/nodes/*[$STEPS > 0] @| count` answered 0).
+pub(crate) fn condition_reads_walk(e: &PredExpr) -> bool {
     use crate::syntax::ast::visit::Visitor;
     let mut reads = EdgeReads(false);
-    for p in &group.predicates {
-        reads.predicate(p);
-    }
+    reads.pred(e);
     reads.0
 }
 
@@ -1714,6 +1863,89 @@ pub(crate) fn commands_read_edges(commands: &[Command]) -> bool {
         reads.command(c);
     }
     reads.0
+}
+
+/// What a group reads that tells two walks to one node apart, in its
+/// own body and in its guard: asked by every shorter form of the walk
+/// before it runs. A guard that reads the node alone answers alike
+/// for every walk that ends there; one that reads the walk tells two
+/// arrivals apart, so a search that keeps one arrival per node
+/// cannot run it (spec: Expansion paths, the predicates filter the
+/// matches before the reach selects;
+/// `/airports/FRA(->*)+[$-::code = "CA016"]?` answered nothing where
+/// `{1;3}` answers SIN). (Each form asked a different part of it: the set
+/// walk and the search asked the guard for the walk's facts, none
+/// asked the body, the merge under the promise asked neither, and
+/// four answers came out wrong; the review of 2026-11-23.)
+#[derive(Clone, Copy, Default)]
+struct GroupReads {
+    /// The body reads a fact of the walk (`$iter`, `$steps`,
+    /// `$total`, `$STEPS`) in a step's condition or a push: the
+    /// repetition and the count differ between two arrivals.
+    body_facts: bool,
+    /// The guard reads a fact of the walk, or every arriving edge
+    /// (`@-`).
+    guard_facts: bool,
+    /// The guard reads the one arriving edge (`$-`).
+    guard_edge: bool,
+    /// The guard reads the capsa the walk made: a regula, a mark,
+    /// the invoking thread.
+    guard_capsa: bool,
+}
+
+/// The reads of one piece of a group's syntax, by kind.
+#[derive(Default)]
+struct WalkReads {
+    facts: bool,
+    edge: bool,
+    edges: bool,
+    capsa: bool,
+}
+
+impl crate::syntax::ast::visit::Visitor for WalkReads {
+    fn operand(&mut self, o: &Operand) {
+        use crate::syntax::ast::{Anchor, RegRef};
+        match o {
+            Operand::WalkFact { .. } | Operand::StepsTaken => self.facts = true,
+            Operand::Edge { .. } => self.edge = true,
+            Operand::Edges { .. } => self.edges = true,
+            // the session's memory is no part of the walk's capsa
+            Operand::Recall(RegRef::Session(_) | RegRef::SessionRecord) => {}
+            Operand::Recall(_) | Operand::Invoking(_) => self.capsa = true,
+            Operand::Rel {
+                anchor:
+                    Anchor::Mark(_)
+                    | Anchor::MarkIndex(_)
+                    | Anchor::MarkTop
+                    | Anchor::MarkBack(_)
+                    | Anchor::MarksAll
+                    | Anchor::MarksNamed(_),
+                ..
+            } => self.capsa = true,
+            _ => {}
+        }
+        crate::syntax::ast::visit::walk_operand(self, o);
+    }
+}
+
+fn group_reads(group: &Group) -> GroupReads {
+    use crate::syntax::ast::visit::Visitor;
+    let mut body = WalkReads::default();
+    for alt in &group.alts {
+        for e in alt {
+            body.elem(e);
+        }
+    }
+    let mut guard = WalkReads::default();
+    for p in &group.predicates {
+        guard.predicate(p);
+    }
+    GroupReads {
+        body_facts: body.facts,
+        guard_facts: guard.facts || guard.edges,
+        guard_edge: guard.edge,
+        guard_capsa: guard.capsa,
+    }
 }
 
 /// The one question the walk's shortcuts ask before they run: is an
@@ -1788,12 +2020,24 @@ pub(crate) fn group_admits(
             _ => None,
         })
         .collect();
-    // The path's own register: the marks the walk filed are read
+    // The path's own register: the marks the walk made are read
     // from it (`$$.x` inside the group's guard); the walk's facts
     // beside the edge.
     let facts = shape.facts(path);
+    // The thread that entered the group: its number at its own
+    // level, and `$THREAD`. A group nested in another group's
+    // alternative is entered by a walk of that group, and its guard
+    // stands in the outer group: `$thread` there is that walk's
+    // number (it read the entering thread's, the review of
+    // 2026-11-23).
+    let (taking, walking) = crate::pipeline::stepping();
     let scope = Scope {
         prov: None,
+        group_ordinal: walking.or(taking),
+        thread_ordinal: match outer {
+            Some(by) => by.thread_ordinal,
+            None => crate::pipeline::judging_top().or(taking),
+        },
         outer,
         register: &path.register,
         crossing: path.last_edge.as_ref(),
@@ -1821,7 +2065,7 @@ pub(crate) fn group_admits(
 /// Whether the group walks crosslinks alone: every step of every
 /// alternative, nested groups included, is a link step by a label or
 /// a wildcard — the walks the acyclic promise can spare their
-/// histories. A child step or a navop star leaves a walk its
+/// histories. A child step or a navop wildcard leaves a walk its
 /// histories.
 fn group_walks_links(group: &Group) -> bool {
     group.alts.iter().flatten().all(|elem| match elem {
@@ -1909,7 +2153,7 @@ pub(crate) fn surface_names(have: &[String], asked: &str) -> String {
 /// asked once per container and name; one that declares nothing
 /// says nothing and costs a lookup; no answer changes.
 /// (`/employees/* | ::nosuch` answered null per row in silence, and
-/// `[::nosuch = 1]` nothing.) A test of presence, `[::name]` or
+/// `[::nosuch = 1]` nothing.) A flag predicate, `[::name]` or
 /// `[!::name]`, is itself the question (ruling 2026-11-11): its
 /// warning is kept, and raised at the run's end only when nothing
 /// the test asked has the name. `//*[::name]` over a database tells
@@ -2020,7 +2264,7 @@ pub(crate) fn node_path(adapter: &impl AstAdapter, node: NodeId) -> String {
 }
 
 /// The exact walk under the acyclic promise: the paths of one round
-/// standing at one node with one capsa and one arriving edge are one
+/// standing at one node with one thread and one arriving edge are one
 /// expansion path, its ground the union of theirs — the nodes from
 /// which this one was reached, any of which reached again is a
 /// cycle. The breadcrumbs' provenance unites as in [`dedup_paths`].
@@ -2036,7 +2280,7 @@ fn merge_by_position(paths: Vec<GPath>) -> Vec<GPath> {
         (
             NodeId,
             Vec<(Option<String>, String)>,
-            Option<(NodeId, String, NodeId, Option<NodeId>)>,
+            Option<crate::graph::navigate::EdgeKey>,
         ),
         usize,
     > = HashMap::new();
@@ -2044,9 +2288,7 @@ fn merge_by_position(paths: Vec<GPath>) -> Vec<GPath> {
         let key = (
             p.ext.node,
             reg_key(&p.register),
-            p.last_edge
-                .as_ref()
-                .map(|e| (e.source, e.label.clone(), e.target, e.row)),
+            p.last_edge.as_ref().map(|e| e.key()),
         );
         match index.get(&key) {
             Some(&i) => {
@@ -2084,9 +2326,15 @@ pub(crate) fn expand_elems(
     witness: &[Option<NodeId>],
     shape: &WalkBraces,
     promise: Option<&str>,
+    // The walks that stood before each element in the calls before
+    // this one of the same repetition and alternative, for `$thread`
+    // inside the group (ruling 2026-11-23: "inside a quantified
+    // group it numbers the walks of one repetition"); `None` where
+    // the walks are taken one at a time by cost.
+    mut walks: Option<&mut Vec<usize>>,
 ) -> Vec<GPath> {
-    for elem in elems {
-        // A mark files a reference to each in-flight path's node.
+    for (at_elem, elem) in elems.iter().enumerate() {
+        // A mark pushes a reference to each in-flight path's node.
         if let PathElem::Mark(name) = elem {
             for path in &mut paths {
                 path.register
@@ -2098,7 +2346,17 @@ pub(crate) fn expand_elems(
         if let PathElem::Step(step) = elem {
             prefetch_hint(adapter, step, paths.iter().map(|p| p.ext.node));
         }
-        for path in &paths {
+        let before = walks.as_mut().map(|w| {
+            if w.len() <= at_elem {
+                w.resize(at_elem + 1, 0);
+            }
+            let before = w[at_elem];
+            w[at_elem] += paths.len();
+            before
+        });
+        for (k, path) in paths.iter().enumerate() {
+            // this walk's number among the repetition's walks
+            let walking = before.map(|b| b + k + 1);
             match elem {
                 // a template hole never reaches a walk: the fill
                 // replaces it before anything runs
@@ -2116,6 +2374,7 @@ pub(crate) fn expand_elems(
                     let try_step = || -> Vec<(NodeId, Option<EdgeCtx>)> {
                         let _stepping =
                             crate::pipeline::SteppingBase::new(path.ext.steps.map(|n| n + 1));
+                        let _walking = crate::pipeline::walking_as(walking);
                         if let Some(edges) = link_edges(
                             adapter,
                             path.ext.node,
@@ -2155,7 +2414,7 @@ pub(crate) fn expand_elems(
                                 steps: path
                                     .starts
                                     .iter()
-                                    .map(|from| (path.hops + 1).saturating_sub(*from))
+                                    .map(|from| (path.steps_taken + 1).saturating_sub(*from))
                                     .collect(),
                                 enclosing: outer.map_or(0, |o| o.walk_levels()),
                             },
@@ -2175,10 +2434,13 @@ pub(crate) fn expand_elems(
                                     format!(
                                         "a cycle under the promise '{decl}': the walk from \
                                          {} returns to {} after {} step{}",
-                                        node_path(adapter, path.visited[0]),
+                                        // (the ground is kept sorted:
+                                        // its first node is the lowest,
+                                        // not the start)
+                                        node_path(adapter, shape.from),
                                         node_path(adapter, s),
-                                        path.hops + 1,
-                                        if path.hops == 0 { "" } else { "s" }
+                                        path.steps_taken + 1,
+                                        if path.steps_taken == 0 { "" } else { "s" }
                                     ),
                                 );
                                 return Vec::new();
@@ -2191,7 +2453,7 @@ pub(crate) fn expand_elems(
                         // weight, never a free step; past the ceiling the
                         // path ends here.
                         // Every budget brace weighs the leg under its rule
-                        // (spec: Def. Cost Rule); a leg without the weight is
+                        // (spec: Def. Cost Function); a leg without the weight is
                         // not crossed, past a ceiling the path ends here.
                         if !shape.budgets.is_empty() {
                             let Some(edge) = &p.last_edge else { continue };
@@ -2203,20 +2465,21 @@ pub(crate) fn expand_elems(
                             for (i, b) in shape.budgets.iter().enumerate() {
                                 match b.weight(adapter, edge, forward) {
                                     Ok(Some(w)) => {
-                                        if b.rule == CostRule::Sum && w < 0.0 {
+                                        if b.function == CostFunction::Sum && w < 0.0 {
                                             record_refusal_coded(
                                                 crate::diagnostic::REFUSED,
                                                 "the quantifier",
                                                 format!(
                                                     "a negative weight ({w} on '{}') under a budget: \
                                                      the lightest walk needs weights of zero or more \
-                                                     (a rule that takes it: abs, rise, fall, max, min)",
+                                                     (a cost function that takes it: abs, rise, fall, max, min)",
                                                     edge.label
                                                 ),
                                             );
                                             return Vec::new();
                                         }
-                                        let c = b.rule.fold(p.costs.get(i).copied().flatten(), w);
+                                        let c =
+                                            b.function.fold(p.costs.get(i).copied().flatten(), w);
                                         if let Some(slot) = p.costs.get_mut(i) {
                                             *slot = Some(c);
                                         }
@@ -2250,6 +2513,9 @@ pub(crate) fn expand_elems(
                     }
                 }
                 PathElem::Group(inner) => {
+                    // the walk that enters the nested group, for the
+                    // nested group's guard (`$thread` there)
+                    let _walking = crate::pipeline::walking_as(walking);
                     next.extend(expand_group(
                         adapter,
                         inner,
@@ -2266,14 +2532,25 @@ pub(crate) fn expand_elems(
                 PathElem::Push { name, body } => {
                     // The body sees no marks (as before the frontier
                     // carried them): a bare attachment at the node.
-                    let state = GraphExt::at(path.ext.node);
+                    let state = GraphExt::continuing(path.ext.node);
                     let facts = shape.facts(path);
+                    // the push is made by the walk that stands here:
+                    // its number in the repetition is `$thread`, and
+                    // `$THREAD` is the thread that entered the group
+                    // (both read null here in the first 0.74.0-dev
+                    // build, where `$iter` and `$steps` answered)
+                    let entering = crate::pipeline::stepping_ordinal();
                     let scope = Scope {
                         prov: None,
                         outer,
                         crossing: path.last_edge.as_ref(),
                         walk: Some(&facts),
                         witness: (!witness.is_empty()).then_some(witness),
+                        group_ordinal: walking.or(entering),
+                        thread_ordinal: match outer {
+                            Some(by) => by.thread_ordinal,
+                            None => crate::pipeline::judging_top().or(entering),
+                        },
                         ..Scope::at(&state)
                     };
                     let (value, prov) = match body {
@@ -2367,22 +2644,18 @@ pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection
     }
 }
 
-/// Apply one step to a single source node, appending results to `out`.
-#[allow(clippy::too_many_arguments)]
 /// The prefix the step's plan carries (ruling 2026-11-05): the
 /// pipeline's, where the step in progress is the branch's last
 /// and the step tests nothing of its own after the adapter's cut.
 fn plan_limit(step: &Step) -> Option<usize> {
-    if !step.predicates.is_empty()
-        || !step.traits.is_empty()
-        || !step.labels.is_empty()
-        || step.leaf
-    {
+    if !step.predicates.is_empty() || !step.traits.is_empty() || !step.labels.is_empty() {
         return None;
     }
     crate::pipeline::with_run(|s| if s.limit_armed { s.prefix_limit } else { None })
 }
 
+/// Apply one step to a single source node, appending results to `out`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_step(
     adapter: &impl AstAdapter,
     node: NodeId,
@@ -2910,11 +3183,10 @@ fn wild_edge_step() -> Step {
         labels: Vec::new(),
         traits: Vec::new(),
         predicates: Vec::new(),
-        leaf: false,
     }
 }
 
-/// `~` — the navop star: every edge touching the node, either
+/// `~` — the navop wildcard: every edge touching the node, either
 /// direction, the far ends the step keeps. `apply_step`'s arm.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn any_edge_step(
@@ -2944,7 +3216,7 @@ pub(crate) fn any_edge_step(
     out.extend(kept.into_iter().map(|(n, _)| n));
 }
 
-/// `~~` — the deep navop star, `(~*)*~name`: the plain walk over
+/// `~~` — the deep navop wildcard, `(~*)*~name`: the plain walk over
 /// every edge from the node (each node reached once, at the fewest
 /// rounds, the node itself at depth 0), then the matching step from
 /// every node reached, at the tier after its depth; the reach picks
@@ -3847,7 +4119,7 @@ impl<'a> Sought<'a> {
 }
 
 /// Collect proper descendants of `node` matching `step`'s tests (name,
-/// traits, leaf — not predicates), in document order, tagged with
+/// traits — not predicates), in document order, tagged with
 /// their depth (direct children are depth 1).
 pub(crate) fn descendants(
     adapter: &impl AstAdapter,
@@ -3882,12 +4154,6 @@ pub(crate) fn descendants(
     }
 }
 
-/// Whether `node` passes `step`'s tests: the name matcher, the trait
-/// filters, and the leaf anchor. Predicates are *not* checked here —
-/// they apply to the step's collected result list (`apply_predicates`).
-/// `[::prop = "text"]` — the one predicate shape an adapter's
-/// property index can answer (a named property of the node itself
-/// against a text literal); anything else keeps the walk.
 /// A leading predicate lowered for pricing: `::prop OP literal` on
 /// the current node, any comparison, any literal. Text equalities
 /// are [`indexable_equality`]'s (an index answers them); the rest
@@ -3949,6 +4215,9 @@ pub(crate) fn literal_traits(step: &Step) -> Vec<&str> {
     out
 }
 
+/// `[::prop = "text"]` — the one predicate shape an adapter's
+/// property index can answer (a named property of the node itself
+/// against a text literal); anything else keeps the walk.
 pub(crate) fn indexable_equality(e: &PredExpr) -> Option<(&str, &Value)> {
     let PredExpr::Compare(l, CmpOp::Eq, r) = e else {
         return None;
@@ -3970,6 +4239,9 @@ pub(crate) fn indexable_equality(e: &PredExpr) -> Option<(&str, &Value)> {
     }
 }
 
+/// Whether `node` passes `step`'s tests: the name matcher, the trait
+/// filters. Predicates are *not* checked here —
+/// they apply to the step's collected result list (`apply_predicates`).
 pub(crate) fn matches_step(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
     matches_name(adapter, node, &step.matcher)
         && algebra_ok(adapter, node, step)
@@ -3991,25 +4263,24 @@ pub(crate) fn algebra_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -
         })
 }
 
-/// The nameless part of `matches_step` (trait filters and the leaf
-/// anchor), for crosslink axes where the matcher applies to the edge
-/// label instead of the node name.
+/// The nameless part of `matches_step` (the trait filters), for
+/// crosslink axes where the matcher applies to the edge label
+/// instead of the node name.
 pub(crate) fn tests_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
-    if !traits_ok(adapter, node, step) {
-        return false;
-    }
-    !step.leaf || adapter.children(node).is_empty()
+    traits_ok(adapter, node, step)
 }
 
 /// Whether `node` would match `elem` as a step of a path, decided
 /// at the node and nowhere else: the name matcher, the trait
-/// clauses, the leaf anchor and the expression predicates, with no
+/// clauses and the conditional predicates, with no
 /// step performed and no context beyond the node (a predicate may
 /// still look around from it). A name-alternation group matches
 /// when any alternative does and the group's own clauses hold. A
 /// model's declared trait is this test, so the engine never walks
 /// the arbor to answer `<declared>`.
 pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathElem) -> bool {
+    // (no thread takes a step here: `$THREAD` reads none)
+    let _no_thread = crate::pipeline::stepping_as(None);
     let trace = Correlation::default();
     let edge = |n: &NodeId| {
         Some(EdgeCtx {
@@ -4032,7 +4303,7 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
                     &trace,
                     None,
                     &[],
-                    &GraphExt::at(adapter.root()),
+                    &GraphExt::continuing(adapter.root()),
                     &[],
                     |&n| n,
                     edge,
@@ -4048,14 +4319,13 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
                 return false;
             }
             // The group's own clauses, through a step that carries
-            // them (positional predicates are refused upstream).
+            // them (ordinal predicates are refused upstream).
             let own = Step {
                 axis: Axis::Universal,
                 matcher: Matcher::Any,
                 labels: Vec::new(),
                 traits: g.traits.clone(),
                 predicates: g.predicates.clone(),
-                leaf: false,
             };
             tests_ok(adapter, node, &own)
                 && !apply_predicates(
@@ -4065,7 +4335,7 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
                     &trace,
                     None,
                     &[],
-                    &GraphExt::at(adapter.root()),
+                    &GraphExt::continuing(adapter.root()),
                     &[],
                     |&n| n,
                     edge,
@@ -4079,22 +4349,26 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
 /// Apply `step`'s predicates to its result list at one node (the tested
 /// matches from a single source node, in axis order), sequentially:
 ///
-/// - An index predicate `[n]` keeps the `n`-th element of the list
-///   as filtered so far (`[-1]` the last) — position among the step's
+/// - An ordinal predicate `[n]` keeps the `n`-th element of the list
+///   as filtered so far (`[-1]` the last) — the ordinal among the step's
 ///   results, not sibling position (that is `[:index = n]`). Out
 ///   of range keeps nothing.
-/// - A range predicate `[a..b]` keeps the inclusive positional span,
-///   under the same numbering; ends clamp to the list.
-/// - A contiguous run of expression predicates is one conjunction
+/// - A range predicate, under the same numbering: closed, `[a..b]`
+///   and `[a..b..s]`, the elements its numbers name, in the order it
+///   lists them; one end omitted, `[a..]` and `[..b]`, that side of
+///   the list. A list of ordinals, `[a; b]`, each in the order
+///   written, as often as written. A number that names nothing
+///   keeps nothing.
+/// - A contiguous run of conditional predicates is one conjunction
 ///   sharing a single correlation binding: a node is kept iff some
 ///   one tuple of trace-context nodes satisfies *every* `[...]` in
 ///   the run at once, so `$*k` means the same node across them.
 ///
-/// A positional predicate therefore cuts the list between runs, and
+/// An ordinal predicate therefore cuts the list between runs, and
 /// is the one place where bracket order matters: `//user[::age >
 /// 17][1]` is the first adult, `//user[1][::age > 17]` is the first
 /// user if an adult.
-pub(crate) fn apply_predicates<T>(
+pub(crate) fn apply_predicates<T: Clone>(
     adapter: &impl AstAdapter,
     mut items: Vec<T>,
     step: &Step,
@@ -4106,13 +4380,35 @@ pub(crate) fn apply_predicates<T>(
     node_of: impl Fn(&T) -> NodeId,
     edge_of: impl Fn(&T) -> Option<EdgeCtx>,
 ) -> Vec<T> {
+    if step.predicates.is_empty() {
+        return items;
+    }
     // The walk's state the predicates evaluate in: the path's marks
     // and witness, built once per call (a navigation scope stands on
     // no thread; its node is the served one, passed beside it).
+    // The thread taking the step, read once (ruling 2026-11-23: a
+    // node under test is no thread until the predicates have passed
+    // it). On the main path its number is `$THREAD`; inside
+    // parentheses `$THREAD` is the entering thread's, which the
+    // scope behind the walk has, and the number is `$thread`: a
+    // subcontext's own thread, or inside a group the walk's number
+    // in its repetition.
+    let (taking, walking) = crate::pipeline::stepping();
+    // (a path read as an operand inside another step's condition has
+    // no scope behind it: the top thread is the judged step's, which
+    // that step holds for the span of its predicates. It read its
+    // own first thread: `/shelves/*[/books/*[$THREAD = 2]]` answered
+    // nothing.)
+    let top = match outer {
+        Some(by) => by.thread_ordinal,
+        None => crate::pipeline::judging_top().or(taking),
+    };
+    let _judging = crate::pipeline::judging_for(top);
+    let taking = walking.or(taking);
     let mut i = 0;
     while i < step.predicates.len() {
         match &step.predicates[i] {
-            pred @ (Predicate::Index(_) | Predicate::Range(_, _) | Predicate::Positions(_)) => {
+            pred @ (Predicate::Index(_) | Predicate::Range(..) | Predicate::Positions(_)) => {
                 items = positional(items, pred);
                 i += 1;
             }
@@ -4122,8 +4418,11 @@ pub(crate) fn apply_predicates<T>(
                 i += 1;
             }
             // A computed bracket reads no node: its value, read once
-            // in the walk's scope, is the position or the position
+            // in the walk's scope, is the ordinal or the ordinal
             // list; any other value is a condition on every item.
+            // (A number made of `$THREAD` or `$thread` is one, ruling
+            // 2026-11-23: the thread taking the step is read here,
+            // and `[$THREAD]` picks its k-th node.)
             Predicate::Computed(op) => {
                 i += 1;
                 let Some(first) = items.first() else { continue };
@@ -4134,19 +4433,23 @@ pub(crate) fn apply_predicates<T>(
                     crossing: None,
                     walk: None,
                     witness: (!witness.is_empty()).then_some(witness),
+                    group_ordinal: taking,
+                    thread_ordinal: top,
                     ..Scope::at(state)
                 };
-                let value = super::operand::operand_value_at(
-                    adapter,
-                    node_of(first),
-                    op,
-                    trace,
-                    witness,
-                    scope,
-                );
-                match crate::pipeline::positions_of(&value) {
-                    Some(pred) => items = positional(items, &pred),
-                    None => {
+                let at = node_of(first);
+                let read = |o: &Operand| {
+                    super::operand::operand_value_at(adapter, at, o, trace, witness, scope)
+                };
+                match crate::pipeline::computed_pick(op, &read) {
+                    Ok(Some(pred)) => items = positional(items, &pred),
+                    // (a bound that is no whole number: the bracket
+                    // picks nothing, and the run is told why)
+                    Err(why) => {
+                        crate::pipeline::record_refusal(why);
+                        items.clear();
+                    }
+                    Ok(None) => {
                         let truthy = PredExpr::Truthy(op.clone());
                         items.retain(|item| {
                             let scope = Scope {
@@ -4156,6 +4459,8 @@ pub(crate) fn apply_predicates<T>(
                                 crossing: None,
                                 walk: None,
                                 witness: (!witness.is_empty()).then_some(witness),
+                                group_ordinal: taking,
+                                thread_ordinal: top,
                                 ..Scope::at(state)
                             };
                             eval_pred_expr_at(
@@ -4173,21 +4478,35 @@ pub(crate) fn apply_predicates<T>(
             Predicate::Expr(_) => {
                 let mut run: Vec<&PredExpr> = Vec::new();
                 while let Some(Predicate::Expr(e)) = step.predicates.get(i) {
+                    // a condition that reads its own ordinal (`$ord`)
+                    // counts what the predicates to its left kept, as
+                    // a number in its place would: it opens a run
+                    if !run.is_empty() && crate::syntax::local_ordinal::reads(e) {
+                        break;
+                    }
                     run.push(e);
                     i += 1;
                 }
+                // the number each node is asked under (`$ord`): its
+                // place in the list as the predicates before this run
+                // left it
+                let mut asked = 0usize;
                 items.retain(|item| {
+                    asked += 1;
                     let edge = edge_of(item);
-                    // Navigation predicates have no capsa of
+                    // Navigation predicates have no thread of
                     // their own; `$$…` still reaches the
                     // invoking subcontext's capsa. Edge steps
                     // define `$-` for their own predicates.
                     // The path's own capsa: its breadcrumb register
-                    // (seeded from the invoking capsa inside a body —
+                    // (seeded from the invoking thread inside a subcontext —
                     // the shared capsa) and its marks; `_` is the
                     // invoking position.
                     let scope = Scope {
                         prov: None,
+                        group_ordinal: taking,
+                        thread_ordinal: top,
+                        local_ordinal: Some(asked),
                         outer,
                         register,
                         crossing: edge.as_ref(),
@@ -4236,7 +4555,7 @@ pub(crate) fn apply_predicates<T>(
                             if let Some(c) = crate::pipeline::extract_captures(
                                 e,
                                 adapter,
-                                &GraphExt::at(node),
+                                &GraphExt::continuing(node),
                                 trace,
                                 scope,
                             ) {
@@ -4245,14 +4564,14 @@ pub(crate) fn apply_predicates<T>(
                         }
                         return true;
                     }
-                    // No witness yet (a driver path, a body's own
+                    // No witness yet (a driver path, a subcontext's own
                     // navigation): the existential over the trace.
                     exists_binding(adapter, node_of(item), &run, trace, &mut Vec::new(), scope)
                 });
                 // A pattern comparison among the predicates binds its
-                // groups for the capsa made of the node (the review's
+                // groups for the thread made of the node (the review's
                 // row 9293, 2026-11-06): the walk records them here,
-                // the capsa takes them where it is made.
+                // the thread takes them where it is made.
                 if witness.is_empty() {
                     for item in &items {
                         let node = node_of(item);
@@ -4270,7 +4589,7 @@ pub(crate) fn apply_predicates<T>(
                             crate::pipeline::extract_captures(
                                 e,
                                 adapter,
-                                &GraphExt::at(node),
+                                &GraphExt::continuing(node),
                                 trace,
                                 scope,
                             )
@@ -4341,8 +4660,6 @@ pub(crate) fn exists_binding(
     false
 }
 
-/// Whether a crosslink `label` satisfies `matcher`. `Any` matches any
-/// label.
 /// Whether a predicate expression references a trace context that is
 /// currently bound to null — the exprs an outer join's null binding
 /// makes vacuous. A `$*k` reference counts directly or through a
@@ -4386,6 +4703,8 @@ pub(crate) fn mentions_null_ctx(e: &PredExpr, bound: &[Option<NodeId>]) -> bool 
     v.found
 }
 
+/// Whether a crosslink `label` satisfies `matcher`. `Any` matches any
+/// label.
 pub(crate) fn matches_label(matcher: &Matcher, label: &str) -> bool {
     matches!(matcher, Matcher::Any) || matcher.matches(label)
 }

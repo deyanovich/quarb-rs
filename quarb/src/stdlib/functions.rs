@@ -2,14 +2,14 @@
 //!
 //! Functions come in two families, matching the two control operators:
 //!
-//! - **Scalar** commands (`|`) transform one capsa's topic; some
+//! - **Scalar** commands (`|`) transform one thread's topic; some
 //!   expand it into several values (e.g. `lines`).
 //! - **Aggregate** commands (`@|`) reduce the whole context's topics
 //!   to a new list.
 
 use crate::syntax::ast::{Arg, ConcatMode, FnCall, IndexSpec};
 #[cfg(test)]
-use crate::syntax::registry::{known_agg, known_keyed, known_scalar};
+use crate::syntax::registry::{known_agg, known_scalar};
 use crate::value::Value;
 use std::cmp::Ordering;
 use unicode_normalization::UnicodeNormalization;
@@ -253,12 +253,6 @@ fn grid(
     lines.join("\n")
 }
 
-/// The outline of a stream of levels: for each row its depth below
-/// the shallowest level seen and its dotted number (`1`, `1.1`,
-/// `1.2`, `2`). One counter per depth; a row increments its own and
-/// forgets the deeper ones. A level that is skipped (1, then 3)
-/// counts as present once (`1.1.1`); a row without a level stands
-/// at the shallowest.
 /// The longest text a repetition may build (`repeat`, `indent`):
 /// 64 MiB. Past it the query is refused — a count taken from data
 /// (`repeat(::n)`) must not be able to exhaust memory.
@@ -314,6 +308,12 @@ pub const MAX_GRAM_VALUES: usize = 1 << 24;
 /// executor refuses `number` / `outline` past it (levels are data).
 pub const MAX_OUTLINE_DEPTH: i64 = 64;
 
+/// The outline of a stream of levels: for each row its depth below
+/// the shallowest level seen and its dotted number (`1`, `1.1`,
+/// `1.2`, `2`). One counter per depth; a row increments its own and
+/// forgets the deeper ones. A level that is skipped (1, then 3)
+/// counts as present once (`1.1.1`); a row without a level stands
+/// at the shallowest.
 pub fn outline_numbers(levels: &[Option<i64>]) -> Vec<(usize, String)> {
     let base = levels.iter().flatten().copied().min().unwrap_or(0);
     let mut counters: Vec<u64> = Vec::new();
@@ -338,7 +338,7 @@ pub fn outline_numbers(levels: &[Option<i64>]) -> Vec<(usize, String)> {
 }
 
 /// Whether `name` is an association aggregate — a reduction of two
-/// per-capsa expressions to one number (`corr(:a; :b)`). Evaluated
+/// per-thread expressions to one number (`corr(:a; :b)`). Evaluated
 /// in the executor like the keyed aggregates; this module holds the
 /// arithmetic ([`associate`]).
 pub fn association(name: &str) -> bool {
@@ -372,10 +372,6 @@ pub fn sample_flag(call: &FnCall) -> bool {
     })
 }
 
-/// Whether the call carries the bare word `atergo`: the a tergo
-/// (inverse-lexicographic) order, in which texts compare from their
-/// last character toward their first — the reverse dictionary's
-/// order.
 /// `--desc` (`-d`) on `sort` / `sort_by`: the whole order flipped.
 pub fn desc_flag(call: &FnCall) -> bool {
     call.args
@@ -383,6 +379,10 @@ pub fn desc_flag(call: &FnCall) -> bool {
         .any(|a| matches!(a, Arg::Opt { name, value: None } if name == "--desc" || name == "-d"))
 }
 
+/// Whether the call carries the bare word `atergo`: the a tergo
+/// (inverse-lexicographic) order, in which texts compare from their
+/// last character toward their first — the reverse dictionary's
+/// order.
 pub fn atergo_flag(call: &FnCall) -> bool {
     call.args
         .iter()
@@ -722,7 +722,7 @@ pub(crate) fn collator_for(call: &FnCall) -> Option<NeverCollator> {
 }
 
 /// The scalar registry, for enumerating consumers (completion,
-/// highlighting): every per-capsa `|` command.
+/// highlighting): every per-thread `|` command.
 pub fn scalar_names() -> Vec<&'static str> {
     crate::syntax::registry::names(true, None).collect()
 }
@@ -845,7 +845,7 @@ pub(crate) fn split_csv_delimiter(call: &FnCall) -> (Option<u8>, &[Arg]) {
     (None, call.args.as_slice())
 }
 
-/// Apply a per-capsa scalar command to a single topic. May return
+/// Apply a per-thread scalar command to a single topic. May return
 /// several values (an expanding command like `lines`).
 ///
 /// SCALAR COMMANDS BROADCAST (spec: Scalar commands, draft 166): a
@@ -860,34 +860,21 @@ pub fn apply_scalar(
     topic: Value,
     scale: &dyn Fn(&str) -> Option<(f64, String)>,
 ) -> Vec<Value> {
-    // `unit` and `unit(U)` read a list item by item, as `convert(U)`
-    // does (ruling 2026-11-21: "unit maps a list"): the unit text of
-    // each item, each item put in U. It answered null to a list in
-    // silence, the one quantity word that did. On a table the bare
-    // word still reads one unit per column, which is why the general
-    // broadcast below leaves `unit` out.
-    if call.name == "unit"
-        && let Value::List(items) = &topic
-    {
-        let one = |v: &Value| {
-            let mut out = apply_scalar_inner(call, v.clone(), scale);
-            match out.len() {
-                0 => Value::Null,
-                1 => out.pop().unwrap(),
-                _ => Value::list(out),
-            }
-        };
-        return vec![Value::list(items.iter().map(one).collect())];
-    }
-    if crate::syntax::man::is_scalar_kind(&call.name)
-        && !BROADCAST_EXEMPT.contains(&call.name.as_str())
-    {
-        let numeric = NUMERIC_COMMANDS.contains(&call.name.as_str());
+    // (`unit` and `unit(U)` read a structure as every scalar command
+    // does: a list item by item (ruling 2026-11-21: "unit maps a
+    // list"), a record field by field and a table cell by cell
+    // (ruling 2026-11-24: "I would make unit(KiB) apply the unit to
+    // the record, field by field, as well as the entire table, cell
+    // by cell, by default"). A record answered null in silence and a
+    // table was refused.)
+    let row = crate::syntax::registry::spec(&call.name);
+    if crate::syntax::man::is_scalar_kind(&call.name) && !row.is_some_and(|s| s.whole) {
+        let numeric = row.and_then(|s| s.numeric);
         let one = |v: Value| {
             // a cell of a kind a numeric command does not take stays
             // as it is (ruling 2026-11-10: `sqrt`, the logarithms,
             // `exp` and `pow` made it null, where `round` kept it)
-            if numeric && untaken(call, &v) {
+            if numeric.is_some() && untaken(call, &v) {
                 return v;
             }
             let mut out = apply_scalar_inner(call, v, scale);
@@ -932,15 +919,12 @@ pub fn apply_scalar(
             // value, so a refusal would end a query over one "n/a",
             // and the text kept under `round` looked like an answer).
             // The cell `map` hands its body stays, as above.
-            other if numeric && untaken(call, &other) => {
+            other if numeric.is_some() && untaken(call, &other) => {
                 if crate::value::ambient::in_cells() {
                     return vec![other];
                 }
-                crate::value::ambient::record_untaken(
-                    &call.name,
-                    numeric_takes(&call.name),
-                    || shown(&other),
-                );
+                let takes = numeric.expect("asked in the guard").text();
+                crate::value::ambient::record_untaken(&call.name, takes, || shown(&other));
                 return vec![Value::Null];
             }
             other => return apply_scalar_inner(call, other, scale),
@@ -949,32 +933,11 @@ pub fn apply_scalar(
     apply_scalar_inner(call, topic, scale)
 }
 
-/// The numeric commands: what they do with a value that is no number
-/// is one rule ([`apply_scalar`]).
-const NUMERIC_COMMANDS: [&str; 13] = [
-    "round",
-    "floor",
-    "ceil",
-    "abs",
-    "neg",
-    "factorial",
-    "choose",
-    "log",
-    "log2",
-    "log10",
-    "exp",
-    "sqrt",
-    "pow",
-];
-
-/// What a numeric command takes, for the warning.
-fn numeric_takes(name: &str) -> &'static str {
-    match name {
-        "round" | "floor" | "ceil" | "abs" | "neg" => "a number or a quantity",
-        "factorial" => "a non-negative integer up to 20",
-        "choose" => "a non-negative integer",
-        _ => "a number",
-    }
+/// Whether a numeric command works on a quantity, in its written
+/// unit: its row says what it takes.
+fn takes_a_quantity(name: &str) -> bool {
+    crate::syntax::registry::spec(name)
+        .is_some_and(|s| s.numeric == Some(crate::syntax::registry::Takes::NumberOrQuantity))
 }
 
 /// Whether `v` is of a kind the numeric command `call` does not
@@ -986,8 +949,12 @@ fn untaken(call: &FnCall, v: &Value) -> bool {
         // `pow` with no exponent is refused whatever stands before it
         _ if call.name == "pow" && arg_num(call, 0).is_none() => false,
         // the rounders and `abs` work in a quantity's written unit;
-        // the elementary functions have no reading of one
-        Value::Quantity { .. } => numeric_takes(&call.name) == "a number",
+        // no other numeric command has a reading of one, and leaves
+        // it as it is (asked by the command's name: it was asked of
+        // the warning's wording, so `factorial` and `choose`, whose
+        // wording differs, took a quantity for a number out of range
+        // and nulled it)
+        Value::Quantity { .. } => !takes_a_quantity(&call.name),
         other => other.numeric().is_none(),
     }
 }
@@ -1003,13 +970,14 @@ fn apply_scalar_inner(
     // library value").
     match call.name.as_str() {
         // `type`: the type of the value in front of it as one word, a
-        // table's one word per column (spec: Quantity Commands); the
-        // retired `types` points at it.
+        // table's one word per column (spec: Quantity Commands).
         "type" => return vec![type_of(&topic)],
-        "types" => return vec![refusing(call, Err(TYPES_RETIRED.into()))],
-        "@" | "rows" | "%" | "columns" | "#" | "transpose" | "header" | "dim" | "[]" | "cell"
-        | "row-to-header" | "header-to-row" | "flatten" | "keys" | "values" | "stack"
-        | "unstack" | "autoindex" | "autocast" | "clean" | "correlate" => {
+        name if is_structure(name)
+            || matches!(
+                name,
+                "stack" | "unstack" | "autoindex" | "autocast" | "clean" | "correlate"
+            ) =>
+        {
             return vec![refusing(
                 call,
                 match call.name.as_str() {
@@ -1043,18 +1011,9 @@ fn apply_scalar_inner(
                             kind_of(&other)
                         )),
                     },
-                    "keys" => keys_reading(topic),
-                    "values" => values_reading(topic),
-                    "@" | "rows" => list_view(topic),
-                    "%" | "columns" => columns_reading(topic),
-                    "#" => table_command(call, topic),
-                    "flatten" => flatten_value(call, topic),
-                    "header" => table_meta(topic, "header"),
-                    "dim" => table_meta(topic, "dim"),
-                    "[]" => table_rows_at(call, topic),
-                    "cell" => table_cell(call, topic),
-                    "row-to-header" | "header-to-row" => header_shift(call, topic),
-                    _ => transpose_reading(topic),
+                    // after the plain pipe `@` is the list view of
+                    // the one topic
+                    _ => structure_reading(call, topic, list_view),
                 },
             )];
         }
@@ -1105,7 +1064,7 @@ fn apply_scalar_inner(
             }
             return vec![Value::Str(pretty_value(&topic, precision))];
         }
-        "csv" | "table" => {
+        "csv" => {
             let (delimiter, args) = split_csv_delimiter(call);
             let columns = column_names(args);
             return vec![refusing(
@@ -1136,7 +1095,7 @@ fn apply_scalar_inner(
     };
     if let Some(refusal) = kept {
         match call.name.as_str() {
-            "json" | "jsonl" | "kaiv" | "csv" | "table" => {}
+            "json" | "jsonl" | "kaiv" | "csv" => {}
             _ => {
                 crate::value::ambient::record_refusal(refusal);
                 return vec![Value::Null];
@@ -1378,7 +1337,9 @@ fn apply_scalar_inner(
         // listing made visible. A null or negative n indents by
         // nothing.
         "indent" => {
-            let n = arg_num(call, 0).map_or(0, |f| f as i64).max(0) as usize;
+            // (an integer operand: `indent(2.5)` was two units, the
+            // fraction cut off in silence)
+            let n = arg_int(call, 0).unwrap_or(0).max(0) as usize;
             let unit = arg_str(call, 1, "  ");
             vec![match bounded_repeat(&unit, n, "indent") {
                 Value::Str(pad) => Value::Str(format!("{pad}{text}")),
@@ -2360,7 +2321,12 @@ fn apply_scalar_inner(
                         None => Value::Null,
                     }
                 }
-                None => Value::Null,
+                // what does not read as a number is left as it is
+                // (ruling 2026-11-24: "convert nulls what is not
+                // convertible, and unit leaves it intact and only
+                // applies to numbers"), so a table's names stay
+                // beside the sizes that take the unit
+                None => topic.clone(),
             },
             None => Value::Null,
         }],
@@ -2491,7 +2457,7 @@ fn apply_scalar_inner(
             None => {
                 crate::value::ambient::record_outside(
                     "factorial",
-                    numeric_takes("factorial"),
+                    crate::syntax::registry::Takes::CountTo20.text(),
                     || crate::value::held_text(&topic),
                 );
                 Value::Null
@@ -2504,7 +2470,7 @@ fn apply_scalar_inner(
         // left behind). It reads no topic: the pipe before it only
         // says how many threads draw, one draw each.
         "rnd" => {
-            let position = crate::pipeline::random_at();
+            let position = crate::pipeline::random_seat_now();
             let mut stream = match crate::pipeline::random_stream(None, position) {
                 Ok(stream) => stream,
                 Err(why) => return vec![refusing(call, Err(why))],
@@ -2570,7 +2536,7 @@ fn apply_scalar_inner(
                 Err(shown) => {
                     crate::value::ambient::record_outside(
                         "choose",
-                        numeric_takes("choose"),
+                        crate::syntax::registry::Takes::Count.text(),
                         || shown,
                     );
                     Value::Null
@@ -2706,7 +2672,7 @@ fn apply_scalar_inner(
             );
             vec![topic]
         }
-        // `| link` reads the capsa's node (the executor, which has
+        // `| link` reads the thread's node (the executor, which has
         // the adapter, handles it); a bare value has nothing to
         // link and passes through.
         "link" => vec![topic],
@@ -2793,8 +2759,11 @@ fn substr_scalar(call: &FnCall, text: &str) -> Vec<Value> {
 
 /// `stress(n)`. `apply_scalar`'s arm.
 fn stress_scalar(call: &FnCall, topic: Value, text: &str) -> Vec<Value> {
+    // (an integer operand: a whole float is its integer; a fraction
+    // names no vowel, and `stress(2.7)` was the second one, the
+    // fraction cut off in silence)
     let n = match call.args.first() {
-        Some(Arg::Lit(v)) => v.numeric().map(|f| f as i64),
+        Some(Arg::Lit(v)) => v.numeric().and_then(whole_float),
         _ => None,
     };
     let Some(n) = n.filter(|n| *n != 0) else {
@@ -2965,7 +2934,6 @@ fn reads_topic(call: &FnCall) -> bool {
     }
 }
 
-/// `convert(unit)`. `apply_scalar`'s arm.
 /// A quantity, or unit text lifted to one; None for anything else.
 fn lift_quantity(topic: Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> Option<Value> {
     match topic {
@@ -2983,6 +2951,7 @@ fn lift_quantity(topic: Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) ->
     }
 }
 
+/// `convert(unit)`. `apply_scalar`'s arm.
 fn convert_scalar(
     call: &FnCall,
     topic: Value,
@@ -3226,6 +3195,19 @@ fn numeric_or_same(topic: Value, f: impl Fn(f64) -> Value) -> Value {
 fn round_digits(call: &FnCall) -> Option<i64> {
     match call.args.first() {
         Some(Arg::Lit(Value::Int(d))) => Some(*d),
+        // (a whole float is its integer, as every integer operand,
+        // and one with a fraction is refused by its value)
+        Some(Arg::Lit(Value::Float(f))) => match whole_float(*f) {
+            Some(d) => Some(d),
+            None => {
+                crate::value::ambient::record_refusal(format!(
+                    "{}: operand 1 takes a whole number: {}",
+                    call.name,
+                    crate::syntax::parser::no_whole_number(&Value::Float(*f))
+                ));
+                None
+            }
+        },
         None => None,
         Some(other) => {
             crate::value::ambient::record_refusal(format!(
@@ -3254,44 +3236,6 @@ fn round_to(n: f64, d: i64) -> f64 {
     }
 }
 
-/// Apply a reducing aggregate to the whole value list. The
-/// order/selection family (`sort`, `unique`, `reverse`, `first`,
-/// `last`) and the keyed aggregates are capsa-preserving and live in
-/// the executor instead.
-/// The scalar commands that read a structure whole all the same: the
-/// constructors, the serializers of a value, the shell, the exchange
-/// over a rates record, the anchor of a timex record, and the
-/// quantity words `unit` and `dimension`, one per column on a table
-/// (spec: Quantity Commands). `default(v)` broadcasts as `??` does,
-/// the substitution `s/…/…/` as `lower`.
-/// The table reshapers `stack` and `unstack` and `map` itself take
-/// `|` alone (the inventory's kind `scalar` since its 0.43.0 rows) and
-/// read the structure whole.
-const BROADCAST_EXEMPT: [&str; 21] = [
-    // `rnd` reads no topic: a list before it is one thread, one draw
-    "rnd",
-    "map",
-    "stack",
-    "unstack",
-    "autoindex",
-    "autocast",
-    "clean",
-    "correlate",
-    "record",
-    "rec",
-    "xml",
-    "html",
-    "markdown",
-    "atrep",
-    "conllu",
-    "link",
-    "sh",
-    "exchange",
-    "time_anchor",
-    "unit",
-    "dimension",
-];
-
 /// The aggregate entry: a command over the items of a stream, or
 /// over the one value of a thread.
 pub fn apply(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
@@ -3316,6 +3260,10 @@ fn one_shape(items: &[Value], min: usize) -> bool {
         })
 }
 
+/// Apply a reducing aggregate to the whole value list. The
+/// order/selection family (`sort`, `unique`, `reverse`, `first`,
+/// `last`) and the keyed aggregates are thread-preserving and live in
+/// the executor instead.
 fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
     // A library value in the stream: read by the two readings,
     // serialized by its rows, counted and ordered as one value,
@@ -3344,44 +3292,30 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         Value::Foreign(f) => Some(f.refusal(&call.name)),
         Value::Table(t) => Some(table_refusal(t, &call.name)),
         _ => None,
-    }) && !matches!(
-        call.name.as_str(),
-        "@" | "rows"
-            | "%"
-            | "columns"
-            | "#"
-            | "transpose"
-            | "pivot"
-            | "header"
-            | "dim"
-            | "type"
-            | "types"
-            | "[]"
-            | "cell"
-            | "row-to-header"
-            | "header-to-row"
-            | "melt"
-            | "flatten"
-            | "keys"
-            | "fields"
-            | "values"
-            | "json"
-            | "jsonl"
-            | "kaiv"
-            | "csv"
-            | "table"
-            | "pretty"
-            | "count"
-            | "nulls"
-            | "first"
-            | "last"
-            | "reverse"
-    ) {
+    }) && !is_structure(&call.name)
+        && !matches!(
+            call.name.as_str(),
+            "pivot"
+                | "type"
+                | "melt"
+                | "fields"
+                | "json"
+                | "jsonl"
+                | "kaiv"
+                | "csv"
+                | "pretty"
+                | "count"
+                | "nulls"
+                | "first"
+                | "last"
+                | "reverse"
+        )
+    {
         crate::value::ambient::record_refusal(refusal);
         return vec![Value::Null];
     }
     let input = match call.name.as_str() {
-        "json" | "jsonl" | "kaiv" | "csv" | "table" | "pretty" => exported(input),
+        "json" | "jsonl" | "kaiv" | "csv" | "pretty" => exported(input),
         _ => input,
     };
     // Lists beside the values a reducer takes are skipped, the answer
@@ -3389,14 +3323,13 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
     // 2026-11-22: "cover the warning as well"). Where nothing is
     // taken the arms below refuse instead.
     let beside = match call.name.as_str() {
-        "sum" | "prod" | "mean" | "median" | "percentile" | "std" | "var"
-            if input.iter().any(|v| v.numeric().is_some()) =>
-        {
-            Some("the numbers")
-        }
-        "min" | "max" if input.iter().any(|v| has_reading(v, scale) && !is_nan(v)) => {
-            Some("the values it compares")
-        }
+        // (what is taken is asked by one function, here and in the
+        // refusal below: beside unit text, `"5 km"`, the list was
+        // skipped without the word)
+        name if takes_some(name, &input, scale) == Some(true) => Some(match name {
+            "min" | "max" => "the values it compares",
+            _ => "the numbers",
+        }),
         _ => None,
     };
     if let Some(beside) = beside {
@@ -3420,9 +3353,7 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         // reshaped (spec: Command Libraries, "A library value";
         // the reshapes): one library value reads as itself, a
         // stream of records as the list of them.
-        "@" | "rows" | "%" | "columns" | "#" | "transpose" | "header" | "dim" | "type"
-        | "types" | "[]" | "cell" | "row-to-header" | "header-to-row" | "flatten" | "keys"
-        | "fields" | "values" => {
+        name if is_structure(name) || matches!(name, "type" | "fields") => {
             // One library value, or one record (a record of lists
             // after `|`, whose items the executor hands here), is
             // the whole; anything else is the stream as a list.
@@ -3456,21 +3387,11 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
             let out = refusing(
                 call,
                 match call.name.as_str() {
-                    "@" | "rows" => rows_reading(whole),
-                    "%" | "columns" => columns_reading(whole),
-                    "#" => table_command(call, whole),
-                    "flatten" => flatten_value(call, whole),
-                    "keys" => keys_reading(whole),
                     "fields" => fields_reading(whole),
-                    "values" => values_reading(whole),
-                    "header" => table_meta(whole, "header"),
-                    "dim" => table_meta(whole, "dim"),
                     "type" => Ok(type_of(&whole)),
-                    "types" => Err(TYPES_RETIRED.into()),
-                    "[]" => table_rows_at(call, whole),
-                    "cell" => table_cell(call, whole),
-                    "row-to-header" | "header-to-row" => header_shift(call, whole),
-                    _ => transpose_reading(whole),
+                    // after the aggregation pipe `@` is the rows of
+                    // the stream
+                    _ => structure_reading(call, whole, rows_reading),
                 },
             );
             match out {
@@ -3495,29 +3416,17 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         // A numeric reducer over lists and no number: each list is
         // a value it cannot coerce, so the answer is null — said,
         // not silent, with the two spellings that reduce the lists.
-        name @ ("sum" | "prod" | "mean" | "median" | "percentile" | "std" | "var")
-            if !input.iter().any(|v| v.numeric().is_some())
-                && input.iter().any(|v| matches!(v, Value::List(_))) =>
-        {
-            crate::value::ambient::record_refusal(format!(
-                "{name}: the input holds lists, not numbers — '| {name}' reduces each list, \
-                 '| ... @| {name}' reduces all their items"
-            ));
-            vec![Value::Null]
-        }
         // The least and the greatest over lists and nothing they
-        // compare: refused as the numeric reducers are, where the
+        // compare are refused as the numeric reducers are, where the
         // answer was a null without a word (ruling 2026-11-22:
         // "refuse min and max there as sum, mean and median are
-        // refused"). What they compare is a value with a reading, a
-        // number, an instant, a duration, a quantity.
-        name @ ("min" | "max")
-            if !input.iter().any(|v| has_reading(v, scale) && !is_nan(v))
-                && input.iter().any(|v| matches!(v, Value::List(_))) =>
-        {
+        // refused"). The forms named are the context's, threads that
+        // hold lists; one list that holds lists is refused by the
+        // plain pipe with its own two.
+        name if let Some(taken) = lists_and_nothing_taken(name, &input, scale) => {
             crate::value::ambient::record_refusal(format!(
-                "{name}: the input holds lists, not values it compares — '| {name}' reduces \
-                 each list, '| ... @| {name}' reduces all their items"
+                "{name}: the input holds lists, not {taken} — '| {name}' reduces each list, \
+                 '| ... @| {name}' reduces all their items"
             ));
             vec![Value::Null]
         }
@@ -3706,8 +3615,11 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
                 if input.len() - start < n {
                     break;
                 }
-                skipgrams_from(&input, start, n, k, &mut out);
-                if out.len().saturating_mul(n) > MAX_GRAM_VALUES {
+                // the bound is asked as the grams are made: one
+                // start alone grows with the skips allowed
+                // (`@(1..200) | skipgrams(8; 40)` exhausted memory
+                // before the bound was asked between two starts)
+                if !skipgrams_from(&input, start, n, k, &mut out) {
                     crate::value::ambient::record_refusal(format!(
                         "skipgrams({n}; {k}): the grams would hold more than {MAX_GRAM_VALUES} values"
                     ));
@@ -3786,7 +3698,7 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         // table: a header and a row per value, the header never
         // apart from its rows. Named columns select and order the
         // fields; without them, every field.
-        "csv" | "table" | "pretty" => {
+        "csv" | "pretty" => {
             // `csv(";"; year; title)`: a quoted first argument is the
             // delimiter (a bare word is a column, so no collision).
             // The command is a value like any other and never
@@ -3838,8 +3750,8 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
             input
         }
         // The order/selection family over an explicit value list —
-        // reached from the per-capsa list reductions (`| last` on a
-        // group's list topic); the `@|` forms are capsa-preserving
+        // reached from the per-thread list reductions (`| last` on a
+        // group's list topic); the `@|` forms are thread-preserving
         // and intercepted in the executor before this point.
         // `sort` orders by the standard value comparison; with a
         // locale argument (`sort(ru-RU)` — any Unicode locale
@@ -3890,6 +3802,13 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
             // `--nulls` (`-n`) adds a row for the nulls, `%(value =
             // null; n = k)`, last (the former `--values` restated the
             // default and is gone, draft 203)
+            // (an operand that is no count and no rank range was
+            // taken for none, and every row answered:
+            // `frequencies(0 + 1)` over a list)
+            if let Some(why) = rank_operand_refusal(call) {
+                crate::value::ambient::record_refusal(why);
+                return vec![Value::Null];
+            }
             let with_nulls = call
                 .args
                 .iter()
@@ -4065,9 +3984,10 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
 /// is written. A topic that is no list is one value before and
 /// after.
 pub(crate) fn keeps_a_list(call: &FnCall) -> bool {
-    match call.name.as_str() {
-        "sort" | "unique" | "reverse" | "frequencies" => true,
-        "first" | "last" => call.args.iter().any(|a| !matches!(a, Arg::Opt { .. })),
+    use crate::syntax::registry::ListAnswer;
+    match crate::syntax::registry::spec(&call.name).map(|s| s.list) {
+        Some(ListAnswer::Kept) => true,
+        Some(ListAnswer::KeptByCount) => call.args.iter().any(|a| !matches!(a, Arg::Opt { .. })),
         _ => false,
     }
 }
@@ -4096,7 +4016,7 @@ pub(crate) fn drawn_positions(call: &FnCall, len: usize) -> Result<Vec<usize>, S
         Some(Some(n)) if n >= 0.0 && n.fract() == 0.0 => Some(n as u64),
         Some(_) => return Err("--seed takes a whole number, zero or more".into()),
     };
-    let mut stream = crate::pipeline::random_stream(own, crate::pipeline::random_at())?;
+    let mut stream = crate::pipeline::random_stream(own, crate::pipeline::random_seat_now())?;
     if call.name == "shuffle" {
         let mut positions: Vec<usize> = (0..len).collect();
         stream.shuffle(&mut positions);
@@ -4126,7 +4046,22 @@ pub(crate) fn drawn_positions(call: &FnCall, len: usize) -> Result<Vec<usize>, S
         if n > 0 && len == 0 {
             return Err("there is nothing to draw from".into());
         }
+        // each draw is a thread, and the count comes from the query:
+        // it sized the allocation with no bound
+        // (`sample(100000000000; --replace)` aborted the process)
+        let most = crate::pipeline::operand::MAX_FORK;
+        if n > most {
+            return Err(format!(
+                "{n} draws are past the {most} one expression may fork"
+            ));
+        }
         return Ok(stream.sample_replacing(len, n));
+    }
+    // (from nothing no draw is made, with replacement or without:
+    // the advice was "draw 0 or fewer, or write --replace", and
+    // `--replace` is refused there too)
+    if n > 0 && len == 0 {
+        return Err("there is nothing to draw from".into());
     }
     if n > len {
         return Err(format!(
@@ -4142,19 +4077,8 @@ pub(crate) fn drawn_positions(call: &FnCall, len: usize) -> Result<Vec<usize>, S
 /// one (`@("a"; "b") | pairs` is `@(@("a"; "b"))`; it was handed
 /// over bare, as the one value a `sum` answers is).
 pub(crate) fn answers_a_list(name: &str) -> bool {
-    matches!(
-        name,
-        "combinations"
-            | "pairs"
-            | "triples"
-            | "permutations"
-            | "ngrams"
-            | "bigrams"
-            | "trigrams"
-            | "skipgrams"
-            | "sample"
-            | "shuffle"
-    )
+    crate::syntax::registry::spec(name)
+        .is_some_and(|s| s.list == crate::syntax::registry::ListAnswer::Always)
 }
 
 /// The most orderings `permutations` and subsets `combinations`
@@ -4222,62 +4146,6 @@ fn orderings(items: &[Value], n: usize) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// The sum of the numeric readings: values with no reading are
-/// skipped as missing and an empty (or wholly non-numeric) input
-/// reduces to null (spec: numeric reductions). Exact while every
-/// operand is an integer, promoting to float on overflow — as
-/// arithmetic does — rather than wrapping.
-/// The durational fold's verdict: engaged when a typed duration is
-/// present, refusing entirely if any element lacks a durational
-/// reading — a silent partial total would lie.
-enum DurFold {
-    /// No typed duration present — the numeric path proceeds.
-    Absent,
-    /// Every element read as a span: fold these.
-    Spans(Vec<(i64, u32)>),
-    /// A typed duration mixed with span-less elements: refuse.
-    Unsound,
-}
-
-fn durational_fold(input: &[Value]) -> DurFold {
-    if !input.iter().any(Value::is_duration) {
-        return DurFold::Absent;
-    }
-    // a null, a bool or text with no reading is missing, as it is to
-    // the numeric fold (ruling 2026-11-08); a number, or numeric
-    // text, is seconds — the durational coercion
-    let present = input.iter().filter_map(|v| match v {
-        Value::Null | Value::Bool(_) => None,
-        Value::Str(s) => match crate::temporal::parse_span(s) {
-            Some((secs, nanos)) => Some(Some((secs, nanos))),
-            None => s
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .map(|n| Value::Float(n).durational_reading()),
-        },
-        other => Some(other.durational_reading()),
-    });
-    match present.collect() {
-        Some(spans) => DurFold::Spans(spans),
-        None => {
-            // A number without a unit among spans is refused, as it
-            // is beside any other quantity (the user, 2026-11-10:
-            // "fold refuse too"): time is a dimension like the
-            // others. (One fold read it as seconds and another
-            // answered null for it.)
-            if input.iter().any(|v| {
-                !v.is_duration()
-                    && !matches!(v, Value::Null | Value::Bool(_))
-                    && v.numeric_reading().is_some()
-            }) {
-                unsound_fold("s and a bare number");
-            }
-            DurFold::Unsound
-        }
-    }
-}
-
 /// The quantital fold's verdict: engaged when a typed quantity is
 /// present. Unit text then lifts through the unital reading — the
 /// fold is iterated `+`, and `Q + '500 m'` lifts — but every
@@ -4302,7 +4170,7 @@ enum QuantFold {
     /// refuse. A null, a bool or unreadable text is missing, as it
     /// is to the numeric fold (ruling 2026-11-08: a column of
     /// quantities with "NA" cells still has a mean).
-    Unsound(String),
+    Unsound(FoldClash),
 }
 
 fn quantital_fold(input: &[Value], scale: Scale) -> QuantFold {
@@ -4357,14 +4225,20 @@ fn quantital_fold(input: &[Value], scale: Scale) -> QuantFold {
                     numbers.push(n);
                     continue;
                 }
-                None => return QuantFold::Unsound(String::new()),
+                None => return QuantFold::Unsound(FoldClash::Unread),
             },
-            _ => return QuantFold::Unsound(String::new()),
+            // a list, a record or a table among the quantities is
+            // skipped as it is among bare numbers, where the
+            // LISTS_SKIPPED warning says so: it voided the fold, so
+            // the warning told of a sum the answer did not hold
+            // (`@(5_km; 3_km; @(1; 2))` summed to null)
+            Value::List(_) | Value::Record(_) | Value::Table(_) => continue,
+            _ => return QuantFold::Unsound(FoldClash::Unread),
         };
         match &base {
             None => base = Some(b),
             Some(prev) if *prev == b => {}
-            Some(prev) => return QuantFold::Unsound(format!("{prev} and {b}")),
+            Some(prev) => return QuantFold::Unsound(FoldClash::Dimensions(prev.clone(), b)),
         }
         // the first value's written unit is the result's, the base
         // when it has none (spec: the display of a computed quantity)
@@ -4391,7 +4265,7 @@ fn quantital_fold(input: &[Value], scale: Scale) -> QuantFold {
         // a bare number beside a dimensioned quantity: refused, as
         // the operator refuses `5_km + 5` (ruling 2026-11-10; both
         // answered null)
-        Some(base) => QuantFold::Unsound(format!("{base} and a bare number")),
+        Some(base) => QuantFold::Unsound(FoldClash::BareNumber(base)),
         None => QuantFold::Absent,
     }
 }
@@ -4400,19 +4274,33 @@ fn quantital_fold(input: &[Value], scale: Scale) -> QuantFold {
 /// two (spec: Physical Quantities, their sum "is refused"; the
 /// operator refuses `5_km + 3_s`, and the fold answered null). A
 /// value that is no quantity at all leaves the fold null as before.
-fn unsound_fold(clash: &str) -> Value {
-    if clash.ends_with("a bare number") {
-        crate::record_refusal(format!(
-            "a fold over a quantity and a number without a unit ({clash}): arithmetic is not \
-             defined for them; give the number its unit, or fold the magnitudes (| magnitude)"
-        ));
-    } else if !clash.is_empty() {
-        crate::record_refusal(format!(
-            "a fold over quantities of unlike dimensions ({clash}): arithmetic is not defined \
-             for them; convert first"
-        ));
+fn unsound_fold(clash: &FoldClash) -> Value {
+    match clash {
+        FoldClash::BareNumber(base) => crate::record_refusal(format!(
+            "a fold over a quantity and a number without a unit ({base} and a bare number): \
+             arithmetic is not defined for them; give the number its unit, or fold the \
+             magnitudes (| magnitude)"
+        )),
+        FoldClash::Dimensions(one, other) => crate::record_refusal(format!(
+            "a fold over quantities of unlike dimensions ({one} and {other}): arithmetic is not \
+             defined for them; convert first"
+        )),
+        FoldClash::Unread => {}
     }
     Value::Null
+}
+
+/// Why a fold over quantities is unsound. (The reason travelled as
+/// the text of its message, and the refusal was chosen by how that
+/// text ended.)
+enum FoldClash {
+    /// Quantities of two dimensions: their bases.
+    Dimensions(String, String),
+    /// A dimensioned quantity beside a number without a unit: the
+    /// quantity's base.
+    BareNumber(String),
+    /// A value the fold cannot read at all: null, with no refusal.
+    Unread,
 }
 
 /// Mint a fold's result on its base, re-expressed in the shared
@@ -4534,6 +4422,11 @@ impl CarefulSum {
     }
 }
 
+/// The sum of the numeric readings: values with no reading are
+/// skipped as missing and an empty (or wholly non-numeric) input
+/// reduces to null (spec: numeric reductions). Exact while every
+/// operand is an integer, promoting to float on overflow — as
+/// arithmetic does — rather than wrapping.
 fn sum(input: &[Value], scale: Scale) -> Value {
     // Quantities total to a typed quantity in the base unit —
     // mixed units of one dimension welcome (kW + W + BTU/h), unit
@@ -4546,29 +4439,7 @@ fn sum(input: &[Value], scale: Scale) -> Value {
         }
         QuantFold::Absent => {}
     }
-    // Durations total to a typed duration (`PT15H45M`), the
-    // durational counterpart.
-    let spans = match durational_fold(input) {
-        DurFold::Unsound => return Value::Null,
-        DurFold::Spans(spans) => Some(spans),
-        DurFold::Absent => None,
-    };
-    if let Some(spans) = spans {
-        let mut secs: i64 = 0;
-        let mut nanos: i64 = 0;
-        for (s, n) in spans {
-            match secs.checked_add(s) {
-                Some(t) => secs = t,
-                None => return Value::Null,
-            }
-            nanos += n as i64;
-        }
-        match secs.checked_add(nanos.div_euclid(1_000_000_000)) {
-            Some(t) => secs = t,
-            None => return Value::Null,
-        }
-        return Value::seconds(secs, nanos.rem_euclid(1_000_000_000) as u32);
-    }
+    // (durations are quantities of time: the fold above totals them)
     // the inputs read as `+` reads them: an integer-looking text is
     // an integer, so a column of such cells sums to an integer
     let readings: Vec<Value> = input.iter().filter_map(Value::numeric_reading).collect();
@@ -4716,15 +4587,6 @@ fn describe_values(input: &[Value], scale: Scale) -> Value {
     )
 }
 
-/// `autoindex(--start=x? --step=d?)` (ruling 2026-11-05): the implicit
-/// index made explicit — a column named `index` of consecutive labels,
-/// one per row in order, prepended and named the index. The positions
-/// from 1 unless `--start` says where to begin (`--start=0` is pandas'
-/// default index); the start a number, a quantity or an instant, the
-/// step 1 by default for a number and required otherwise — a quantity
-/// of the start's dimension, a duration for an instant — a step of
-/// another dimension, or missing where required, refused naming the
-/// start. An index the table had stays a plain column.
 /// `autocast` (ruling 2026-11-06): a table's undeclared columns typed
 /// again from the cells present, by the rule of the build — every
 /// one, or the columns named bare (`autocast(:a; :b)`) — the named
@@ -5233,7 +5095,7 @@ fn correlate(call: &FnCall, topic: Value) -> Result<Value, String> {
     // units; `true` is not "true". A null matches nothing. The
     // operand's labels are gathered one entry per label `=` tells
     // apart, each with its rows in order.
-    let unit = |e: &str| crate::value::ambient::unit_scale(e).flatten();
+    let unit = crate::value::quantity::scale_in_run;
     let mut labels = crate::stdlib::compare::EqIndex::new(&unit);
     let mut by_label: Vec<Vec<usize>> = Vec::new();
     for r in 0..u.n_rows() {
@@ -5849,6 +5711,15 @@ pub(crate) fn autoindex_bare(t: &crate::Table) -> Result<crate::Table, String> {
     }
 }
 
+/// `autoindex(--start=x? --step=d?)` (ruling 2026-11-05): the implicit
+/// index made explicit — a column named `index` of consecutive labels,
+/// one per row in order, prepended and named the index. The ordinals
+/// from 1 unless `--start` says where to begin (`--start=0` is pandas'
+/// default index); the start a number, a quantity or an instant, the
+/// step 1 by default for a number and required otherwise — a quantity
+/// of the start's dimension, a duration for an instant — a step of
+/// another dimension, or missing where required, refused naming the
+/// start. An index the table had stays a plain column.
 fn autoindex(call: &FnCall, t: &crate::Table, scale: Scale) -> Result<Value, String> {
     let option = |name: &str| -> Option<Value> {
         call.args.iter().find_map(|a| match a {
@@ -5982,23 +5853,7 @@ fn mean(input: &[Value], scale: Scale) -> Value {
         }
         QuantFold::Absent => {}
     }
-    // The mean of durations is a duration.
-    let spans = match durational_fold(input) {
-        DurFold::Unsound => return Value::Null,
-        DurFold::Spans(spans) => Some(spans),
-        DurFold::Absent => None,
-    };
-    if let Some(spans) = spans {
-        let total: i128 = spans
-            .iter()
-            .map(|(s, n)| *s as i128 * 1_000_000_000 + *n as i128)
-            .sum();
-        let avg = total / spans.len() as i128;
-        return Value::seconds(
-            (avg.div_euclid(1_000_000_000)) as i64,
-            avg.rem_euclid(1_000_000_000) as u32,
-        );
-    }
+    // (the mean of durations is the quantity fold's, above)
     // the careful sum over the count, as SQLite's AVG divides its own
     let (mut acc, mut count) = (CarefulSum::default(), 0usize);
     for v in input {
@@ -6042,12 +5897,6 @@ fn median(input: &[Value], scale: Scale) -> Value {
             return quantital_result(value, base, unit);
         }
         QuantFold::Absent => {}
-    }
-    // A typed duration mixed with span-less numerics would skip the
-    // durations and report the median of the leftovers — refuse,
-    // like the folds.
-    if matches!(durational_fold(input), DurFold::Unsound) {
-        return Value::Null;
     }
     let mut nums: Vec<f64> = input.iter().filter_map(Value::numeric).collect();
     if nums.is_empty() {
@@ -6098,9 +5947,6 @@ fn quantile(input: &[Value], q: f64, scale: Scale) -> Value {
         }
         QuantFold::Absent => {}
     }
-    if matches!(durational_fold(input), DurFold::Unsound) {
-        return Value::Null;
-    }
     let nums: Vec<f64> = input.iter().filter_map(Value::numeric).collect();
     match at(nums, q) {
         Some((v, exact)) if exact && input.iter().all(|v| matches!(v, Value::Int(_))) => {
@@ -6147,12 +5993,7 @@ fn spread(input: &[Value], finish: impl Fn(f64) -> f64, scale: Scale, ddof: usiz
         // The engaged fold's magnitudes include lifted unit text,
         // which the numeric path below would silently drop.
         QuantFold::Same { mags, .. } => mags,
-        QuantFold::Absent => {
-            if matches!(durational_fold(input), DurFold::Unsound) {
-                return Value::Null;
-            }
-            input.iter().filter_map(Value::numeric).collect()
-        }
+        QuantFold::Absent => input.iter().filter_map(Value::numeric).collect(),
     };
     if nums.len() <= ddof {
         return Value::Null;
@@ -6196,8 +6037,10 @@ fn distribution(input: &[Value], scale: Scale) -> Vec<f64> {
 }
 
 /// The skip-grams starting at `start`: `chosen` so far, `n` to
-/// choose in all, `k` skips still allowed.
-fn skipgrams_from(input: &[Value], start: usize, n: usize, k: usize, out: &mut Vec<Value>) {
+/// choose in all, `k` skips still allowed. `false` once the grams
+/// made hold more than [`MAX_GRAM_VALUES`] values, with `out` as far
+/// as it got.
+fn skipgrams_from(input: &[Value], start: usize, n: usize, k: usize, out: &mut Vec<Value>) -> bool {
     // A walk with its own stack: the recursion was as deep as the
     // gram is long, and `skipgrams(200000; 0)` overflowed the stack.
     // Per depth: the position chosen, the skips left after it, the
@@ -6213,6 +6056,9 @@ fn skipgrams_from(input: &[Value], start: usize, n: usize, k: usize, out: &mut V
             out.push(Value::list(
                 chosen.iter().map(|&i| input[i].clone()).collect(),
             ));
+            if out.len().saturating_mul(n) > MAX_GRAM_VALUES {
+                return false;
+            }
         } else if skip <= left[d] && next < input.len() {
             next_skip[d] += 1;
             chosen.push(next);
@@ -6224,6 +6070,7 @@ fn skipgrams_from(input: &[Value], start: usize, n: usize, k: usize, out: &mut V
         left.pop();
         next_skip.pop();
     }
+    true
 }
 
 /// The corpus tier's class of a token: a word (a letter in it), a
@@ -6262,9 +6109,6 @@ fn casefold(text: &str) -> String {
     out
 }
 
-/// The text without its combining marks: NFD, the marks (general
-/// category M) dropped, the Cyrillic letters й and ё kept whole
-/// (`ru` folds ё to е).
 /// The languages the stemmer ships, by their two-letter tags.
 const STEMMER_LANGS: &[&str] = &[
     "ar", "da", "nl", "en", "fi", "fr", "de", "el", "hu", "it", "no", "pt", "ro", "ru", "es", "sv",
@@ -6508,7 +6352,7 @@ fn pearson(pairs: &[(f64, f64)]) -> Value {
     }
 }
 
-/// Ranks 1..n with ties given the average of their positions.
+/// Ranks 1..n with ties given the average of their ordinals.
 fn average_ranks(values: impl Iterator<Item = f64>) -> Vec<f64> {
     let values: Vec<f64> = values.collect();
     let mut order: Vec<usize> = (0..values.len()).collect();
@@ -6586,10 +6430,6 @@ fn chi2(a: f64, na: f64, b: f64, nb: f64) -> Value {
     finite(if a / na >= b / nb { x2 } else { -x2 })
 }
 
-/// Pointwise mutual information of a pair seen `fxy` times whose
-/// words are seen `fx` and `fy` times in `n` tokens: log₂ of the
-/// observed count over the expected `fx · fy / n`. A zero count or
-/// size, or a pair count above either word's, is null.
 /// The Dice coefficient: 2·fxy / (fx + fy).
 fn dice(fxy: f64, fx: f64, fy: f64) -> Value {
     if !(fxy > 0.0 && fx > 0.0 && fy > 0.0) || fxy > fx || fxy > fy {
@@ -6598,6 +6438,10 @@ fn dice(fxy: f64, fx: f64, fy: f64) -> Value {
     finite(2.0 * fxy / (fx + fy))
 }
 
+/// Pointwise mutual information of a pair seen `fxy` times whose
+/// words are seen `fx` and `fy` times in `n` tokens: log₂ of the
+/// observed count over the expected `fx · fy / n`. A zero count or
+/// size, or a pair count above either word's, is null.
 fn mi(fxy: f64, fx: f64, fy: f64, n: f64) -> Value {
     if !(fxy > 0.0 && fx > 0.0 && fy > 0.0 && n > 0.0) || fxy > fx || fxy > fy {
         return Value::Null;
@@ -6622,6 +6466,47 @@ fn log_dice(fxy: f64, fx: f64, fy: f64) -> Value {
     finite(14.0 + (2.0 * fxy / (fx + fy)).log2())
 }
 
+/// Whether a reducer that has no reading of a list takes a value
+/// of its input: the numeric reducers a number, a quantity or unit
+/// text (what their folds read), the least and the greatest a value
+/// with a reading. `None` for any other command.
+fn takes_some(name: &str, input: &[Value], scale: Scale) -> Option<bool> {
+    Some(match name {
+        "sum" | "prod" | "mean" | "median" | "percentile" | "std" | "var" => {
+            input.iter().any(|v| {
+                v.numeric().is_some()
+                    || match v {
+                        Value::Quantity { .. } => true,
+                        Value::Str(s) => {
+                            crate::value::quantity::parse_unit_text_with(s, scale).is_some()
+                        }
+                        _ => false,
+                    }
+            })
+        }
+        "min" | "max" => input.iter().any(|v| has_reading(v, scale) && !is_nan(v)),
+        _ => return None,
+    })
+}
+
+/// What a reducer takes, where its input holds lists and nothing it
+/// takes: the case refused, by the context's reducer and by the
+/// plain pipe on one list, each with the forms of its own pipe. (A
+/// quantity and unit text are taken: `@("5 km"; "3 km"; @(1; 2))`
+/// was refused as "lists, not numbers" where without the list it
+/// sums to 8_km.)
+pub(crate) fn lists_and_nothing_taken(
+    name: &str,
+    input: &[Value],
+    scale: Scale,
+) -> Option<&'static str> {
+    (takes_some(name, input, scale)? == false && input.iter().any(|v| matches!(v, Value::List(_))))
+        .then_some(match name {
+            "min" | "max" => "values it compares",
+            _ => "numbers",
+        })
+}
+
 /// Whether a value carries a reading in some fragment (numeric,
 /// temporal, durational, or unital) — the readings [`Value::compare`]
 /// orders by beyond its bare string fallback. A value with none (a
@@ -6640,16 +6525,16 @@ fn has_reading(v: &Value, scale: Scale) -> bool {
         }
 }
 
-/// `min` / `max`: numeric reductions that coerce through the reading,
-/// skip a value with no reading as missing (so a junk string can no
-/// longer win via the comparison's string fallback), and reduce an
-/// empty (or wholly readingless) input to null (spec).
 /// A float NaN: the number that orders after every other and is
 /// never an extreme.
 pub(crate) fn is_nan(v: &Value) -> bool {
     matches!(v, Value::Float(f) if f.is_nan())
 }
 
+/// `min` / `max`: numeric reductions that coerce through the reading,
+/// skip a value with no reading as missing (so a junk string can no
+/// longer win via the comparison's string fallback), and reduce an
+/// empty (or wholly readingless) input to null (spec).
 fn extreme(input: Vec<Value>, want: std::cmp::Ordering, scale: Scale) -> Vec<Value> {
     // Ordering across dimensions is meaningless: a min over watts
     // and meters would pick by raw magnitude. Refuse, like the
@@ -6688,8 +6573,6 @@ fn join(input: &[Value], sep: &str) -> String {
         .join(sep)
 }
 
-/// The `n`-th call argument as a literal string, or `default` if
-/// absent (or not a string literal).
 /// The UAX #29 sentences of a text, trimmed, empties dropped —
 /// with the session's sentence bonds applied when any are loaded.
 fn sentences_of(text: &str) -> Vec<&str> {
@@ -6740,9 +6623,21 @@ fn stress_at(text: &str, alphabet: &str) -> Option<usize> {
     (chars.iter().filter(|c| is_vowel(**c, alphabet)).count() == 1).then_some(1)
 }
 
-/// The n-th argument as an integer, `None` when there is none. An
-/// argument that is there but is not an integer refuses the call
-/// — `pad("5")` is a mistake, not a pad to width 0.
+/// The refusal of a rank operand that is neither a count nor a range
+/// of ranks (`first($.n)`, `last("a")`, `first(1.5)`), in the words
+/// the plain pipe refuses it with. After the aggregation pipe such
+/// an operand was taken for no operand, and one thread answered.
+pub(crate) fn rank_operand_refusal(call: &FnCall) -> Option<String> {
+    match call.args.first()? {
+        Arg::Lit(Value::Int(_) | Value::Null) | Arg::Range(..) | Arg::Opt { .. } => None,
+        other => Some(format!(
+            "{}: operand 1 must be an integer, not {}",
+            call.name,
+            arg_kind(other)
+        )),
+    }
+}
+
 /// The ranks a count or range argument selects over `len` items, as
 /// a half-open index span: `k` the first k, `-k` the last k, `a..b`
 /// the 1-based ranks a to b inclusive, a negative rank counted from
@@ -6752,7 +6647,7 @@ fn stress_at(text: &str, alphabet: &str) -> Option<usize> {
 /// not a count or a range.
 pub(crate) fn rank_span(arg: Option<&Arg>, len: usize, from_end: bool) -> Option<(usize, usize)> {
     let n = len as i64;
-    // A rank to its 1-based position from the start.
+    // A rank to its ordinal from the start.
     let pos = |i: i64| -> i64 {
         match (i >= 0, from_end) {
             (true, false) => i,
@@ -6825,9 +6720,6 @@ fn exported(input: Vec<Value>) -> Vec<Value> {
     out
 }
 
-/// A value's kind, for a reshape's refusal.
-const TYPES_RETIRED: &str = "'types' is retired: the type of a table's columns is 'type'";
-
 /// `type`: the type of a value as one word (spec: Quantity Commands);
 /// a table's one word per column, in header order.
 pub(crate) fn type_of(v: &Value) -> Value {
@@ -6862,6 +6754,7 @@ pub(crate) fn shown(v: &Value) -> String {
     format!("{} {text}", kind_of(v))
 }
 
+/// A value's kind, for a reshape's refusal.
 pub(crate) fn kind_of(v: &Value) -> String {
     match v {
         Value::Null => "null".into(),
@@ -6896,7 +6789,7 @@ fn column_names(args: &[Arg]) -> Option<Vec<String>> {
 }
 
 /// A table as the aligned grid or as CSV: its rows as records, the
-/// array face keyed by position; `columns` selects and orders them.
+/// array face keyed by ordinal; `columns` selects and orders them.
 pub(crate) fn tabulate_table(
     t: &crate::Table,
     csv: bool,
@@ -6943,7 +6836,7 @@ pub(crate) fn tabulate_table_pretty(
     )
 }
 
-/// A table's rows as records under its column names (positions on
+/// A table's rows as records under its column names (ordinals on
 /// the array face), the shape the grid reads.
 fn table_records(t: &crate::Table) -> Vec<Value> {
     let keys: Vec<String> = match &t.header {
@@ -7128,7 +7021,7 @@ pub(crate) fn table_order_reading(
 }
 
 /// The ordering reductions on one record (ruling 2026-11-05: a
-/// record takes positions as a list of its fields does, keys kept):
+/// record takes ordinals as a list of its fields does, keys kept):
 /// `first` / `last` the first / last VALUE, with a count or a rank
 /// band the record of those fields; `reverse` the fields reversed.
 /// `None` for any other command.
@@ -7378,7 +7271,7 @@ impl Clash {
 /// list concatenates a list and takes any other value as one
 /// element; a table takes a record as one more row under the
 /// literal's rules and a table row by row (columns by name on a
-/// frame, by position on an array), its columns re-typed; a record
+/// frame, by ordinal on an array), its columns re-typed; a record
 /// takes a record's fields in order, a duplicate name refused; a
 /// text takes the right side's text (a structure by its output
 /// form). `++!` is for records and lets a field be replaced; `+@+`
@@ -7521,9 +7414,9 @@ fn record_concat(
 /// A table's rows joined by a record (one row under the literal's
 /// rules), or by a table under the header rule (ruling 2026-11-05):
 /// the same header appends the right side's rows, by column name on
-/// a frame and by position on an array, the index kept; disjoint
+/// a frame and by ordinal on an array, the index kept; disjoint
 /// headers append its columns (`column_concat`: by label where both
-/// tables are indexed, by position otherwise); headers that overlap
+/// tables are indexed, by ordinal otherwise); headers that overlap
 /// without being equal are refused naming the shared columns. Two
 /// indexed tables compare their data columns for the overlap, their
 /// index being the alignment. `++!` follows the same rule and
@@ -7654,7 +7547,7 @@ fn table_concat(t: &crate::Table, right: Value, clash: Clash) -> Result<Value, S
                 return Err("a frame takes rows by column name; the array appended has none (give it a header)".into());
             }
             (None, Some(_)) => {
-                return Err("an array takes rows by position; the frame appended names its columns (take its rows with '| @' first)".into());
+                return Err("an array takes rows by ordinal; the frame appended names its columns (take its rows with '| @' first)".into());
             }
         },
         other => {
@@ -7691,7 +7584,7 @@ fn bind_tables(items: &[Value]) -> Result<Value, String> {
 /// `t ++ u` with disjoint headers, or `t ++! u` with headers that
 /// overlap (ruling 2026-11-05): the right side's columns appended,
 /// the rows aligned by label where both tables are indexed
-/// (`labeled_concat`) and by position otherwise, on tables of one
+/// (`labeled_concat`) and by ordinal otherwise, on tables of one
 /// height; the left side's index and name kept.
 fn column_concat(t: &crate::Table, u: &crate::Table, clash: Clash) -> Result<Value, String> {
     if t.index > 0 && u.index > 0 {
@@ -7699,7 +7592,7 @@ fn column_concat(t: &crate::Table, u: &crate::Table, clash: Clash) -> Result<Val
     }
     if t.n_rows() != u.n_rows() {
         return Err(format!(
-            "the left table has {} row{}, the right {}; columns append by position on tables of one height (index both to align them by label)",
+            "the left table has {} row{}, the right {}; columns append by ordinal on tables of one height (index both to align them by label)",
             t.n_rows(),
             if t.n_rows() == 1 { "" } else { "s" },
             u.n_rows()
@@ -8083,7 +7976,7 @@ fn labeled_concat(t: &crate::Table, u: &crate::Table, clash: Clash) -> Result<Va
 
 /// One row of named fields laid under a table's header by name, a
 /// name the header lacks extending it (null in the rows before);
-/// on the array face a name names a position (`1`, `2`, …).
+/// on the array face a name names an ordinal (`1`, `2`, …).
 fn place_named(
     header: &mut Option<Vec<String>>,
     rows: &mut [Vec<Value>],
@@ -8119,7 +8012,7 @@ fn place_named(
                 .filter(|j| *j >= 1 && *j <= w)
                 .map(|j| j - 1)
                 .ok_or_else(|| {
-                    format!("row {n}: '{k}' names no column of an array of {w} (its columns are positions)")
+                    format!("row {n}: '{k}' names no column of a headerless table of {w} (its columns go by ordinal)")
                 })?,
         };
         row[j] = v.clone();
@@ -8128,7 +8021,7 @@ fn place_named(
 }
 
 /// `++ %(…)`: a row joined under the table literal's rules — on a
-/// table, positional items by the header's order (or by position on
+/// table, positional items by the header's order (or by ordinal on
 /// the array face) and named ones by name, a short row null-padded,
 /// a long row or an unknown name refused; on a record or a list, a
 /// named row is the record it spells, a positional one has no
@@ -8136,7 +8029,7 @@ fn place_named(
 pub(crate) fn concat_row(
     mode: ConcatMode,
     left: Value,
-    row: Vec<(Option<String>, Value)>,
+    row: Vec<(Option<crate::syntax::ast::RowKey>, Value)>,
 ) -> Result<Value, String> {
     match left {
         Value::Null => Ok(Value::Null),
@@ -8148,6 +8041,11 @@ pub(crate) fn concat_row(
         // refusal says so (it fell to the values' concatenation,
         // whose refusal sent a quarq to `++`, which takes none).
         Value::Quarq(q) => {
+            // (a property is named by the key's text, quoted or bare)
+            let row: Vec<(Option<String>, Value)> = row
+                .into_iter()
+                .map(|(name, v)| (name.map(|k| k.text), v))
+                .collect();
             let form = q.into_form().rewrite(mode, &row)?;
             Ok(Value::quarq_form(form))
         }
@@ -8165,8 +8063,8 @@ pub(crate) fn concat_row(
                         kind_of(&v)
                     ));
                 }
-                // a column name as written (a quoted key's marker dropped)
-                let name = name.map(|k| crate::syntax::ast::row_key(&k).0.to_string());
+                // a column name as written, quoted or bare
+                let name = name.map(|k| k.text);
                 let j = match (&name, &mut header) {
                     // A name the header lacks extends it: null in
                     // the rows before.
@@ -8183,7 +8081,7 @@ pub(crate) fn concat_row(
                     },
                     (Some(k), None) => {
                         return Err(format!(
-                            "row {n}: '{k}' names no column of an array (its columns are positions)"
+                            "row {n}: '{k}' names no column of a headerless table (its columns go by ordinal)"
                         ));
                     }
                     (None, _) => {
@@ -8213,7 +8111,7 @@ pub(crate) fn concat_row(
             for (name, v) in row {
                 match name {
                     Some(k) => {
-                        let (text, quoted) = crate::syntax::ast::row_key(&k);
+                        let (text, quoted) = (k.text.as_str(), k.quoted);
                         let key =
                             match crate::syntax::parser::literal_value(text, quoted, &|_| None) {
                                 Value::Str(s) if quoted => Value::Str(s),
@@ -8357,7 +8255,7 @@ pub(crate) fn table_command_shaped(
     }
     if autoindex_flag && index.is_some() {
         return Err(
-            "#(-a -i=…) names two indexes, and a table has one: -a prepends the positions as the index, -i=:col makes a column the index"
+            "#(-a -i=…) names two indexes, and a table has one: -a prepends the rows' ordinals as the index, -i=:col makes a column the index"
                 .into(),
         );
     }
@@ -8517,6 +8415,9 @@ pub(crate) fn table_command_shaped(
                 .into(),
         ),
     };
+    if let Some(names) = &header {
+        one_name_each("#(--header=…)", names)?;
+    }
     // on an existing table `#(--header=h)` is the columns the header
     // names, in its order, cast as declared (spec: The Table; the
     // selection rule, which the typed header already followed — the
@@ -8696,6 +8597,10 @@ fn typed_table(
     v: Value,
 ) -> Result<Value, String> {
     use crate::value::ColumnType;
+    // a header that names one column twice is refused where the
+    // table is made (ruling 2026-11-23)
+    let names: Vec<String> = declared.iter().map(|(k, _)| k.clone()).collect();
+    one_name_each("#(--header=…)", &names)?;
     let spelled = || {
         format!(
             "--header=@({})",
@@ -8744,7 +8649,7 @@ fn typed_table(
             };
             let names: Vec<String> = match &t.header {
                 Some(h) => h.clone(),
-                // by position on the array face (`:1<int>`)
+                // by ordinal on the array face (`:1<int>`)
                 None => (1..=t.width()).map(|j| j.to_string()).collect(),
             };
             let mut order: Vec<(usize, Option<ColumnType>)> = Vec::new();
@@ -8842,12 +8747,20 @@ impl Binned {
 /// given; fewer than one refuses.
 fn bin_count(call: &FnCall) -> Result<usize, String> {
     let first = call.args.iter().find_map(|a| match a {
-        Arg::Lit(Value::Int(n)) => Some(Ok(*n)),
+        Arg::Lit(Value::Int(n)) | Arg::Expr(crate::syntax::ast::Operand::Lit(Value::Int(n))) => {
+            Some(Ok(*n))
+        }
         Arg::Lit(other) => Some(Err(format!(
             "{}({}): the bin count is a number",
             call.name,
             other.display_form()
         ))),
+        // a count that is computed is refused in the words every
+        // such operand is: it was taken for no count, so `bins(1 +
+        // 1)` answered ten bins and `histogram(1 + 1)` a bar a value
+        Arg::Expr(_) => Some(Err(
+            "operand 1 must be an integer, not an expression".to_string()
+        )),
         _ => None,
     });
     match first.transpose()? {
@@ -9181,12 +9094,10 @@ pub(crate) fn flatten_value(call: &FnCall, v: Value) -> Result<Value, String> {
     }
 }
 
-/// `| keys`: a record's field names as a list, in order; a table's
-/// header under another name.
 /// `| fields` (spec: Projectors, draft 164): the field
 /// projections of the topic as a list of projectors — a
 /// record's fields (`:a`), a table's columns (`:name`, or `:1` by
-/// position on the array face), a list of records' union of fields
+/// ordinal on the array face), a list of records' union of fields
 /// in first-seen order (the stream after `@|`, as `header` reads);
 /// a node's core fields are answered where the node is met.
 pub(crate) fn fields_reading(v: Value) -> Result<Value, String> {
@@ -9216,6 +9127,8 @@ pub(crate) fn fields_reading(v: Value) -> Result<Value, String> {
     }
 }
 
+/// `| keys`: a record's field names as a list, in order; a table's
+/// header under another name.
 pub(crate) fn keys_reading(v: Value) -> Result<Value, String> {
     match v {
         // the keys typed as they are (draft 166)
@@ -9253,7 +9166,7 @@ pub(crate) fn table_meta(v: Value, what: &str) -> Result<Value, String> {
     // `| header` is the columns as typed projectors (spec: The
     // Table, draft 166): a declared column with its type, `:A<int>`,
     // an undeclared one with the star and the type inferred,
-    // `:A<*; float>`; by position on a headerless table; on a record
+    // `:A<*; float>`; by ordinal on a headerless table; on a record
     // its fields likewise; on a list of records the union of the
     // names in first-seen order, undeclared, each with the least
     // coercible type across the records. Null on null; anything
@@ -9342,14 +9255,9 @@ pub(crate) fn table_meta(v: Value, what: &str) -> Result<Value, String> {
         Value::Table(t) => t,
         other => return Err(format!("{} has no {what}", kind_of(&other))),
     };
-    Ok(match what {
-        "types" => t.types_value(),
-        _ => t.shape(),
-    })
+    Ok(t.shape())
 }
 
-/// A 1-based position, negative from the end, resolved against a
-/// length; `None` out of range.
 /// The rows a spec names on a table, as positions in the table's
 /// order; `None` for one position out of range (the value is null).
 fn table_rows(t: &crate::Table, rows: &IndexSpec) -> Result<Option<Vec<usize>>, String> {
@@ -9358,19 +9266,14 @@ fn table_rows(t: &crate::Table, rows: &IndexSpec) -> Result<Option<Vec<usize>>, 
             Some(p) => vec![p - 1],
             None => return Ok(None),
         },
-        IndexSpec::Range(a, b) => {
-            let (a, b) = span(*a, *b, t.n_rows());
-            (a..b).collect()
-        }
+        IndexSpec::Range(a, b, s) => crate::pipeline::range_places(*a, *b, *s, t.n_rows()),
         IndexSpec::List(_) => listed_positions(rows, t.n_rows())?,
         IndexSpec::Coords(parts) => listed_positions(&IndexSpec::List(parts.clone()), t.n_rows())?,
         IndexSpec::Name(n) => {
-            return Err(format!("rows are indexed by position, not by name ('{n}')"));
+            return Err(format!("rows are indexed by ordinal: '{n}' is a name"));
         }
         IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
-            return Err(
-                "an index read from an expression is an integer or a list of integers".into(),
-            );
+            return Err("an index read from an expression is a number or a list of numbers".into());
         }
     }))
 }
@@ -9379,6 +9282,11 @@ fn table_rows(t: &crate::Table, rows: &IndexSpec) -> Result<Option<Vec<usize>>, 
 /// order.
 fn table_columns(t: &crate::Table, spec: &IndexSpec) -> Result<Vec<usize>, String> {
     let width = t.width();
+    // (a column of a table with no header is named by its place)
+    let column_name = |j: usize| match &t.header {
+        Some(h) => h[j].clone(),
+        None => (j + 1).to_string(),
+    };
     let by_name = |n: &str| -> Result<usize, String> {
         match &t.header {
             Some(h) => h
@@ -9386,7 +9294,7 @@ fn table_columns(t: &crate::Table, spec: &IndexSpec) -> Result<Vec<usize>, Strin
                 .position(|c| c == n)
                 .ok_or_else(|| format!("no column '{n}' (the header: {})", h.join(", "))),
             None => Err(format!(
-                "'{n}' names no column: the table has no header, its columns are positions"
+                "'{n}' names no column: the table has no header, its columns go by ordinal"
             )),
         }
     };
@@ -9394,32 +9302,30 @@ fn table_columns(t: &crate::Table, spec: &IndexSpec) -> Result<Vec<usize>, Strin
         IndexSpec::At(j) => position(*j, width)
             .map(|p| vec![p - 1])
             .ok_or_else(|| format!("no column {j}: the table has {width}")),
-        IndexSpec::Range(a, b) => {
-            let (a, b) = span(*a, *b, width);
-            Ok((a..b).collect())
-        }
+        IndexSpec::Range(a, b, s) => each_once(
+            crate::pipeline::range_places(*a, *b, *s, width),
+            "column",
+            column_name,
+        ),
         IndexSpec::Name(n) => by_name(n).map(|p| vec![p]),
+        // the columns in the order written (ruling 2026-11-24), each
+        // once: a table has one column of a name
         IndexSpec::List(parts) | IndexSpec::Coords(parts) => {
-            let mut keep = vec![false; width];
+            let mut cols: Vec<usize> = Vec::new();
             for p in parts {
                 match p {
-                    IndexSpec::Name(n) => keep[by_name(n)?] = true,
-                    IndexSpec::At(j) => {
-                        if let Some(p) = position(*j, width) {
-                            keep[p - 1] = true;
-                        }
+                    IndexSpec::Name(n) => cols.push(by_name(n)?),
+                    IndexSpec::At(j) => cols.extend(position(*j, width).map(|p| p - 1)),
+                    IndexSpec::Range(a, b, s) => {
+                        cols.extend(crate::pipeline::range_places(*a, *b, *s, width));
                     }
-                    IndexSpec::Range(a, b) => {
-                        let (a, b) = span(*a, *b, width);
-                        keep[a..b].iter_mut().for_each(|k| *k = true);
-                    }
-                    _ => return Err("a column list holds positions, ranges and names".into()),
+                    _ => return Err("a column list holds ordinals, ranges and names".into()),
                 }
             }
-            Ok((0..width).filter(|j| keep[*j]).collect())
+            each_once(cols, "column", column_name)
         }
         IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
-            Err("an index read from an expression is an integer or a list of integers".into())
+            Err("an index read from an expression is a number or a list of numbers".into())
         }
     }
 }
@@ -9441,7 +9347,7 @@ pub(crate) fn index_mask(
 ) -> Result<IndexMask, String> {
     match v {
         Value::Table(t) => {
-            let row_set = table_rows(t, rows)?.unwrap_or_default();
+            let row_set = in_order(table_rows(t, rows)?.unwrap_or_default());
             let col_set = match (cols, column) {
                 (Some(c), _) => table_columns(t, c)?,
                 (None, Some(name)) => table_columns(t, &IndexSpec::Name(name.to_string()))?,
@@ -9457,38 +9363,29 @@ pub(crate) fn index_mask(
                 return Err("a list has one dimension: '[i]' or '[a..b]', not a column".into());
             }
             let len = items.len();
-            Ok(IndexMask::Positions(match rows {
+            Ok(IndexMask::Positions(in_order(match rows {
                 IndexSpec::At(n) => position(*n, len).map(|p| vec![p - 1]).unwrap_or_default(),
-                IndexSpec::Range(a, b) => {
-                    let (a, b) = span(*a, *b, len);
-                    (a..b).collect()
-                }
+                IndexSpec::Range(a, b, s) => crate::pipeline::range_places(*a, *b, *s, len),
                 IndexSpec::List(_) => listed_positions(rows, len)?,
                 IndexSpec::Coords(parts) => listed_positions(&IndexSpec::List(parts.clone()), len)?,
                 IndexSpec::Name(n) => {
-                    return Err(format!(
-                        "a list is indexed by position, not by name ('{n}')"
-                    ));
+                    return Err(format!("a list is indexed by ordinal: '{n}' is a name"));
                 }
                 IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
                     return Err(
-                        "an index read from an expression is an integer or a list of integers"
-                            .into(),
+                        "an index read from an expression is a number or a list of numbers".into(),
                     );
                 }
-            }))
+            })))
         }
         Value::Record(fields) => {
             if cols.is_some() || column.is_some() {
                 return Err("a record has one dimension: '[i]', not a column".into());
             }
             let len = fields.len();
-            Ok(IndexMask::Positions(match rows {
+            Ok(IndexMask::Positions(in_order(match rows {
                 IndexSpec::At(n) => position(*n, len).map(|p| vec![p - 1]).unwrap_or_default(),
-                IndexSpec::Range(a, b) => {
-                    let (a, b) = span(*a, *b, len);
-                    (a..b).collect()
-                }
+                IndexSpec::Range(a, b, s) => crate::pipeline::range_places(*a, *b, *s, len),
                 IndexSpec::List(_) => listed_positions(rows, len)?,
                 IndexSpec::Coords(parts) => listed_positions(&IndexSpec::List(parts.clone()), len)?,
                 IndexSpec::Name(n) => fields
@@ -9498,79 +9395,86 @@ pub(crate) fn index_mask(
                     .ok_or_else(|| format!("no field '{n}'"))?,
                 IndexSpec::Expr(_) | IndexSpec::Cond(_) | IndexSpec::Unit(_) => {
                     return Err(
-                        "an index read from an expression is an integer or a list of integers"
-                            .into(),
+                        "an index read from an expression is a number or a list of numbers".into(),
                     );
                 }
-            }))
+            })))
         }
         other => Err(format!("{} has no index to map over", kind_of(other))),
     }
 }
 
-/// The positions a position list names, in the value's order, each
-/// once (spec: Index Predicates).
+/// Places as a set, in the value's order: what a mask of cells is.
+fn in_order(mut places: Vec<usize>) -> Vec<usize> {
+    places.sort_unstable();
+    places.dedup();
+    places
+}
+
+/// Places named once each, in the order named: the fields of a
+/// record and the columns of a table, where a name stands once. A
+/// repeated ordinal is answered each time it is written (ruling
+/// 2026-11-24), and a record with one field twice is no record: the
+/// place named twice is refused with its name, in the words a
+/// header that names a column twice is refused with.
+fn each_once(
+    places: Vec<usize>,
+    what: &str,
+    name: impl Fn(usize) -> String,
+) -> Result<Vec<usize>, String> {
+    let mut seen = std::collections::HashSet::new();
+    match places.iter().find(|p| !seen.insert(**p)) {
+        Some(twice) => Err(format!(
+            "the index names the {what} '{}' twice: every {what} has a name of its own",
+            name(*twice)
+        )),
+        None => Ok(places),
+    }
+}
+
+/// The places a list of ordinals names (0-based), in the order
+/// written and as often as written (spec: Ordinal Predicates; rulings
+/// 2026-11-24: "$_[3;1] should return @($_[3]; $_[1])", "[1; 1]
+/// should return a list of two"); an ordinal that names nothing
+/// contributes nothing.
 fn listed_positions(spec: &IndexSpec, len: usize) -> Result<Vec<usize>, String> {
     let IndexSpec::List(parts) = spec else {
-        return Err("not a position list".into());
+        return Err("not an ordinal list".into());
     };
-    let mut keep = vec![false; len];
+    let mut places = Vec::new();
     for p in parts {
         match p {
-            IndexSpec::At(n) => {
-                if let Some(p) = position(*n, len) {
-                    keep[p - 1] = true;
-                }
-            }
-            IndexSpec::Range(a, b) => {
-                let (a, b) = span(*a, *b, len);
-                keep[a..b].iter_mut().for_each(|k| *k = true);
+            IndexSpec::At(n) => places.extend(position(*n, len).map(|p| p - 1)),
+            IndexSpec::Range(a, b, s) => {
+                places.extend(crate::pipeline::range_places(*a, *b, *s, len));
             }
             IndexSpec::Name(n) => {
-                return Err(format!(
-                    "positions are listed by number, not by name ('{n}')"
-                ));
+                return Err(format!("an ordinal list holds numbers: '{n}' is a name"));
             }
             IndexSpec::List(_)
             | IndexSpec::Expr(_)
             | IndexSpec::Cond(_)
             | IndexSpec::Unit(_)
             | IndexSpec::Coords(_) => {
-                return Err("a position list holds positions and ranges".into());
+                return Err("an ordinal list holds ordinals and ranges".into());
             }
         }
     }
-    Ok((0..len).filter(|i| keep[*i]).collect())
+    Ok(places)
 }
 
+/// An ordinal, negative from the end, resolved against a
+/// length; `None` out of range.
 fn position(n: i64, len: usize) -> Option<usize> {
     let n = if n < 0 { len as i64 + 1 + n } else { n };
     (n >= 1 && n as usize <= len).then_some(n as usize)
 }
 
-/// A range's ends resolved against a length into `from..to` (0-based,
-/// half-open), clamped; either end open.
-fn span(a: Option<i64>, b: Option<i64>, len: usize) -> (usize, usize) {
-    let l = len as i64;
-    let from = a
-        .map_or(1, |x| if x < 0 { l + 1 + x } else { x })
-        .clamp(1, l + 1)
-        - 1;
-    let to = b
-        .map_or(l, |x| if x < 0 { l + 1 + x } else { x })
-        .clamp(0, l);
-    if from < to {
-        (from as usize, to as usize)
-    } else {
-        (0, 0)
-    }
-}
-
 /// The index of a value (spec: Indexing a Value): on a list the item
 /// or the sublist; on a table the row (as the table has it), the rows
 /// as a table, or with a second index the cell, a column slice (a
-/// list), a row slice (a record, keyed by the header or by position)
-/// or a sub-table; a column by position or by name. A record has no
+/// list), a row slice (a record, keyed by the header or by ordinal)
+/// or a sub-table; a column by ordinal or by name. A record has no
 /// positional form, a string is not indexed.
 pub(crate) fn index_value(
     v: Value,
@@ -9590,9 +9494,9 @@ pub(crate) fn index_value(
     // An expression index is resolved by the evaluator before it
     // reaches here.
     if matches!(rows, IndexSpec::Expr(_) | IndexSpec::Cond(_)) {
-        return Err("an index read from an expression is an integer or a list of integers".into());
+        return Err("an index read from an expression is a number or a list of numbers".into());
     }
-    // Three or more written coordinates: a position list on a list
+    // Three or more written coordinates: an ordinal list on a list
     // or a record; a table has two.
     let coords_as_list;
     let rows = match rows {
@@ -9610,7 +9514,7 @@ pub(crate) fn index_value(
     };
     match v {
         Value::List(items) => {
-            // `v[2; 4]` on a list: the two coordinates are a position
+            // `v[2; 4]` on a list: the two coordinates are an ordinal
             // list, as `v[2; 4; 5]` is
             let listed;
             let rows = match cols {
@@ -9624,10 +9528,12 @@ pub(crate) fn index_value(
                 IndexSpec::At(n) => Ok(position(*n, items.len())
                     .map(|p| items[p - 1].clone())
                     .unwrap_or(Value::Null)),
-                IndexSpec::Range(a, b) => {
-                    let (from, to) = span(*a, *b, items.len());
-                    Ok(Value::list(items[from..to].to_vec()))
-                }
+                IndexSpec::Range(a, b, s) => Ok(Value::list(
+                    crate::pipeline::range_places(*a, *b, *s, items.len())
+                        .into_iter()
+                        .map(|i| items[i].clone())
+                        .collect(),
+                )),
                 IndexSpec::List(_) => {
                     let chosen = listed_positions(rows, items.len())?;
                     Ok(Value::list(
@@ -9635,7 +9541,7 @@ pub(crate) fn index_value(
                     ))
                 }
                 IndexSpec::Name(n) => Err(format!(
-                    "a list is indexed by position, not by name ('{n}'); a record's field is ':{n}'"
+                    "a list is indexed by ordinal: '{n}' is a name; a record's field is ':{n}'"
                 )),
                 IndexSpec::Expr(_)
                 | IndexSpec::Cond(_)
@@ -9706,15 +9612,19 @@ pub(crate) fn index_value(
             })
         }
         // A row of a frame is a record: `t[2][1]` agrees with
-        // `t[2; 1]`, so a record indexed by position gives the value
+        // `t[2; 1]`, so a record indexed by ordinal gives the value
         // of its n-th field, by range the fields as a record.
         Value::Record(fields) => {
             if cols.is_some() {
                 return Err("a record has one dimension: '[i]', not '[i; j]'".into());
             }
             match rows {
+                // (the fields in the order written, each once: a
+                // record has one field of a name)
                 IndexSpec::List(_) => {
-                    let chosen = listed_positions(rows, fields.len())?;
+                    let chosen = each_once(listed_positions(rows, fields.len())?, "field", |i| {
+                        fields[i].0.clone()
+                    })?;
                     Ok(Value::Record(fields.pick(chosen)))
                 }
                 IndexSpec::Expr(_)
@@ -9726,9 +9636,13 @@ pub(crate) fn index_value(
                 IndexSpec::At(n) => Ok(position(*n, fields.len())
                     .map(|p| fields[p - 1].1.clone())
                     .unwrap_or(Value::Null)),
-                IndexSpec::Range(a, b) => {
-                    let (from, to) = span(*a, *b, fields.len());
-                    Ok(Value::Record(fields.pick(from..to)))
+                IndexSpec::Range(a, b, s) => {
+                    let chosen = each_once(
+                        crate::pipeline::range_places(*a, *b, *s, fields.len()),
+                        "field",
+                        |i| fields[i].0.clone(),
+                    )?;
+                    Ok(Value::Record(fields.pick(chosen)))
                 }
                 // a read by name as `:name` is: null where the record
                 // has no such field, the name tallied for the run
@@ -9746,34 +9660,36 @@ pub(crate) fn index_value(
 
 /// `| [n]` / `| [a..b]` on a table or a list value: the row or the
 /// item, the rows or the sublist ([`index_value`]). On anything else,
-/// the whole-context refusal positional selection has always given on
+/// the whole-context refusal selection by ordinal has always given on
 /// the plain pipe.
 pub(crate) fn table_rows_at(call: &FnCall, v: Value) -> Result<Value, String> {
     if !matches!(v, Value::Table(_) | Value::List(_) | Value::Record(_)) {
         return Err(
-            "positional selection is whole-context; write '@| [n]' / '@| [a..b]' (inside a table, a list or a record value the bracket is written on it, '$_[n]')".into(),
+            "an ordinal predicate selects among the whole context; write '@| [n]' / '@| [a..b]' (inside a table, a list or a record value the bracket is written on it, '$_[n]')".into(),
         );
     }
-    // one position or range, a position list (`| [2; 4; 5]`), or a
+    // one ordinal or range, an ordinal list (`| [2; 4; 5]`), or a
     // value read from an expression (`| [$.pos]`: an integer, or a
     // list of integers)
     let part = |a: &Arg| -> Result<IndexSpec, String> {
         match a {
             Arg::Lit(Value::Int(n)) => Ok(IndexSpec::At(*n)),
-            Arg::Range(a, b) => Ok(IndexSpec::Range(*a, *b)),
+            Arg::Range(a, b) => Ok(IndexSpec::Range(*a, *b, None)),
+            // (each number by the rule of one number: a whole float
+            // the ordinal its integer is)
             Arg::Lit(Value::List(items)) => items
                 .iter()
-                .map(|v| match v {
-                    Value::Int(n) => Ok(IndexSpec::At(*n)),
-                    _ => Err(
-                        "an index read from an expression is an integer or a list of integers"
+                .map(|v| match crate::pipeline::position_of_number(v) {
+                    Some(n) => Ok(IndexSpec::At(n)),
+                    None => Err(
+                        "an index read from an expression is a number or a list of numbers"
                             .to_string(),
                     ),
                 })
                 .collect::<Result<Vec<_>, _>>()
                 .map(IndexSpec::List),
             _ => Err(
-                "'[n]' takes a position, a range, or a list of them: [2], [2..4], [2; 4; 5]".into(),
+                "'[n]' takes an ordinal, a range, or a list of them: [2], [2..4], [2; 4; 5]".into(),
             ),
         }
     };
@@ -9784,15 +9700,15 @@ pub(crate) fn table_rows_at(call: &FnCall, v: Value) -> Result<Value, String> {
     index_value(v, &spec, None)
 }
 
-/// `cell(i; j)` — one cell of a table by row position and column
-/// position or name: the pipeline spelling of `t[i; j]`.
+/// `cell(i; j)` — one cell of a table by row ordinal and column
+/// ordinal or name: the pipeline spelling of `t[i; j]`.
 pub(crate) fn table_cell(call: &FnCall, v: Value) -> Result<Value, String> {
     let spec = |a: Option<&Arg>| -> Result<IndexSpec, String> {
         match a {
             Some(Arg::Lit(Value::Int(n))) => Ok(IndexSpec::At(*n)),
-            Some(Arg::Range(a, b)) => Ok(IndexSpec::Range(*a, *b)),
+            Some(Arg::Range(a, b)) => Ok(IndexSpec::Range(*a, *b, None)),
             Some(Arg::Lit(Value::Str(s))) => Ok(IndexSpec::Name(s.clone())),
-            _ => Err("cell(i; j) takes a row position and a column position or name".into()),
+            _ => Err("cell(i; j) takes a row ordinal and a column ordinal or name".into()),
         }
     };
     let i = spec(call.args.first())?;
@@ -9801,6 +9717,22 @@ pub(crate) fn table_cell(call: &FnCall, v: Value) -> Result<Value, String> {
         return Err(format!("cell(i; j) reads a table, not {}", kind_of(&v)));
     }
     index_value(v, &i, Some(&j))
+}
+
+/// The refusal of a header that names one column twice, where a
+/// table is made (ruling 2026-11-23: "refuse", as a record that
+/// names a field twice is refused). `#(@(a; a); %(1; 2))` was a
+/// table: `| csv` wrote one of its two columns and `| json` one key
+/// twice.
+pub(crate) fn one_name_each(what: &str, names: &[String]) -> Result<(), String> {
+    for (i, name) in names.iter().enumerate() {
+        if names[..i].contains(name) {
+            return Err(format!(
+                "{what} names the column '{name}' twice: every column has a name of its own"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `row-to-header` — the first row up into the header (its values
@@ -9816,10 +9748,9 @@ pub(crate) fn header_shift(call: &FnCall, v: Value) -> Result<Value, String> {
             let Some(first) = t.row_at(0) else {
                 return Err("row-to-header: the table has no row to lift".into());
             };
-            crate::Table::new(
-                Some(first.iter().map(|v| v.to_string()).collect()),
-                t.rows().skip(1).map(|r| r.cells()).collect(),
-            )
+            let names: Vec<String> = first.iter().map(|v| v.to_string()).collect();
+            one_name_each("the row lifted", &names)?;
+            crate::Table::new(Some(names), t.rows().skip(1).map(|r| r.cells()).collect())
         }
         _ => {
             let mut rows = Vec::with_capacity(t.n_rows() + 1);
@@ -9832,9 +9763,60 @@ pub(crate) fn header_shift(call: &FnCall, v: Value) -> Result<Value, String> {
     }))
 }
 
-/// The row reading (`| @`): a library value as its rows; a record
-/// whose fields are all lists as one record per position, the
-/// lists zipped; a list as itself.
+/// The structure commands: the readings and the reshapes that take
+/// a value whole (spec: Command Libraries, "A library value"). One
+/// table for both pipes: the names stood in three lists, and a
+/// command added to two of them took the third's default in silence.
+const STRUCTURE: [&str; 15] = [
+    "@",
+    "rows",
+    "%",
+    "columns",
+    "#",
+    "transpose",
+    "header",
+    "dim",
+    "[]",
+    "cell",
+    "row-to-header",
+    "header-to-row",
+    "flatten",
+    "keys",
+    "values",
+];
+
+/// Whether `name` is a structure command ([`STRUCTURE`]).
+fn is_structure(name: &str) -> bool {
+    STRUCTURE.contains(&name)
+}
+
+/// A structure command read on the value it takes whole. `rows` is
+/// how `@` reads, the one thing the pipes differ in: the list view of
+/// a topic after the plain pipe ([`list_view`]), the rows of the
+/// stream after the aggregation pipe ([`rows_reading`]).
+fn structure_reading(
+    call: &FnCall,
+    whole: Value,
+    rows: fn(Value) -> Result<Value, String>,
+) -> Result<Value, String> {
+    debug_assert!(is_structure(&call.name), "{}", call.name);
+    match call.name.as_str() {
+        "@" | "rows" => rows(whole),
+        "%" | "columns" => columns_reading(whole),
+        "#" => table_command(call, whole),
+        "flatten" => flatten_value(call, whole),
+        "keys" => keys_reading(whole),
+        "values" => values_reading(whole),
+        "header" => table_meta(whole, "header"),
+        "dim" => table_meta(whole, "dim"),
+        "[]" => table_rows_at(call, whole),
+        "cell" => table_cell(call, whole),
+        "row-to-header" | "header-to-row" => header_shift(call, whole),
+        // `transpose`, the last of the table
+        _ => transpose_reading(whole),
+    }
+}
+
 /// The list view of one value, `| @` and `| rows` (ruling 2026-11-22:
 /// "| @ and @| @ should always return a list"). A list is itself,
 /// whatever it holds and of one item too; a table, a record of
@@ -9852,6 +9834,9 @@ pub(crate) fn list_view(v: Value) -> Result<Value, String> {
     }
 }
 
+/// The row reading (`| @`): a library value as its rows; a record
+/// whose fields are all lists as one record per ordinal, the
+/// lists zipped; a list as itself.
 pub(crate) fn rows_reading(v: Value) -> Result<Value, String> {
     match v {
         Value::Foreign(f) => f.rows(),
@@ -9891,10 +9876,11 @@ pub(crate) fn rows_reading(v: Value) -> Result<Value, String> {
                 .collect();
             Ok(Value::list(rows))
         }
-        Value::Record(_) => Err(
-            "a record reads as rows when every field is a list (one column each); this one's are not"
-                .into(),
-        ),
+        // a record that is no record of columns is one value, and
+        // the list of that one value (spec, Lists: "a value that is
+        // no list is the list of that one value"): it was refused
+        // here where `@| @` answers `@(%(a = 1))`
+        record @ Value::Record(_) => Ok(Value::list(vec![record])),
         other => Ok(other),
     }
 }
@@ -9951,8 +9937,6 @@ pub(crate) fn columns_reading(v: Value) -> Result<Value, String> {
     }
 }
 
-/// `transpose` — a list of lists with its rows and columns
-/// exchanged; the rows must be of one length.
 /// A transposition lays each row across the columns, so the cells
 /// of columns of several kinds end in one column and are brought to
 /// their common type (an integer beside a float is a float, anything
@@ -9988,7 +9972,7 @@ fn transpose_cast_told(t: &crate::Table) {
 }
 
 /// A frame transposed: the header as the first column (`column`),
-/// each old row a column numbered by position.
+/// each old row a column numbered by ordinal.
 fn transposed_frame(t: &crate::Table) -> Result<Value, String> {
     transpose_cast_told(t);
     let names = t.header.clone().unwrap_or_default();
@@ -9996,7 +9980,7 @@ fn transposed_frame(t: &crate::Table) -> Result<Value, String> {
     // 166), with all their levels: the labels name the new columns
     // (several levels a path `bar:one`), the old names become the
     // labels, their levels split into the index's columns named by
-    // position (`level`, `level2`, …) under the index's names
+    // ordinal (`level`, `level2`, …) under the index's names
     // the names exchange with the axes (draft 166): the header's name
     // becomes the new index column's (`column` where it has none),
     // the index column's name the header's
@@ -10077,6 +10061,8 @@ fn transposed_frame(t: &crate::Table) -> Result<Value, String> {
     Ok(Value::table(crate::Table::new(Some(header), rows)))
 }
 
+/// `transpose` — a list of lists with its rows and columns
+/// exchanged; the rows must be of one length.
 pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
     // The rows of one width, from an array or a list of lists.
     let rows: Vec<Vec<Value>> = match v {
@@ -10093,7 +10079,7 @@ pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
             }
             // A frame transposes to a frame (spec: Tables and
             // Reshapes): the header becomes the first column, named
-            // `column`, each old row a column numbered by position;
+            // `column`, each old row a column numbered by ordinal;
             // `| values | transpose` is the matrix of the cells alone.
             Some(_) => return transposed_frame(&t),
         },
@@ -10178,7 +10164,6 @@ pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
     )))
 }
 
-/// The named fields of a call's bare-word operands.
 /// A bare field names its column (`melt(:id)`), as a word and a
 /// projector do; the command's names stay names, unevaluated.
 fn field_name(o: &crate::syntax::ast::Operand) -> Option<&str> {
@@ -10195,6 +10180,7 @@ fn field_name(o: &crate::syntax::ast::Operand) -> Option<&str> {
     }
 }
 
+/// The named fields of a call's bare-word operands.
 fn word_args(call: &FnCall) -> Vec<&str> {
     let mut out = Vec::new();
     for a in &call.args {
@@ -10224,18 +10210,8 @@ fn word_args(call: &FnCall) -> Vec<&str> {
 /// record's fields and a table's rows. `None` for every other
 /// pairing, which reads the structure as one value.
 pub(crate) fn reduce_structure(call: &FnCall, topic: &Value, scale: Scale) -> Option<Value> {
-    const NUMERIC: [&str; 9] = [
-        "sum",
-        "prod",
-        "min",
-        "max",
-        "mean",
-        "median",
-        "percentile",
-        "std",
-        "var",
-    ];
     let name = call.name.as_str();
+    let by_column = crate::syntax::registry::spec(name).is_some_and(|s| s.by_column);
     let one = |items: Vec<Value>| {
         apply(call, items, scale)
             .into_iter()
@@ -10269,12 +10245,12 @@ pub(crate) fn reduce_structure(call: &FnCall, topic: &Value, scale: Scale) -> Op
             ))
         }
         Value::Table(t) if name == "count" => Some(Value::Int(t.n_rows() as i64)),
-        Value::Record(fields) if NUMERIC.contains(&name) => {
+        Value::Record(fields) if by_column => {
             Some(one(fields.iter().map(|(_, v)| v.clone()).collect()))
         }
         // a list of records of one shape reduces the table it would
         // build, column by column (draft 166)
-        Value::List(items) if NUMERIC.contains(&name) && one_shape(items, 1) => {
+        Value::List(items) if by_column && one_shape(items, 1) => {
             match table_reading(topic.clone()) {
                 Ok(t @ Value::Table(_)) => reduce_structure(call, &t, scale),
                 _ => None,
@@ -10283,7 +10259,7 @@ pub(crate) fn reduce_structure(call: &FnCall, topic: &Value, scale: Scale) -> Op
         // the index columns are left out (as `describe` leaves them),
         // and a column's cells are read plain, whatever the labels
         // key its value by (draft 166)
-        Value::Table(t) if NUMERIC.contains(&name) => Some(Value::record(
+        Value::Table(t) if by_column => Some(Value::record(
             (t.index..t.width())
                 .map(|j| {
                     let cells: Vec<Value> = t.rows().map(|r| r.get(j)).collect();
@@ -10315,7 +10291,7 @@ fn field_of<'a>(fields: &'a [(String, Value)], name: &str) -> Option<&'a Value> 
 /// record per row key, in first appearance, carrying the row field
 /// and one field per column key, in first appearance; a cell no
 /// record fills is null. Without operands the first three fields
-/// serve by position (row, column, value), as `--pairs` reads a
+/// serve in their order (row, column, value), as `--pairs` reads a
 /// table of entries. Two records on one cell refuse: aggregating
 /// is the group's work before the pivot.
 fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
@@ -10360,7 +10336,7 @@ fn pivot(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
         .collect();
     if !(operands.is_empty() || operands.len() == 3) {
         return Err(
-            "pivot takes the row, column and value fields (pivot(row; column; value), the row a projector list for several), or no operand to read the first three fields by position"
+            "pivot takes the row, column and value fields (pivot(row; column; value), the row a projector list for several), or no operand to read the first three fields in their order"
                 .into(),
         );
     }
@@ -10419,6 +10395,12 @@ fn pivot_records(
     // the labels equal as values (spec: Indexed tables)
     let mut row_classes = crate::value::LabelIndex::new();
     let mut row_keys: Vec<Vec<Value>> = Vec::new();
+    // the column keys are classed as values too, as the rows are
+    // (ruling 2026-11-23: "yes, class columns as values"), each
+    // column titled by the text of the first key met in its class.
+    // They were classed by that text: `2_km` and `2000_m` made one
+    // row and two columns.
+    let mut col_classes = crate::value::LabelIndex::new();
     let mut col_keys: Vec<String> = Vec::new();
     let mut cells: std::collections::HashMap<(usize, usize), Value> =
         std::collections::HashMap::new();
@@ -10470,14 +10452,19 @@ fn pivot_records(
                 i + 1
             ));
         }
-        let ck = col.to_string();
-        let c = match col_keys.iter().position(|k| *k == ck) {
-            Some(c) => c,
-            None => {
-                col_keys.push(ck);
-                col_keys.len() - 1
+        let (c, new) = col_classes.intern(std::slice::from_ref(col));
+        if new {
+            let title = col.to_string();
+            // two keys that differ as values and print alike would
+            // be two columns of one name
+            if col_keys.contains(&title) {
+                return Err(format!(
+                    "pivot: two column keys that differ as values are both written '{title}', \
+                     and every column has a name of its own: tell them apart before the pivot"
+                ));
             }
-        };
+            col_keys.push(title);
+        }
         if let Some(prev) = cells.get(&(r, c)) {
             // a null prints as the word, not as nothing
             let shown = |v: &Value| match v {
@@ -10619,10 +10606,30 @@ fn melt(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
+/// The n-th argument as an integer, `None` when there is none. An
+/// argument that is there but is not an integer refuses the call
+/// — `pad("5")` is a mistake, not a pad to width 0.
 fn arg_int(call: &FnCall, n: usize) -> Option<i64> {
     match call.args.get(n) {
         Some(Arg::Lit(Value::Int(i))) => Some(*i),
         Some(Arg::Lit(Value::Null)) | None => None,
+        // a whole float is its integer, and one with a fraction is
+        // refused by its value (ruling 2026-11-24: "commands that
+        // expect an integer operand should cast to int and refuse in
+        // case of fractional floats"); a written one was cast at the
+        // parse, this is the operand an expression came to
+        Some(Arg::Lit(Value::Float(f))) => match whole_float(*f) {
+            Some(i) => Some(i),
+            None => {
+                crate::value::ambient::record_refusal(format!(
+                    "{}: operand {} takes a whole number: {}",
+                    call.name,
+                    n + 1,
+                    crate::syntax::parser::no_whole_number(&Value::Float(*f))
+                ));
+                None
+            }
+        },
         Some(other) => {
             crate::value::ambient::record_refusal(format!(
                 "{}: operand {} must be an integer, not {}",
@@ -10633,6 +10640,11 @@ fn arg_int(call: &FnCall, n: usize) -> Option<i64> {
             None
         }
     }
+}
+
+/// A float that is a whole number, as that integer.
+fn whole_float(f: f64) -> Option<i64> {
+    (f.is_finite() && f.fract() == 0.0 && f.abs() < 9.0e15).then_some(f as i64)
 }
 
 /// The n-th argument as text, or `default` when there is none. An
@@ -11693,9 +11705,46 @@ mod tests {
         );
         // every numeric command is a scalar command: the rule is
         // decided where a scalar command broadcasts
-        for name in NUMERIC_COMMANDS {
+        let numeric: Vec<&str> = crate::syntax::registry::SPECS
+            .iter()
+            .filter(|s| s.numeric.is_some())
+            .map(|s| s.name)
+            .collect();
+        assert_eq!(numeric.len(), 13);
+        for name in numeric {
             assert!(crate::syntax::man::is_scalar_kind(name), "{name}");
         }
+    }
+
+    /// Every scalar command of the registry is answered: in the
+    /// dispatcher, or before it where the list below says. No other
+    /// reaches the dispatcher's last arm, "has no implementation",
+    /// which reports a registry row with no arm.
+    #[test]
+    fn every_scalar_command_has_its_arm() {
+        let mut missing: Vec<&str> = Vec::new();
+        for spec in crate::syntax::registry::SPECS.iter().filter(|s| s.scalar) {
+            let call = FnCall {
+                headless: false,
+                name: spec.name.into(),
+                args: Vec::new(),
+            };
+            for topic in [Value::Str("a b".into()), Value::Int(4), Value::Null] {
+                let _ = apply_scalar(&call, topic, &crate::value::quantity::scale_expr);
+                let refusal = crate::value::ambient::take_refusal().unwrap_or_default();
+                if refusal.contains("has no implementation") && !missing.contains(&spec.name) {
+                    missing.push(spec.name);
+                }
+            }
+        }
+        // answered before the dispatcher: the executor's commands,
+        // which read the thread, the host or the session, and the
+        // words the parser retires
+        const ELSEWHERE: [&str; 16] = [
+            "strip", "map", "exchange", "fields", "graft", "xml", "markdown", "html", "atrep",
+            "conllu", "record", "rec", "session", "shift", "tree", "copy",
+        ];
+        assert_eq!(missing, ELSEWHERE);
     }
 
     fn sc_args(name: &str, args: Vec<Arg>, topic: Value) -> Vec<Value> {
@@ -12343,9 +12392,9 @@ mod atergo_and_stress_tests {
             scalar("stress", vec![Arg::Lit(Value::Int(1)), word("ы")], "сыр"),
             ok("сы\u{301}р")
         );
-        // a position that arrives as text (the expression path)
+        // an ordinal that arrives as text (the expression path)
         assert_eq!(scalar("stress", vec![word("2")], "вода"), ok("вода\u{301}"));
-        // no position refuses
+        // no ordinal refuses
         assert_eq!(scalar("stress", vec![], "вода"), vec![Value::Null]);
         // a decomposed input is composed first: й is one letter
         assert_eq!(s(-1, "и\u{306}од"), ok("йо\u{301}д"));
@@ -12452,14 +12501,6 @@ mod atergo_and_stress_tests {
     }
 }
 
-/// Record-convention arguments with each field's provenance: every
-/// field expression is evaluated under its own read frame.
-/// A field's value is what its operand yields (as for
-/// a computed push): one value itself, several as a list, none as
-/// null — so `%(where = (//token->place::lemma @| unique))` holds
-/// the list and an aggregate is not needed to keep it.
-/// Build the table a literal describes (spec: The Table Kind, the
-/// laws of the literal), `cell` evaluating one item.
 /// Whether a value may stand in a table's cell: a scalar or null,
 /// never a structure or an opaque value (spec: The Table).
 pub(crate) fn flat_cell(v: &Value) -> bool {

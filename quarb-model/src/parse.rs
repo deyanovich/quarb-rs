@@ -161,7 +161,7 @@ pub struct GraphDecl {
     /// The node-selecting path.
     pub scope: String,
     /// The step as written (`->link`, `--*`).
-    pub hop: String,
+    pub step: String,
     /// Each measure as written (`pagerank`, `betweenness(--normalized)`).
     pub measures: Vec<String>,
     /// The declaration as written, for messages.
@@ -250,8 +250,6 @@ impl AliasDecl {
     }
 }
 
-/// Parse one alias body: `NEW ORIGINAL`, `s/pat/rep/flags`, or the
-/// same two forms inside angle brackets for traits.
 /// `trait <NAME>: STEP` — a plain name in angle brackets (no
 /// period prefix: a declared trait is arbor structure, named like
 /// the adapter's own), then the body of one path step.
@@ -299,6 +297,8 @@ fn parse_trait(body: &str, stmt: &str) -> Result<TraitDecl, String> {
     })
 }
 
+/// Parse one alias body: `NEW ORIGINAL`, `s/pat/rep/flags`, or the
+/// same two forms inside angle brackets for traits.
 fn parse_alias(body: &str, stmt: &str) -> Result<AliasDecl, String> {
     let body = body.trim();
     let (kind, body) = match body.strip_prefix('<') {
@@ -737,7 +737,7 @@ fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
         return Err(format!("graph: the braces do not close — '{stmt}'"));
     }
     let head = rest[..open].trim();
-    let Some(hop_open) = head.rfind('(') else {
+    let Some(step_open) = head.rfind('(') else {
         return Err(format!(
             "graph takes the step in parentheses after the scope: 'graph /pages/*(->link) {{ … }};' — '{stmt}'"
         ));
@@ -747,9 +747,9 @@ fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
             "graph takes the step in parentheses after the scope: 'graph /pages/*(->link) {{ … }};' — '{stmt}'"
         ));
     }
-    let scope = head[..hop_open].trim();
-    let hop = head[hop_open + 1..head.len() - 1].trim();
-    if scope.is_empty() || hop.is_empty() {
+    let scope = head[..step_open].trim();
+    let step = head[step_open + 1..head.len() - 1].trim();
+    if scope.is_empty() || step.is_empty() {
         return Err(format!("graph takes a scope path and a step — '{stmt}'"));
     }
     let mut measures = Vec::new();
@@ -782,7 +782,7 @@ fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
     }
     Ok(GraphDecl {
         scope: scope.to_string(),
-        hop: hop.to_string(),
+        step: step.to_string(),
         measures,
         stmt: stmt.to_string(),
     })
@@ -1063,22 +1063,60 @@ fn split_field(s: &str) -> Result<(String, String), String> {
     }
 }
 
+/// The reading prefixes a target may wear over what it reaches: the
+/// engine's one list ([`quarb::source::READINGS`]).
+pub use quarb::source::READINGS;
+
 /// Resolve a `mount` target against the model file's directory: a
 /// scheme target (`neo4j://`, `git:…`) or an absolute path is left
 /// as-is; a relative filesystem path is joined to `base_dir`, so a
-/// shipped fixture directory is self-locating.
+/// shipped fixture directory is self-locating. A reading prefix is
+/// looked behind: `corpus:tom-sawyer.tei.xml` is the file beside the
+/// model, read as a corpus (every prefixed target was taken for a
+/// scheme and left as written, so such a model opened from its own
+/// directory only).
 pub fn resolve_mount_target(target: &str, base_dir: Option<&std::path::Path>) -> String {
-    let has_scheme = target.split_once(':').is_some_and(|(s, _)| {
+    // the readings worn, outermost first, and what stands behind them
+    let behind = quarb::source::behind_readings(target);
+    let worn = &target[..target.len() - behind.len()];
+    let has_scheme = behind.split_once(':').is_some_and(|(s, _)| {
         s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     });
-    let p = std::path::Path::new(target);
-    if has_scheme || p.is_absolute() {
+    let p = std::path::Path::new(behind);
+    if behind.is_empty() || has_scheme || p.is_absolute() || behind.starts_with("//") {
         return target.to_string();
     }
     match base_dir {
-        Some(dir) if !dir.as_os_str().is_empty() => dir.join(target).display().to_string(),
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            format!("{worn}{}", dir.join(behind).display())
+        }
         _ => target.to_string(),
     }
+}
+
+/// The mount options that name a file of their own.
+const FILE_OPTIONS: [&str; 5] = ["conllu", "sentences", "desm", "cast", "places"];
+
+/// A mount target with the files its options name resolved as the
+/// target itself is: a relative one against the model's directory
+/// (`base_dir`), a URL or an absolute path left alone
+/// (`works.csv?cast=types.tsv`). The notebook host resolved them and
+/// `qua` did not, so a model's `?cast=FILE` was read against the
+/// working directory there.
+pub fn resolve_option_files(target: &str, base_dir: Option<&std::path::Path>) -> String {
+    let Some((path, query)) = target.rsplit_once('?') else {
+        return target.to_string();
+    };
+    let pairs: Vec<String> = query
+        .split('&')
+        .map(|pair| match pair.split_once('=') {
+            Some((key, file)) if FILE_OPTIONS.contains(&key) && !file.is_empty() => {
+                format!("{key}={}", resolve_mount_target(file, base_dir))
+            }
+            _ => pair.to_string(),
+        })
+        .collect();
+    format!("{path}?{}", pairs.join("&"))
 }
 
 /// Split a trailing `<trait>` off a node head.
@@ -1231,9 +1269,6 @@ fn split_arrow(s: &str) -> Option<(String, String)> {
     None
 }
 
-/// Parse model-file text. A `use FILE;` statement needs a location
-/// to resolve against, so it is refused here; [`parse_model_file`]
-/// is the entry point for a model on disk.
 /// The keywords that open a model statement, every one the parser
 /// below reads. The one list: the front ends that must tell a model
 /// cell from a query (quai, the playground) read it from here, and
@@ -1258,6 +1293,9 @@ pub const STATEMENTS: [&str; 17] = [
     "macro",
 ];
 
+/// Parse model-file text. A `use FILE;` statement needs a location
+/// to resolve against, so it is refused here; [`parse_model_file`]
+/// is the entry point for a model on disk.
 pub fn parse_model(text: &str) -> Result<Model, String> {
     parse_model_in(text, None, &mut Vec::new(), &mut Vec::new())
 }
@@ -1337,6 +1375,14 @@ fn parse_model_in(
                     .split_once(':')
                     .ok_or_else(|| format!("mount needs 'NAME: target': '{stmt}'"))?;
                 let name = name.trim().to_string();
+                // a mount names its target: `mount x: ;` passed here
+                // and failed at the open as "reading  : No such file".
+                // (The name may be empty: a session's `mount: ?options`
+                // re-reads its one source, and is told here with no
+                // name.)
+                if target.trim().is_empty() {
+                    return Err(format!("mount needs 'NAME: target': '{stmt}'"));
+                }
                 if model.mounts.iter().any(|m| m.name == name) {
                     return Err(format!("mount '{name}' is already declared: '{stmt}'"));
                 }
@@ -1666,7 +1712,7 @@ fn parse_model_in(
                 if model
                     .graphs
                     .iter()
-                    .any(|g| g.scope == decl.scope && g.hop == decl.hop)
+                    .any(|g| g.scope == decl.scope && g.step == decl.step)
                 {
                     return Err(format!("graph is declared twice: '{stmt}'"));
                 }
@@ -1789,6 +1835,20 @@ fn parse_model_in(
 
 #[cfg(test)]
 mod tests {
+    /// A mount names its target, and may go without a name: a
+    /// session's `mount: ?options` re-reads its one source, and is
+    /// told to the model with no name. `mount x: ;` passed, and
+    /// failed at the open as "reading  : No such file".
+    #[test]
+    fn a_mount_names_its_target_and_may_go_unnamed() {
+        let e = super::parse_model("mount x: ;\n").unwrap_err();
+        assert!(e.contains("mount needs 'NAME: target'"), "{e}");
+        let m = super::parse_model("mount : ?null=NA;\n").unwrap();
+        assert_eq!(m.mounts.len(), 1);
+        assert_eq!(m.mounts[0].name, "");
+        assert_eq!(m.mounts[0].target, "?null=NA");
+    }
+
     #[test]
     fn a_block_comment_is_whitespace_in_a_model() {
         // between statements, inside one, holding `;`, `#` and parens
@@ -2005,9 +2065,9 @@ mod tests {
         .unwrap();
         assert_eq!(m.graphs.len(), 2);
         assert_eq!(m.graphs[0].scope, "/pages/*");
-        assert_eq!(m.graphs[0].hop, "->link");
+        assert_eq!(m.graphs[0].step, "->link");
         assert_eq!(m.graphs[0].measures, ["pagerank", "conncomp"]);
-        assert_eq!(m.graphs[1].hop, "--*");
+        assert_eq!(m.graphs[1].step, "--*");
         assert_eq!(m.graphs[1].measures[1], "betweenness(--normalized)");
         let twice = parse_model(
             "graph /pages/*(->link) { pagerank; };\ngraph /pages/*(->link) { conncomp; };",

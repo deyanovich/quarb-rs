@@ -169,6 +169,25 @@ fn recalls_resolve_to_expr_push_sites() {
     assert_eq!(resolved, vec![Value::Str("a".to_string())]);
 }
 
+/// A reflected group's `min` and `max` are the bounds of its count
+/// brace wherever it stands among the braces: they were read off the
+/// first brace, so a budget written first reflected a minimum of 0
+/// and no maximum.
+#[test]
+fn a_reflected_groups_bounds_are_its_count_braces() {
+    let bounds = |q: &str| -> Vec<String> {
+        let a = QueryArbor::parse(q).unwrap();
+        match quarb::run("//group | @(::min; ::max)", &a).unwrap() {
+            QueryResult::Values(vs) => vs.iter().map(Value::to_quarb).collect(),
+            QueryResult::Nodes(_) => panic!("{q}: expected values"),
+        }
+    };
+    assert_eq!(bounds("/a(->e){1;3}{;300_EUR}"), ["@(1; 3)"]);
+    assert_eq!(bounds("/a(->e){;300_EUR}{1;3}?"), ["@(1; 3)"]);
+    assert_eq!(bounds("/a(->e){;300_EUR}"), ["@(0; null)"]);
+    assert_eq!(bounds("/a(->e)+"), ["@(1; null)"]);
+}
+
 /// `++?` on a reflected node (ruling 2026-11-21: "yes, ++? takes a
 /// node, go ahead"): a property the node's kind allows is written
 /// where the node does not carry it and left as the node has it where

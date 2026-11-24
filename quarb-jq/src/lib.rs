@@ -33,8 +33,12 @@
 //!   `null` (and a type error without `?`).
 //! - Container results project as empty values (Quarb's JSON
 //!   subtree serializes with a following | json); scalar leaves agree.
-//! - `select(.key)` truthiness: `0` and `""` are falsy in Quarb but
-//!   truthy in jq.
+//!
+//! The conditions of `select(...)` are written in the forms that
+//! answer as jq does on null and on a missing key (its truthiness,
+//! `!=`, `<` and `<=`, a comparison with `null`, two paths compared);
+//! jq's order across kinds, a string above every number, is not
+//! reproduced.
 
 mod export;
 pub use export::export;
@@ -47,6 +51,10 @@ use std::fmt::Write as _;
 pub enum JqError {
     #[error("jq syntax error at offset {0}: {1}")]
     Syntax(usize, String),
+    /// A Quarb query handed to the exporter that does not parse: the
+    /// parser's own error, which is no syntax error of jq.
+    #[error("{0}")]
+    Query(String),
     #[error("unsupported jq construct: {0}")]
     Unsupported(String),
     /// A construct of jq with no Quarb translation: the diagnostic
@@ -122,13 +130,24 @@ fn translate_inner(jq: &str, project: bool, lenient: bool) -> Result<Translation
         lenient,
         project,
         warnings: Vec::new(),
+        boxed: false,
     };
     let query = parser.program(project)?;
     if parser.pos < parser.tokens.len() {
-        return Err(JqError::Syntax(
-            parser.tokens[parser.pos].1,
-            format!("unexpected trailing '{}'", parser.tokens[parser.pos].0),
-        ));
+        let (token, at) = &parser.tokens[parser.pos];
+        // what stands after a whole filter is often jq the translator
+        // has no form for: the comma, a subtraction
+        return Err(match token {
+            Tok::Comma => JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                "the comma operator (several outputs of one input)".into(),
+            ),
+            Tok::Minus => JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                "arithmetic (the '-' operator)".into(),
+            ),
+            _ => JqError::Syntax(*at, format!("unexpected trailing '{token}'")),
+        });
     }
     let mut notes = parser.notes;
     notes.dedup();
@@ -382,6 +401,21 @@ fn lex(input: &str) -> Result<Vec<(Tok, usize)>, JqError> {
                 };
                 tokens.push((tok, at));
             }
+            // Arithmetic and the alternative operator are jq, with no
+            // translation: refused by the reason's code, not told as
+            // a mistake in the filter ("unexpected '*'").
+            '/' if chars.get(i + 1) == Some(&'/') => {
+                return Err(JqError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    "the alternative operator '//'".into(),
+                ));
+            }
+            '*' | '+' | '/' | '%' => {
+                return Err(JqError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    format!("arithmetic (the '{c}' operator)"),
+                ));
+            }
             other => {
                 return Err(JqError::Syntax(at, format!("unexpected '{other}'")));
             }
@@ -426,14 +460,32 @@ fn array_fn(name: &str) -> Option<&'static str> {
         "add" => "sum",
         "unique" => "unique @| sort",
         "sort" => "sort",
-        "min" => "min",
-        "max" => "max",
+        // jq's extremes are by its order of all values: null below
+        // false below true below the numbers below the texts, which
+        // is the order Quarb's `sort` keeps (probed against jq over
+        // the mixed list). Quarb's `min` and `max` compare the values
+        // that read as numbers, so they skip a null where jq answers
+        // it for the least, and answer null for texts.
+        "min" => "sort @| first",
+        "max" => "sort @| last",
         "first" => "first",
         "last" => "last",
         "reverse" => "reverse",
         "join" => "join",
         _ => return None,
     })
+}
+
+/// Whether an array function answers an array (the others answer
+/// one value of it).
+fn answers_an_array(f: &str) -> bool {
+    matches!(f, "sort" | "unique" | "reverse")
+}
+
+/// Whether the path written so far stands on several nodes: it
+/// iterated (`[]`, `/*`), or was filtered or sliced by a bracket.
+fn iterated(path: &str) -> bool {
+    path.contains("/*") || path.contains('[')
 }
 
 /// jq's functions that sort, pick, group or dedup an array by a
@@ -512,6 +564,15 @@ struct Parser {
     /// left as nodes (`translate_nodes`).
     project: bool,
     warnings: Vec<String>,
+    /// Whether what the filter read so far answers is ONE ARRAY in
+    /// jq, where the Quarb path written for it answers a value for
+    /// each item: the array constructor, `map`, a slice, `sort`,
+    /// `unique`, `reverse`, `keys`, the by-key functions that answer
+    /// an array. A filter that ends so is closed with `@| @`, which
+    /// answers one list (ruling 2026-11-24: "Agreed with the boxed jq
+    /// array by default"); a reducer or an iteration after it reads
+    /// the items as the path gives them, and nothing is made.
+    boxed: bool,
 }
 
 impl Parser {
@@ -555,13 +616,12 @@ impl Parser {
                 State::Values => {}
             }
             state = State::Values;
-            self.notes.push(
-                "array collect: Quarb streams the values; jq boxes them into one array".into(),
-            );
+            self.boxed = true;
             while self.peek() == Some(&Tok::Pipe) {
                 self.pos += 1;
                 state = self.aggregate_command(&mut out, state)?;
             }
+            self.close_box(&mut out, project);
             return Ok(out);
         }
 
@@ -599,7 +659,17 @@ impl Parser {
                 }
             }
         }
+        self.close_box(&mut out, project);
         Ok(out)
+    }
+
+    /// Close a filter whose whole answer is one array in jq: the
+    /// values the path answers, as one list. (A translation that
+    /// answers nodes has no values to list.)
+    fn close_box(&mut self, out: &mut String, project: bool) {
+        if self.boxed && project {
+            out.push_str(" @| @");
+        }
     }
 
     /// A pipeline of commands, stopping at `]`, `)`, or end.
@@ -614,6 +684,9 @@ impl Parser {
 
     /// One pipeline command.
     fn command(&mut self, out: &mut String, state: State) -> Result<State, JqError> {
+        // (a command reads what stood before it; whether its own
+        // answer is one array is said by the arm that makes one)
+        self.boxed = false;
         match self.peek() {
             Some(Tok::Dot) if matches!(state, State::Ordered | State::Picked) => {
                 self.ordered_path(out, state)
@@ -660,7 +733,22 @@ impl Parser {
                 self.pos += 1;
                 self.expect(Tok::LParen, "'(' after select")?;
                 let cond = self.cond_or()?;
+                if self.peek() == Some(&Tok::Pipe) {
+                    return Err(JqError::NotTranslated(
+                        d::CONSTRUCT_NOT_TRANSLATED,
+                        "a pipe inside select's condition".into(),
+                    ));
+                }
                 self.expect(Tok::RParen, "')' to close select")?;
+                // A `select` on the root itself: brackets with no
+                // path before them are no query (`. | select(.t ==
+                // "x") | .w` came out as `[/t:: = "x"]/w::`). The
+                // root's one thread is filtered, and what follows is
+                // read below it, as after a pick.
+                if out.is_empty() {
+                    write!(out, "^ @| [{cond}]").unwrap();
+                    return Ok(State::Picked);
+                }
                 write!(out, "[{cond}]").unwrap();
                 Ok(State::Nodes)
             }
@@ -682,9 +770,7 @@ impl Parser {
                 }
                 self.expect(Tok::RParen, "')' to close map")?;
                 self.value_below(out, &path)?;
-                self.notes.push(
-                    "map: Quarb streams the mapped values; jq boxes them into one array".into(),
-                );
+                self.boxed = true;
                 Ok(State::Values)
             }
             Some(Tok::Ident(f, true)) if f == "map" => {
@@ -715,9 +801,7 @@ impl Parser {
                     ));
                 }
                 self.expect(Tok::RParen, "')' to close map")?;
-                self.notes.push(
-                    "map: Quarb streams the mapped values; jq boxes them into one array".into(),
-                );
+                self.boxed = true;
                 Ok(State::PendingValues)
             }
             Some(Tok::Ident(f, false)) if f == "length" => {
@@ -755,10 +839,23 @@ impl Parser {
                     ));
                 }
                 self.pos += 1;
+                // (after an iterated path jq answers the keys of
+                // each node; the one stream below would mix them)
+                if iterated(out) {
+                    return Err(JqError::NotTranslated(
+                        d::FUNCTION_NOT_TRANSLATED,
+                        "keys of each node of an iterated path (jq answers an array for \
+                         each; Quarb streams the names: '| (/*:name @| sort)' by hand)"
+                            .into(),
+                    ));
+                }
+                self.differs(
+                    "keys: of an array jq answers the indices from zero, where Quarb names \
+                     the items from one (an object's keys agree)",
+                )?;
                 // Child names, sorted — jq's keys sorts.
                 out.push_str("/*:name @| sort");
-                self.notes
-                    .push("keys: Quarb streams the names; jq boxes them into one array".into());
+                self.boxed = true;
                 Ok(State::Values)
             }
             Some(Tok::Ident(f, calls)) if array_fn(f).is_some() => {
@@ -787,6 +884,29 @@ impl Parser {
                     // jq array functions consume an array node:
                     // iterate it and aggregate the values. A slice
                     // already streams its elements.
+                    //
+                    // Where the path so far has iterated
+                    // (`.books[] | .tags | join(",")`) each of its
+                    // nodes is an array of its own and jq reduces
+                    // each: the context's reducer joined them all
+                    // into one answer, with no note. A function of
+                    // one value is written per thread, in
+                    // parentheses; one that answers an array has no
+                    // such form (Quarb streams the items of every
+                    // array), and is refused there.
+                    State::Nodes if iterated(out) => {
+                        if matches!(f.as_str(), "sort" | "unique" | "reverse") {
+                            return Err(JqError::NotTranslated(
+                                d::FUNCTION_NOT_TRANSLATED,
+                                format!(
+                                    "{f} of each array of an iterated path (jq answers an \
+                                     array for each; Quarb streams the items: '| (/*:: @| \
+                                     {call})' by hand)"
+                                ),
+                            ));
+                        }
+                        write!(out, " | (/*:: @| {call})").unwrap()
+                    }
                     State::Nodes => write!(out, "/*:: @| {call}").unwrap(),
                     State::Elements | State::PendingValues => write!(out, ":: @| {call}").unwrap(),
                     State::Values => write!(out, " @| {call}").unwrap(),
@@ -810,6 +930,7 @@ impl Parser {
                         ));
                     }
                 }
+                self.boxed = answers_an_array(&f);
                 Ok(State::Values)
             }
             // The by-key functions are not translated (ruled
@@ -862,7 +983,8 @@ impl Parser {
         let mut sliced = false;
         loop {
             // After a slice, only `[]` (which iterates the boxed
-            // array back to the same elements — a no-op here) or `?`
+            // array back to the same elements, so the path is the
+            // same and its answer is a stream again, no array) or `?`
             // may follow within the path.
             if sliced {
                 match self.peek() {
@@ -872,6 +994,7 @@ impl Parser {
                     {
                         self.pos += 2;
                         sliced = false;
+                        self.boxed = false;
                         continue;
                     }
                     Some(Tok::Ident(_, false) | Tok::Str(_) | Tok::LBracket | Tok::Dot) => {
@@ -941,7 +1064,7 @@ impl Parser {
             self.pos += 1;
             let n = start.ok_or_else(|| JqError::Syntax(0, "empty [] index".into()))?;
             if n >= 0 {
-                // An array's items are named by their position from
+                // An array's items are named by their ordinal from
                 // one, so jq's `.[0]` is the name step `/1`.
                 write!(out, "/{}", n + 1).unwrap();
             } else {
@@ -954,10 +1077,11 @@ impl Parser {
         self.expect(Tok::RBracket, "']' to close the slice")?;
         // jq slices are 0-based with an exclusive end; Quarb ranges
         // are 1-based inclusive.
-        write!(out, "/*[{}]", quarb_range(start, end)).unwrap();
-        self.notes.push(
-            "slice: Quarb streams the selected elements; jq boxes them into one array".into(),
-        );
+        out.push_str("/*");
+        for range in quarb_ranges(start, end)? {
+            write!(out, "[{range}]").unwrap();
+        }
+        self.boxed = true;
         Ok(true)
     }
 
@@ -996,7 +1120,9 @@ impl Parser {
         while self.peek() == Some(&Tok::Or) {
             self.pos += 1;
             let right = self.cond_and()?;
-            left = format!("{left} or {right}");
+            // (`||`: the bare word `or` is retired, and the
+            // translation of every jq `or` was refused by the parser)
+            left = format!("{left} || {right}");
         }
         Ok(left)
     }
@@ -1011,39 +1137,52 @@ impl Parser {
         Ok(left)
     }
 
+    /// One comparison of a condition, or one operand standing as a
+    /// truth test. Each form answers what jq answers on values of
+    /// the literal's own kind, on null and on a missing key (ruling
+    /// 2026-11-24: where an exact form exists, that form is the
+    /// translation and nothing is said):
+    ///
+    /// - a path alone is jq's truthiness, everything but null and
+    ///   false (the read alone, `[/k::]`, also dropped 0 and "");
+    /// - `!=` is the negated equality, which holds for a missing key
+    ///   as jq's does (`[/k:: != v]` dropped it);
+    /// - `<` and `<=` hold for null and a missing key too, which jq
+    ///   sorts below every other value;
+    /// - a comparison with the literal `null` asks whether the key
+    ///   is null or missing (it was refused);
+    /// - two paths are each read as null where the key is missing.
+    ///
+    /// jq's order ACROSS kinds (a string above every number) is not
+    /// reproduced: Quarb answers no for a text against a number.
     fn cond_cmp(&mut self) -> Result<String, JqError> {
-        let (left, left_bare) = self.cond_primary()?;
+        let (left, lk) = self.cond_primary()?;
         if let Some(Tok::Cmp(op)) = self.peek() {
             let op = *op;
             self.pos += 1;
-            let (right, right_bare) = self.cond_primary()?;
-            let left = if left_bare { format!("{left}::") } else { left };
-            let right = if right_bare {
-                format!("{right}::")
-            } else {
-                right
-            };
-            let qop = if op == "==" { "=" } else { op };
-            return Ok(format!("{left} {qop} {right}"));
+            let (right, rk) = self.cond_primary()?;
+            return compared(&left, lk, op, &right, rk);
         }
-        if left_bare {
-            // jq truthiness on a bare path.
-            self.notes
-                .push("select(.key): 0 and \"\" are falsy in Quarb but truthy in jq".into());
-            return Ok(format!("{left}::"));
+        match lk {
+            Side::Path => Ok(format!("({left}:: != null && {left}:: != false)")),
+            Side::Null => Err(JqError::NotTranslated(
+                d::FUNCTION_NOT_TRANSLATED,
+                "the literal null alone in a condition".into(),
+            )),
+            Side::Other => Ok(left),
         }
-        Ok(left)
     }
 
-    /// A condition operand. The flag marks a bare relative path
-    /// (projected with `::` when its value is needed).
-    fn cond_primary(&mut self) -> Result<(String, bool), JqError> {
+    /// A condition operand, and what it is: a bare relative path
+    /// (projected with `::` when its value is needed), the literal
+    /// `null`, or anything else, written as it stands.
+    fn cond_primary(&mut self) -> Result<(String, Side), JqError> {
         match self.peek() {
             Some(Tok::LParen) => {
                 self.pos += 1;
                 let inner = self.cond_or()?;
                 self.expect(Tok::RParen, "')' to close the group")?;
-                Ok((format!("({inner})"), false))
+                Ok((format!("({inner})"), Side::Other))
             }
             Some(Tok::Ident(f, true)) if f == "has" => {
                 self.pos += 1;
@@ -1055,7 +1194,21 @@ impl Parser {
                     ));
                 };
                 self.expect(Tok::RParen, "')' to close has")?;
-                Ok((format!("/{}", quarb_name(&key)), false))
+                Ok((format!("/{}", quarb_name(&key)), Side::Other))
+            }
+            // the literal `null`: a comparison with it asks whether
+            // the key is null or missing
+            Some(Tok::Ident(f, _)) if f == "null" => {
+                self.pos += 1;
+                Ok(("null".into(), Side::Null))
+            }
+            // (`true` and `false` are literals: the refusal of a
+            // comparison with one called it "the true function")
+            Some(Tok::Ident(f, _)) if matches!(f.as_str(), "true" | "false") => {
+                Err(JqError::NotTranslated(
+                    d::FUNCTION_NOT_TRANSLATED,
+                    format!("the literal {f} alone in a condition"),
+                ))
             }
             Some(Tok::Ident(f, _)) => Err(JqError::NotTranslated(
                 d::FUNCTION_NOT_TRANSLATED,
@@ -1071,26 +1224,26 @@ impl Parser {
                 }
                 if path.is_empty() {
                     // A bare `.` — the candidate's own value.
-                    return Ok(("::".into(), false));
+                    return Ok(("::".into(), Side::Other));
                 }
-                Ok((path, true))
+                Ok((path, Side::Path))
             }
             Some(Tok::Str(s)) => {
                 let s = s.clone();
                 self.pos += 1;
-                Ok((quarb_literal(&s)?, false))
+                Ok((quarb_literal(&s)?, Side::Other))
             }
             Some(Tok::Number(n)) => {
                 let n = n.clone();
                 self.pos += 1;
-                Ok((n, false))
+                Ok((n, Side::Other))
             }
             Some(Tok::Minus) => {
                 self.pos += 1;
                 let Some(Tok::Number(n)) = self.bump() else {
                     return Err(JqError::Syntax(0, "expected a number after '-'".into()));
                 };
-                Ok((format!("-{n}"), false))
+                Ok((format!("-{n}"), Side::Other))
             }
             other => {
                 let what = other.map(|t| t.to_string()).unwrap_or_else(|| "end".into());
@@ -1099,6 +1252,20 @@ impl Parser {
                     format!("expected a condition, found {what}"),
                 ))
             }
+        }
+    }
+
+    /// `keys`, whose translation answers differently from jq on an
+    /// array and has no exact form (ruling 2026-11-24): refused in
+    /// strict mode, the line saying what differs and naming the
+    /// flag; under `--lenient` translated, the difference told as
+    /// the warning.
+    fn differs(&mut self, what: &str) -> Result<(), JqError> {
+        if self.lenient {
+            self.warnings.push(what.to_string());
+            Ok(())
+        } else {
+            Err(JqError::Lenient(d::KEYS_NOT_TRANSLATED, what.to_string()))
         }
     }
 
@@ -1144,6 +1311,7 @@ impl Parser {
                 write!(out, "{iter} @| sort_by({k})").unwrap();
                 self.warnings
                     .push("sort_by: a null key sorts last, where jq sorts it first".into());
+                self.boxed = true;
                 Ok(State::Ordered)
             }
             "min_by" => {
@@ -1202,11 +1370,7 @@ impl Parser {
                 self.warnings.push(
                     "group_by: the group of a null key comes last, where jq puts it first".into(),
                 );
-                self.notes.push(
-                    "group_by | map(length): Quarb streams the sizes; jq boxes them into \
-                     one array"
-                        .into(),
-                );
+                self.boxed = true;
                 Ok(State::Values)
             }
         }
@@ -1278,7 +1442,9 @@ impl Parser {
                         self.expect(Tok::Colon, "':' or ']' in a bracket segment")?;
                         let end = self.signed_number()?;
                         self.expect(Tok::RBracket, "']' to close the slice")?;
-                        write!(out, " @| [{}]", quarb_range(start, end)).unwrap();
+                        for range in quarb_ranges(start, end)? {
+                            write!(out, " @| [{range}]").unwrap();
+                        }
                     }
                 }
                 Some(Tok::Dot | Tok::Question) => self.pos += 1,
@@ -1359,6 +1525,7 @@ impl Parser {
             Some(Tok::Ident(f, false)) if f == "length" => {
                 self.pos += 1;
                 out.push_str(" @| count");
+                self.boxed = false;
                 Ok(State::Values)
             }
             Some(Tok::Ident(f, calls)) if array_fn(f).is_some() => {
@@ -1379,6 +1546,7 @@ impl Parser {
                 } else {
                     write!(out, " @| {fname}").unwrap();
                 }
+                self.boxed = answers_an_array(&f);
                 Ok(State::Values)
             }
             other => {
@@ -1392,49 +1560,143 @@ impl Parser {
     }
 }
 
-/// A jq slice `[start:end]` (0-based, the end exclusive) as a Quarb
-/// range (1-based, inclusive).
-fn quarb_range(start: Option<i64>, end: Option<i64>) -> String {
-    let quarb_start = match start {
-        None => String::new(),
-        Some(a) if a >= 0 => (a + 1).to_string(),
-        Some(a) => a.to_string(),
-    };
-    let quarb_end = match end {
-        None => String::new(),
-        Some(0) => "0".to_string(), // empty slice: [start..0]
-        Some(b) if b > 0 => b.to_string(),
-        Some(b) => (b - 1).to_string(),
-    };
-    format!("{quarb_start}..{quarb_end}")
+/// What one side of a comparison in `select(...)` is.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    /// A bare relative path, `/k`: its value is read with `::`.
+    Path,
+    /// The literal `null`.
+    Null,
+    /// A literal, a group, `has(...)`, the candidate's own value:
+    /// written as it stands.
+    Other,
 }
 
-/// Render a key as a Quarb name segment, quoting when it contains
-/// characters outside Quarb's bare-name set.
+/// A comparison of `select(...)` as the Quarb condition that answers
+/// what jq answers ([`Parser::cond_cmp`]).
+fn compared(left: &str, lk: Side, op: &str, right: &str, rk: Side) -> Result<String, JqError> {
+    // null or missing, and its negation
+    let absent = |p: &str| format!("!({p}:: != null)");
+    let present = |p: &str| format!("{p}:: != null");
+    // a path read as null where its key is missing
+    let read = |p: &str| format!("({p}:: ?? null)");
+    let qop = if op == "==" { "=" } else { op };
+    Ok(match (lk, rk) {
+        (Side::Null, Side::Null) => format!("null {qop} null"),
+        // a path against the literal null
+        (Side::Path, Side::Null) | (Side::Null, Side::Path) => {
+            let (p, flipped) = match lk {
+                Side::Path => (left, false),
+                _ => (right, true),
+            };
+            // (`p < null` as written; flipped, `null < p` is `p > null`)
+            let op = match (op, flipped) {
+                ("<", true) => ">",
+                ("<=", true) => ">=",
+                (">", true) => "<",
+                (">=", true) => "<=",
+                (op, _) => op,
+            };
+            match op {
+                "==" | "<=" => absent(p),
+                "!=" | ">" => present(p),
+                // nothing is below null, and everything is at least it
+                "<" => "false".to_string(),
+                _ => "true".to_string(),
+            }
+        }
+        (Side::Null, Side::Other) | (Side::Other, Side::Null) => {
+            return Err(JqError::NotTranslated(
+                d::FUNCTION_NOT_TRANSLATED,
+                "the literal null against a value that is no path".into(),
+            ));
+        }
+        // a path against a value written out
+        (Side::Path, Side::Other) => match op {
+            "!=" => format!("!({left}:: = {right})"),
+            "<" | "<=" => format!("({left}:: {op} {right} || {})", absent(left)),
+            _ => format!("{left}:: {qop} {right}"),
+        },
+        (Side::Other, Side::Path) => match op {
+            "!=" => format!("!({left} = {right}::)"),
+            ">" | ">=" => format!("({left} {op} {right}:: || {})", absent(right)),
+            _ => format!("{left} {qop} {right}::"),
+        },
+        // two paths: each null where its key is missing, and null
+        // below every other value
+        (Side::Path, Side::Path) => {
+            let (a, b) = (read(left), read(right));
+            match op {
+                "==" => format!("{a} = {b}"),
+                "!=" => format!("{a} != {b}"),
+                "<" => format!("({a} < {b} || ({} && {}))", absent(left), present(right)),
+                "<=" => format!("({a} <= {b} || {})", absent(left)),
+                ">" => format!("({a} > {b} || ({} && {}))", absent(right), present(left)),
+                _ => format!("({a} >= {b} || {})", absent(right)),
+            }
+        }
+        (Side::Other, Side::Other) => format!("{left} {qop} {right}"),
+    })
+}
+
+/// A jq slice `[start:end]` (0-based, the end exclusive) as Quarb
+/// ranges (1-based, inclusive): one, or two in a chain.
+///
+/// A closed Quarb range is the ordinals it lists, in their order
+/// (ruling 2026-11-24), so a slice is a closed range only between two
+/// places counted from one side, and only where it rises. Every
+/// other slice is written with the open forms, which name a side:
+/// `[1:-1]` is `[2..][..-2]`, all but the first and then all but the
+/// last (it was `[2..-2]`, which now lists 2, 1, 0, -1, -2). A slice
+/// that is empty whatever the array (`[3:1]`, `[0:0]`) is `[..0]`. A
+/// slice from a place counted from the end to one counted from the
+/// start (`[-3:2]`) has no Quarb form: which items it keeps depends
+/// on the array's length.
+fn quarb_ranges(start: Option<i64>, end: Option<i64>) -> Result<Vec<String>, JqError> {
+    let from = |a: i64| match a {
+        a if a >= 0 => format!("{}..", a + 1),
+        a => format!("{a}.."),
+    };
+    let upto = |b: i64| match b {
+        b if b >= 0 => format!("..{b}"),
+        b => format!("..{}", b - 1),
+    };
+    let none = || vec!["..0".to_string()];
+    Ok(match (start, end) {
+        (None, None) => vec!["..".to_string()],
+        (Some(a), None) => vec![from(a)],
+        (None, Some(b)) | (Some(0), Some(b)) => vec![upto(b)],
+        (Some(a), Some(b)) if a >= 0 && b >= 0 => match a < b {
+            true => vec![format!("{}..{b}", a + 1)],
+            false => none(),
+        },
+        (Some(a), Some(b)) if a < 0 && b < 0 => match a < b {
+            true => vec![format!("{a}..{}", b - 1)],
+            false => none(),
+        },
+        (Some(a), Some(b)) if a >= 0 => vec![from(a), upto(b)],
+        (Some(a), Some(b)) => {
+            return Err(JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                format!(
+                    "the slice [{a}:{b}], from a place counted from the end to one counted \
+                     from the start"
+                ),
+            ));
+        }
+    })
+}
+
+/// A key as a Quarb name segment: the engine's writer of a name
+/// ([`quarb::quote_name`]).
 fn quarb_name(name: &str) -> String {
-    let bare = !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if bare {
-        name.to_string()
-    } else {
-        format!("'{name}'")
-    }
+    quarb::quote_name(name)
 }
 
-/// Render a string literal as a Quarb quoted literal.
+/// A string literal as a Quarb literal that reads back as the same
+/// text: the engine's writer of a text ([`quarb::quote_text`]).
 fn quarb_literal(s: &str) -> Result<String, JqError> {
-    if !s.contains('"') {
-        Ok(format!("\"{s}\""))
-    } else if !s.contains('\'') {
-        Ok(format!("'{s}'"))
-    } else {
-        Err(JqError::NotTranslated(
-            d::LITERAL_NOT_TRANSLATED,
-            "a literal containing both quote characters".into(),
-        ))
-    }
+    Ok(quarb::quote_text(s))
 }
 
 #[cfg(test)]
@@ -1477,15 +1739,23 @@ mod tests {
 
     #[test]
     fn slices() {
-        assert_eq!(t(".items[2:4]"), "/items/*[3..4]::");
-        assert_eq!(t(".items[:3]"), "/items/*[..3]::");
-        assert_eq!(t(".items[2:]"), "/items/*[3..]::");
-        assert_eq!(t(".items[-2:]"), "/items/*[-2..]::");
-        assert_eq!(t(".items[0:-1]"), "/items/*[1..-2]::");
-        // A zero end is an empty slice; the range must stay valid
-        // (`..0` end, never a doubled `....0`).
-        assert_eq!(t(".items[:0]"), "/items/*[..0]::");
-        assert_eq!(t(".items[0:0]"), "/items/*[1..0]::");
+        assert_eq!(t(".items[2:4]"), "/items/*[3..4]:: @| @");
+        assert_eq!(t(".items[:3]"), "/items/*[..3]:: @| @");
+        assert_eq!(t(".items[2:]"), "/items/*[3..]:: @| @");
+        assert_eq!(t(".items[-2:]"), "/items/*[-2..]:: @| @");
+        // a slice to a place counted from the end names a side: the
+        // closed range `[1..-2]` lists 1, 0, -1, -2 (ruling
+        // 2026-11-24), and it was what this wrote
+        assert_eq!(t(".items[0:-1]"), "/items/*[..-2]:: @| @");
+        assert_eq!(t(".items[1:-1]"), "/items/*[2..][..-2]:: @| @");
+        assert_eq!(t(".items[-3:-1]"), "/items/*[-3..-2]:: @| @");
+        // A slice that is empty whatever the array: `[..0]`, which
+        // picks nothing (`[1..0]` lists 1 and 0, and picks the first;
+        // `[4..2]` the fourth, the third and the second).
+        assert_eq!(t(".items[:0]"), "/items/*[..0]:: @| @");
+        assert_eq!(t(".items[0:0]"), "/items/*[..0]:: @| @");
+        assert_eq!(t(".items[3:1]"), "/items/*[..0]:: @| @");
+        assert_eq!(t(".items[-1:-3]"), "/items/*[..0]:: @| @");
     }
 
     #[test]
@@ -1495,15 +1765,41 @@ mod tests {
             t(r#".users[] | select(.name == "Ada")"#),
             "/users/*[/name:: = \"Ada\"]::"
         );
+        // `<` holds for null and a missing key too, which jq sorts
+        // below every number
         assert_eq!(
             t(".users[] | select(.age >= 18 and .age < 65)"),
-            "/users/*[/age:: >= 18 && /age:: < 65]::"
+            "/users/*[/age:: >= 18 && (/age:: < 65 || !(/age:: != null))]::"
         );
         assert_eq!(
             t(r#".users[] | select(has("email"))"#),
             "/users/*[/email]::"
         );
-        assert_eq!(t(".users[] | select(.active)"), "/users/*[/active::]::");
+        // jq's truthiness: everything but null and false
+        assert_eq!(
+            t(".users[] | select(.active)"),
+            "/users/*[(/active:: != null && /active:: != false)]::"
+        );
+        // `!=` holds for a missing key, as the negated equality does
+        assert_eq!(
+            t(".users[] | select(.age != 30)"),
+            "/users/*[!(/age:: = 30)]::"
+        );
+        // a comparison with null asks whether the key is null or
+        // missing (it was refused)
+        assert_eq!(
+            t(".users[] | select(.email == null)"),
+            "/users/*[!(/email:: != null)]::"
+        );
+        assert_eq!(
+            t(".users[] | select(.email != null)"),
+            "/users/*[/email:: != null]::"
+        );
+        // two paths: each read as null where its key is missing
+        assert_eq!(
+            t(".users[] | select(.age == .limit)"),
+            "/users/*[(/age:: ?? null) = (/limit:: ?? null)]::"
+        );
         assert_eq!(
             t(".users[] | select(.age > 30) | .name"),
             "/users/*[/age:: > 30]/name::"
@@ -1513,13 +1809,29 @@ mod tests {
     #[test]
     fn functions() {
         assert_eq!(t(".users | length"), "/users:::length");
-        assert_eq!(t(".users[0] | keys"), "/users/1/*:name @| sort");
+        // `keys` of an array answers its indices from zero in jq:
+        // refused unless `--lenient`, which tells the difference
+        assert!(matches!(
+            translate(".users[0] | keys"),
+            Err(JqError::Lenient(code, _)) if code == d::KEYS_NOT_TRANSLATED
+        ));
+        let keys = translate_lenient(".users[0] | keys").unwrap();
+        assert_eq!(keys.query, "/users/1/*:name @| sort @| @");
+        assert!(
+            keys.warnings
+                .iter()
+                .any(|w| w.starts_with("keys: of an array")),
+            "{:?}",
+            keys.warnings
+        );
         assert_eq!(t(".nums | add"), "/nums/*:: @| sum");
-        assert_eq!(t(".nums | min"), "/nums/*:: @| min");
-        assert_eq!(t(".nums | unique"), "/nums/*:: @| unique @| sort");
+        // jq's extremes by its order of all values, which `sort` keeps
+        assert_eq!(t(".nums | min"), "/nums/*:: @| sort @| first");
+        assert_eq!(t(".nums | max"), "/nums/*:: @| sort @| last");
+        assert_eq!(t(".nums | unique"), "/nums/*:: @| unique @| sort @| @");
         assert_eq!(t(".nums | sort | first"), "/nums/*:: @| sort @| first");
         assert_eq!(t(r#".tags | join(", ")"#), "/tags/*:: @| join(\", \")");
-        assert_eq!(t(".users | map(.age)"), "/users/*/age::");
+        assert_eq!(t(".users | map(.age)"), "/users/*/age:: @| @");
         assert_eq!(t(".users | map(.age) | add"), "/users/*/age:: @| sum");
     }
 
@@ -1666,7 +1978,7 @@ mod tests {
         );
         // several keys; the whole ordered array, its values
         let (q, _) = lenient(".events | sort_by(.kind, .id)");
-        assert_eq!(q, "/events/* @| sort_by(/kind::; /id::) | ::");
+        assert_eq!(q, "/events/* @| sort_by(/kind::; /id::) | :: @| @");
         // nodes asked for: the ordered elements themselves
         assert_eq!(
             translate_nodes_lenient(".events | sort_by(.id) | .[-1]")
@@ -1681,7 +1993,7 @@ mod tests {
         );
         assert_eq!(
             lenient(".events | sort_by(.id) | .[:3] | map(.kind)").0,
-            "/events/* @| sort_by(/id::) @| [..3] | (/kind::)"
+            "/events/* @| sort_by(/id::) @| [..3] | (/kind::) @| @"
         );
         assert_eq!(
             lenient(".events | sort_by(.id) | length").0,
@@ -1700,7 +2012,7 @@ mod tests {
             lenient(".events[1:4] | sort_by(.id) | .[0].id").0,
             "/events/*[2..4] @| sort_by(/id::) @| [1] | (/id::)"
         );
-        assert_eq!(lenient("sort_by(.)").0, "/* @| sort_by(::) | ::");
+        assert_eq!(lenient("sort_by(.)").0, "/* @| sort_by(::) | :: @| @");
 
         // min_by, max_by: the thread commands of the same names
         let (q, w) = lenient(".events | min_by(.payload.duration_ms) | .id");
@@ -1716,7 +2028,7 @@ mod tests {
         let (q, w) = lenient(".events | unique_by(.kind) | map(.id)");
         assert_eq!(
             q,
-            "/events/* @| sort_by(/kind::) @| unique_by(/kind::) | (/id::)"
+            "/events/* @| sort_by(/kind::) @| unique_by(/kind::) | (/id::) @| @"
         );
         assert_eq!(
             w,
@@ -1727,7 +2039,7 @@ mod tests {
         let (q, w) = lenient(".events | group_by(.kind) | map(length)");
         assert_eq!(
             q,
-            "/events/* @| sort_by(/kind::) | .k(/kind::) @|{.k} count"
+            "/events/* @| sort_by(/kind::) | .k(/kind::) @|{.k} count @| @"
         );
         assert_eq!(
             w,
@@ -1791,19 +2103,27 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("missing key"))
         );
+        // an array that is the whole answer is one list, and nothing
+        // is said of it (ruling 2026-11-24: "Agreed with the boxed jq
+        // array by default")
+        let boxed = translate(".a | map(.b)").unwrap();
+        assert_eq!(boxed.query, "/a/*/b:: @| @");
+        assert!(boxed.notes.is_empty(), "{:?}", boxed.notes);
+        // a slice is one array, and `[]` after it opens the array
+        // again: the path's own stream, no list
+        assert_eq!(translate(".a[1:3]").unwrap().query, "/a/*[2..3]:: @| @");
+        assert_eq!(translate(".a[1:3][].b").unwrap().query, "/a/*[2..3]/b::");
+        assert_eq!(translate(".a[1:3][]").unwrap().query, "/a/*[2..3]::");
+        // on the way to a reducer no list is made
+        let reduced = translate("[.a[].b] | length").unwrap();
+        assert_eq!(reduced.query, "/a/*/b:: @| count");
+        assert!(reduced.notes.is_empty(), "{:?}", reduced.notes);
+        // truthiness is written out, and says nothing
         assert!(
-            translate(".a | map(.b)")
+            translate_nodes(".users[] | select(.active)")
                 .unwrap()
                 .notes
-                .iter()
-                .any(|n| n.contains("boxes"))
-        );
-        assert!(
-            translate(".users[] | select(.active)")
-                .unwrap()
-                .notes
-                .iter()
-                .any(|n| n.contains("falsy"))
+                .is_empty()
         );
         // node mode adds no projection note
         assert!(translate_nodes(".users").unwrap().notes.is_empty());

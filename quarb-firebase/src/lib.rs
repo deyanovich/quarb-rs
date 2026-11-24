@@ -66,7 +66,7 @@ pub enum FirebaseError {
     #[error("firebase: {0}")]
     Api(String),
     #[error("firebase target: {0} (expected firebase://HOST/BASE/PATH[?QUERY])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// What a fetched node turned out to be.
@@ -171,13 +171,13 @@ impl FirebaseAdapter {
     pub fn connect_with_refs(target: &str, refs: Refs) -> Result<Self, FirebaseError> {
         let rest = target
             .strip_prefix("firebase://")
-            .ok_or_else(|| FirebaseError::Target(target.to_string()))?;
+            .ok_or_else(|| FirebaseError::Target(quarb::target::Quoted::of(target)))?;
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, q.to_string()),
             None => (rest, String::new()),
         };
         if path.is_empty() {
-            return Err(FirebaseError::Target(target.to_string()));
+            return Err(FirebaseError::Target(quarb::target::Quoted::of(target)));
         }
         let adapter = FirebaseAdapter {
             base: format!("https://{}", path.trim_end_matches('/')),
@@ -450,15 +450,15 @@ impl AstAdapter for FirebaseAdapter {
         }
     }
 
-    /// `:::type`, `:::length` (children of a container), and
-    /// `:::path` (the RTDB path — the node's address in the
-    /// database).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["path", "type", "length"]
     }
 
+    /// `:::type`, `:::length` (children of a container), and
+    /// `:::path` (the RTDB path — the node's address in the
+    /// database).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
             "path" => Some(Value::Str(self.locator(node))),

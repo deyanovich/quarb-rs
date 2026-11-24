@@ -159,6 +159,19 @@ impl QuarbError {
         self
     }
 
+    /// The error with its position told in the text that followed
+    /// the first `chars` characters: a host that puts definitions in
+    /// front of a query tells the position in the query as it was
+    /// written. A position inside what was put in front stays.
+    pub fn in_text_after(mut self, chars: usize) -> QuarbError {
+        if let Some(at) = self.at
+            && at >= chars
+        {
+            self.at = Some(at - chars);
+        }
+        self
+    }
+
     /// With the error inside (an expansion's re-parse or run).
     pub fn wrapping(mut self, inner: QuarbError) -> QuarbError {
         self.source = Some(Box::new(inner));

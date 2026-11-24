@@ -36,7 +36,7 @@ pub enum FirestoreError {
     #[error("firestore: {0}")]
     Api(String),
     #[error("firestore target: {0} (expected firestore://PROJECT/DATABASE[?account=EMAIL])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A bearer token: `QUARB_GCP_TOKEN`, else gcloud.
@@ -162,14 +162,14 @@ impl FirestoreAdapter {
     pub fn connect(target: &str) -> Result<Self, FirestoreError> {
         let rest = target
             .strip_prefix("firestore://")
-            .ok_or_else(|| FirestoreError::Target(target.to_string()))?;
+            .ok_or_else(|| FirestoreError::Target(quarb::target::Quoted::of(target)))?;
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
         };
         let (project, database) = path
             .split_once('/')
-            .ok_or_else(|| FirestoreError::Target(target.to_string()))?;
+            .ok_or_else(|| FirestoreError::Target(quarb::target::Quoted::of(target)))?;
         let account = query.and_then(|q| {
             q.split('&')
                 .find_map(|kv| kv.strip_prefix("account=").map(str::to_string))

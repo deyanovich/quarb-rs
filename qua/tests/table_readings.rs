@@ -48,7 +48,7 @@ fn the_column_reading_of_records_and_the_row_reading_back() {
         one(r#"/rows/* | %(::book; ::x; ::y) @| %"#),
         r#"%(book = @("a"; "b"; "c"); x = @(1; 3; 5); y = @(2; 4; 6))"#
     );
-    // `| @` — the record of lists back as records, one per position;
+    // `| @` — the record of lists back as records, one per ordinal;
     // after `|` one list value, after `@|` the stream of them.
     assert_eq!(
         run(r#"/rows/* | %(::book; ::x; ::y) @| % | @"#).unwrap(),
@@ -103,7 +103,7 @@ fn pivot_goes_long_to_wide_and_melt_back() {
         one(r#"/long/* | %(::book; ::measure; ::v) @| pivot(book; measure; v)"#),
         "#(@(book; mean; semi);\n  %(\"a\"; 1; 2);\n  %(\"b\"; 3; 4))"
     );
-    // Without operands, the first three fields serve by position.
+    // Without operands, the first three fields serve in their order.
     assert_eq!(
         one(r#"/long/* | %(::book; ::measure; ::v) @| pivot | :::index"#),
         r#"@("a"; "b")"#
@@ -204,12 +204,12 @@ fn the_table_literal_its_laws_and_its_readings() {
     assert!(refuse("= #(@(1; 2); %(a = 1))").contains("'a' is not a column"));
     // positional rows without a header are the array face
     assert_eq!(one(r#"= #(%("Braund"; 22))"#), r#"#(@("Braund"; 22))"#);
-    // (the header by position on the array face)
+    // (the header by ordinal on the array face)
     assert_eq!(
         one(r#"= #(%("Braund"; 22)) | header"#),
         "@(:1<*; text>; :2<*; int>)"
     );
-    assert!(refuse(r#"= #(%(1; 2); %(a = 3))"#).contains("names no column of an array"));
+    assert!(refuse(r#"= #(%(1; 2); %(a = 3))"#).contains("names no column of a headerless table"));
     assert!(refuse(r#"= #(@(name; age); %("Braund"; 22; 3))"#).contains("row 1 has 3 values"));
     assert!(
         refuse(r#"= #(@(name; age); %("Braund"; nope = 3))"#).contains("'nope' is not a column")
@@ -234,7 +234,7 @@ fn the_table_literal_its_laws_and_its_readings() {
         "#(@(1; 3);\n  @(2; 4))"
     );
     // a frame transposes to a frame: the names as the column
-    // `column`, the old rows as columns by position (a mixed column
+    // `column`, the old rows as columns by ordinal (a mixed column
     // takes the text form)
     assert_eq!(
         one(&format!("{t} | transpose")),
@@ -270,9 +270,9 @@ fn the_table_literal_its_laws_and_its_readings() {
         run(&format!("{t} @| csv")).unwrap().join("\n"),
         "name,age\nBraund,22\nAllen,35"
     );
-    // the ruled access: a row by position, a slice as a table,
+    // the ruled access: a row by ordinal, a slice as a table,
     // `rows`/`columns` as the sigils, `header`, `dim`, the array
-    // face's columns keyed by position and read with `:2`
+    // face's columns keyed by ordinal and read with `:2`
     assert_eq!(
         one(&format!("{t} | $_[2]")),
         r#"%(name = "Allen"; age = 35)"#
@@ -301,19 +301,19 @@ fn the_table_literal_its_laws_and_its_readings() {
         r#"%("1" = @(1; 3); "2" = @(2; 4))"#
     );
     assert_eq!(one("= #(%(1; 2); %(3; 4)) | % | :2"), "@(2; 4)");
-    // the positions are the array's column names for `:2` too
+    // the ordinals are the array's column names for `:2` too
     assert_eq!(one("= #(%(1; 2); %(3; 4)) | :2"), "@(2; 4)");
-    // a position past the width names no column (ruling 2026-11-11:
+    // an ordinal past the width names no column (ruling 2026-11-11:
     // a read of a column a table lacks is refused; it was null)
     let e = refuse("= #(%(1; 2); %(3; 4)) | :3");
     assert!(
         e.contains(
-            "'3' names no column: the table has no header, its columns are positions (1 to 2)"
+            "'3' names no column: the table has no header, its columns go by ordinal (1 to 2)"
         ),
         "{e}"
     );
     assert_eq!(one("= #(%(1; 2); %(3; 4))[1]"), "@(1; 2)");
-    // a position piped onto the topic is retired (ruling 2026-11-21),
+    // an ordinal piped onto the topic is retired (ruling 2026-11-21),
     // whatever the topic holds
     assert!(refuse("= 5 | [2]").contains("'| [2]' is retired"));
     assert!(refuse("= 5[2]").contains("a number has no index"));
@@ -667,7 +667,7 @@ fn the_header_is_typed_and_a_declared_header_casts() {
         e.contains("retired") && e.contains("@(:a<float>; :b<int>)"),
         "{e}"
     );
-    // a header computed elsewhere: the round trip through a capsa
+    // a header computed elsewhere: the round trip through a thread
     // keeps the declarations, and the reported types declare nothing
     assert_eq!(
         one(

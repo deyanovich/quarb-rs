@@ -87,33 +87,19 @@ pub fn unparse(query: &Query) -> String {
         query.join_at.min(query.pipeline.len())
     };
     let (pre, post) = query.pipeline.split_at(at);
-    let main_pipes = post.first().is_some_and(|s| command(s).starts_with('|'));
-    let pre_pipes = pre.first().is_some_and(|s| command(s).starts_with('|'));
-    let mut out = branches_join(
-        query,
-        if at > 0 {
-            pre_pipes
-        } else {
-            n == 0 && main_pipes
-        },
-    );
+    let mut out = branches_join(query);
     for command_ast in pre {
         out.push(' ');
         out.push_str(&command(command_ast));
     }
-    for (i, corr) in query.correlations.iter().enumerate() {
+    for corr in &query.correlations {
         out.push_str(match (corr.every, corr.outer) {
             (false, false) => " <=> ",
             (false, true) => " <=>? ",
             (true, false) => " <=>* ",
             (true, true) => " <=>*? ",
         });
-        let followed_by_main_pipe = (i + 1 == n) && main_pipes;
-        let own_pipes = corr
-            .pipeline
-            .first()
-            .is_some_and(|s| command(s).starts_with('|'));
-        out.push_str(&branches_join(corr, followed_by_main_pipe || own_pipes));
+        out.push_str(&branches_join(corr));
         // A non-final entry may retain its own pre-join pipeline.
         for command_ast in &corr.pipeline {
             out.push(' ');
@@ -127,26 +113,10 @@ pub fn unparse(query: &Query) -> String {
     out
 }
 
-/// The union of a query's branches. A trailing leaf anchor before a
-/// plain pipe would reparse as the map pipe (`/a$ | f` relexes as
-/// `/a $| f` — the token stream cannot spell them apart), so such a
-/// branch reprints as a single-alternative group: `(/a$) | f`.
-fn branches_join(q: &Query, followed_by_plain_pipe: bool) -> String {
-    let mut parts: Vec<String> = q.branches.iter().map(branch).collect();
-    if followed_by_plain_pipe
-        && let Some(last) = q.branches.last()
-        && branch_ends_bare_leaf(last)
-    {
-        let text = parts.pop().expect("branches and parts zip");
-        parts.push(format!("({text})"));
-    }
+/// The union of a query's branches.
+fn branches_join(q: &Query) -> String {
+    let parts: Vec<String> = q.branches.iter().map(branch).collect();
     parts.join(" || ")
-}
-
-/// Whether a branch's emitted text ends with the bare leaf anchor
-/// `$` (a trailing leaf-anchored step with no projection after it).
-fn branch_ends_bare_leaf(b: &Branch) -> bool {
-    b.projection.is_none() && matches!(b.steps.last(), Some(PathElem::Step(s)) if s.leaf)
 }
 
 pub(crate) fn branch(b: &Branch) -> String {
@@ -298,8 +268,8 @@ pub(crate) fn group(g: &Group) -> String {
     // a reach selector written directly after a brace before the last
     // (`{…}?{…}`), where the group has any
     for (i, q) in g.more.iter().enumerate() {
-        if let Some(mark) = g.marks.get(i) {
-            quant.push_str(reach_mark(mark));
+        if let Some(selector) = g.selectors.get(i) {
+            quant.push_str(reach_selector(selector));
         }
         quant.push_str(&quant_text(q));
     }
@@ -310,21 +280,24 @@ pub(crate) fn group(g: &Group) -> String {
         quant,
         trait_suffix(&g.traits),
         preds,
-        reach_mark(&g.reach)
+        reach_selector(&g.reach)
     )
 }
 
-/// One brace as written: the cost rule before the bounds where it
-/// names one (spec: Def. Cost Rule).
+/// One brace as written: the cost function before the bounds where it
+/// names one (spec: Def. Cost Function).
 pub(crate) fn quant_text(q: &Quant) -> String {
-    let rule = q.rule.map(|r| format!("{}:", r.name())).unwrap_or_default();
+    let function = q
+        .function
+        .map(|r| format!("{}:", r.name()))
+        .unwrap_or_default();
     match (q.min, q.max) {
         _ if q.budget.is_some() => {
             let b = q.budget.as_ref().expect("checked");
             match &b.unit {
-                Some(u) => format!("{{{rule}*_{u}}}"),
+                Some(u) => format!("{{{function}*_{u}}}"),
                 None => format!(
-                    "{{{rule}{};{}}}",
+                    "{{{function}{};{}}}",
                     b.floor.as_deref().unwrap_or(""),
                     b.ceiling.as_deref().unwrap_or("")
                 ),
@@ -346,11 +319,14 @@ fn quant_brace(q: &Quant) -> String {
     if q.budget.is_some() {
         return quant_text(q);
     }
-    let rule = q.rule.map(|r| format!("{}:", r.name())).unwrap_or_default();
+    let function = q
+        .function
+        .map(|r| format!("{}:", r.name()))
+        .unwrap_or_default();
     match (q.min, q.max) {
-        (m, Some(n)) if m == n => format!("{{{rule}{m}}}"),
-        (m, Some(n)) => format!("{{{rule}{m};{n}}}"),
-        (m, None) => format!("{{{rule}{m};}}"),
+        (m, Some(n)) if m == n => format!("{{{function}{m}}}"),
+        (m, Some(n)) => format!("{{{function}{m};{n}}}"),
+        (m, None) => format!("{{{function}{m};}}"),
     }
 }
 
@@ -368,13 +344,13 @@ pub(crate) fn step(s: &Step) -> String {
         Axis::Ancestor(Reach::Distal) => out.push_str("\\\\!"),
         Axis::NextSibling => out.push('>'),
         Axis::PrevSibling => out.push('<'),
-        Axis::FollowingSiblings(r) => out.push_str(&format!(">>{}", reach_mark(r))),
-        Axis::PrecedingSiblings(r) => out.push_str(&format!("<<{}", reach_mark(r))),
+        Axis::FollowingSiblings(r) => out.push_str(&format!(">>{}", reach_selector(r))),
+        Axis::PrecedingSiblings(r) => out.push_str(&format!("<<{}", reach_selector(r))),
         Axis::OutLink => out.push_str("->"),
         Axis::InLink => out.push_str("<-"),
         Axis::BothLink => out.push_str("--"),
         Axis::Any => out.push('~'),
-        Axis::AnyDeep(r) => out.push_str(&format!("~~{}", reach_mark(r))),
+        Axis::AnyDeep(r) => out.push_str(&format!("~~{}", reach_selector(r))),
         Axis::Resolve {
             property,
             label: hint,
@@ -478,7 +454,7 @@ pub(crate) fn step(s: &Step) -> String {
     out + &step_suffix(s)
 }
 
-fn reach_mark(r: &Reach) -> &'static str {
+fn reach_selector(r: &Reach) -> &'static str {
     match r {
         Reach::All => "",
         Reach::Proximal => "?",
@@ -520,9 +496,6 @@ fn step_suffix(s: &Step) -> String {
     let mut out = trait_suffix(&s.traits);
     for p in &s.predicates {
         out.push_str(&predicate(p));
-    }
-    if s.leaf {
-        out.push('$');
     }
     out
 }
@@ -672,11 +645,7 @@ pub(crate) fn projection(p: &Projection) -> String {
 pub(crate) fn predicate(p: &Predicate) -> String {
     match p {
         Predicate::Index(n) => format!("[{n}]"),
-        Predicate::Range(from, to) => {
-            let f = from.map(|v| v.to_string()).unwrap_or_default();
-            let t = to.map(|v| v.to_string()).unwrap_or_default();
-            format!("[{f}..{t}]")
-        }
+        Predicate::Range(from, to, stride) => format!("[{}]", range_text(*from, *to, *stride)),
         Predicate::Expr(e) => format!("[{}]", pred_expr(e)),
         Predicate::Positions(items) => format!(
             "[{}]",
@@ -688,6 +657,16 @@ pub(crate) fn predicate(p: &Predicate) -> String {
         ),
         Predicate::Computed(o) => format!("[{}]", operand(o)),
         Predicate::RangeForm(a, b) => format!("[{}..{}]", bound(a), bound(b)),
+    }
+}
+
+/// A range of ordinals as the brackets write it: `2..4`, `..3`,
+/// `5..1..-2`.
+fn range_text(from: Option<i64>, to: Option<i64>, stride: Option<i64>) -> String {
+    let end = |v: Option<i64>| v.map(|v| v.to_string()).unwrap_or_default();
+    match stride {
+        Some(s) => format!("{}..{}..{s}", end(from), end(to)),
+        None => format!("{}..{}", end(from), end(to)),
     }
 }
 
@@ -736,12 +715,19 @@ pub(crate) fn pred_expr(e: &PredExpr) -> String {
             // substring test is the pattern form — `*= "x"` prints
             // as `== *"x"*`. A dynamic right operand keeps `*=`
             // (patterns are literal syntax only).
-            if matches!(op, CmpOp::Contains)
+            // The negative follows it: `!*= "x"` prints as
+            // `!== *"x"*` (ruling 2026-11-23).
+            if matches!(op, CmpOp::Contains | CmpOp::NotContains)
                 && let Operand::Lit(Value::Str(t)) = r
             {
                 let pat =
                     Operand::Pattern(vec![PatSeg::Star, PatSeg::Lit(t.clone()), PatSeg::Star]);
-                return format!("{} == {}", side(l), operand(&pat));
+                let eq = if matches!(op, CmpOp::Contains) {
+                    "=="
+                } else {
+                    "!=="
+                };
+                return format!("{} {} {}", side(l), eq, operand(&pat));
             }
             // A pattern literal is a pattern comparison however it
             // was spelled (`= *"x"*` is heritage): `==` / `!==`.
@@ -757,21 +743,26 @@ pub(crate) fn pred_expr(e: &PredExpr) -> String {
             if matches!(op, CmpOp::Match | CmpOp::NotMatch)
                 && let Operand::Lit(Value::Str(t)) = r
             {
-                return format!("{} {} {}", side(l), cmp(*op), regex_literal(t, true));
+                return format!("{} {} {}", side(l), op.symbol(), regex_literal(t, true));
             }
-            format!("{} {} {}", side(l), cmp(*op), side(r))
+            format!("{} {} {}", side(l), op.symbol(), side(r))
         }
+        // (a chain's operands and a bare condition keep the
+        // parentheses of a coalescence, as a comparison's sides do:
+        // `(1 < (null ?? 2) < 3)` printed `1 < null ?? 2 < 3`, which
+        // answers otherwise, and `[(::zz ?? ::n)]` printed a bracket
+        // that is not read)
         PredExpr::Chain(operands, ops) => {
-            let mut out = operand(&operands[0]);
+            let mut out = held(&operands[0], ARITH);
             for (op, o) in ops.iter().zip(&operands[1..]) {
                 out.push(' ');
-                out.push_str(cmp(*op));
+                out.push_str(op.symbol());
                 out.push(' ');
-                out.push_str(&operand(o));
+                out.push_str(&held(o, ARITH));
             }
             out
         }
-        PredExpr::Truthy(o) => operand(o),
+        PredExpr::Truthy(o) => held(o, ARITH),
     }
 }
 
@@ -803,27 +794,6 @@ fn needs_gap(inner: &str) -> bool {
         || (inner.starts_with(';') && !inner.starts_with(";;"))
 }
 
-fn cmp(op: CmpOp) -> &'static str {
-    match op {
-        CmpOp::Eq => "=",
-        CmpOp::Ne => "!=",
-        CmpOp::Lt => "<",
-        CmpOp::Le => "<=",
-        CmpOp::Gt => ">",
-        CmpOp::Ge => ">=",
-        // the pattern comparisons; `=~` / `!~` parse as heritage sugar
-        CmpOp::Match => "==",
-        CmpOp::NotMatch => "!==",
-        CmpOp::Contains => "*=",
-        CmpOp::Within => "<<=",
-        CmpOp::Encloses => ">>=",
-        CmpOp::NotWithin => "!<<=",
-        CmpOp::NotEncloses => "!>>=",
-    }
-}
-
-/// The canonical text of one operand form (macro argument splicing
-/// and the expansion arbor's `::form` property).
 /// `#(--width=3)` / `#(--header=@(a; b; c))` — the reshape's
 /// option, long, the header's names bare.
 fn reshape_text(call: &crate::syntax::ast::FnCall) -> String {
@@ -890,6 +860,8 @@ fn reshape_text(call: &crate::syntax::ast::FnCall) -> String {
     format!("#({})", parts.join("; "))
 }
 
+/// The canonical text of one operand form (macro argument splicing
+/// and the expansion arbor's `::form` property).
 pub(crate) fn operand_text(o: &Operand) -> String {
     operand(o)
 }
@@ -954,7 +926,7 @@ fn operand_in(o: &Operand) -> String {
             format!(
                 "{} {} {}",
                 arith_term(left, *op, false),
-                arith(*op),
+                op.symbol(),
                 arith_term(right, *op, true)
             )
         }
@@ -971,22 +943,19 @@ fn operand_in(o: &Operand) -> String {
             let inner: Vec<String> = items
                 .iter()
                 .map(|(n, e)| match n {
-                    Some(n) => format!("{} = {}", row_key_text(n), held_body(e, ITEM)),
+                    Some(n) => format!("{} = {}", n.written(), held_body(e, ITEM)),
                     None => held_body(e, ITEM),
                 })
                 .collect();
             format!("%({})", inner.join("; "))
         }
         Operand::Desc(inner) => format!("-{}", held(inner, UNARY)),
-        Operand::Through { base, projection } => {
-            let key = match projection {
-                Projection::Property(Some(k)) => format!("::{k}"),
-                Projection::Property(None) => "::".to_string(),
-                Projection::CoreMeta(k) => format!(":{k}"),
-                Projection::AdapterMeta(k) => format!(":::{k}"),
-            };
-            format!("{}{key}", held(base, POSTFIX))
-        }
+        // (the name as a projection spells it anywhere: it printed
+        // bare whatever it held, `$.x::a b`)
+        Operand::Through {
+            base,
+            projection: read,
+        } => format!("{}{}", held(base, POSTFIX), projection(read)),
         Operand::Spread(inner) => format!("{}...", held(inner, POSTFIX)),
         // `v&$.f`, `v&$.f!`, `v&$.f#` — the glued recall
         Operand::Apply { base, reg: r, shot } => {
@@ -1030,7 +999,15 @@ fn operand_in(o: &Operand) -> String {
                     items
                         .iter()
                         .map(|(k, o)| match k {
-                            Some(k) => format!("{k} = {}", operand(o)),
+                            // (a column's name as a key: `my col`
+                            // printed bare)
+                            Some(k) => {
+                                format!(
+                                    "{} = {}",
+                                    crate::value::header_spelling(k, false),
+                                    operand(o)
+                                )
+                            }
                             None => operand(o),
                         })
                         .chain(index.iter().map(|i| format!("--index={}", operand(i))))
@@ -1062,17 +1039,21 @@ fn operand_in(o: &Operand) -> String {
             labels.iter().map(body_text).collect::<Vec<_>>().join("; ")
         ),
         // `:A<int>`; the bare trait body of `map` is the brackets alone
+        // (a trait and a value's own field glue to what stands
+        // before them, as the other postfixes do: `(1 ??
+        // 2):%provenance:text` printed without its parentheses and
+        // read the field of the 2)
         Operand::Typed { inner, typing } => match **inner {
             Operand::Topic => typing.spelling(),
-            _ => format!("{}{}", operand(inner), typing.spelling()),
+            _ => format!("{}{}", held(inner, POSTFIX), typing.spelling()),
         },
-        Operand::InUnit { inner, unit } => format!("{}<_{unit}>", operand(inner)),
+        Operand::InUnit { inner, unit } => format!("{}<_{unit}>", held(inner, POSTFIX)),
         Operand::InOffset { inner, minutes } => format!(
             "{}<{}>",
-            operand(inner),
+            held(inner, POSTFIX),
             crate::value::offset_spelling(*minutes)
         ),
-        Operand::ValueMeta { base, key } => format!("{}:{key}", operand(base)),
+        Operand::ValueMeta { base, key } => format!("{}:{key}", held(base, POSTFIX)),
         Operand::PeerReg { at, reg: r } => match at {
             Some(at) => format!("{}:{}", operand(at), reg(r).trim_start_matches('$')),
             None => format!(":{}", reg(r).trim_start_matches('$')),
@@ -1089,17 +1070,15 @@ fn operand_in(o: &Operand) -> String {
             fn spec(s: &crate::syntax::ast::IndexSpec) -> String {
                 match s {
                     crate::syntax::ast::IndexSpec::At(n) => n.to_string(),
-                    crate::syntax::ast::IndexSpec::Range(a, b) => format!(
-                        "{}..{}",
-                        a.map(|x| x.to_string()).unwrap_or_default(),
-                        b.map(|x| x.to_string()).unwrap_or_default()
-                    ),
+                    crate::syntax::ast::IndexSpec::Range(a, b, s) => range_text(*a, *b, *s),
                     crate::syntax::ast::IndexSpec::Name(n) => literal(&Value::Str(n.clone())),
                     crate::syntax::ast::IndexSpec::List(items)
                     | crate::syntax::ast::IndexSpec::Coords(items) => {
                         items.iter().map(spec).collect::<Vec<_>>().join("; ")
                     }
-                    crate::syntax::ast::IndexSpec::Expr(o) => operand(o),
+                    // (a coalescence there keeps its parentheses:
+                    // `[1 ?? 2]` is not read)
+                    crate::syntax::ast::IndexSpec::Expr(o) => held(o, ARITH),
                     crate::syntax::ast::IndexSpec::Unit(u) => format!("<_{u}>"),
                     crate::syntax::ast::IndexSpec::Cond(e) => pred_expr(e),
                 }
@@ -1113,22 +1092,34 @@ fn operand_in(o: &Operand) -> String {
             }
         }
         Operand::Range { from, to, step } => {
-            let bound = |e: &Operand| match e {
-                Operand::Lit(Value::Int(n)) => n.to_string(),
-                other => format!("({})", body_text(other)),
+            // (a bound that is absent is the open side, written as
+            // nothing: `..($.n)`)
+            let bound = |e: &Option<Box<Operand>>| match e.as_deref() {
+                None => String::new(),
+                Some(Operand::Lit(Value::Int(n))) => n.to_string(),
+                Some(other) => format!("({})", body_text(other)),
             };
             match step {
-                Some(s) => format!("{}..{}..{}", bound(from), bound(to), bound(s)),
+                Some(_) => format!("{}..{}..{}", bound(from), bound(to), bound(step)),
                 None => format!("{}..{}", bound(from), bound(to)),
             }
         }
         Operand::RecordArray { header, rows } => {
-            let mut parts: Vec<String> = vec![format!("@({})", header.join("; "))];
+            // (the header's names as keys, as the table literal
+            // spells them: `my col` printed bare)
+            let names: Vec<String> = header
+                .iter()
+                .map(|n| match n.parse::<f64>() {
+                    Ok(_) => n.clone(),
+                    Err(_) => crate::value::header_spelling(n, false),
+                })
+                .collect();
+            let mut parts: Vec<String> = vec![format!("@({})", names.join("; "))];
             for row in rows {
                 let inner: Vec<String> = row
                     .iter()
                     .map(|(n, e)| match n {
-                        Some(n) => format!("{} = {}", row_key_text(n), body_text(e)),
+                        Some(n) => format!("{} = {}", n.written(), body_text(e)),
                         None => body_text(e),
                     })
                     .collect();
@@ -1156,8 +1147,8 @@ fn operand_in(o: &Operand) -> String {
                 && items.len() == h.len()
                 && items.iter().any(|(n, _)| n.is_none())
                 && items.iter().zip(h).all(|((n, e), column)| {
-                    n.as_deref()
-                        .map(|n| crate::syntax::ast::row_key(n).0)
+                    n.as_ref()
+                        .map(|n| n.text.as_str())
                         .or_else(|| crate::syntax::ast::auto_field_name(e))
                         == Some(column.as_str())
                 })
@@ -1165,7 +1156,7 @@ fn operand_in(o: &Operand) -> String {
                 let inner: Vec<String> = items
                     .iter()
                     .map(|(n, e)| match n {
-                        Some(n) => format!("{} = {}", row_key_text(n), held_body(e, ITEM)),
+                        Some(n) => format!("{} = {}", n.written(), held_body(e, ITEM)),
                         None => held_body(e, ITEM),
                     })
                     .collect();
@@ -1206,9 +1197,10 @@ fn operand_in(o: &Operand) -> String {
                         let inner: Vec<String> = items
                             .iter()
                             .map(|(n, e)| match n {
-                                // (the quoted key's marker printed
+                                // (a quoted key prints in its
+                                // quotes: its marker was once printed
                                 // raw, a NUL byte in the text)
-                                Some(n) => format!("{} = {}", row_key_text(n), body_text(e)),
+                                Some(n) => format!("{} = {}", n.written(), body_text(e)),
                                 None => body_text(e),
                             })
                             .collect();
@@ -1267,22 +1259,12 @@ fn operand_in(o: &Operand) -> String {
             format!("{}:::{key}", operand(expr))
         }
         Operand::Piped { expr, commands } => {
+            // (a thread filter right after a written list kept the
+            // plain pipe it was written with here, since its
+            // canonical form was refused there and the plain one was
+            // not; both are refused now, ruling 2026-11-24)
             let tail: Vec<String> = commands.iter().map(command).collect();
-            let mut head = operand(expr);
-            // The same `$`-then-`|` hazard as at query level: a
-            // path operand ending in a bare leaf anchor regroups
-            // before a plain pipe.
-            if let Operand::Rel {
-                steps,
-                projection: None,
-                ..
-            } = expr.as_ref()
-                && matches!(steps.last(), Some(PathElem::Step(s)) if s.leaf)
-                && tail.first().is_some_and(|t| t.starts_with('|'))
-            {
-                head = format!("({head})");
-            }
-            format!("({} {})", head, tail.join(" "))
+            format!("({} {})", operand(expr), tail.join(" "))
         }
         Operand::Cond { cond, then, other } => format!(
             "({} ? {} : {})",
@@ -1290,7 +1272,9 @@ fn operand_in(o: &Operand) -> String {
             operand(then),
             operand(other)
         ),
-        Operand::Ordinal => "$ORD".to_string(),
+        Operand::ThreadOrdinal => "$THREAD".to_string(),
+        Operand::GroupOrdinal => "$thread".to_string(),
+        Operand::LocalOrdinal => "$ord".to_string(),
         Operand::WalkFact { fact, level } => fact.spelling(*level),
         Operand::StepsTaken => "$STEPS".to_string(),
         Operand::Param(name) => format!("${name}"),
@@ -1298,7 +1282,7 @@ fn operand_in(o: &Operand) -> String {
         Operand::Capture(n) => format!("${n}"),
         // The outer-scope wrapper prefixes one more `$` to the inner
         // spelling (`$.x` → `$$.x`).
-        // Each `Outer` wrap adds one `$`. Capsa-scope inners
+        // Each `Outer` wrap adds one `$`. Thread-scope inners
         // (`$.name`, `$_`) already start with a dollar; the node
         // form (`::prop`, `/child::x`) needs the full `$$` spelled.
         // `$$_` is the driver; its register `$$_.name`, its node
@@ -1442,19 +1426,6 @@ fn arith_precedence(op: ArithOp) -> u8 {
     }
 }
 
-fn arith(op: ArithOp) -> &'static str {
-    match op {
-        ArithOp::Add => "+",
-        ArithOp::Sub => "-",
-        ArithOp::Monus => "-.",
-        ArithOp::Mul => "*",
-        ArithOp::Div => "div",
-        ArithOp::IDiv => "idiv",
-        ArithOp::Mod => "mod",
-        ArithOp::MatMul => "x",
-    }
-}
-
 pub(crate) fn literal(v: &Value) -> String {
     match v {
         // The one string-literal rule, shared with the display form.
@@ -1568,7 +1539,7 @@ pub(crate) fn command(st: &Command) -> String {
             format!("| {}", reshape_text(call))
         }
         // `| [$.pos]` — the bracket command prints as its brackets
-        // (the written positions `| [2]`, `| [2..4]` are retired and
+        // (the written ordinals `| [2]`, `| [2..4]` are retired and
         // no longer parse to it).
         Command::Func(call) if call.name == "[]" => format!(
             "| [{}]",
@@ -1621,7 +1592,7 @@ pub(crate) fn command(st: &Command) -> String {
             };
             format!("{}{quant}", command(inner))
         }
-        Command::Map(inner) => {
+        Command::Iterate(inner) => {
             let body = command(inner);
             let body = body
                 .strip_prefix("@| ")
@@ -1657,7 +1628,7 @@ pub(crate) fn command(st: &Command) -> String {
             if command_with_brackets(e) {
                 return format!("| {text}");
             }
-            // the stage projector on the topic, as the whole command,
+            // the projector on the topic, as the whole command,
             // prints bare
             if let Operand::Projected { base, .. } = e
                 && matches!(**base, Operand::Topic)
@@ -1666,10 +1637,12 @@ pub(crate) fn command(st: &Command) -> String {
             {
                 return format!("| {bare}");
             }
+            // (the totals list, `@total`, stands bare as it is
+            // written: it printed in parentheses)
             let delimited = text.starts_with(['(', '\'', '"', ':', ';', '$', '%', '_'])
                 || text.starts_with("@-")
                 || text.starts_with("@(")
-                || matches!(e, Operand::Lit(_));
+                || matches!(e, Operand::Lit(_) | Operand::WalkFact { .. });
             if delimited {
                 format!("| {text}")
             } else {
@@ -1751,24 +1724,10 @@ pub(crate) fn command(st: &Command) -> String {
     }
 }
 
-/// A row literal's key as written: quoted where the marker says it
-/// was (`'2013-01-01' = 5`), bare otherwise.
-fn row_key_text(name: &str) -> String {
-    let (text, quoted) = crate::syntax::ast::row_key(name);
-    if quoted {
-        crate::value::quarb_string(text)
-    } else {
-        text.to_string()
-    }
-}
-
 fn is_record_call(name: &str) -> bool {
     matches!(name, "rec" | "record")
 }
 
-/// A key of the record convention prints bare when it is an
-/// identifier (`[A-Za-z_][A-Za-z0-9_]*`, and not a boolean word),
-/// quoted otherwise — the canonical display of a record.
 /// A push name prints bare when it is an identifier, quoted
 /// otherwise (`."3"`, a pivot's data-driven column).
 fn push_name(n: &str) -> String {
@@ -1789,6 +1748,9 @@ fn push_name(n: &str) -> String {
 
 /// The value printer's rule: a key prints bare where the
 /// constructor reads it bare (`in-degree`), quoted otherwise.
+/// A key of the record convention prints bare when it is an
+/// identifier (`[A-Za-z_][A-Za-z0-9_]*`, and not a boolean word),
+/// quoted otherwise — the canonical display of a record.
 fn is_bare_key(k: &str) -> bool {
     crate::value::is_bare_key(k)
 }
@@ -1843,13 +1805,13 @@ fn grouped(text: String) -> String {
     }
 }
 
-/// A headless body pipeline's text: the commands with the first
-/// one's pipe dropped (`cc`, `unique @| count`).
 /// A quarq's canonical spelling: its body headless in `q(…)`.
 pub(crate) fn quarq_source(commands: &[crate::syntax::ast::Command]) -> String {
     format!("q({})", headless(commands))
 }
 
+/// A headless body pipeline's text: the commands with the first
+/// one's pipe dropped (`cc`, `unique @| count`).
 fn headless(commands: &[crate::syntax::ast::Command]) -> String {
     let tail: Vec<String> = commands.iter().map(command).collect();
     let text = tail.join(" ");

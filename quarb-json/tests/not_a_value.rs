@@ -1,13 +1,13 @@
-//! NOT_A_VALUE: a stage that reads a value, on a thread standing on a
+//! NOT_A_VALUE: a command that reads a value, on a thread standing on a
 //! node with nothing projected (ruling 2026-11-21: "warn").
 //!
-//! A thread that never projected holds no topic, so a stage that
+//! A thread that never projected holds no topic, so a command that
 //! reads one reads null there, a comparison answering false: a value
 //! command after the pipe (`//title | cc`), an expression headed by
 //! the topic, left out or written (`| + 2`, `| $_ + 2`), a reducer of
 //! values (`@| sum`), and a bare command in a step's predicate
 //! (`//title[cc > 10]`). Each was silent. The run now warns once per
-//! stage, with the count, the first node's path and the projection to
+//! command, with the count, the first node's path and the projection to
 //! write before it. The topic read anywhere else, and a command that
 //! reads the node itself, are told nothing.
 
@@ -38,12 +38,12 @@ fn outcome(q: &str) -> (Vec<String>, Vec<String>) {
     )
 }
 
-/// The warning of `stage` after `pipe` over the four books' `prop`.
-fn warning(stage: &str, pipe: &str, prop: &str, told: &str) -> String {
+/// The warning of `command` after `pipe` over the four books' `prop`.
+fn warning(command: &str, pipe: &str, prop: &str, told: &str) -> String {
     format!(
-        "warning NOT_A_VALUE (pipeline): '{stage}' reads a value: 4 threads stand on a node \
+        "warning NOT_A_VALUE (pipeline): '{command}' reads a value: 4 threads stand on a node \
          with nothing projected (the first: /books/1/{prop}) and {told}; project the value \
-         first: ':: {pipe} {stage}'. Spell it another way: qua man NOT_A_VALUE"
+         first: ':: {pipe} {command}'. Spell it another way: qua man NOT_A_VALUE"
     )
 }
 

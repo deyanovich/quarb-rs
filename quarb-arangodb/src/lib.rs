@@ -23,6 +23,7 @@
 //! **Target**: `arango://[USER:PASS@]HOST[:8529]/DB` — basic
 //! auth; a password may also come from `QUARB_ARANGO_PASS`.
 
+use quarb::base64;
 use quarb::{AstAdapter, NodeId, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -34,37 +35,13 @@ pub enum ArangoError {
     #[error("arangodb: {0}")]
     Api(String),
     #[error("arangodb target: {0} (expected arango://[USER:PASS@]HOST[:8529]/DB)")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 fn api<E: std::fmt::Display>(e: E) -> ArangoError {
     ArangoError::Api(e.to_string())
 }
 
-/// Standard base64 for the Basic-auth header.
-fn base64(input: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
-        let idx = [(n >> 18) & 63, (n >> 12) & 63, (n >> 6) & 63, n & 63];
-        for (i, &x) in idx.iter().enumerate() {
-            out.push(if i <= chunk.len() {
-                ABC[x as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
-/// A JSON scalar as a Quarb value.
 /// The kind word of a JSON value held by a field node (spec: Traits).
 fn json_kind(v: &Json) -> &'static str {
     match v {
@@ -74,6 +51,7 @@ fn json_kind(v: &Json) -> &'static str {
     }
 }
 
+/// A JSON scalar as a Quarb value.
 fn cell_value(v: &Json) -> Value {
     match v {
         Json::Null => Value::Null,
@@ -140,7 +118,7 @@ impl ArangoAdapter {
             .or_else(|| target.strip_prefix("arango+s://").map(|r| (r, "https")))
         {
             Some(x) => x,
-            None => return Err(ArangoError::Target(quarb::target::redact(target))),
+            None => return Err(ArangoError::Target(quarb::target::Quoted::of(target))),
         };
         let (creds, rest) = match rest.rsplit_once('@') {
             Some((c, r)) => (Some(c), r),
@@ -149,7 +127,7 @@ impl ArangoAdapter {
         let (hostport, db) = rest
             .split_once('/')
             .filter(|(h, d)| !h.is_empty() && !d.is_empty())
-            .ok_or_else(|| ArangoError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| ArangoError::Target(quarb::target::Quoted::of(target)))?;
         let hostport = if hostport.contains(':') {
             hostport.to_string()
         } else {
@@ -351,10 +329,13 @@ impl ArangoAdapter {
                 .collect(),
             Json::Array(items) => items
                 .iter()
-                .map(|vv| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, vv)| {
                     self.push(Node {
                         kind: Kind::Field { value: vv.clone() },
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(parent),
                         children: RefCell::new(None),
                     })

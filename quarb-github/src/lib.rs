@@ -35,6 +35,7 @@
 //! from the root), `github:OWNER`, or `github:OWNER/REPO` to
 //! anchor the arbor. `QUARB_GH` overrides the binary.
 
+use quarb::base64_decode;
 use quarb::temporal::parse_iso;
 use quarb::{AstAdapter, NodeId, Value};
 use serde_json::Value as Json;
@@ -48,7 +49,7 @@ pub enum GithubError {
     #[error("gh: {0}")]
     Gh(String),
     #[error("github target: {0} (expected github:[OWNER[/REPO]])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A repository's fixed sections.
@@ -162,32 +163,6 @@ fn json_scalar(v: &Json) -> Option<Value> {
     }
 }
 
-/// Standard base64 (the contents API's encoding; padding
-/// required, whitespace ignored).
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 /// GitHub, exposed as an arbor.
 pub struct GithubAdapter {
     gh: String,
@@ -210,7 +185,7 @@ impl GithubAdapter {
     pub fn connect(target: &str) -> Result<Self, GithubError> {
         let anchor = target
             .strip_prefix("github:")
-            .ok_or_else(|| GithubError::Target(target.to_string()))?;
+            .ok_or_else(|| GithubError::Target(quarb::target::Quoted::of(target)))?;
         let gh = std::env::var("QUARB_GH").unwrap_or_else(|_| "gh".to_string());
         let adapter = GithubAdapter {
             gh,

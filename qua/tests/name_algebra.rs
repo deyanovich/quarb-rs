@@ -29,7 +29,6 @@ fn names(q: &str) -> Vec<String> {
                 .collect()
         }
         QueryResult::Values(vs) => vs.iter().map(|v| v.display_form()).collect(),
-        other => panic!("{q}: {other:?}"),
     }
 }
 

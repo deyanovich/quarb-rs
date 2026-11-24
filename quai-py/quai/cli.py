@@ -85,7 +85,7 @@ def _repl(session: Session, color: bool) -> None:
                 break
             continue
 
-        # A definition extends the macro table but is not itself run.
+        # A definition extends the fragment table but is not itself run.
         if (
             line.startswith("def ")
             or line == "def"
@@ -129,7 +129,7 @@ def _repl(session: Session, color: bool) -> None:
         n = session.line_no
         if not session.commit(arg, values):
             print(
-                f"note: &{n} is not referenceable (its shape can't be a macro body)",
+                f"note: &{n} is not referenceable (its shape can't be a fragment's body)",
                 file=sys.stderr,
             )
 
@@ -142,10 +142,10 @@ def _prepare(line: str):
     if n is not None:
         # Live re-run; for a fixed in-process document this equals &N.
         return ("eval", f"&{n}")
-    if "#" in line:
-        raise ValueError(
-            "'#' is the frozen-history suffix, valid only as a standalone '&N#'"
-        )
+    # (A line that holds a `#` elsewhere is a query: a table, `@| #`
+    # and `#(…)`, or a `#` inside a string. Every such line was
+    # refused here as a misplaced frozen-history suffix; the browser
+    # session lost that refusal on 2026-11-09.)
     return ("eval", line)
 
 
@@ -169,10 +169,10 @@ def _command(session: Session, line: str) -> bool:
     if line in (":help", ":?"):
         print(
             "  <query>       run a query; its result is labelled &N and reusable\n"
-            "  &N            re-run line N (a macro); continue with a pipe: &N | /key::\n"
+            "  &N            re-run line N (a labelled fragment); continue with a pipe: &N | /key::\n"
             "  &N#           replay line N's frozen output (as it was when it ran)\n"
             "  def &x: ... ; add a named fragment to the session\n"
-            "  :history      show the macro table (&1, &2, ...)\n"
+            "  :history      show the labelled fragments (&1, &2, ...)\n"
             "  :reset        clear the history and restart numbering\n"
             "  :quit         leave (also Ctrl-D)"
         )

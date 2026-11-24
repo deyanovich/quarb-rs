@@ -49,7 +49,7 @@ pub enum DynamodbError {
     #[error("dynamodb: {0}")]
     Api(String),
     #[error("dynamodb target: {0} (expected dynamodb://[REGION][?endpoint=URL])")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error(
         "dynamodb: no credentials in the chain (set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or ~/.aws/credentials)"
     )]
@@ -105,7 +105,7 @@ impl DynamodbAdapter {
         let rest = target
             .strip_prefix("dynamodb://")
             .or_else(|| target.strip_prefix("dynamodb:"))
-            .ok_or_else(|| DynamodbError::Target(target.to_string()))?;
+            .ok_or_else(|| DynamodbError::Target(quarb::target::Quoted::of(target)))?;
         let (path, query) = match rest.split_once('?') {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
@@ -311,10 +311,13 @@ impl DynamodbAdapter {
             Plan::Entries(entries) => self.field_children(&entries, node),
             Plan::List(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field { value: f },
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

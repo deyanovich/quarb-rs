@@ -44,12 +44,6 @@ pub struct OutputLocale {
 const SPACE: &str = "\u{a0}";
 const NARROW: &str = "\u{202f}";
 
-/// The rules for a tag, by its language, tailored by its region
-/// where the CLDR does (`en-GB`, `fr-CA`, `pt-PT`, `de-CH`, `zh-TW`:
-/// [`crate::regional`]); `None` for a tag no table covers (the tool
-/// then reports it and stays canonical).
-/// `C`, `POSIX` and the empty tag are canonical and answer `None`
-/// too — the caller treats "no locale" and "canonical" alike.
 /// The locales shipped with tables — rendering rules, month and
 /// weekday names, time expressions — by size of language.
 pub const SHIPPED: &[&str] = &[
@@ -62,6 +56,12 @@ pub const SHIPPED: &[&str] = &[
 /// empty language, which the tables read as English.
 pub use quarb_time::language;
 
+/// The rules for a tag, by its language, tailored by its region
+/// where the CLDR does (`en-GB`, `fr-CA`, `pt-PT`, `de-CH`, `zh-TW`:
+/// [`crate::regional`]); `None` for a tag no table covers (the tool
+/// then reports it and stays canonical).
+/// `C`, `POSIX` and the empty tag are canonical and answer `None`
+/// too — the caller treats "no locale" and "canonical" alike.
 pub fn for_tag(tag: &str) -> Option<OutputLocale> {
     let trimmed = tag.trim();
     let lang = language(tag);

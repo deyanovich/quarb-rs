@@ -48,7 +48,7 @@ pub enum DdlError {
         "ddlogs target: {0} (expected ddl:?since=1h&query=…&limit=N; \
          a mount must be bounded — give it since= and/or limit=)"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One log event, decoded.
@@ -119,7 +119,7 @@ fn parse_target(target: &str) -> Result<Target, DdlError> {
     let rest = target
         .strip_prefix("ddl:")
         .or_else(|| target.strip_prefix("datadog:"))
-        .ok_or_else(|| DdlError::Target(target.to_string()))?;
+        .ok_or_else(|| DdlError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//").trim_start_matches('?');
     let query_string = rest;
     let param = |k: &str| {
@@ -132,28 +132,31 @@ fn parse_target(target: &str) -> Result<Target, DdlError> {
         && !is_duration(s)
         && parse_iso(s).is_none()
     {
-        return Err(DdlError::Target(format!(
+        return Err(DdlError::Target(quarb::target::Quoted::of(&format!(
             "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
-        )));
+        ))));
     }
     let until = param("until");
     if let Some(u) = &until
         && parse_iso(u).is_none()
     {
-        return Err(DdlError::Target(format!("until={u}: not an ISO instant")));
+        return Err(DdlError::Target(quarb::target::Quoted::of(&format!(
+            "until={u}: not an ISO instant"
+        ))));
     }
     let limit = match param("limit") {
         None => None,
-        Some(l) => Some(
-            l.parse::<u64>()
-                .map_err(|_| DdlError::Target(format!("limit={l}: not a number")))?,
-        ),
+        Some(l) => Some(l.parse::<u64>().map_err(|_| {
+            DdlError::Target(quarb::target::Quoted::of(&format!(
+                "limit={l}: not a number"
+            )))
+        })?),
     };
     if since.is_none() && limit.is_none() {
-        return Err(DdlError::Target(format!(
+        return Err(DdlError::Target(quarb::target::Quoted::of(&format!(
             "{target}: unbounded — an org's indexes hold more logs than \
              you want to snapshot"
-        )));
+        ))));
     }
     Ok(Target {
         since,
@@ -460,10 +463,13 @@ impl DdlAdapter {
                 .collect(),
             Plan::Items(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field(f),
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

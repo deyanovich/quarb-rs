@@ -7,6 +7,7 @@ pub mod construct;
 pub mod expand;
 pub mod highlight;
 pub mod lexer;
+pub(crate) mod local_ordinal;
 pub mod man;
 pub mod parser;
 pub(crate) mod quantifiers;

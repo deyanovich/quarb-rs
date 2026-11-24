@@ -668,7 +668,11 @@ impl CommandLibrary for Scipy {
     }
 
     fn available(&self) -> Result<(), String> {
-        quarb_pyvalue::importable(&["numpy", "scipy"], "scipy")
+        // the library's own package first: where neither is
+        // installed the line names scipy, the package its remedy
+        // installs (numpy first read "numpy is not importable …
+        // pip install scipy")
+        quarb_pyvalue::importable(&["scipy", "numpy"], "scipy")
     }
 
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {

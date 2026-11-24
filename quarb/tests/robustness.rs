@@ -115,9 +115,18 @@ fn a_text_where_an_integer_is_due_refuses() {
         "{err}"
     );
     let n = Items(vec![Value::Float(2.345)]);
-    let err = quarb::run("/item:: | round(2.0)", &n).unwrap_err();
+    let err = quarb::run("/item:: | round(\"2\")", &n).unwrap_err();
     assert!(
         err.kind() == quarb::error::Kind::Refused && err.message().contains("digits"),
+        "{err}"
+    );
+    // a whole float is its integer, and one with a fraction is
+    // refused by its value (ruling 2026-11-24)
+    assert_eq!(values("/item:: | round(2.0)", &n), [Value::Float(2.35)]);
+    let err = quarb::run("/item:: | round(2.5)", &n).unwrap_err();
+    assert!(
+        err.message()
+            .contains("round: operand 1 takes a whole number: 2.5 has a fraction"),
         "{err}"
     );
 }
@@ -281,4 +290,60 @@ fn a_refusal_carries_its_code_and_site() {
         .run(&a, &quarb::Run::default())
         .unwrap();
     assert!(ok.diagnostics.is_empty());
+}
+
+/// A count read from the query must not size an allocation without
+/// a bound (the review of 2026-11-23): each of these three ended the
+/// process, by memory or by the stack, and is a refusal.
+#[test]
+fn a_querys_own_numbers_do_not_end_the_process() {
+    let none = Chain(0);
+    let refused = |q: &str| -> String {
+        match quarb::run(q, &none) {
+            Ok(v) => panic!("{}: expected a refusal, got {v:?}", &q[..q.len().min(60)]),
+            Err(e) => e.to_string(),
+        }
+    };
+    // a draw with replacement asked for 800 GB of positions (a
+    // seed is given: the library has no clock to draw one from)
+    let e = refused("= @(1; 2; 3) | ... @| sample(100000000000; --replace --seed=1) @| count");
+    assert!(
+        e.contains("100000000000 draws are past the 10000000 one expression may fork"),
+        "{e}"
+    );
+    // the share is a count too
+    let e =
+        refused("= @(1; 2; 3) | ... @| sample(--share=4000000000000 --replace --seed=1) @| count");
+    assert!(e.contains("draws are past the 10000000"), "{e}");
+    // a draw within the bound answers
+    assert_eq!(
+        values(
+            "= @(1; 2; 3) | ... @| sample(5; --replace --seed=1) @| count",
+            &none
+        ),
+        [Value::Int(5)]
+    );
+    // one start of the skip-grams grows with the skips allowed: the
+    // bound is asked as the grams are made, not between two starts
+    let e = refused("= @(1..200) | skipgrams(8; 40) | count");
+    assert!(
+        e.contains("skipgrams(8; 40): the grams would hold more than 16777216 values"),
+        "{e}"
+    );
+    assert_eq!(
+        values("= @(1..6) | skipgrams(2; 1) | count", &none),
+        [Value::Int(9)]
+    );
+    // a value read through brackets nests one node per bracket
+    for chain in [
+        format!("= @(1){}", "[1]".repeat(6000)),
+        format!("^ | words{}", "[1]".repeat(6000)),
+    ] {
+        let e = refused(&chain);
+        assert!(
+            e.contains("a value is read through more than 5000 brackets and fields in a row"),
+            "{e}"
+        );
+    }
+    assert_eq!(values("= @(@(@(7)))[1][1][1]", &none), [Value::Int(7)]);
 }

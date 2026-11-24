@@ -34,8 +34,10 @@ pub fn version() -> String {
 }
 
 /// Execute `query` against `input` parsed as `format`
-/// (json | yaml | toml | csv | tsv | xml | html | markdown |
-/// text-html | text-markdown | text | corpus-html | corpus-markdown | corpus).
+/// (json | json2 | yaml | yaml2 | toml | toml2 | csv | tsv | xml |
+/// html | markdown | text-html | text-markdown | text | conllu |
+/// corpus-conllu | corpus-html | corpus-markdown | corpus; `csv` and
+/// `tsv` take a delimiter and a decimal convention after a `;`).
 /// `now_millis` is the invocation instant for `now()`, as from
 /// `Date.now()`. Returns a JSON envelope; never throws.
 #[wasm_bindgen]

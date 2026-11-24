@@ -117,7 +117,7 @@ fn elementary_and_keyness_scalars() {
         ["%(g = 5.822)"]
     );
     // Over a record topic, the arguments are the record's fields —
-    // the call form reads the enclosing capsa, not the piped value.
+    // the call form reads the enclosing thread, not the piped value.
     assert_eq!(
         values(
             "/n/*[:: = 2] | %(a = :: * 5; na = 1000; b = 2; nb = 1000) \
@@ -278,8 +278,10 @@ fn an_association_whose_reads_are_lists_says_so() {
         refused("= @(%(a = @(1; 2); b = @(3; 4)); %(a = @(5); b = @(6))) | ... @| corr(:a; :b)");
     assert!(
         e.contains("corr: the reads are lists, not numbers")
-            && e.contains("'| corr(a; b)' pairs the items each thread holds")
-            && e.contains("'| ... @| corr(a; b)' the items as threads"),
+            && e.contains(
+                "a thread that holds two lists pairs their items as a table's columns, \
+                 '| %(a = :a; b = :b) | # | corr(:a; :b)'"
+            ),
         "{e}"
     );
     // a body fed its context, under a fold and without one

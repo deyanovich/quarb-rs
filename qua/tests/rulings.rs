@@ -4,7 +4,7 @@
 //! coalesces, pipe tails run commands inside `${...}`, and the
 //! record sigil builds and enriches records.
 
-use quarb::{AstAdapter, QueryResult, Value};
+use quarb::{QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(

@@ -21,7 +21,7 @@ const SCHEMA: &str = r#"
     CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT,
         boss INTEGER REFERENCES staff(id));
     CREATE TABLE notes (n TEXT, about INTEGER);
-    INSERT INTO authors VALUES (1,'Austen','A'), (2,'Twain','T'), (3,'Homer','H'), (4,'Gibbon','G');
+    INSERT INTO authors VALUES (1,'Austen','A'), (2,'Twain','T'), (3,'Homer','H'), (4,'Dante','D');
     INSERT INTO books VALUES
         (1,'Emma',1,2,'A'), (2,'Tom Sawyer',2,NULL,'T'), (3,'The Iliad',3,1,'H'),
         (4,'Persuasion',1,1,'A'), (5,'Huckleberry Finn',2,3,'T'), (6,'Anonymous',NULL,NULL,NULL),
@@ -98,7 +98,7 @@ fn a_lazy_database_answers_as_the_eager_one() {
 }
 
 #[test]
-fn a_hop_reads_the_rows_it_lands_on() {
+fn a_step_reads_the_rows_it_lands_on() {
     let path = file_db("rows");
     let loaded = |q: &str| {
         let l = SqliteAdapter::open(&path).unwrap();
@@ -141,7 +141,7 @@ fn a_hop_reads_the_rows_it_lands_on() {
 }
 
 #[test]
-fn a_pushed_down_filter_lists_only_and_hops_stay_exact() {
+fn a_pushed_down_filter_lists_only_and_steps_stay_exact() {
     let e = eager();
     let path = file_db("filter");
     for (q, table, where_sql) in [

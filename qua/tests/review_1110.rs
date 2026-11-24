@@ -211,7 +211,7 @@ fn collapse_gathers_a_list_valued_regula_whole() {
 #[test]
 fn a_nested_paths_predicate_reads_the_node_not_the_row() {
     let d = fixture("row-reach");
-    // one book is named "1" (its position in the array)
+    // one book is named "1" (its ordinal in the array)
     assert_eq!(
         ok(&d, &["^/books/*[:name = \"1\"] @| count", "books.json"]),
         "1"
@@ -514,11 +514,11 @@ fn a_numeric_command_leaves_a_cell_and_nulls_a_lone_value() {
     assert!(refused(&d, &[r#"= "abc" | pow"#]).contains("pow takes the exponent"));
 }
 
-/// A positional predicate in a step operand counts per source node
+/// An ordinal predicate in a step operand counts per source node
 /// (ruling 2026-11-10), as the step does in a path: `edges(->*[1])`
 /// kept the first edge of all the nodes together.
 #[test]
-fn a_hop_operands_position_counts_per_source_node() {
+fn a_step_operands_position_counts_per_source_node() {
     let d = fixture("edges-position");
     std::fs::write(
         d.join("air.json"),
@@ -1870,16 +1870,16 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
         by_q
     );
     // a count brace with a selector selects by the steps
-    let hops = r#"| %(route = (@. | join(" > ")); via = $-; h = $steps)"#;
+    let facts = r#"| %(route = (@. | join(" > ")); via = $-; h = $steps)"#;
     assert_eq!(
         q(&format!(
-            r#"(->* .(::code)){{1;3}}?{{*_h}}[::code = "T"]? {hops}"#
+            r#"(->* .(::code)){{1;3}}?{{*_h}}[::code = "T"]? {facts}"#
         )),
         r#"%(route = "T"; via = "rail"; h = 1)"#
     );
     assert_eq!(
         q(&format!(
-            r#"(->* .(::code)){{1;3}}!{{*_h}}[::code = "T"]? {hops}"#
+            r#"(->* .(::code)){{1;3}}!{{*_h}}[::code = "T"]? {facts}"#
         )),
         "%(route = \"P > T\"; via = \"leg\"; h = 2)\n%(route = \"Q > T\"; via = \"leg\"; h = 2)"
     );
@@ -1910,10 +1910,19 @@ fn a_reach_selector_per_brace_breaks_the_ties() {
     ] {
         let e = no(tail);
         assert!(
-            e.contains("a group's predicates stand between its quantifier and its reach selector"),
+            e.contains("a group's predicates stand between its quantifier and its reach selector")
+                && e.contains("write '(…)+[P]?', the nearest match that satisfies P"),
             "{tail}: {e}"
         );
     }
+    // the pointer keeps the selector written (the review of
+    // 2026-11-23: it named '?' and the nearest match after a '!')
+    let e = no(r#"(->leg)+![::code = "T"] | ::code"#);
+    assert!(
+        e.contains("a group's predicates stand between its quantifier and its reach selector")
+            && e.contains("write '(…)+[P]!', the farthest match that satisfies P"),
+        "{e}"
+    );
 }
 
 /// The scientific reading (the user, 2026-11-10: "approved"). Under
@@ -2390,31 +2399,30 @@ fn five_rows_of_the_pipeline_review() {
 /// The review's pipeline F9: an expansion the template's fill does
 /// not reach was left in the quarq, which then refused where it was
 /// applied as "outside a quarq template", of a query that wrote it
-/// inside one. It is refused at the fill, by name.
+/// inside one. It is refused at the fill, by name. The case that
+/// refusal was pinned on, a table's row, is filled since the review
+/// of 2026-11-23, as every operand is (qua/tests/tree_walks.rs).
 #[test]
 fn an_expansion_the_fill_does_not_reach_is_refused() {
     let d = fixture("unfilled");
-    for q in ["= 2 | q(#(@(a; b); %(${$_}; 9))) | :unq"] {
-        let e = refused(&d, &[q]);
-        assert!(
-            e.contains("expansion '${$_}' in a template stands where the template is not filled"),
-            "{q}: {e}"
-        );
-    }
+    assert_eq!(
+        ok(&d, &["= 2 | q(#(@(a; b); %(${$_}; 9))) | :unq"]),
+        "(#(@(a; b); %(2; 9)))"
+    );
     // where the fill reaches, it fills: a value's bracket is filled
     // now (it was among the places the fill did not reach, and the
     // piped bracket was where a template computed an index; the
-    // piped position is retired, ruling 2026-11-21)
+    // piped ordinal is retired, ruling 2026-11-21)
     assert_eq!(
         ok(&d, &["= 2 | q(@(5;6;7)[${$_}]) | :unq"]),
         "@(5; 6; 7)[2]"
     );
     assert_eq!(ok(&d, &["= 2 | q(@(5;6;7)[${$_}]) | .f | = 0 | &$.f"]), "6");
-    // a position a template brings to a piped bracket is the retired
+    // an ordinal a template brings to a piped bracket is the retired
     // form, refused where the quarq is applied, as a variable's is
     let e = refused(&d, &["= 2 | q(@(5; 6; 7) | [${$_}]) | .f | = 0 | &$.f"]);
     assert!(
-        e.contains("'| [2]' holds a position here (2)") && e.contains("'$_[2]'"),
+        e.contains("'| [2]' holds an ordinal here (2)") && e.contains("'$_[2]'"),
         "{e}"
     );
     assert_eq!(ok(&d, &["= 2 | q($_ + ${$_}) | :unq"]), "$_ + 2");

@@ -161,7 +161,7 @@ fn a_projection_over_a_null_topic_is_null() {
     assert_eq!(one("^ | .:x(7) | :.x | ::n"), "1");
     // the mode is the parser's, static: a push returns the thread to
     // navigation mode with its topic kept, and a projection there is
-    // a node read whatever was filed
+    // a node read whatever was pushed
     assert_eq!(one("^ | ::missing | .r | ::n"), "1");
     assert_eq!(one("^ | ::missing | .:r | [:.r = null] | ::n"), "1");
     assert_eq!(one("^ | ::missing | .:r | [:.r = null] | :.r"), "null");

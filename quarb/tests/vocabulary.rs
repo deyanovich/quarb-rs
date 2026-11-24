@@ -1,4 +1,4 @@
-//! The reflection vocabulary lock (v4; every kind carries `form`,
+//! The reflection vocabulary lock (v5; every kind carries `form`,
 //! its canonical text, from draft 204).
 //!
 //! A corpus spanning the whole syntax surface is reflected, and the
@@ -15,14 +15,21 @@ use std::collections::BTreeSet;
 
 /// Every construct the reflector can emit, at least once.
 const CORPUS: &[&str] = &[
+    // the three ordinals (2026-11-23): the thread's, the one among
+    // the threads parentheses have in flight, and the one within a
+    // condition in brackets
+    "/a/*[$ord = 2] | (/b/* | %(t = $THREAD; g = $thread))",
     // a quantifier's facts by their own words, the list of totals,
     // the global step count and the monus (2026-11-21)
     "/a((->e){2}[$iter2 > 0]){1;3}[$iter > 1] | %(i = $iter; s = $steps -. 1; t = $total; c = @total; g = $STEPS)",
+    // stacked braces and a cost function: a count, then a budget
+    // under `abs` with the distal reach
+    "/a(->e){1;3}{abs:;300_km}!",
     // a quarq template with an expansion (design paper: the quasiquote)
     "/row | .t(q(| %(${/cols/*}))) | %.",
-    // descendant axis, traits, expr/index/range predicates, leaf
-    // anchor, adapter-metadata projection
-    "//book<block || inline>[::pages > 200][2][1..3]$:::ident",
+    // descendant axis, traits, expr/index/range predicates,
+    // adapter-metadata projection
+    "//book<block || inline>[::pages > 200][2][1..3]:::ident",
     // the trait boolean algebra: &&, tight !, parens (CNF inside)
     "//sec<(a || b) && !deprecated>",
     // union branches, scalar + aggregate commands, literal args
@@ -48,9 +55,9 @@ const CORPUS: &[&str] = &[
     "/x | ::a - ::b | ::c div ::d | ::e idiv ::f | (:index + 1) * 3",
     "/x[- :index = -2]",
     // pushes (named + bare), computed columns (named + bare),
-    // register recalls, topic, ordinal filter, positional selection
+    // register recalls, topic, ordinal filter, selection by ordinal
     "/x | .n(::a * ::b) | $.n | .named | . | .(::a + 1) \
-     | [$ORD mod 2 = 1] @| [2..-1] @| [3]",
+     | [$THREAD mod 2 = 1] @| [2..-1] @| [3]",
     "/x | .(1) | .(2) | $_ | @. | %. | %.* | $. | $.2",
     // v2 additive growth (2026-10-20, draft 163): the capsa counted
     // back on both faces, the cursor record, the context table, a
@@ -87,7 +94,7 @@ const CORPUS: &[&str] = &[
     // a named option (the csv delimiter) reflects as an option node
     "/row | ::fare @| csv(\";\"; fare)",
     // outer-scope operands (correlated subqueries)
-    "/row | .d(::dept) | .m(^/row[::dept = $.d][:index = $ORD] | $$__::x | $$__/kid::y)",
+    "/row | .d(::dept) | .m(^/row[::dept = $.d][:index = $THREAD] | $$__::x | $$__/kid::y)",
     // path patterns: grouping, alternation, nesting, + quantifier
     "//div(/ul/li|/ol/li|/dl(/dt|/dd))+",
     // dot wildcard, {m,n}, proximal suffix; a group in a predicate
@@ -234,7 +241,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
             "node-id",
         ],
     ),
-    // v1 additive growth: capsae, piped (2026-07-11, @_ + inline
+    // v1 additive growth: threads, piped (2026-07-11, @_ + inline
     // pipes).
     ("capture", &["form", "group"]),
     // v1 additive growth: captures, field (2026-08-27, rulings #47/#48).
@@ -269,8 +276,17 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("field", &["form", "name"]),
     ("fields-push", &["form"]),
     ("filter", &["form"]),
-    // v1 additive growth: group (2026-07-08, path patterns).
-    ("group", &["form", "max", "min", "reach"]),
+    // v1 additive growth: group (2026-07-08, path patterns). `cost`
+    // and `braces` are the spec's (the vocabulary table: "`cost`? (the
+    // last brace's cost function; absent for the signed sum),
+    // `braces`? (the number of stacked braces; absent for one)") and
+    // the reflection has emitted them since 2026-11-08; the lock had
+    // neither, its corpus holding no budget (the review of
+    // 2026-11-23).
+    ("group", &["braces", "cost", "form", "max", "min", "reach"]),
+    // v4 additive growth: group-ordinal, local-ordinal (2026-11-23,
+    // `$thread` and `$ord`; `$THREAD` keeps ordinal).
+    ("group-ordinal", &["form"]),
     ("index", &["form"]),
     // v1 additive growth: interp (2026-07-07, interpolation).
     ("interp", &["form"]),
@@ -283,6 +299,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("label-index", &["form"]),
     ("list", &["form"]),
     ("literal", &["form", "type", "value"]),
+    ("local-ordinal", &["form"]),
     // v1 additive growth: map (2026-07-11, the $| pipe).
     ("map", &["form"]),
     // v1 additive growth: mark (2026-07-11, the mark store).
@@ -377,7 +394,6 @@ const VOCABULARY: &[(&str, &[&str])] = &[
             "axis",
             "form",
             "label",
-            "leaf",
             "matcher",
             "matcher-kind",
             "property",
@@ -442,7 +458,7 @@ fn vocabulary_is_locked() {
     assert_eq!(
         corpus_inventory(),
         locked,
-        "the reflection vocabulary drifted from the v4 lock: \
+        "the reflection vocabulary drifted from the v5 lock: \
          extend the corpus/lock table && the spec's normative \
          table together, additively"
     );
@@ -523,7 +539,7 @@ fn root_carries_the_version() {
     let arbor = QueryArbor::parse("/x").unwrap();
     assert_eq!(
         arbor.metadata(arbor.root(), "vocabulary"),
-        Some(Value::Int(4))
+        Some(Value::Int(5))
     );
     assert_eq!(
         arbor.metadata(arbor.root(), "query"),

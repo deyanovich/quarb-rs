@@ -10,7 +10,7 @@ fn session_over(json: &str) -> Session {
 }
 
 #[test]
-fn hop_candidates_are_the_real_children() {
+fn step_candidates_are_the_real_children() {
     let s = session_over(r#"{"books": [], "authors": [], "prices": {}}"#);
     let text = "/";
     let names: Vec<String> = s

@@ -51,7 +51,7 @@ pub struct LocalExecutor {
 
 impl LocalExecutor {
     /// The executor sharing a session memory with another (a remount
-    /// keeps what the session filed).
+    /// keeps what the session pushed).
     pub fn with_session(mut self, session: quarb::SessionMemory) -> Self {
         self.session = session;
         self
@@ -114,6 +114,16 @@ impl LocalExecutor {
     pub fn with_model(mut self, model: Option<quarb_model::Model>) -> Self {
         self.model = model;
         self
+    }
+
+    /// Hold the session's model against its sources, as every run
+    /// under it does first: a host that takes a model in the middle
+    /// of a session (a notebook's model cell) asks where it takes it.
+    pub fn check_model(&self) -> anyhow::Result<()> {
+        match &self.model {
+            Some(model) => self.doc.check_model(model),
+            None => Ok(()),
+        }
     }
 
     /// A native executor that can re-materialize its source for a
@@ -211,21 +221,31 @@ fn told_with(diagnostics: Vec<quarb::Diagnostic>) -> Vec<quarb::Diagnostic> {
     told
 }
 
-impl Executor for LocalExecutor {
-    fn session_memory(&self) -> Option<quarb::SessionMemory> {
-        Some(self.session.clone())
-    }
-    fn run(&self, query: &str) -> anyhow::Result<Vec<Cell>> {
+impl LocalExecutor {
+    /// One line run over `doc`, the standing one or one read anew:
+    /// through the model where the session has one, and what the run
+    /// left (its unresolved references, its diagnostics, its
+    /// drawing) kept as the line's own.
+    fn run_on(&self, doc: &Doc, query: &str) -> anyhow::Result<Vec<Cell>> {
         let run = self.run_opts();
         let (cells, refs, diagnostics, drawing) = if let Some(model) = &self.model {
-            run_doc_modeled(&self.doc, query, &run, model)?
+            run_doc_modeled(doc, query, &run, model)?
         } else {
-            run_doc(&self.doc, query, &run)?
+            run_doc(doc, query, &run)?
         };
         *self.refs.borrow_mut() = refs;
         *self.diagnostics.borrow_mut() = told_with(diagnostics);
         *self.drawing.borrow_mut() = drawing;
         Ok(cells)
+    }
+}
+
+impl Executor for LocalExecutor {
+    fn session_memory(&self) -> Option<quarb::SessionMemory> {
+        Some(self.session.clone())
+    }
+    fn run(&self, query: &str) -> anyhow::Result<Vec<Cell>> {
+        self.run_on(&self.doc, query)
     }
 
     fn drawing_html(&self) -> Option<String> {
@@ -268,7 +288,12 @@ impl Executor for LocalExecutor {
                 [one] if one.name.is_none() => Doc::open(&one.path, opts)?,
                 many => Doc::mount_specs(many, opts)?,
             };
-            return run_doc(&fresh, query, &self.run_opts()).map(|(cells, _, _, _)| cells);
+            // The live reading runs as any line does. It never went
+            // through the model, so `&N!` of a line that reads a
+            // model's role answered 0; and it kept the cells alone,
+            // so the diagnostics shown after it were the line
+            // before's.
+            return self.run_on(&fresh, query);
         }
         self.run(query)
     }

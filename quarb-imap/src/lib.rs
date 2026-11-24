@@ -39,7 +39,7 @@ pub enum ImapError {
     #[error("imap: {0}")]
     Curl(String),
     #[error("imap target: {0} (expected imap[s]://HOST[:PORT][/FOLDER])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 enum Kind {
@@ -202,7 +202,7 @@ impl ImapAdapter {
         decoding: SourceDecoding,
     ) -> Result<Self, ImapError> {
         if !target.starts_with("imap://") && !target.starts_with("imaps://") {
-            return Err(ImapError::Target(target.to_string()));
+            return Err(ImapError::Target(quarb::target::Quoted::of(target)));
         }
         let (scheme, rest) = target.split_once("://").unwrap();
         let (host, folder) = match rest.split_once('/') {
@@ -211,7 +211,7 @@ impl ImapAdapter {
             None => (rest, None),
         };
         if host.is_empty() {
-            return Err(ImapError::Target(target.to_string()));
+            return Err(ImapError::Target(quarb::target::Quoted::of(target)));
         }
         let (auth, auth_config) = match (
             std::env::var("QUARB_IMAP_USER"),
@@ -523,13 +523,13 @@ impl AstAdapter for ImapAdapter {
         Some(Value::Str(self.body_of(&folder, uid)))
     }
 
-    /// `:::epoch`, `:::uid`; `:::n-messages` on folders.
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["n-messages", "uid", "epoch"]
     }
 
+    /// `:::epoch`, `:::uid`; `:::n-messages` on folders.
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
             "n-messages" => match &self.nodes.borrow()[node.0 as usize].kind {

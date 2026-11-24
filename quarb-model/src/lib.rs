@@ -18,8 +18,8 @@ mod parse;
 
 pub use parse::{
     AliasDecl, AliasKind, AliasRule, EdgeDecl, Label, Model, Mount, NodeDecl, PropertyDecl,
-    PropertyTyping, RefDecl, RelDecl, STATEMENTS, UnitDecl, WeightSpec, parse_model,
-    parse_model_file, resolve_mount_target,
+    PropertyTyping, READINGS, RefDecl, RelDecl, STATEMENTS, UnitDecl, WeightSpec, parse_model,
+    parse_model_file, resolve_mount_target, resolve_option_files,
 };
 
 use quarb::{AstAdapter, NodeId, QueryResult, Value};
@@ -258,6 +258,68 @@ fn index_key(v: &Value) -> Option<String> {
 }
 
 impl<A: AstAdapter> ModelAdapter<A> {
+    /// The links into `node` with each edge's identity, as
+    /// `rows_through` reads the links from it: `base_rows` reads the
+    /// base's own, whole or under one label.
+    fn back_rows_through(
+        &self,
+        node: NodeId,
+        base_rows: &dyn Fn(NodeId) -> Vec<(String, NodeId, Option<NodeId>)>,
+    ) -> Vec<(String, NodeId, Option<NodeId>)> {
+        let f = self.fabric();
+        let plain = |v: &[(String, NodeId)]| {
+            v.iter()
+                .map(|(l, t)| (l.clone(), *t, None))
+                .collect::<Vec<_>>()
+        };
+        let rows = |v: &[(String, NodeId, NodeId)]| {
+            v.iter()
+                .map(|(l, t, r)| (l.clone(), *t, Some(*r)))
+                .collect::<Vec<_>>()
+        };
+        match self.decode(node) {
+            // A value node: the base nodes whose declared ref points
+            // here, its pair edges (undirected), and the far end of
+            // any relation declared toward it.
+            Some((_, v)) if v > 0 => {
+                // a ref's backlink: the far end is the source row
+                let mut out: Vec<(String, NodeId, Option<NodeId>)> = f
+                    .ref_back
+                    .get(&node)
+                    .map(|r| r.iter().map(|(l, s)| (l.clone(), *s, Some(*s))).collect())
+                    .unwrap_or_default();
+                if let Some(e) = f.edge_back.get(&node) {
+                    out.extend(rows(e));
+                }
+                if let Some(rels) = f.rel_back.get(&node) {
+                    out.extend(plain(rels));
+                }
+                out
+            }
+            Some(_) => Vec::new(),
+            // A base node: its own backlinks, the declared refs that
+            // resolve to it (a ref may target any path, so another
+            // mount's row is a target too), and the relations toward it.
+            None => {
+                let mut out: Vec<(String, NodeId, Option<NodeId>)> = base_rows(node)
+                    .into_iter()
+                    .filter(|(l, s, _)| !f.renamed.contains(&(*s, l.clone(), node)))
+                    .collect();
+                if let Some(refs) = f.ref_back.get(&node) {
+                    // the far end is the source row
+                    out.extend(refs.iter().map(|(l, s)| (l.clone(), *s, Some(*s))));
+                }
+                if let Some(rels) = f.rel_back.get(&node) {
+                    out.extend(plain(rels));
+                }
+                if let Some(e) = f.edge_back.get(&node) {
+                    out.extend(rows(e));
+                }
+                out
+            }
+        }
+    }
+
     /// The crosslinks with each edge's identity (spec: Edge rows): a
     /// declared pair edge is its scope row, a declared ref's edge is
     /// the source row whose field it resolves (`$-::no` on the step
@@ -873,10 +935,6 @@ impl<A: AstAdapter> ModelAdapter<A> {
         quarb::record_refusal(format!("the model's query '{query}' is refused: {why}"));
     }
 
-    /// Refuse a label by property (`as ::prop`) where a row's value
-    /// is no text: a label is a name, and a number or a list there
-    /// is a model error, named by its statement and its row. Null or
-    /// missing is no error — that row declares no edge.
     /// A node constructor's path into a container declared later,
     /// and a trait filter in a constructor naming a trait declared
     /// later, are refused at load (spec: Node Constructors, ruling
@@ -916,6 +974,10 @@ impl<A: AstAdapter> ModelAdapter<A> {
         Ok(())
     }
 
+    /// Refuse a label by property (`as ::prop`) where a row's value
+    /// is no text: a label is a name, and a number or a list there
+    /// is a model error, named by its statement and its row. Null or
+    /// missing is no error — that row declares no edge.
     pub fn check_label_properties(&self) -> Result<(), String> {
         let defs = self.seeded_defs();
         let check = |prop: &str, nodes: Vec<NodeId>, statement: String| -> Result<(), String> {
@@ -2168,12 +2230,12 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
             .iter()
             .map(|g| quarb::GraphDeclaration {
                 scope: g.scope.clone(),
-                hop: g.hop.clone(),
+                step: g.step.clone(),
                 measures: g.measures.clone(),
             })
             .collect();
         for d in self.base.graph_declarations() {
-            if !out.iter().any(|o| o.scope == d.scope && o.hop == d.hop) {
+            if !out.iter().any(|o| o.scope == d.scope && o.step == d.step) {
                 out.push(d);
             }
         }
@@ -2182,15 +2244,15 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
         if !self.declares_graph(scope) && nodes.iter().all(|n| self.decode(*n).is_none()) {
-            return self.base.graph_measure(scope, hop, measure, nodes);
+            return self.base.graph_measure(scope, step, measure, nodes);
         }
         let store = self.graph_measures.borrow();
-        let kept = store.get(&(scope.to_string(), hop.to_string(), measure.to_string()))?;
+        let kept = store.get(&(scope.to_string(), step.to_string(), measure.to_string()))?;
         if kept.len() == 1 && nodes.len() != 1 {
             // a table answered once for the scope, keyed by its first node
             return kept.get(nodes.first()?).cloned().map(|t| vec![t]);
@@ -2200,14 +2262,14 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
         values: &[Value],
     ) {
         if !self.declares_graph(scope) && nodes.iter().all(|n| self.decode(*n).is_none()) {
             self.base
-                .store_graph_measure(scope, hop, measure, nodes, values);
+                .store_graph_measure(scope, step, measure, nodes, values);
             return;
         }
         let kept: HashMap<NodeId, Value> = if values.len() == nodes.len() {
@@ -2218,7 +2280,7 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
             return;
         };
         self.graph_measures.borrow_mut().insert(
-            (scope.to_string(), hop.to_string(), measure.to_string()),
+            (scope.to_string(), step.to_string(), measure.to_string()),
             kept,
         );
     }
@@ -2401,10 +2463,6 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         }
     }
 
-    /// The rows' shape and a row's text come from the base for its
-    /// own nodes (a model's `mount` of a CSV builds in the file's
-    /// order as the command line's does; lang's finding 2026-11-06);
-    /// a model's node has neither.
     /// A role's member node stands for the source node it aliases
     /// (identity is intrinsic, ruling 2026-11-06); a container and
     /// an elevated value stand for themselves.
@@ -2447,6 +2505,10 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         Some(surface)
     }
 
+    /// The rows' shape and a row's text come from the base for its
+    /// own nodes (a model's `mount` of a CSV builds in the file's
+    /// order as the command line's does; lang's finding 2026-11-06);
+    /// a model's node has neither.
     fn row_columns(&self, node: NodeId) -> Option<Vec<String>> {
         let base = match self.decode(node) {
             Some((_, v)) if v > 0 => self.aliased(node)?,
@@ -2722,6 +2784,16 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         self.rows_through(node, &|n| self.base.link_rows(n))
     }
 
+    /// A step that names one label hands the label down for the
+    /// base's own links, so a base that reads its links when asked
+    /// reads the one reference the label names; the model's own are
+    /// added as ever, and the engine selects by the label. (The model
+    /// had no keyed read: under any `--model`, `<-manager` read every
+    /// key of the table again.)
+    fn link_rows_by(&self, node: NodeId, label: &str) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.rows_through(node, &|n| self.base.link_rows_by(n, label))
+    }
+
     /// The edges `edges` collects and the graph library reads (spec:
     /// The graph as a table): the declared edges as `link_rows`, the
     /// base's own through its `edge_rows` — the web level's page to
@@ -2731,60 +2803,12 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     }
 
     fn backlink_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
-        let f = self.fabric();
-        let plain = |v: &[(String, NodeId)]| {
-            v.iter()
-                .map(|(l, t)| (l.clone(), *t, None))
-                .collect::<Vec<_>>()
-        };
-        let rows = |v: &[(String, NodeId, NodeId)]| {
-            v.iter()
-                .map(|(l, t, r)| (l.clone(), *t, Some(*r)))
-                .collect::<Vec<_>>()
-        };
-        match self.decode(node) {
-            // A value node: the base nodes whose declared ref points
-            // here, its pair edges (undirected), and the far end of
-            // any relation declared toward it.
-            Some((_, v)) if v > 0 => {
-                // a ref's backlink: the far end is the source row
-                let mut out: Vec<(String, NodeId, Option<NodeId>)> = f
-                    .ref_back
-                    .get(&node)
-                    .map(|r| r.iter().map(|(l, s)| (l.clone(), *s, Some(*s))).collect())
-                    .unwrap_or_default();
-                if let Some(e) = f.edge_back.get(&node) {
-                    out.extend(rows(e));
-                }
-                if let Some(rels) = f.rel_back.get(&node) {
-                    out.extend(plain(rels));
-                }
-                out
-            }
-            Some(_) => Vec::new(),
-            // A base node: its own backlinks, the declared refs that
-            // resolve to it (a ref may target any path, so another
-            // mount's row is a target too), and the relations toward it.
-            None => {
-                let mut out: Vec<(String, NodeId, Option<NodeId>)> = self
-                    .base
-                    .backlink_rows(node)
-                    .into_iter()
-                    .filter(|(l, s, _)| !f.renamed.contains(&(*s, l.clone(), node)))
-                    .collect();
-                if let Some(refs) = f.ref_back.get(&node) {
-                    // the far end is the source row
-                    out.extend(refs.iter().map(|(l, s)| (l.clone(), *s, Some(*s))));
-                }
-                if let Some(rels) = f.rel_back.get(&node) {
-                    out.extend(plain(rels));
-                }
-                if let Some(e) = f.edge_back.get(&node) {
-                    out.extend(rows(e));
-                }
-                out
-            }
-        }
+        self.back_rows_through(node, &|n| self.base.backlink_rows(n))
+    }
+
+    /// `backlink_rows` for one label, as `link_rows_by`.
+    fn backlink_rows_by(&self, node: NodeId, label: &str) -> Vec<(String, NodeId, Option<NodeId>)> {
+        self.back_rows_through(node, &|n| self.base.backlink_rows_by(n, label))
     }
 
     /// Over a base that cannot walk its links back (spec: The adapter
@@ -3095,6 +3119,19 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
             .collect();
         if !base.is_empty() {
             self.base.prefetch_links(&base, dir);
+        }
+    }
+
+    /// The hint of a step that names what it follows, handed down as
+    /// it came: the base fetches that reference alone.
+    fn prefetch_links_by(&self, nodes: &[NodeId], dir: quarb::LinkDir, by: quarb::LinkBy<'_>) {
+        let base: Vec<NodeId> = nodes
+            .iter()
+            .copied()
+            .filter(|n| self.decode(*n).is_none())
+            .collect();
+        if !base.is_empty() {
+            self.base.prefetch_links_by(&base, dir, by);
         }
     }
 
@@ -3460,7 +3497,6 @@ fn quantity_base(v: &Value) -> &str {
     }
 }
 
-/// An unnamed node answers to no written name.
 /// The names a query's root-anchored heads open: `/name` at the
 /// query's start or after an operator, outside string literals and
 /// regex literals.
@@ -3557,6 +3593,7 @@ fn trait_filters(query: &str) -> Vec<String> {
     out
 }
 
+/// An unnamed node answers to no written name.
 fn canonical_none(_name: &str) -> bool {
     false
 }
@@ -3572,11 +3609,6 @@ fn scope_container(scope: &str) -> &str {
     }
 }
 
-/// The role of the nodes a scope path selects: the last *named*
-/// segment of the path (`/posts/*` -> `posts`, `/row` -> `row`).
-/// A base node's own name cannot serve — a relational row is named
-/// by its primary key, which is an identity, not a role — so the
-/// path that selected it supplies the word instead.
 /// A value as a refusal shows it: text quoted, the rest displayed.
 fn held(v: &Value) -> String {
     match v {
@@ -3585,6 +3617,11 @@ fn held(v: &Value) -> String {
     }
 }
 
+/// The role of the nodes a scope path selects: the last *named*
+/// segment of the path (`/posts/*` -> `posts`, `/row` -> `row`).
+/// A base node's own name cannot serve — a relational row is named
+/// by its primary key, which is an identity, not a role — so the
+/// path that selected it supplies the word instead.
 fn scope_role(scope: &str) -> String {
     scope
         .split('/')

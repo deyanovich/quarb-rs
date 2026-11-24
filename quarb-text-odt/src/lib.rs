@@ -369,15 +369,15 @@ impl Styles {
         pick: impl Fn(&'a Style) -> Option<T>,
     ) -> Option<T> {
         let mut cur = Some(name.to_string());
-        let mut hops = 0;
+        let mut followed = 0;
         while let Some(n) = cur {
             let s = map.get(&n)?;
             if let Some(v) = pick(s) {
                 return Some(v);
             }
             cur = s.parent.clone();
-            hops += 1;
-            if hops > 32 {
+            followed += 1;
+            if followed > 32 {
                 return None;
             }
         }

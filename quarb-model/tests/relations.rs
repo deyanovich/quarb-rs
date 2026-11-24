@@ -163,3 +163,88 @@ fn an_aliased_node_forwards_base_provenance() {
     // model:/ derivation stamp.
     assert_eq!(values(&a, "/deploys/deploy[::rev = 'b2']:source"), vec![""]);
 }
+
+/// Under a model a step that names one label reads the base by that
+/// label (the review of 2026-11-23: the model had no keyed read, so
+/// `<-manager` read every key of the table again). What the keyed
+/// read answers under a label is what the whole read answers under
+/// it, for every node and every label, forward and back, over a base
+/// with foreign keys, a declared reference and a relation.
+#[test]
+fn a_one_label_read_under_a_model_is_the_whole_reads_share() {
+    use quarb::AstAdapter;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE depts (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT, city TEXT,
+          manager INTEGER REFERENCES staff(id), dept INTEGER REFERENCES depts(id));
+        INSERT INTO depts VALUES (1, 'press'), (2, 'bindery');
+        INSERT INTO staff VALUES
+          (1, 'Aldus', 'Venice', NULL, 1), (2, 'Froben', 'Basel', 1, 1),
+          (3, 'Plantin', 'Antwerp', 1, 2), (4, 'Elzevir', 'Leiden', 3, 2);
+        "#,
+    )
+    .unwrap();
+    let base = SqliteAdapter::load(&conn).unwrap();
+    let a = ModelAdapter::new(
+        base,
+        parse_model(
+            r#"
+            node /cities/city: /staff/*::city;
+            ref /staff/*::city --> cities as seat;
+            rel /staff/* -> /depts/* [::dept = $$0::id];
+            "#,
+        )
+        .unwrap(),
+    );
+    a.check().unwrap();
+    // every node, three levels down
+    let mut nodes = vec![a.root()];
+    let mut level = vec![a.root()];
+    for _ in 0..3 {
+        level = level.iter().flat_map(|n| a.children(*n)).collect();
+        nodes.extend(level.iter().copied());
+    }
+    let mut labels = 0;
+    for n in nodes {
+        type Rows = Vec<(String, quarb::NodeId, Option<quarb::NodeId>)>;
+        let under = |rows: Rows, label: &str| {
+            let mut kept: Vec<_> = rows.into_iter().filter(|(l, _, _)| l == label).collect();
+            kept.sort();
+            kept
+        };
+        let whole = a.link_rows(n);
+        let back = a.backlink_rows(n);
+        let mut seen: Vec<String> = whole.iter().chain(&back).map(|r| r.0.clone()).collect();
+        seen.sort();
+        seen.dedup();
+        for label in seen {
+            labels += 1;
+            assert_eq!(
+                under(a.link_rows_by(n, &label), &label),
+                under(whole.clone(), &label),
+                "->{label} from {n:?}"
+            );
+            assert_eq!(
+                under(a.backlink_rows_by(n, &label), &label),
+                under(back.clone(), &label),
+                "<-{label} into {n:?}"
+            );
+        }
+    }
+    assert!(labels >= 8, "{labels} labels met");
+    // and the steps that name one answer as they did
+    assert_eq!(
+        values(&a, "/staff/*[::name = 'Aldus']<-manager::name"),
+        vec!["Froben", "Plantin"]
+    );
+    assert_eq!(
+        values(&a, "/staff/*[::name = 'Elzevir']->manager::name"),
+        vec!["Plantin"]
+    );
+    assert_eq!(
+        values(&a, "/staff/*[::name = 'Froben']->seat @| count"),
+        vec!["1"]
+    );
+}

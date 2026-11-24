@@ -313,14 +313,14 @@ fn lists_skipped_beside_values_are_told_once_per_command() {
     );
     // one line for a command however many partitions it ran over,
     // and one per command
-    let (values, told) = outcome("/rows/* | .k($ORD mod 2) @|{.k} sum(--of=::m)");
+    let (values, told) = outcome("/rows/* | .k($THREAD mod 2) @|{.k} sum(--of=::m)");
     assert_eq!(values, ["4", "2"]);
     assert!(
         told.len() == 1 && told[0].contains("sum: 2 values are lists"),
         "{told:?}"
     );
     let (values, told) = outcome(
-        "/rows/* | .k($ORD mod 2) @|{.k} %(s = ($_ | sum(--of=::m)); t = ($_ | max(--of=::m)))",
+        "/rows/* | .k($THREAD mod 2) @|{.k} %(s = ($_ | sum(--of=::m)); t = ($_ | max(--of=::m)))",
     );
     assert_eq!(values, ["%(s = 4; t = 3)", "%(s = 2; t = 2)"]);
     assert_eq!(told.len(), 2, "{told:?}");

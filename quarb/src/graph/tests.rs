@@ -553,12 +553,14 @@ fn siblings() {
     assert!(run("/a/y.txt>*", &t).is_empty()); // no next sibling
 }
 
+/// A node with no children is the test `[:is-leaf]` (the leaf
+/// anchor, `name$`, said it until 0.74: retired, ruling 2026-11-24).
 #[test]
-fn leaf_anchor() {
+fn the_leaf_test() {
     let t = MockTree::sample();
     // 'deep' has a child, so it is not a leaf
-    assert!(run("/b/deep$", &t).is_empty());
-    assert_eq!(run("/b/z.rs$", &t), vec![5]);
+    assert!(run("/b/deep[:is-leaf]", &t).is_empty());
+    assert_eq!(run("/b/z.rs[:is-leaf]", &t), vec![5]);
 }
 
 #[test]
@@ -963,7 +965,7 @@ fn group_predicates_filter_before_reach() {
     // the walked edge is in scope for the group's predicate
     let w = MockTree::weighted();
     assert_eq!(run("//a(->e)+[$-::qty = 12]", &w), vec![6]);
-    // positional predicates refuse
+    // ordinal predicates refuse
     let toks = lex("/a(/b)+[1]").unwrap();
     assert!(parse(&toks).is_err());
 }
@@ -998,7 +1000,7 @@ fn arrived_edges_aggregate() {
         vals("/a | .(@-) | $.", &t),
         vec![Value::list(vec![Value::Str("[child]".into())])]
     );
-    // per-path capsae stay distinct — one final crossing each;
+    // per-path threads stay distinct — one final crossing each;
     // collapsed, identical breadcrumbs are kept once and the
     // crossings aggregate
     assert_eq!(
@@ -1035,7 +1037,7 @@ fn context_accessor_and_inline_pipes() {
         vals("//*.rs | [(@@_:name | count) = 3] @| count", &t),
         vec![Value::Int(3)]
     );
-    // Inline | mirrors per-capsa semantics (list reduction);
+    // Inline | mirrors per-thread semantics (list reduction);
     // inline @| aggregates the threads it is handed, a list held
     // in one thread being one thread as at the top level (ruling
     // 2026-11-22).
@@ -1055,7 +1057,7 @@ fn context_accessor_and_inline_pipes() {
             .to_string()
             .contains("'(@@_:name @| count)': a list written there is one thread")
     );
-    // Capsa-preserving aggregates ride the inline pipe over the
+    // Thread-preserving aggregates ride the inline pipe over the
     // threads the spread hands them.
     assert_eq!(
         vals(
@@ -1136,7 +1138,7 @@ fn trait_negation() {
 fn iteration_pipe() {
     // deep is reached by two weighted crossings: qty [12, 5].
     let t = MockTree::converging();
-    // map: transform each element, capsae unchanged (the two
+    // map: transform each element, threads unchanged (the two
     // routes to deep collapsed into one thread first)
     assert_eq!(
         vals(
@@ -1189,7 +1191,7 @@ fn set_walk_and_exact_walk_on_a_diamond() {
     let t = MockTree::diamond();
     assert_eq!(run("//a(->e)+", &t), vec![2, 3, 6, 6, 2]);
     assert_eq!(run("//a(->e)+ @| collapse", &t), vec![2, 3, 6]);
-    // the proximal marker keeps the equidistant set (ruling 2026-11-07)
+    // the proximal selector keeps the equidistant set (ruling 2026-11-07)
     assert_eq!(run("//a(->e)+?", &t), vec![2, 3]);
     assert_eq!(run("//a(->e)*", &t).len(), 6);
     assert_eq!(run("//a(->e)* @| collapse", &t).len(), 4);
@@ -1225,7 +1227,7 @@ fn set_walk_over_a_lattice_is_polynomial() {
     let t = MockTree::lattice(12);
     assert_eq!(run("/c1(->r|->d)+?", &t).len(), 2);
     assert_eq!(run("/c1(->r|->d)*?", &t).len(), 1);
-    // (the far corner once: the markers answer each node once)
+    // (the far corner once: the selectors answer each node once)
     assert_eq!(run("/c1(->r|->d)+[:name = \"c144\"]?", &t), vec![144]);
     assert!(take_refusal().is_none());
     // every walk is answered otherwise (spec: Expansion paths): the
@@ -1249,7 +1251,7 @@ fn set_walk_over_a_lattice_is_polynomial() {
 #[test]
 fn the_degenerate_name_list_is_the_wildcard() {
     // `/(*)` ≡ `/*` (spec: Name algebra): the plain step, with its
-    // positional predicates and projection; quantified it is the
+    // ordinal predicates and projection; quantified it is the
     // group of one it always was; `(!*)` selects nothing
     let t = MockTree::sample();
     assert_eq!(run("//a/(*)", &t), run("//a/*", &t));
@@ -1537,7 +1539,7 @@ fn the_acyclic_promise_expands_by_node_and_round() {
     // of walks across the 12×12 lattice still meets the frontier
     // bound, promise or no promise. It changes the cost of every
     // node-level reading — a collapsing reducer or a graph table
-    // after the walk, a marker — where the expansion goes by node,
+    // after the walk, a reach selector — where the expansion goes by node,
     // round and arriving edge (one diagonal in flight, 23 at most)
     // instead of by history.
     let t = Promised(MockTree::lattice(12), &["r", "d", "e"]);
@@ -1549,7 +1551,7 @@ fn the_acyclic_promise_expands_by_node_and_round() {
     assert_eq!(run("/c1(->r|->d){20;} @| collapse", &t).len(), 6);
     assert_eq!(run("/c1(->r|->d)+ @| collapse", &t).len(), 143);
     assert!(take_refusal().is_none());
-    // a recording walk reads its capsae, so it keeps every history
+    // a recording walk reads its threads, so it keeps every history
     // and meets the bound as any count does
     match eval(
         &parse(&lex("/c1(->r .(1)|->d .(1)){22} | @. | count").unwrap()).unwrap(),
@@ -1899,7 +1901,7 @@ fn edge_accessor() {
 }
 
 #[test]
-fn headless_hop_is_one_thread_per_edge() {
+fn headless_step_is_one_thread_per_edge() {
     // x.rs (2) has e→deep (6), and e←a (1), e←deep (6): deep is
     // linked both ways, so the headless step reaches it twice — one
     // thread per edge (spec: Expansion paths), the edge context
@@ -1959,7 +1961,7 @@ fn pattern_breadcrumbs() {
 #[test]
 fn per_path_results() {
     // The diamond: two routes from a to deep, each its own
-    // result capsa once the pattern pushes.
+    // result thread once the pattern pushes.
     let t = MockTree::diamond();
     assert_eq!(
         vals(
@@ -2002,7 +2004,7 @@ fn pipelines_and_union() {
         vals("//*.rs:name @| sort @| join(\", \")", &t),
         vec![Value::Str("w.rs, x.rs, z.rs".into())]
     );
-    // per-capsa transform: uppercase each name
+    // per-thread transform: uppercase each name
     assert_eq!(
         vals("//x.rs:name | upper", &t),
         vec![Value::Str("X.RS".into())]
@@ -2040,7 +2042,7 @@ fn predicates() {
     assert_eq!(run("/*[:n-children = 2]", &t), vec![1, 4]);
     // structural condition: root children that have a z.rs child -> b
     assert_eq!(run("/*[/z.rs]", &t), vec![4]);
-    // index predicate: first child of a -> x.rs
+    // ordinal predicate: first child of a -> x.rs
     assert_eq!(run("/a/*[1]", &t), vec![2]);
     // negation: non-leaf children of root -> a, b
     assert_eq!(run("/*[!:is-leaf]", &t), vec![1, 4]);
@@ -2050,11 +2052,11 @@ fn predicates() {
     assert_eq!(run("//*[:depth > 2]", &t), vec![7]);
 }
 
-/// `[n]` selects by position among the step's results (per source
+/// `[n]` selects by ordinal among the step's results (per source
 /// node, as filtered by the brackets to its left) — not by
 /// sibling position, which is `[:index = n]`.
 #[test]
-fn index_predicate_positions_among_hop_results() {
+fn index_predicate_positions_among_step_results() {
     // (root) ├ h ├ p ├ p └ sect ├ title ├ p └ p
     let names = vec![
         None,                 // 0 root
@@ -2105,9 +2107,9 @@ fn index_predicate_positions_among_hop_results() {
     assert_eq!(run("//p[-5]", &t), Vec::<u64>::new());
 }
 
-/// `[a..b]` keeps the inclusive positional span of the step's
-/// results; either end may be omitted or negative, and ends
-/// clamp to the list.
+/// A range of ordinals over the step's results: with an end omitted
+/// it names a side of the list; closed it is the numbers it lists,
+/// each looked up as one ordinal, in that order.
 #[test]
 fn range_predicates() {
     let names = vec![
@@ -2135,12 +2137,21 @@ fn range_predicates() {
     assert_eq!(run("//p[2..3]", &t), vec![3, 6]);
     assert_eq!(run("//p[2..]", &t), vec![3, 6, 7]);
     assert_eq!(run("//p[..2]", &t), vec![2, 3]);
-    assert_eq!(run("//p[2..-1]", &t), vec![3, 6, 7]);
     assert_eq!(run("//p[..-2]", &t), vec![2, 3, 6]);
-    // ends clamp; an empty span selects nothing
+    // a closed range is the ordinals it lists, in their order (ruling
+    // 2026-11-24): backwards, and across zero, where the zero names
+    // nothing (`[2..-1]` was "the second through the last", which is
+    // `[2..]`)
+    assert_eq!(run("//p[3..1]", &t), vec![6, 3, 2]);
+    assert_eq!(run("//p[2..-1]", &t), vec![3, 2, 7]);
+    assert_eq!(run("//p[4..1..-2]", &t), vec![7, 3]);
+    assert_eq!(run("//p[3; 1]", &t), vec![6, 2]);
+    // a side reaches no further than the list; a number past it
+    // names nothing
     assert_eq!(run("//p[..9]", &t), vec![2, 3, 6, 7]);
     assert_eq!(run("//p[5..]", &t), Vec::<u64>::new());
-    assert_eq!(run("//p[3..2]", &t), Vec::<u64>::new());
+    assert_eq!(run("//p[3..2]", &t), vec![6, 3]);
+    assert_eq!(run("//p[3..9]", &t), vec![6, 7]);
     // ranges compose sequentially with filters
     assert_eq!(run("/*[..2][:index > 1]", &t), vec![2]);
     assert_eq!(run("/*[:index > 1][..2]", &t), vec![2, 3]);
@@ -2172,11 +2183,27 @@ fn value_expressions() {
         run("/*[9007199254740993 + 0 = 9007199254740993]", &t),
         vec![1, 4]
     );
-    // division by zero gives inf or nan, both truthy as IEEE floats;
-    // non-numeric operands are null, and null is falsy
-    assert_eq!(run("/*[1 div 0]", &t), run("/*", &t));
-    assert_eq!(run("/*[1 idiv 0]", &t), run("/*", &t));
-    assert_eq!(run("/*[:name * 2]", &t), Vec::<u64>::new());
+    // division by zero gives inf or nan. Alone in a step's brackets
+    // either is a number, and a number picks where the ordinal
+    // equals it (ruling 2026-11-24): no ordinal equals an infinity
+    // or a NaN, so nothing is picked. (Until then a float there was
+    // a truth test, and both kept every node.) In a comparison they
+    // are the IEEE floats they were. Non-numeric operands are null,
+    // and null is falsy.
+    assert_eq!(run("/*[1 div 0]", &t), Vec::<u64>::new());
+    assert_eq!(run("/*[1 idiv 0]", &t), Vec::<u64>::new());
+    assert_eq!(run("/*[1 div 0 > 5]", &t), run("/*", &t));
+    // (arithmetic alone that reads the node is neither an ordinal nor
+    // a test, and is refused when parsed, ruling 2026-11-24; in a
+    // comparison the null it comes to holds for nothing)
+    let refused = parse(&lex("/*[:name * 2]").unwrap()).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("'[:name * 2]' is arithmetic on what the brackets are judging"),
+        "{refused}"
+    );
+    assert_eq!(run("/*[:name * 2 = 1]", &t), Vec::<u64>::new());
     // a glued minus stays a name character: no such property,
     // so the comparison selects nothing (but parses)
     assert_eq!(run("/*[::a-b = 1]", &t), Vec::<u64>::new());
@@ -2194,7 +2221,7 @@ fn value_expression_commands() {
     let t = MockTree::sample();
     // computed topic on one node: x.rs is child 1 of a
     assert_eq!(vals("/a/x.rs | :index * 2", &t), vec![Value::Int(2)]);
-    // a computed column pushed per capsa, then aggregated:
+    // a computed column pushed per thread, then aggregated:
     // indexes 1 and 2 doubled sum to 6
     assert_eq!(
         vals("/* | .double(:index * 2) | $.double @| sum", &t),
@@ -2204,7 +2231,7 @@ fn value_expression_commands() {
     assert_eq!(vals("/a/x.rs | (:index + 1) * 3", &t), vec![Value::Int(6)]);
 }
 
-/// Keyed aggregates reorder or filter capsae by per-capsa keys,
+/// Keyed aggregates reorder or filter threads by per-thread keys,
 /// preserving node identity so later commands keep working.
 /// `@| group(k) | count` runs fused (no member lists built);
 /// it must answer exactly as the two commands do — same counts,
@@ -2233,7 +2260,7 @@ fn fused_group_count_matches_the_two_commands() {
     let recs = vals("//* | .d(:depth) @|{.d} count | %($.d; n = $_)", &t);
     let refs = vals("//* | .d(:depth) @|{.d} %($.d; n = (@@_ | count))", &t);
     assert_eq!(recs, refs);
-    // A filter on the count keeps the fused capsae's registers.
+    // A filter on the count keeps the fused threads's registers.
     assert_eq!(
         vals("//* | .d(:depth) @|{.d} count | [$_ > 1] | $.d", &t),
         vals(
@@ -2256,7 +2283,7 @@ fn keyed_aggregates() {
             Value::Str("z.rs".into()),
         ]
     );
-    // descending via reverse; positional selection takes top-2
+    // descending via reverse; selection by ordinal takes top-2
     assert_eq!(
         vals(
             "//*[:is-leaf] @| sort_by(:name) @| reverse @| [..2] | :name",
@@ -2275,9 +2302,9 @@ fn keyed_aggregates() {
     );
     // extreme-key selection keeps node identity (w.rs is node 7)
     assert_eq!(run("//*[:is-leaf] @| max_by(:depth)", &t), vec![7]);
-    // ... and every tied capsa: both depth-1 nodes
+    // ... and every tied thread: both depth-1 nodes
     assert_eq!(run("//* @| min_by(:depth)", &t), vec![1, 4]);
-    // unique_by keeps the first capsa per distinct key
+    // unique_by keeps the first thread per distinct key
     assert_eq!(run("//* @| unique_by(:depth)", &t), vec![1, 2, 7]);
     // composite keys tie-break
     assert_eq!(
@@ -2286,7 +2313,7 @@ fn keyed_aggregates() {
     );
 }
 
-/// Positional selection (`@| [n]`, whole-context) and per-capsa
+/// Selection by ordinal (`@| [n]`, whole-context) and per-thread
 /// filters (`| [cond]`) as pipeline commands, each on its
 /// doctrinally correct pipe.
 #[test]
@@ -2299,10 +2326,10 @@ fn positional_and_filter_commands() {
         vals("//*.rs @| [..2] | :name", &t),
         vec![Value::Str("x.rs".into()), Value::Str("z.rs".into())]
     );
-    // per-capsa filter: each capsa tested against its node
+    // per-thread filter: each thread tested against its node
     assert_eq!(run("//* | [:is-leaf]", &t), vec![2, 3, 5, 7]);
     assert_eq!(run("//*.rs @| sort_by(:name) | [:depth > 2]", &t), vec![7]);
-    // a position piped onto the topic is retired (ruling 2026-11-21:
+    // an ordinal piped onto the topic is retired (ruling 2026-11-21:
     // after a pipe a bracket is a condition on the thread): refused
     // at the parse, naming the spelling without the pipe and `@| [n]`
     let retired = parse(&lex("//* | [1]").unwrap()).unwrap_err().to_string();
@@ -2325,7 +2352,7 @@ fn positional_and_filter_commands() {
 /// The `@_` snapshot must materialize wherever the command reads
 /// it: inside conditional/match operands, and in keyed-aggregate
 /// keys (a silent `peers: None` there made `@_` null — and a
-/// null key excludes every capsa).
+/// null key excludes every thread).
 #[test]
 fn context_snapshot_in_cond_and_agg_keys() {
     let t = MockTree::sample();
@@ -2337,9 +2364,9 @@ fn context_snapshot_in_cond_and_agg_keys() {
             Value::Str("many".into()),
         ]
     );
-    // Keys (@_ | count) - $ORD = 2, 1, 0 — the minimum is the
-    // third file; with `@_` null every capsa would drop.
-    assert_eq!(run("//*.rs @| min_by((@_ | count) - $ORD)", &t), vec![7]);
+    // Keys (@_ | count) - $THREAD = 2, 1, 0 — the minimum is the
+    // third file; with `@_` null every thread would drop.
+    assert_eq!(run("//*.rs @| min_by((@_ | count) - $THREAD)", &t), vec![7]);
 }
 
 #[test]
@@ -2637,7 +2664,7 @@ fn anchored_operands() {
     // anywhere — true from every candidate.
     assert_eq!(run("/a/*[^//w.rs]", &t), vec![2, 3]);
     // Inline pipe with an anchored head: the whole-tree count,
-    // readable from any capsa.
+    // readable from any thread.
     assert_eq!(
         vals("/a/*[1] | (^//*.rs @| count)", &t),
         vec![Value::Int(3)]
@@ -2676,7 +2703,7 @@ fn outer_correlation() {
         vec![Value::Str("x.rs".into()), Value::Null, Value::Null]
     );
     // The anti-join: a pipeline filter is the WHERE clause,
-    // evaluated under the capsa's witness (null-propagating),
+    // evaluated under the thread's witness (null-propagating),
     // so testing the null slot keeps only the unmatched rows.
     let q = "//*.rs <=>? /a/*[:name = $$0:name] | [!$$1:name]";
     assert_eq!(run(q, &t), vec![5, 7]);
@@ -2809,10 +2836,10 @@ fn contains_and_regex_null_propagate() {
         &Value::Str("one".into()),
         sc
     ));
-    // `=~` against a null pattern doesn't match everything (the
+    // A match against a null pattern doesn't match everything (the
     // bug: Regex::new("") matches any input).
     assert!(!compare(&name, CmpOp::Match, &Value::Null, sc));
-    // `!~` against null is true, mirroring `!=` on null.
+    // The non-match against null is true, mirroring `!=` on null.
     assert!(compare(&name, CmpOp::NotMatch, &Value::Null, sc));
     // A real pattern still matches.
     assert!(compare(
@@ -2878,7 +2905,7 @@ fn nav_command_mode_discipline() {
 
 #[test]
 fn named_groups_push_into_the_register() {
-    // A named group is a capture, read from `%+`; filing it is
+    // A named group is a capture, read from `%+`; pushing it is
     // explicit — `| %+ | .%` pushes every group under its name,
     // seen by the record view and recalled as a register.
     let t = MockTree::sample();
@@ -3074,7 +3101,7 @@ fn mark_array_symmetry() {
     assert_eq!(run("/a . /x.rs | $$./y.txt", &t), vec![3]);
     assert_eq!(run("/a | . | /x.rs | ((.1))/y.txt", &t), vec![3]);
     // Names are references over the same slots: the named mark
-    // is also position 2. (Bare `| (2)` stays the literal 2 —
+    // is also ordinal 2. (Bare `| (2)` stays the literal 2 —
     // digit anchors need a continuation; the bare re-seed
     // spellings are `(.)`, `(@)`, `(@name)`.)
     assert_eq!(
@@ -3120,10 +3147,10 @@ fn numeric_mark_names_refused() {
 #[test]
 fn pushes_return_to_navigation_mode() {
     let t = MockTree::sample();
-    // A computed push files the value (and shows it as the
+    // A computed push pushes the value (and shows it as the
     // topic, as ever) — but the thread is back in navigation
-    // mode: the step is legal, and it rebuilds the capsae with
-    // the filed value safe in the register.
+    // mode: the step is legal, and it rebuilds the threads with
+    // the pushed value safe in the register.
     let vs = vals("/* | .dir(:name) | /*[:name = x.rs] | %.", &t);
     assert_eq!(vs.len(), 1);
     let Value::Record(fields) = &vs[0] else {
@@ -3135,7 +3162,7 @@ fn pushes_return_to_navigation_mode() {
     assert_eq!(vals("/a:name | . | $.", &t), vec![Value::Str("a".into())]);
 }
 
-// ---- capsa provenance: origins on every value ----------------
+// ---- thread provenance: origins on every value ----------------
 
 fn traced(q: &str, t: &MockTree) -> Vec<Traced> {
     eval_traced_prov(&parse(&lex(q).unwrap()).unwrap(), t)
@@ -3185,7 +3212,7 @@ fn provenanced() -> MockTree {
 fn push_records_the_read_node_and_command() {
     let t = MockTree::sample();
     // A push at command 1 reads the node it stands at; the recall
-    // hands the filed value back with that origin.
+    // hands the pushed value back with that origin.
     let rows = traced("/a/* | .n(:name) | $.n", &t);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].node, NodeId(2));
@@ -3256,7 +3283,7 @@ fn a_count_behind_a_descendant_lead_step_streams_and_agrees() {
 #[test]
 fn fork_keeps_the_register_provenance() {
     let t = MockTree::sample();
-    // The cross-capsa scenario: after a step the capsa stands
+    // The cross-thread scenario: after a step the thread stands
     // elsewhere, but the regula still says where it was read.
     let rows = traced("/a/x.rs | .n(:name) | ->ref | $.n", &t);
     assert_eq!(rows[0].node, NodeId(7));
@@ -3557,13 +3584,13 @@ fn attached_read_is_by_node() {
         vals("//*<file> | .:v(:index) | <-ref:.v", &t),
         vec![Value::Null, Value::Null, Value::Null, Value::Int(1)]
     );
-    // A plain push files in the capsa only: nothing is attached,
+    // A plain push goes into the capsa only: nothing is attached,
     // the node read finds nothing.
     assert_eq!(
         vals("//*<file> | .v(:index) | ->ref:.v", &t),
         vec![Value::Null, Value::Null, Value::Null, Value::Null]
     );
-    // The attaching push files in the capsa too, exactly as the
+    // The attaching push goes into the capsa too, exactly as the
     // plain one does.
     assert_eq!(
         vals("//*<file> | .:v(:index) | $.v", &t),
@@ -3670,7 +3697,7 @@ fn attached_read_sees_the_input_snapshot() {
     );
     assert_eq!(vs, vec![Value::Int(9), Value::Int(5)]);
     // Two commands: x.rs attaches a from w.rs's v, w.rs then reads
-    // x.rs's a as b. Without the colon, a is filed but not
+    // x.rs's a as b. Without the colon, a is pushed but not
     // attached, and the read finds nothing.
     assert_eq!(
         vals(
@@ -3963,7 +3990,7 @@ fn graph_pagerank_is_row_aligned_over_the_induced_subgraph() {
 }
 
 #[test]
-fn graph_distance_counts_hops_or_sums_weights_from_the_seeds() {
+fn graph_distance_counts_steps_or_sums_weights_from_the_seeds() {
     let t = MockTree::roads();
     // a -> x.rs, a -> y.txt, x.rs -> deep, y.txt -> deep, deep -> x.rs
     assert_eq!(
@@ -4360,7 +4387,7 @@ fn list_strs(v: &Value) -> Vec<String> {
 }
 
 #[test]
-fn artpoints_and_bridges_read_the_hop_undirected() {
+fn artpoints_and_bridges_read_the_step_undirected() {
     let t = MockTree::roads();
     // the whole roads graph is a cycle a-x-deep-y-a: nothing cuts
     let cut = vals("//a(->e)* @| collapse @| graph:artpoints(->e)", &t);
@@ -4522,32 +4549,32 @@ impl AstAdapter for Declaring {
     fn graph_declarations(&self) -> Vec<crate::GraphDeclaration> {
         vec![crate::GraphDeclaration {
             scope: "//a(->e)*".to_string(),
-            hop: "->e".to_string(),
+            step: "->e".to_string(),
             measures: vec!["kcore".to_string(), "pagerank(--damping=0.5)".to_string()],
         }]
     }
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
         self.asked.set(self.asked.get() + 1);
         let kept = self.kept.borrow();
-        let v = kept.get(&(scope.to_string(), hop.to_string(), measure.to_string()))?;
+        let v = kept.get(&(scope.to_string(), step.to_string(), measure.to_string()))?;
         (v.len() == nodes.len()).then(|| v.clone())
     }
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         _: &[NodeId],
         values: &[Value],
     ) {
         self.kept.borrow_mut().insert(
-            (scope.to_string(), hop.to_string(), measure.to_string()),
+            (scope.to_string(), step.to_string(), measure.to_string()),
             values.to_vec(),
         );
     }
@@ -4594,7 +4621,7 @@ fn a_declared_graph_answers_once_the_context_is_the_scope() {
 // ── draft.191: a predicate on a step operand, reading through a reference ──
 
 #[test]
-fn a_hop_operand_takes_the_walks_predicate() {
+fn a_step_operand_takes_the_walks_predicate() {
     let t = MockTree::roads();
     // the target node as topic: only the edges into deep
     let (_, rows) = table_of("//a(->e)* @| edges(->e[:name = \"deep\"])", &t);
@@ -4940,4 +4967,67 @@ fn round_leaves_what_it_cannot_round() {
         s("#(@(a; b); %(\"x\"; 4.0); %(\"y\"; 5.0))")
     );
     assert_eq!(s("%(a = \"x\"; b = 3) | pow(2)"), s("%(a = \"x\"; b = 9)"));
+}
+
+/// The expansion adapter hands the data's edges through whole (the
+/// review of 2026-11-23): a row's ends under their handles, the
+/// weights of an edge, and the edge rows the graph as a table reads.
+/// It forwarded by hand and left these at the trait's defaults, so a
+/// walk over the data inside an expansion read no weight.
+#[test]
+fn the_expansion_adapter_forwards_the_datas_edges() {
+    use crate::graph::reflect::{ExpansionAdapter, expansion_arbor};
+    let data = MockTree::roads();
+    let ad = ExpansionAdapter::new(expansion_arbor(&[]), &data);
+    // each data node under its handle, by the data's own id
+    let mut handle = std::collections::HashMap::new();
+    let mount = ad
+        .children(ad.root())
+        .into_iter()
+        .find(|c| ad.name(*c).as_deref() == Some("data"))
+        .expect("the data is mounted");
+    let mut level = vec![(mount, data.root())];
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for (tagged, real) in level {
+            handle.insert(real, tagged);
+            next.extend(ad.children(tagged).into_iter().zip(data.children(real)));
+        }
+        level = next;
+    }
+    let under = |rows: Vec<(String, NodeId, Option<NodeId>)>| -> Vec<_> {
+        rows.into_iter()
+            .map(|(l, end, row)| (l, handle[&end], row.map(|r| handle[&r])))
+            .collect()
+    };
+    let mut edges = 0;
+    for (&real, &tagged) in &handle {
+        // the rows from a node: every edge, each end under its handle
+        let rows = ad.link_rows(tagged);
+        assert_eq!(rows, under(data.link_rows(real)), "{real:?}");
+        assert_eq!(ad.edge_rows(tagged), rows, "{real:?}");
+        assert_eq!(ad.link_rows_by(tagged, "e"), rows, "{real:?}");
+        assert_eq!(
+            ad.backlink_rows(tagged),
+            under(data.backlink_rows(real)),
+            "{real:?}"
+        );
+        // the weights are the data's own
+        for (label, end, row) in data.link_rows(real) {
+            let weights = data.edge_weights(real, &label, end, row, true);
+            assert!(!weights.is_empty(), "{real:?} -> {end:?}");
+            assert_eq!(
+                ad.edge_weights(tagged, &label, handle[&end], None, true),
+                weights
+            );
+            edges += 1;
+        }
+    }
+    assert!(edges >= 5, "{edges} edges met");
+    // a node of the expansion arbor has no edge and no weight
+    assert!(ad.link_rows(ad.root()).is_empty());
+    assert!(
+        ad.edge_weights(ad.root(), "e", mount, None, true)
+            .is_empty()
+    );
 }

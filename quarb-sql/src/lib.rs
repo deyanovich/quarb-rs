@@ -68,6 +68,10 @@ use std::fmt::Write as _;
 pub enum SqlError {
     #[error("SQL syntax error: {0}")]
     Syntax(String),
+    /// A Quarb query handed to the exporter that does not parse: the
+    /// parser's own error, which is no syntax error of SQL.
+    #[error("{0}")]
+    Query(String),
     #[error("unsupported SQL construct: {0}")]
     Unsupported(String),
     /// A construct of SQL with no Quarb translation: the diagnostic
@@ -137,7 +141,7 @@ pub enum Refusal {
     Fold,
     /// `unique`: DISTINCT returns rows in no stated order.
     Unique,
-    /// A selection by position.
+    /// A selection by ordinal.
     Take,
     /// A regular expression, a substring test, a LIKE.
     Pattern,
@@ -224,6 +228,27 @@ enum Tok {
     Sym(char),
     /// `<=`, `>=`, `<>`, `!=`
     Op2(String),
+}
+
+impl Tok {
+    /// The token as SQL writes it, for a message.
+    fn written(&self) -> String {
+        match self {
+            Tok::Word(w) | Tok::Num(w) | Tok::Op2(w) => w.clone(),
+            Tok::Str(s) => format!("'{}'", s.replace('\'', "''")),
+            Tok::Sym(c) => c.to_string(),
+        }
+    }
+}
+
+/// What stood where something else was expected, for a message: the
+/// token as written, or the end of the statement. (The messages
+/// printed the token's Rust form, `Some(Word("BETWEEN"))`.)
+fn found<T: std::borrow::Borrow<Tok>>(token: Option<T>) -> String {
+    match token {
+        Some(t) => format!("'{}'", t.borrow().written()),
+        None => "the end of the statement".to_string(),
+    }
 }
 
 fn lex(input: &str) -> Result<Vec<Tok>, SqlError> {
@@ -320,6 +345,13 @@ fn lex(input: &str) -> Result<Vec<Tok>, SqlError> {
             out.push(Tok::Sym(c));
             i += 1;
             continue;
+        }
+        // arithmetic is SQL, with no translation
+        if "+/%".contains(c) {
+            return Err(SqlError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                format!("arithmetic (the '{c}' operator)"),
+            ));
         }
         return Err(SqlError::Syntax(format!("unexpected character '{c}'")));
     }
@@ -431,7 +463,8 @@ impl Parser {
                 Ok(w)
             }
             other => Err(SqlError::Syntax(format!(
-                "expected an identifier, found {other:?}"
+                "expected an identifier, found {}",
+                found(other)
             ))),
         }
     }
@@ -478,7 +511,8 @@ impl Parser {
             }
             Some(Tok::Word(_)) => Ok(Scalar::Col(self.col_ref()?)),
             other => Err(SqlError::Syntax(format!(
-                "expected a value, found {other:?}"
+                "expected a value, found {}",
+                found(other)
             ))),
         }
     }
@@ -557,9 +591,35 @@ impl Parser {
                     other => other.to_string(),
                 }
             }
+            // SQL the translator has no form for, where an operator
+            // is read: a predicate by its word, arithmetic, a call
+            Some(Tok::Word(w))
+                if [
+                    "BETWEEN", "ILIKE", "SIMILAR", "REGEXP", "RLIKE", "GLOB", "MATCH", "OVERLAPS",
+                ]
+                .contains(&w.to_ascii_uppercase().as_str()) =>
+            {
+                return Err(SqlError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    format!("the {} predicate", w.to_ascii_uppercase()),
+                ));
+            }
+            Some(Tok::Sym(c @ ('*' | '-'))) => {
+                return Err(SqlError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    format!("arithmetic (the '{c}' operator)"),
+                ));
+            }
+            Some(Tok::Sym('(')) => {
+                return Err(SqlError::NotTranslated(
+                    d::FUNCTION_NOT_TRANSLATED,
+                    "a function call in a condition".into(),
+                ));
+            }
             other => {
                 return Err(SqlError::Syntax(format!(
-                    "expected an operator, found {other:?}"
+                    "expected an operator, found {}",
+                    found(other)
                 )));
             }
         })
@@ -1208,6 +1268,13 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 let (a, col) = p.agg_call(a)?;
                 let alias = p.kw("AS").then(|| p.ident()).transpose()?;
                 items.push(SelectItem::Agg(a, col, alias));
+            } else if matches!(p.toks.get(p.pos + 1), Some(Tok::Sym('('))) {
+                // a call that is no aggregate: SQL, with no
+                // translation (it was "expected FROM")
+                return Err(SqlError::NotTranslated(
+                    d::FUNCTION_NOT_TRANSLATED,
+                    format!("the {} function", w.to_ascii_uppercase()),
+                ));
             } else {
                 let col = p.col_ref()?;
                 let alias = p.kw("AS").then(|| p.ident()).transpose()?;
@@ -1358,13 +1425,29 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
     if let Some(t) = p.peek() {
         return Err(SqlError::NotTranslated(
             d::CONSTRUCT_NOT_TRANSLATED,
-            format!("trailing SQL after the query ({t:?})"),
+            format!("trailing SQL after the query ('{}')", t.written()),
         ));
     }
     if order_by.is_some() {
         notes.push(
             "ORDER BY: a NULL key sorts last, first under DESC (as PostgreSQL orders it; \
              SQLite and MySQL put it first)"
+                .to_string(),
+        );
+    }
+    // MIN and MAX of a text column: SQL takes the least and the
+    // greatest by its collation, `min` and `max` compare the values
+    // that read as numbers. The translation went ahead unnoted
+    // (`SELECT MAX(name)` answered the one name with a numeric
+    // reading).
+    if items
+        .iter()
+        .any(|i| matches!(i, SelectItem::Agg(Agg::Min | Agg::Max, Some(_), _)))
+    {
+        notes.push(
+            "MIN, MAX: of a text column SQL answers by its collation; Quarb's min and max \
+             compare the values that read as numbers (the text extremes: '@| sort @| [1]', \
+             '@| sort @| [-1]')"
                 .to_string(),
         );
     }
@@ -1489,7 +1572,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
         if !plain_register(&key_name) {
             return Err(SqlError::NotTranslated(
                 d::NAME_NOT_TRANSLATED,
-                format!("the GROUP BY key {key_name:?} (not a plain register name)"),
+                format!("the GROUP BY key {key_name:?} (no plain name for a push)"),
             ));
         }
         write!(q, " | .{key_name}({})", scope.operand(k)?).unwrap();
@@ -1502,7 +1585,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
         if !plain_register(&name) {
             return Err(SqlError::NotTranslated(
                 d::NAME_NOT_TRANSLATED,
-                format!("the aggregate alias {name:?} (not a plain register name)"),
+                format!("the aggregate alias {name:?} (no plain name for a push)"),
             ));
         }
         write!(q, " @|{{.{key_name}}} {} | .{name}", agg_fn(a)).unwrap();
@@ -1538,6 +1621,8 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
         if let Some(n) = &limit {
             write!(q, " @| [..{n}]").unwrap();
         }
+        // the groups as one table (see the plain SELECT below)
+        q.push_str(" @| #");
         return Ok(Translation { query: q, notes });
     } else if items.iter().any(|i| matches!(i, SelectItem::Agg(..))) {
         // Bare aggregates over the whole table.
@@ -1573,6 +1658,7 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
             }
         }
         if distinct {
+            let mut table = false;
             match items.as_slice() {
                 [SelectItem::Star] => {
                     return Err(SqlError::NotTranslated(
@@ -1589,24 +1675,36 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 _ => {
                     let fields = record_fields(&items, &scope)?;
                     write!(q, " | %({}) @| unique", fields.join("; ")).unwrap();
-                    notes.push("the result streams as records (JSONL), not a table".to_string());
+                    table = true;
                 }
             }
             if let Some(n) = &limit {
                 write!(q, " @| [..{n}]").unwrap();
+            }
+            if table {
+                q.push_str(" @| #");
             }
             return Ok(Translation { query: q, notes });
         }
         if let Some(n) = &limit {
             write!(q, " @| [..{n}]").unwrap();
         }
-        if items.len() == 1 && matches!(items[0], SelectItem::Star) {
-            // row nodes as-is
-            notes.push("SELECT *: the result is the row nodes (their locators print)".to_string());
-        } else {
-            let fields = record_fields(&items, &scope)?;
-            write!(q, " | %({})", fields.join("; ")).unwrap();
-            notes.push("the result streams as records (JSONL), not a table".to_string());
+        // The shape of a SELECT's answer (ruling 2026-11-24: "SELECT
+        // translation: table for multiple columns, stream for one
+        // column"): several columns are one table, the rows the path
+        // reaches closed into it with `@| #`, and so is `SELECT *`;
+        // one column is a stream of its values, one for each row, as
+        // `SELECT DISTINCT c` already was. Neither is told of. (The
+        // rows streamed as records with a note, a record of one field
+        // for one column, and `SELECT *` answered the row nodes,
+        // whose locators printed.)
+        match items.as_slice() {
+            [SelectItem::Star] => q.push_str(" | % @| #"),
+            [SelectItem::Col(c, _)] => write!(q, " | {}", scope.operand(c)?).unwrap(),
+            _ => {
+                let fields = record_fields(&items, &scope)?;
+                write!(q, " | %({}) @| #", fields.join("; ")).unwrap();
+            }
         }
         return Ok(Translation { query: q, notes });
     }
@@ -1720,9 +1818,7 @@ fn emit_having(
                 if !plain_register(key_field) {
                     return Err(SqlError::NotTranslated(
                         d::NAME_NOT_TRANSLATED,
-                        format!(
-                            "the group key {key_field:?} in HAVING (not a plain register name)"
-                        ),
+                        format!("the group key {key_field:?} in HAVING (no plain name for a push)"),
                     ));
                 }
                 format!("$.{key_field}")

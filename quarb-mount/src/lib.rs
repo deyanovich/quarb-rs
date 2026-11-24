@@ -1074,7 +1074,7 @@ impl AstAdapter for MountAdapter {
             for d in a.graph_declarations() {
                 out.push(quarb::GraphDeclaration {
                     scope: format!("/{}{}", self.mounts[m].name, d.scope),
-                    hop: d.hop,
+                    step: d.step,
                     measures: d.measures,
                 });
             }
@@ -1085,20 +1085,20 @@ impl AstAdapter for MountAdapter {
     fn graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
     ) -> Option<Vec<Value>> {
         let (m, inner_scope) = self.mount_scope(scope)?;
         let inner = self.inner_nodes(m, nodes)?;
         self.active(m)?
-            .graph_measure(inner_scope, hop, measure, &inner)
+            .graph_measure(inner_scope, step, measure, &inner)
     }
 
     fn store_graph_measure(
         &self,
         scope: &str,
-        hop: &str,
+        step: &str,
         measure: &str,
         nodes: &[NodeId],
         values: &[Value],
@@ -1107,7 +1107,7 @@ impl AstAdapter for MountAdapter {
             && let Some(inner) = self.inner_nodes(m, nodes)
             && let Some(a) = self.active(m)
         {
-            a.store_graph_measure(inner_scope, hop, measure, &inner, values);
+            a.store_graph_measure(inner_scope, step, measure, &inner, values);
         }
     }
 

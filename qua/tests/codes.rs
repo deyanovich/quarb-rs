@@ -15,7 +15,7 @@ fn fixture(tag: &str) -> PathBuf {
     db.execute_batch(
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, born INTEGER);
          INSERT INTO authors VALUES
-           (1, 'Homer', -800), (2, 'Austen', 1775), (3, 'Twain', 1835), (4, 'Gibbon', 1737);
+           (1, 'Homer', -800), (2, 'Austen', 1775), (3, 'Twain', 1835), (4, 'Dante', 1265);
          CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER,
            author_id INTEGER REFERENCES authors(id));
          INSERT INTO books VALUES
@@ -195,7 +195,7 @@ fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
     };
     assert_eq!(
         told(&["/a/* @| nosuch", "deep.json"]),
-        "error SYNTAX (query): parse error: 'nosuch' is not a command ('man' lists the \
+        "error SYNTAX (query): parse error: 'nosuch' is not a command ('qua man' lists the \
          commands) (at character 9)"
     );
     assert_eq!(
@@ -388,10 +388,19 @@ fn the_sql_bridge_answers_as_the_database() {
             .unwrap();
         let (ok, out, err) = run(&dir, &["--sql", sql, "lib.db"]);
         assert!(ok, "{sql}: {err}");
-        // a record prints as %(name = value; …): the values alone
+        // a SELECT of several columns answers one table (ruling
+        // 2026-11-24): its header line, then a row a line, `%(v; …)`;
+        // the values alone
         let mut got: Vec<String> = out
             .lines()
+            .filter(|l| !l.starts_with("#("))
             .map(|l| {
+                let l = l.trim_start();
+                let l = l
+                    .strip_suffix(");")
+                    .or_else(|| l.strip_suffix("))"))
+                    .map_or(l.to_string(), |row| format!("{row})"));
+                let l = l.as_str();
                 match l.strip_prefix("%(").and_then(|l| l.strip_suffix(')')) {
                     Some(fields) => fields
                         .split("; ")

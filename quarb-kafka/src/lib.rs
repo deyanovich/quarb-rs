@@ -56,7 +56,7 @@ pub enum KafkaError {
     #[error(
         "kafka target: {0} (expected kafka://HOST:PORT[,HOST:PORT…][?topics=…&from=…&until=…])"
     )]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// One decoded payload node: a JSON attribute tree or a scalar
@@ -156,7 +156,7 @@ impl KafkaAdapter {
         let rest = target
             .strip_prefix("kafka://")
             .or_else(|| target.strip_prefix("kafka:"))
-            .ok_or_else(|| KafkaError::Target(quarb::target::redact(target)))?;
+            .ok_or_else(|| KafkaError::Target(quarb::target::Quoted::of(target)))?;
         let (brokers, query) = match rest.split_once('?') {
             Some((b, q)) => (b, Some(q)),
             None => (rest, None),
@@ -169,7 +169,7 @@ impl KafkaAdapter {
             Some((percent_decode(user), percent_decode(pass)))
         });
         if brokers.is_empty() {
-            return Err(KafkaError::Target(quarb::target::redact(target)));
+            return Err(KafkaError::Target(quarb::target::Quoted::of(target)));
         }
         let param = |k: &str| {
             query.and_then(|q| {
@@ -181,7 +181,9 @@ impl KafkaAdapter {
             match param(k) {
                 None => Ok(None),
                 Some(s) => parse_bound(&s).map(Some).ok_or_else(|| {
-                    KafkaError::Target(format!("{k}={s}: not an instant or epoch millis"))
+                    KafkaError::Target(quarb::target::Quoted::of(&format!(
+                        "{k}={s}: not an instant or epoch millis"
+                    )))
                 }),
             }
         };
@@ -210,9 +212,9 @@ impl KafkaAdapter {
                 "scram-sha-512" => SaslConfig::ScramSha512(c),
                 "plain" => SaslConfig::Plain(c),
                 other => {
-                    return Err(KafkaError::Target(format!(
+                    return Err(KafkaError::Target(quarb::target::Quoted::of(&format!(
                         "sasl={other}: expected scram-sha-256, scram-sha-512, or plain"
-                    )));
+                    ))));
                 }
             });
         }
@@ -370,10 +372,13 @@ impl KafkaAdapter {
                 .collect(),
             Plan::List(items) => items
                 .into_iter()
-                .map(|f| {
+                // (an item is named by its place, as every list's is:
+                // `quarb::item_name`)
+                .enumerate()
+                .map(|(i, f)| {
                     self.push(Node {
                         kind: Kind::Field { value: f },
-                        name: None,
+                        name: Some(quarb::item_name(i)),
                         parent: Some(node),
                         children: RefCell::new(None),
                     })

@@ -489,9 +489,13 @@ impl Form {
                         *matcher = crate::syntax::parser::matcher_for(&text(value)?, false)
                             .map_err(|e| e.to_string())?;
                     }
-                    (Form::Elem(PathElem::Step(Step { leaf, .. })), "leaf") => {
-                        carries(prop, true)?;
-                        *leaf = value.is_truthy();
+                    // (the leaf anchor is retired, ruling 2026-11-24)
+                    (Form::Elem(PathElem::Step(_)), "leaf") => {
+                        return Err(
+                            "syntax:step: the leaf anchor is retired: build the predicate, \
+                             '[:is-leaf]', beneath the step"
+                                .to_string(),
+                        );
                     }
                     (Form::Elem(PathElem::Group(Group { quant, .. })), "min") => {
                         carries(prop, true)?;
@@ -522,7 +526,29 @@ impl Form {
                     (Form::Command(Command::Func(call)), "name")
                     | (Form::Command(Command::Agg(call)), "name") => {
                         carries(prop, true)?;
-                        call.name = text(value)?;
+                        let name = text(value)?;
+                        // A name the parser refuses as retired is
+                        // refused here, with the parser's pointer:
+                        // the library built a command by any name,
+                        // and a retired one ran (`syntax:cmd(
+                        // "project"; …)`). The record's own name is
+                        // how the tree holds `%(…)`, and stays.
+                        if !matches!(name.as_str(), "rec" | "record")
+                            && let Some(pointer) = crate::syntax::parser::retired_command(&name)
+                        {
+                            return Err(pointer);
+                        }
+                        // A name that is no command is refused here
+                        // too, in the parser's words: the answer is
+                        // checked against the vocabulary as it is
+                        // built, and such a command was built and
+                        // refused only where it was applied.
+                        if !matches!(name.as_str(), "rec" | "record")
+                            && let Some(why) = crate::syntax::parser::names_no_command(&name)
+                        {
+                            return Err(why);
+                        }
+                        call.name = name;
                     }
                     (Form::Operand(Operand::Lit(v)), "value")
                     | (Form::Arg(Arg::Lit(v)), "value") => {
@@ -584,7 +610,7 @@ impl Form {
                                 Predicate::Expr(PredExpr::Truthy(Operand::Lit(Value::Bool(true))))
                             }
                             "index" => Predicate::Index(1),
-                            "range" => Predicate::Range(None, None),
+                            "range" => Predicate::Range(None, None, None),
                             "positions" => Predicate::Positions(Vec::new()),
                             "computed" => Predicate::Computed(Operand::Lit(Value::Null)),
                             other => {
@@ -601,20 +627,29 @@ impl Form {
                             other => return Err(format!("'{other}' is no index")),
                         };
                     }
-                    (Form::Predicate(Predicate::Range(from, _)), "from") => {
+                    (Form::Predicate(Predicate::Range(from, _, _)), "from") => {
                         carries(prop, from.is_some())?;
                         *from = match value {
                             Value::Null => None,
                             Value::Int(i) => Some(*i),
-                            other => return Err(format!("'{other}' is no position")),
+                            other => return Err(format!("'{other}' is no ordinal")),
                         };
                     }
-                    (Form::Predicate(Predicate::Range(_, to)), "to") => {
+                    (Form::Predicate(Predicate::Range(_, to, _)), "to") => {
                         carries(prop, to.is_some())?;
                         *to = match value {
                             Value::Null => None,
                             Value::Int(i) => Some(*i),
-                            other => return Err(format!("'{other}' is no position")),
+                            other => return Err(format!("'{other}' is no ordinal")),
+                        };
+                    }
+                    (Form::Predicate(Predicate::Range(_, _, stride)), "stride") => {
+                        carries(prop, stride.is_some())?;
+                        *stride = match value {
+                            Value::Null => None,
+                            Value::Int(0) => return Err("a range's stride is not zero".into()),
+                            Value::Int(i) => Some(*i),
+                            other => return Err(format!("'{other}' is no stride")),
                         };
                     }
                     // a projection's rung
@@ -639,19 +674,20 @@ impl Form {
                     }
                     (Form::Operand(Operand::Arith { op, .. }), "op") => {
                         carries(prop, true)?;
+                        // The operator as the language writes it,
+                        // and as the reflection reads it of a node
+                        // (`div`, `x`): the node's own `op` was
+                        // refused here, and the refusal offered `/`,
+                        // which the language reads as a step. `/`
+                        // stays read, for the macros written with it.
                         *op = match text(value)?.as_str() {
-                            "+" => ArithOp::Add,
-                            "-" => ArithOp::Sub,
-                            "-." => ArithOp::Monus,
-                            "*" => ArithOp::Mul,
                             "/" => ArithOp::Div,
-                            "idiv" => ArithOp::IDiv,
-                            "mod" => ArithOp::Mod,
-                            other => {
-                                return Err(format!(
-                                    "'{other}' is no arithmetic operator (+, -, -., *, /, idiv, mod)"
-                                ));
-                            }
+                            other => ArithOp::from_symbol(other).ok_or_else(|| {
+                                format!(
+                                    "'{other}' is no arithmetic operator (+, -, -., *, div, idiv, \
+                                     mod, x)"
+                                )
+                            })?,
                         };
                     }
                     (Form::Operand(Operand::Concat { mode, .. }), "item") => {
@@ -755,22 +791,7 @@ fn axis_from_spelling(s: &str) -> Result<Axis, String> {
 
 /// The comparison an overwrite spells.
 fn cmp_from_spelling(s: &str) -> Result<CmpOp, String> {
-    Ok(match s {
-        "=" => CmpOp::Eq,
-        "!=" => CmpOp::Ne,
-        "<" => CmpOp::Lt,
-        "<=" => CmpOp::Le,
-        ">" => CmpOp::Gt,
-        ">=" => CmpOp::Ge,
-        "==" => CmpOp::Match,
-        "!==" => CmpOp::NotMatch,
-        "*=" => CmpOp::Contains,
-        "<<=" => CmpOp::Within,
-        ">>=" => CmpOp::Encloses,
-        "!<<=" => CmpOp::NotWithin,
-        "!>>=" => CmpOp::NotEncloses,
-        other => return Err(format!("'{other}' is no comparison operator")),
-    })
+    CmpOp::from_symbol(s).ok_or_else(|| format!("'{s}' is no comparison operator"))
 }
 
 /// The register reference an overwrite or a constructor spells.

@@ -37,6 +37,7 @@
 //! `gitlab:PATH` to anchor a group, project, or user namespace.
 //! `QUARB_GLAB` overrides the binary.
 
+use quarb::base64_decode;
 use quarb::temporal::parse_iso;
 use quarb::{AstAdapter, NodeId, Value};
 use serde_json::Value as Json;
@@ -50,7 +51,7 @@ pub enum GitlabError {
     #[error("glab: {0}")]
     Glab(String),
     #[error("gitlab target: {0} (expected gitlab:[PATH])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A project's fixed sections.
@@ -184,31 +185,6 @@ fn json_scalar(v: &Json) -> Option<Value> {
     }
 }
 
-/// Standard base64 (the files API's encoding).
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut acc: u32 = 0;
-    let mut bits = 0;
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return None,
-        };
-        acc = (acc << 6) | v as u32;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-        }
-    }
-    Some(out)
-}
-
 /// The role name for a GitLab access level.
 fn role_name(level: i64) -> &'static str {
     match level {
@@ -246,7 +222,7 @@ impl GitlabAdapter {
     pub fn connect(target: &str) -> Result<Self, GitlabError> {
         let anchor = target
             .strip_prefix("gitlab:")
-            .ok_or_else(|| GitlabError::Target(target.to_string()))?;
+            .ok_or_else(|| GitlabError::Target(quarb::target::Quoted::of(target)))?;
         let glab = std::env::var("QUARB_GLAB").unwrap_or_else(|_| "glab".to_string());
         let adapter = GitlabAdapter {
             glab,

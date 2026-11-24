@@ -41,7 +41,7 @@ pub enum BigqueryError {
     #[error("bigquery: {0}")]
     Api(String),
     #[error("bigquery target: {0} (expected bigquery://PROJECT/DATASET[?account=EMAIL])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A parsed `bigquery://PROJECT/DATASET[?account=EMAIL]` target.
@@ -55,16 +55,16 @@ struct Target {
 fn parse_target(target: &str) -> Result<Target, BigqueryError> {
     let rest = target
         .strip_prefix("bigquery://")
-        .ok_or_else(|| BigqueryError::Target(target.to_string()))?;
+        .ok_or_else(|| BigqueryError::Target(quarb::target::Quoted::of(target)))?;
     let (path, query) = match rest.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
     let (project, dataset) = path
         .split_once('/')
-        .ok_or_else(|| BigqueryError::Target(target.to_string()))?;
+        .ok_or_else(|| BigqueryError::Target(quarb::target::Quoted::of(target)))?;
     if project.is_empty() || dataset.is_empty() || dataset.contains('/') {
-        return Err(BigqueryError::Target(target.to_string()));
+        return Err(BigqueryError::Target(quarb::target::Quoted::of(target)));
     }
     let account = query.and_then(|q| {
         q.split('&')

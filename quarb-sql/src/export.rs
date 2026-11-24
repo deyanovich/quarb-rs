@@ -8,8 +8,8 @@
 //!
 //! The translatable subset mirrors the importer: `/table/*`
 //! branches with predicates (→ `WHERE`), witness joins (`<=>` with
-//! `$*1` equality → `JOIN ... ON`, remaining conditions → `WHERE`,
-//! `$*k` select fields qualified), `rec(...)` select lists,
+//! `$$1` equality → `JOIN ... ON`, remaining conditions → `WHERE`,
+//! `$$k` select fields qualified), `%(…)` select lists,
 //! whole-table and grouped aggregates (`GROUP BY`, a filter after
 //! the reduction → `HAVING`), `sort_by`/`reverse`/`top` →
 //! `ORDER BY`/`LIMIT`, `@| [..n]` → `LIMIT`, and single-column
@@ -34,31 +34,9 @@ use quarb::{AstAdapter, NodeId, Value};
 
 /// Translate a Quarb query to a SQL `SELECT` statement.
 pub fn export(quarb: &str) -> Result<Translation, SqlError> {
-    refuse_marker(quarb)?;
-    let arbor =
-        QueryArbor::parse(quarb).map_err(|e| SqlError::Syntax(format!("parsing Quarb: {e}")))?;
+    let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
     refuse_groups(&arbor)?;
-    let mut ex = Exporter {
-        arbor,
-        notes: Vec::new(),
-        strict: false,
-        dialect: None,
-        from_table: String::new(),
-        join_on_cols: Vec::new(),
-        join_table: None,
-        join_every: false,
-        column_types: ColumnTypes::default(),
-        from_sql: String::new(),
-        join_sql: None,
-        in_on: false,
-        order: PlanOrder::default(),
-        aggregate: false,
-        keyed_hops: false,
-        from_marks: Vec::new(),
-        join_marks: Vec::new(),
-        join_alias: None,
-        sums: Vec::new(),
-    };
+    let mut ex = Exporter::new(arbor, false, None, false);
     let query = ex.query()?;
     Ok(Translation {
         query,
@@ -86,28 +64,6 @@ fn mismatch(word: Refusal, reason: String) -> SqlError {
     }
 }
 
-/// The exporter rewrites `__LEFT__` (the join's left table) and
-/// `__AGG__` (the HAVING aggregate) as internal placeholders.
-/// Query text containing either marker would be rewritten inside
-/// its own string literals — and could spoof the emitted SQL — so
-/// such queries stay on the scan path.
-fn refuse_marker(quarb: &str) -> Result<(), SqlError> {
-    for marker in ["__LEFT__", "__AGG__"] {
-        if quarb.contains(marker) {
-            return Err(not_pushed(
-                Refusal::Name,
-                format!("query text contains the reserved marker \"{marker}\""),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// A pushdown plan: SQL whose execution is provably identical to
-/// the Quarb query's — plus the table whose primary key must order
-/// the rows (`None` for a single aggregate row, where order is
-/// moot). The driver appends the `ORDER BY`, since the key lives in
-/// its catalog.
 /// A sum or a mean over a column, as a plan's statement writes it
 /// (`text`: `SUM(unit_price)`). The engine adds a float column by
 /// the careful sum, in key order; SQLite adds the same way, and its
@@ -134,6 +90,25 @@ pub struct FloatSum {
     pub order: Vec<(String, String)>,
 }
 
+/// The refusal of a reducer over a read that is null where the value
+/// before it is (`| ::a | ::b @| sum`): the statement says such a
+/// read row by row, and a pushed reducer is planned by the column it
+/// folds.
+fn read_under_null_reduced(reducer: &str) -> SqlError {
+    not_pushed(
+        Refusal::Reducer,
+        format!(
+            "'{reducer}' over a read that is null where the value before it is ('| ::a | ::b': \
+             reduce the read alone, '| ::b @| {reducer}')"
+        ),
+    )
+}
+
+/// A pushdown plan: SQL whose execution is provably identical to
+/// the Quarb query's — plus the table whose primary key must order
+/// the rows (`None` for a single aggregate row, where order is
+/// moot). The driver appends the `ORDER BY`, since the key lives in
+/// its catalog.
 pub struct Pushdown {
     pub sql: String,
     /// The plan's sums and means over a column, for a source that
@@ -335,31 +310,9 @@ pub fn pushdown(quarb: &str, dialect: Option<Dialect>) -> Option<Pushdown> {
 /// [`pushdown`], keeping the refusal: the error names the first
 /// construct that kept the query on the scan path.
 pub fn pushdown_explained(quarb: &str, dialect: Option<Dialect>) -> Result<Pushdown, SqlError> {
-    refuse_marker(quarb)?;
-    let arbor =
-        QueryArbor::parse(quarb).map_err(|e| SqlError::Syntax(format!("parsing Quarb: {e}")))?;
+    let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
     refuse_groups(&arbor)?;
-    let mut ex = Exporter {
-        arbor,
-        notes: Vec::new(),
-        strict: true,
-        dialect,
-        from_table: String::new(),
-        join_on_cols: Vec::new(),
-        join_table: None,
-        join_every: false,
-        column_types: ColumnTypes::default(),
-        from_sql: String::new(),
-        join_sql: None,
-        in_on: false,
-        order: PlanOrder::default(),
-        aggregate: false,
-        keyed_hops: false,
-        from_marks: Vec::new(),
-        join_marks: Vec::new(),
-        join_alias: None,
-        sums: Vec::new(),
-    };
+    let mut ex = Exporter::new(arbor, true, dialect, false);
     let sql = ex.query()?;
     let order_table = if ex.aggregate && !ex.order.groups {
         None
@@ -741,8 +694,8 @@ pub struct Partial {
 /// predicates translate strictly and the rest of the query provably
 /// cannot observe the filtering. The gates, each with its reason:
 /// a single `/table/*` branch with no correlations (other shapes
-/// address other data); only the *leading* run of expression
-/// predicates pushes (a positional predicate before an expression
+/// address other data); only the *leading* run of conditional
+/// predicates pushes (an ordinal predicate before a conditional
 /// one sees unfiltered rows on the scan path); the table's name
 /// appears exactly once among the query's steps (a second reach —
 /// `^`-anchored subcontexts, self-references — would see the
@@ -781,33 +734,11 @@ pub fn partial_pushdown_keyed(quarb: &str, dialect: Option<Dialect>) -> Result<P
 fn partial_pushdown_with(
     quarb: &str,
     dialect: Option<Dialect>,
-    keyed_hops: bool,
+    keyed_steps: bool,
 ) -> Result<Partial, SqlError> {
-    refuse_marker(quarb)?;
-    let arbor =
-        QueryArbor::parse(quarb).map_err(|e| SqlError::Syntax(format!("parsing Quarb: {e}")))?;
+    let arbor = QueryArbor::parse(quarb).map_err(|e| SqlError::Query(e.to_string()))?;
     refuse_groups(&arbor)?;
-    let mut ex = Exporter {
-        arbor,
-        notes: Vec::new(),
-        strict: true,
-        dialect,
-        from_table: String::new(),
-        join_on_cols: Vec::new(),
-        join_table: None,
-        join_every: false,
-        column_types: ColumnTypes::default(),
-        from_sql: String::new(),
-        join_sql: None,
-        in_on: false,
-        order: PlanOrder::default(),
-        aggregate: false,
-        keyed_hops,
-        from_marks: Vec::new(),
-        join_marks: Vec::new(),
-        join_alias: None,
-        sums: Vec::new(),
-    };
+    let mut ex = Exporter::new(arbor, true, dialect, keyed_steps);
     ex.partial()
 }
 
@@ -879,9 +810,9 @@ struct Exporter {
     /// The adapter reads steps by key (the pushed-down WHERE filters
     /// the table's listing only), so crosslinks and resolutions are
     /// safe beside the prefilter.
-    keyed_hops: bool,
+    keyed_steps: bool,
     /// The names the driver's rows are marked under (`/tracks/* .t`)
-    /// and the names the joined expression files its witness under
+    /// and the names the joined expression marks its witness under
     /// (`<=> /albums/*[…] .al`): `$$.t::col` is the FROM table's
     /// column, `$$.al::col` the joined table's.
     from_marks: Vec<String>,
@@ -896,6 +827,35 @@ struct Exporter {
 }
 
 impl Exporter {
+    /// An exporter over a reflected query: the display translation
+    /// (`strict` false) or a plan a database runs, in a dialect, with
+    /// steps read by a key where the adapter reads them so. Every
+    /// other field starts empty. (The literal was written three
+    /// times, and a field added to the exporter in three places.)
+    fn new(arbor: QueryArbor, strict: bool, dialect: Option<Dialect>, keyed_steps: bool) -> Self {
+        Exporter {
+            arbor,
+            notes: Vec::new(),
+            strict,
+            dialect,
+            from_table: String::new(),
+            join_on_cols: Vec::new(),
+            join_table: None,
+            join_every: false,
+            column_types: ColumnTypes::default(),
+            from_sql: String::new(),
+            join_sql: None,
+            in_on: false,
+            order: PlanOrder::default(),
+            aggregate: false,
+            keyed_steps,
+            from_marks: Vec::new(),
+            join_marks: Vec::new(),
+            join_alias: None,
+            sums: Vec::new(),
+        }
+    }
+
     fn kids(&self, n: NodeId, kind: &str) -> Vec<NodeId> {
         self.arbor
             .children(n)
@@ -942,7 +902,7 @@ impl Exporter {
         if branches.len() != 1 {
             return Err(not_pushed(Refusal::Union, "a branch union".into()));
         }
-        let (table, preds) = self.table_branch_lead(branches[0], self.keyed_hops)?;
+        let (table, preds) = self.table_branch_lead(branches[0], self.keyed_steps)?;
 
         // Whole-query gates.
         let all = self.walk_all(root);
@@ -971,7 +931,7 @@ impl Exporter {
                                     && first != table
                                     && first.chars().all(|c| c.is_alphanumeric() || c == '_')
                             });
-                        let safe = self.keyed_hops
+                        let safe = self.keyed_steps
                             && if scope.is_empty() {
                                 axis != "=>"
                             } else {
@@ -1008,15 +968,15 @@ impl Exporter {
             ));
         }
 
-        // The leading run of expression predicates. Strict
+        // The leading run of conditional predicates. Strict
         // translation first; a predicate the strict translator
         // refuses tries the relaxed prefilter ladder — superset
         // semantics: the fetched set may hold extra rows, because
         // the caller re-runs the ORIGINAL query, which re-applies
         // every predicate; it must never lose a matching row. An
         // untranslatable predicate is skipped, not fatal — a
-        // shorter conjunction is still a superset filter. A
-        // positional predicate (index/range) ends the run:
+        // shorter conjunction is still a superset filter. An
+        // ordinal predicate (index/range) ends the run:
         // predicates after it filter a positionally-selected
         // subsequence.
         let mut conds = Vec::new();
@@ -1036,7 +996,7 @@ impl Exporter {
         if conds.is_empty() {
             return Err(not_pushed(
                 Refusal::Nothing,
-                "no leading expression predicates to push".into(),
+                "no leading conditional predicates to push".into(),
             ));
         }
         Ok(Partial {
@@ -1046,7 +1006,7 @@ impl Exporter {
         })
     }
 
-    /// The relaxed prefilter for one refused expression predicate:
+    /// The relaxed prefilter for one refused conditional predicate:
     /// the AND of whatever conjuncts translate, each a superset of
     /// the rows its Quarb counterpart keeps. None when nothing
     /// does — the predicate stays entirely on the engine.
@@ -1419,9 +1379,6 @@ impl Exporter {
         }
     }
 
-    /// [`json_path`], loosened for existence: the projection may
-    /// be absent (a bare structural path) as well as the bare
-    /// `::`.
     /// Whether a JSON path under a column reads the column as JSON
     /// on the strength of its declaration alone: the column step
     /// (the first step) carries no `<json>` trait. Such a column is
@@ -1429,13 +1386,13 @@ impl Exporter {
     /// trait the graft is declared on the step and holds on both
     /// roads.
     fn note_json_column(&mut self, o: NodeId, col: &str) {
-        let declared_on_hop = self.kids(o, "step").first().is_some_and(|s| {
+        let declared_on_step = self.kids(o, "step").first().is_some_and(|s| {
             self.kids(*s, "trait").iter().any(|t| {
                 matches!(self.prop(*t, "alts"), Some(Value::List(alts))
                     if alts.iter().any(|a| matches!(a, Value::Str(x) if x == "json")))
             })
         });
-        if !declared_on_hop && !self.column_types.json.iter().any(|c| c == col) {
+        if !declared_on_step && !self.column_types.json.iter().any(|c| c == col) {
             self.column_types.json.push(col.to_string());
         }
         // The child form (the bare `::`, or no projection): what the
@@ -1448,6 +1405,9 @@ impl Exporter {
         }
     }
 
+    /// [`json_path`], loosened for existence: the projection may
+    /// be absent (a bare structural path) as well as the bare
+    /// `::`.
     fn json_path_loose(&self, o: NodeId) -> Option<(String, Vec<String>)> {
         if self.json_path(o).is_some() {
             return self.json_path(o);
@@ -1730,8 +1690,8 @@ impl Exporter {
                     "a mark before the rows (SQL sees tables and rows)".into(),
                 ));
             }
-            // (a mark with no name is read by position alone, and
-            // a read by position is not translated)
+            // (a mark with no name is read by ordinal alone, and
+            // a read by ordinal is not translated)
             if let Some(Value::Str(n)) = self.prop(*k, "name") {
                 names.push(n);
             }
@@ -1739,7 +1699,7 @@ impl Exporter {
         Ok(names)
     }
 
-    /// A path operand read through the capsa's node side (`$$.al`,
+    /// A path operand read through the thread's node side (`$$.al`,
     /// `$$.2`, `((@))`): the mark's name where the anchor is one
     /// mark by name, and whether it is any mark anchor at all.
     fn mark_anchor(&self, o: NodeId) -> (Option<String>, bool) {
@@ -1768,7 +1728,7 @@ impl Exporter {
         if self.prop_s(p, "kind") != "expr" {
             return Err(not_pushed(
                 Refusal::Take,
-                "a positional predicate on rows (SQL rows are unordered; ORDER BY + LIMIT)".into(),
+                "an ordinal predicate on rows (SQL rows are unordered; ORDER BY + LIMIT)".into(),
             ));
         }
         let parts: Vec<String> = self
@@ -2142,6 +2102,21 @@ impl Exporter {
                             }
                             ("text", false) => &mut self.column_types.text,
                             (_, true) => &mut self.column_types.numeric,
+                            // A boolean or a quantity against a
+                            // column: to the engine a number never
+                            // equals a boolean, and a database reads
+                            // `true` as 1 (`[::flag = true]` pushed
+                            // answered the rows holding 1, the scan
+                            // none); a quantity has no SQL form.
+                            (kind, false) if self.strict => {
+                                return Err(mismatch(
+                                    Refusal::Type,
+                                    format!(
+                                        "a {kind} literal against a column (a database \
+                                         compares it its own way)"
+                                    ),
+                                ));
+                            }
                             (_, false) => continue,
                         };
                         if !list.contains(&column) {
@@ -2159,9 +2134,16 @@ impl Exporter {
                 // the NULL rows Quarb keeps).
                 if self.kind(kids[1]) == "pattern" {
                     if op.as_str() != "=" {
+                        // the operator as it is written beside a
+                        // pattern, `==` and `!==` (the reflected one
+                        // was printed, and the reader sent to `=`)
+                        let written = match op.as_str() {
+                            "!=" => "!==".to_string(),
+                            other => other.to_string(),
+                        };
                         return Err(not_pushed(
                             Refusal::Pattern,
-                            format!("a pattern literal on '{op}' (only '=' pushes)"),
+                            format!("a pattern literal on '{written}' (only '==' pushes)"),
                         ));
                     }
                     // PostgreSQL's LIKE is case-sensitive under its
@@ -2291,7 +2273,9 @@ impl Exporter {
                     // two columns says the second case too. (It was
                     // pushed as the bare `a = b`, which dropped the
                     // row where both are NULL.)
-                    "=" if self.strict && !keyed && nullable.len() == 2 => {
+                    // (the shown translation writes it too: ruling
+                    // 2026-11-24, an exact form is the translation)
+                    "=" if !keyed && nullable.len() == 2 => {
                         format!("({l} = {r} OR ({l} IS NULL AND {r} IS NULL))")
                     }
                     "=" => format!("{l} = {r}"),
@@ -2299,7 +2283,10 @@ impl Exporter {
                     // and fails for two NULLs; SQL's `<>` is UNKNOWN
                     // for either. The plan adds the cases `<>` leaves
                     // out, in SQL every engine reads.
-                    "!=" if self.strict && !keyed => match nullable.as_slice() {
+                    // (The shown translation kept the bare `<>` with
+                    // a note of the rows it drops; it writes the
+                    // exact form now, as the plan does.)
+                    "!=" if !keyed => match nullable.as_slice() {
                         [] => format!("{l} <> {r}"),
                         [one] => format!("({l} <> {r} OR {one} IS NULL)"),
                         _ => format!(
@@ -2307,17 +2294,7 @@ impl Exporter {
                              NULL AND {r} IS NULL))"
                         ),
                     },
-                    "!=" if self.strict => format!("{l} <> {r}"),
-                    "!=" => {
-                        // The display translation keeps `<>` and
-                        // notes the divergence.
-                        self.notes.push(
-                            "'!=' → '<>': Quarb keeps rows whose column is NULL; \
-                             SQL's '<>' drops them (use '!= null' for IS NOT NULL)"
-                                .to_string(),
-                        );
-                        format!("{l} <> {r}")
-                    }
+                    "!=" => format!("{l} <> {r}"),
                     "<" | "<=" | ">" | ">=" => format!("{l} {op} {r}"),
                     // SQLite's instr is a substring test by bytes,
                     // case and all, as `*=` is; the column is a text
@@ -2376,7 +2353,7 @@ impl Exporter {
                             .replace('\'', "''");
                         format!("{l} LIKE '%{pat}%' ESCAPE '\\'")
                     }
-                    "==" | "!==" | "=~" | "!~" => {
+                    "==" | "!==" => {
                         return Err(mismatch(
                             Refusal::Pattern,
                             "regex matching means a different REGEXP engine per \
@@ -2471,7 +2448,7 @@ impl Exporter {
                     let Some(name) = named else {
                         return Err(not_pushed(
                             Refusal::State,
-                            "a mark read by position, or of several marks".into(),
+                            "a mark read by ordinal, or of several marks".into(),
                         ));
                     };
                     if self.join_marks.contains(&name) {
@@ -2663,7 +2640,7 @@ impl Exporter {
             other => Err(not_pushed(
                 Refusal::State,
                 format!(
-                    "the '{other}' operand (registers, topics, and captures are Quarb-side state)"
+                    "the '{other}' operand (pushed values, topics and captures are Quarb-side state)"
                 ),
             )),
         }
@@ -2685,16 +2662,6 @@ impl Exporter {
         }
     }
 
-    /// The column a plain column operand names (`::col`, `$*1::col`):
-    /// a path without a step, or a context reference, projecting a
-    /// named property.
-    /// A numeric reducer (`sum`, `mean`, `min`, `max`) pushed over a
-    /// column is the scan's only on a numeric-typed column: the
-    /// scan lifts unit text (`'18 parasang'` under a declared unit)
-    /// to quantities and orders texts as texts, where SQL sums a
-    /// text column by its leading digits and orders it by
-    /// collation. Recorded for the caller's catalog as a
-    /// comparison's assumption is.
     /// The column a reducer folds: assumed numeric, and noted where
     /// the reducer is a sum or a mean over a column by its name
     /// ([`FloatSum`]).
@@ -2721,6 +2688,13 @@ impl Exporter {
         sql
     }
 
+    /// A numeric reducer (`sum`, `mean`, `min`, `max`) pushed over a
+    /// column is the scan's only on a numeric-typed column: the
+    /// scan lifts unit text (`'18 parasang'` under a declared unit)
+    /// to quantities and orders texts as texts, where SQL sums a
+    /// text column by its leading digits and orders it by
+    /// collation. Recorded for the caller's catalog as a
+    /// comparison's assumption is.
     fn assume_numeric(&mut self, column: Option<String>) {
         if !self.strict {
             return;
@@ -2746,6 +2720,9 @@ impl Exporter {
         }
     }
 
+    /// The column a plain column operand names (`::col`, `$$1::col`):
+    /// a path without a step, or a context reference, projecting a
+    /// named property.
     fn column_operand(&self, o: NodeId) -> Option<String> {
         match self.kind(o).as_str() {
             "path" if self.kid(o, "step").is_none() => {}
@@ -2905,7 +2882,7 @@ impl Exporter {
         Ok(format!("\"{}\"", name.replace('"', "\"\"")))
     }
 
-    /// Split a joined-side predicate: `col = $*1::col2` equalities
+    /// Split a joined-side predicate: `col = $$1::col2` equalities
     /// become the ON condition; everything else the WHERE.
     /// `ltable` and `rtable` are the tables' SQL renderings.
     fn split_join_pred(
@@ -2918,7 +2895,7 @@ impl Exporter {
         if self.prop_s(p, "kind") != "expr" {
             return Err(not_pushed(
                 Refusal::Take,
-                "a positional predicate on the joined side".into(),
+                "an ordinal predicate on the joined side".into(),
             ));
         }
         // Flatten top-level ANDs; each conjunct routes to ON or
@@ -3018,6 +2995,15 @@ impl Exporter {
         // spelling plans as the piped one: `/t/*::col @| max` is
         // `/t/* | ::col @| max` (it was refused as a reducer "over
         // row nodes", with a hint to write the piped form).
+        // The pending value is the thread's topic, in value mode: a
+        // bare projection read after it is null where it is (spec:
+        // Projectors, "a read on a null topic later in a pipeline is
+        // null"). A record is never null, and a push returns the
+        // thread to navigation mode, where the read is the node's.
+        let mut topic_live = projected.is_some();
+        // The pending value is such a read, said row by row in the
+        // statement: no plain column for a reducer's plan.
+        let mut read_under_null = false;
         let (mut pending_col, mut pending_name) = match projected {
             Some((col, name)) => (Some(col), Some(name)),
             None => (None, None),
@@ -3036,16 +3022,73 @@ impl Exporter {
             let s = commands[i];
             match self.kind(s).as_str() {
                 "expr" => {
+                    // After a reduction the thread holds the reduced
+                    // value and stands on no row: an expression there
+                    // is the engine's. (After a fold it was dropped
+                    // from the statement unread.)
+                    if self.aggregate || grouped.is_some() {
+                        return Err(not_pushed(
+                            Refusal::Reducer,
+                            "an expression after a reducer or a fold (the thread stands on \
+                             no row there)"
+                                .into(),
+                        ));
+                    }
                     let kids = self.arbor.children(s);
-                    pending_col = Some(self.operand(kids[0], join.map(|(l, _)| l))?);
-                    pending_name = self.column_operand(kids[0]);
+                    let read = self.operand(kids[0], join.map(|(l, _)| l))?;
+                    // a projection alone at the cursor, no step
+                    // before it
+                    let bare = self.kind(kids[0]) == "path"
+                        && self.kid(kids[0], "step").is_none()
+                        && self.kid(kids[0], "projection").is_some();
+                    match pending_col.take() {
+                        // (The column was read on every row:
+                        // `/t/*::grp | ::name` answered the name of
+                        // a row whose grp is NULL, where the scan
+                        // answers null.)
+                        Some(before) if topic_live && bare => {
+                            pending_col = Some(format!(
+                                "CASE WHEN {before} IS NULL THEN NULL ELSE {read} END"
+                            ));
+                            pending_name = None;
+                            read_under_null = true;
+                        }
+                        _ => {
+                            pending_col = Some(read);
+                            pending_name = self.column_operand(kids[0]);
+                            read_under_null = false;
+                        }
+                    }
+                    topic_live = true;
+                    // The expression is the thread's value now: what
+                    // was selected before it, a glued projection or a
+                    // record, is replaced. It stayed in the select
+                    // list, so `/t/*::name | ::qty` answered the
+                    // names and `| %(n = ::name) | ::qty` the records.
+                    sel.select.clear();
+                    self.order.record = false;
+                    self.order.properties = false;
                 }
                 "cmd" => {
                     let name = self.prop_s(s, "name");
                     match name.as_str() {
-                        "rec" | "record" => {
+                        "rec" => {
+                            // (a record of the rows' columns after a
+                            // reduction selected every row again:
+                            // `@| count | %(n = ::name)` answered a
+                            // record a row, where the one thread
+                            // stands on no row)
+                            if self.aggregate || grouped.is_some() {
+                                return Err(not_pushed(
+                                    Refusal::Reducer,
+                                    "a record after a reducer or a fold (the thread stands \
+                                     on no row there)"
+                                        .into(),
+                                ));
+                            }
                             sel.select = self.record_fields(s, join)?;
                             self.order.record = true;
+                            topic_live = false;
                         }
                         // `| %` on a row node is the record of its
                         // properties, which are the row's columns in
@@ -3086,6 +3129,9 @@ impl Exporter {
                             // `count(--values)`.
                             let values =
                                 self.reducer_counts_values(s, &name, pending_col.is_some())?;
+                            if read_under_null && (values || name != "count") {
+                                return Err(read_under_null_reduced(&name));
+                            }
                             let col = if name == "count" {
                                 pending_col.take().filter(|_| values)
                             } else {
@@ -3129,7 +3175,7 @@ impl Exporter {
                     } else {
                         return Err(not_pushed(
                             Refusal::State,
-                            "a register push (Quarb-side state)".into(),
+                            "a push (Quarb-side state)".into(),
                         ));
                     }
                 }
@@ -3140,19 +3186,27 @@ impl Exporter {
                     let key = self.operand(kids[0], join.map(|(l, _)| l))?;
                     pushed_key = Some((self.prop_s(s, "name"), key));
                     pushed_key_column = self.column_operand(kids[0]);
+                    topic_live = false;
                 }
                 "subcontext" if grouped.is_none() && pushed_key.is_none() => {
                     let key = self.pushed_column(s, join.map(|(l, _)| l))?;
                     // (unqualified, the SQL is the column's own name)
                     pushed_key_column = join.is_none().then(|| key.clone());
                     pushed_key = Some((self.prop_s(s, "name"), key));
+                    topic_live = false;
                 }
                 "filter" => {
-                    if grouped.is_some() {
-                        // HAVING: `$_` / the alias refer to the
-                        // aggregate.
-                        let cond = self.having_cond(s)?;
-                        sel.having = Some(cond);
+                    if let Some((key, agg, alias)) = grouped.clone() {
+                        // HAVING: `$_` and the aggregate's own name
+                        // are the aggregate, the fold's regula the
+                        // key. A second filter joins the first (it
+                        // replaced it).
+                        let cond =
+                            self.having_cond(s, &key, &agg, &alias, grouped_reg.as_deref())?;
+                        sel.having = Some(match sel.having.take() {
+                            Some(first) => format!("({first}) AND ({cond})"),
+                            None => cond,
+                        });
                     } else {
                         return Err(not_pushed(
                             Refusal::State,
@@ -3165,7 +3219,7 @@ impl Exporter {
                     if self.prop_s(s, "ref") != "%." {
                         return Err(not_pushed(
                             Refusal::State,
-                            "a register recall (Quarb-side state)".into(),
+                            "a read of a pushed value (Quarb-side state)".into(),
                         ));
                     }
                     let (key, agg, alias) = grouped.clone().ok_or_else(|| {
@@ -3181,11 +3235,6 @@ impl Exporter {
                     };
                     sel.select = vec![key_field, format!("{agg} AS {alias}")];
                     self.order.record = true;
-                    // The HAVING condition compared the aggregate
-                    // through $_ — substitute the real expression.
-                    if let Some(h) = sel.having.take() {
-                        sel.having = Some(h.replace("__AGG__", &agg));
-                    }
                 }
                 "agg" if self.prop(s, "group").is_some() => {
                     // The plan takes its first rows last: a command
@@ -3194,7 +3243,7 @@ impl Exporter {
                         return Err(not_pushed(
                             Refusal::Take,
                             format!(
-                                "the '{}' command after a positional selection (a plan \
+                                "the '{}' command after an ordinal predicate (a plan \
                                  takes its first rows last)",
                                 self.prop_s(s, "name")
                             ),
@@ -3258,7 +3307,16 @@ impl Exporter {
                         }
                     }
                     sel.group_by = Some(key.clone());
+                    // the fold's answer replaces what was selected
+                    // before it (a record of the rows stayed in the
+                    // select list beside the GROUP BY)
+                    sel.select.clear();
+                    self.order.record = false;
+                    self.order.properties = false;
                     let values = self.reducer_counts_values(s, &name, pending_col.is_some())?;
+                    if read_under_null && (values || name != "count") {
+                        return Err(read_under_null_reduced(&name));
+                    }
                     let col = if name == "count" {
                         // `count(--values)` over a projected column is
                         // COUNT(col); the bare count is every row
@@ -3276,7 +3334,7 @@ impl Exporter {
                         return Err(not_pushed(
                             Refusal::Take,
                             format!(
-                                "the '{}' command after a positional selection (a plan \
+                                "the '{}' command after an ordinal predicate (a plan \
                                  takes its first rows last)",
                                 self.prop_s(s, "name")
                             ),
@@ -3285,6 +3343,22 @@ impl Exporter {
                     let name = self.prop_s(s, "name");
                     match name.as_str() {
                         "count" | "sum" | "mean" | "min" | "max" => {
+                            // A reducer over what a reducer or a fold
+                            // left is the engine's: a plan reduces
+                            // once. (`count` needs no column, and
+                            // replaced the reduction before it in the
+                            // statement: `@| count @| count` pushed
+                            // the count of the rows, and after a fold
+                            // the counts of the groups.)
+                            if self.aggregate || grouped.is_some() {
+                                return Err(not_pushed(
+                                    Refusal::Reducer,
+                                    format!(
+                                        "'@| {name}' after a reducer or a fold (a plan \
+                                         reduces once)"
+                                    ),
+                                ));
+                            }
                             // Quarb's count counts every row, nulls
                             // included: COUNT(*) regardless of a
                             // pending column. `count(--values)`
@@ -3292,6 +3366,9 @@ impl Exporter {
                             // COUNT(col) over a projected column.
                             let values =
                                 self.reducer_counts_values(s, &name, pending_col.is_some())?;
+                            if read_under_null && (values || name != "count") {
+                                return Err(read_under_null_reduced(&name));
+                            }
                             let col = if name == "count" {
                                 pending_col.take().filter(|_| values)
                             } else {
@@ -3299,6 +3376,12 @@ impl Exporter {
                             };
                             sel.select = vec![sql_agg(&name, col)?];
                             self.aggregate = true;
+                            // the reduced value is no record, whatever
+                            // the rows were made into before it
+                            // (`| %(n = ::name) @| count` answered
+                            // `%("COUNT(*)" = 8)`)
+                            self.order.record = false;
+                            self.order.properties = false;
                         }
                         "sort_by" if self.strict => {
                             // A database orders text by its own
@@ -3356,14 +3439,14 @@ impl Exporter {
                             self.order.keyed_by = Some((Refusal::Sort, column));
                         }
                         "sort_by" => {
-                            // A sort after a positional selection
+                            // A sort after an ordinal predicate
                             // (or a second sort) cannot render: the
                             // fixed SELECT shape orders before
                             // LIMIT, and has one ORDER BY.
                             if sel.limit.is_some() {
                                 return Err(not_pushed(
                                     Refusal::Sort,
-                                    "a sort after a positional selection (SQL orders \
+                                    "a sort after an ordinal predicate (SQL orders \
                                      before LIMIT)"
                                         .into(),
                                 ));
@@ -3432,7 +3515,7 @@ impl Exporter {
                             {
                                 return Err(not_pushed(
                                     Refusal::Sort,
-                                    "reverse after a positional selection, a fold or another \
+                                    "reverse after an ordinal predicate, a fold or another \
                                      reverse"
                                         .into(),
                                 ));
@@ -3498,7 +3581,7 @@ impl Exporter {
                             if sel.limit.is_some() {
                                 return Err(not_pushed(
                                     Refusal::Sort,
-                                    "'top' after a positional selection (SQL orders \
+                                    "'top' after an ordinal predicate (SQL orders \
                                      before LIMIT)"
                                         .into(),
                                 ));
@@ -3580,7 +3663,7 @@ impl Exporter {
                             if sel.limit.is_some() {
                                 return Err(not_pushed(
                                     Refusal::Unique,
-                                    "'unique' after a positional selection (SQL applies \
+                                    "'unique' after an ordinal predicate (SQL applies \
                                      DISTINCT before LIMIT)"
                                         .into(),
                                 ));
@@ -3593,7 +3676,7 @@ impl Exporter {
                         other => {
                             return Err(not_pushed(
                                 Refusal::Reducer,
-                                format!("the '{other}' aggregate"),
+                                format!("the '{other}' command after '@|'"),
                             ));
                         }
                     }
@@ -3610,9 +3693,9 @@ impl Exporter {
                     {
                         return Err(not_pushed(
                             Refusal::Take,
-                            "a positional selection after a reducer, a fold or another \
-                             selection"
-                                .into(),
+                            "an ordinal predicate after a reducer, a fold or another \
+                             one"
+                            .into(),
                         ));
                     }
                     let p = self.arbor.children(s)[0];
@@ -3625,7 +3708,7 @@ impl Exporter {
                         _ => {
                             return Err(not_pushed(
                                 Refusal::Take,
-                                "positional selection beyond '@| [..n]'".into(),
+                                "an ordinal predicate beyond '@| [..n]'".into(),
                             ));
                         }
                     }
@@ -3635,7 +3718,7 @@ impl Exporter {
                     if sel.limit.is_some() {
                         return Err(not_pushed(
                             Refusal::Take,
-                            "a second positional selection".into(),
+                            "a second ordinal predicate".into(),
                         ));
                     }
                     let p = self.arbor.children(s)[0];
@@ -3648,7 +3731,7 @@ impl Exporter {
                         _ => {
                             return Err(not_pushed(
                                 Refusal::Take,
-                                "positional selection beyond '@| [..n]'".into(),
+                                "an ordinal predicate beyond '@| [..n]'".into(),
                             ));
                         }
                     }
@@ -3657,7 +3740,7 @@ impl Exporter {
                     return Err(not_pushed(
                         Refusal::Operator,
                         format!(
-                            "the '{other}' command (windows, subcontexts, and registers are \
+                            "the '{other}' command (windows, subcontexts and pushes are \
                          Quarb-side state)"
                         ),
                     ));
@@ -3716,8 +3799,12 @@ impl Exporter {
                 && self.prop_s(p, "kind") == "property";
             bare.then_some(p)
         };
-        let p = body()
-            .ok_or_else(|| not_pushed(Refusal::State, "a pushed body (Quarb-side state)".into()))?;
+        let p = body().ok_or_else(|| {
+            not_pushed(
+                Refusal::State,
+                "a push whose body is more than one column (Quarb-side state)".into(),
+            )
+        })?;
         let col = self.projection_col(p)?;
         let col = self.sql_ident(&col, "column name")?;
         Ok(match qual {
@@ -3726,8 +3813,27 @@ impl Exporter {
         })
     }
 
-    /// A HAVING filter: `$_` and `$.name` refer to the aggregate.
-    fn having_cond(&mut self, s: NodeId) -> Result<String, SqlError> {
+    /// A HAVING filter after a fold: one comparison of the aggregate
+    /// (`$_`, or the name it was pushed under) or of the fold's key
+    /// (the regula the fold went by) with a number written in the
+    /// query. `key` and `agg` are their SQL, `alias` the aggregate's
+    /// name, `reg` the key's.
+    ///
+    /// The review of 2026-11-23 found five ways this was wrong: any
+    /// recall was taken for the aggregate (`[$.g > 1]`, the key,
+    /// compared the count); the right side was written raw, so a
+    /// null or a boolean was compared as SQL compares them and a
+    /// column was accepted; `!=` dropped the group whose aggregate
+    /// is null, which the engine keeps; and the aggregate stood as a
+    /// placeholder that only a following `| %.` filled in.
+    fn having_cond(
+        &mut self,
+        s: NodeId,
+        key: &str,
+        agg: &str,
+        alias: &str,
+        reg: Option<&str>,
+    ) -> Result<String, SqlError> {
         let kids = self.arbor.children(s);
         if kids.len() != 1 || self.kind(kids[0]) != "compare" {
             return Err(not_pushed(
@@ -3739,19 +3845,59 @@ impl Exporter {
         let op = self.prop_s(e, "op");
         let cmp_kids = self.arbor.children(e);
         let l = match self.kind(cmp_kids[0]).as_str() {
-            "topic" | "recall" => "__AGG__".to_string(),
+            "topic" => agg.to_string(),
+            "recall" => {
+                let read = self.prop_s(cmp_kids[0], "ref");
+                let name = read.strip_prefix("$.").unwrap_or("");
+                if !name.is_empty() && name == alias {
+                    agg.to_string()
+                } else if !name.is_empty() && Some(name) == reg {
+                    key.to_string()
+                } else {
+                    return Err(not_pushed(
+                        Refusal::Fold,
+                        format!(
+                            "HAVING compares the aggregate ('$_' or the name it was pushed \
+                             under) or the fold's key, not '{read}'"
+                        ),
+                    ));
+                }
+            }
             _ => {
                 return Err(not_pushed(
                     Refusal::Fold,
-                    "HAVING compares the aggregate ($_ or its register)".into(),
+                    "HAVING compares the aggregate ('$_' or the name it was pushed under) \
+                     or the fold's key"
+                        .into(),
                 ));
             }
         };
-        let r = self.operand(cmp_kids[1], None)?;
-        Ok(format!("{l} {op} {r}"))
+        // the right side: a number written in the query, nothing a
+        // database would read its own way
+        let right = cmp_kids[1];
+        if self.kind(right) != "literal"
+            || !matches!(self.prop_s(right, "type").as_str(), "int" | "float")
+        {
+            return Err(not_pushed(
+                Refusal::Fold,
+                "HAVING compares with a number written in the query".into(),
+            ));
+        }
+        let r = self.operand(right, None)?;
+        Ok(match op.as_str() {
+            "=" | "<" | "<=" | ">" | ">=" => format!("{l} {op} {r}"),
+            // a null is unequal to every number, to the engine
+            "!=" => format!("({l} IS NULL OR {l} <> {r})"),
+            other => {
+                return Err(not_pushed(
+                    Refusal::Fold,
+                    format!("HAVING with the '{other}' comparison"),
+                ));
+            }
+        })
     }
 
-    /// `rec(...)` fields as a select list.
+    /// A record's fields (`%(…)`) as a select list.
     fn record_fields(
         &mut self,
         s: NodeId,
@@ -4325,10 +4471,12 @@ mod null_and_literal_tests {
                 .where_sql,
             "(x <> 5 OR x IS NULL)"
         );
-        // The display translation still emits `<>`, flagged with a note.
+        // The shown translation writes the same exact form, and
+        // says nothing (it kept `<>` with a note of the rows it
+        // drops: ruling 2026-11-24, an exact form is the translation).
         let t = export("/t/*[::x != 5] | ::x").unwrap();
-        assert_eq!(t.query, "SELECT x FROM t WHERE x <> 5");
-        assert!(t.notes.iter().any(|n| n.contains("NULL")));
+        assert_eq!(t.query, "SELECT x FROM t WHERE (x <> 5 OR x IS NULL)");
+        assert!(!t.notes.iter().any(|n| n.contains("NULL")), "{:?}", t.notes);
     }
 
     #[test]

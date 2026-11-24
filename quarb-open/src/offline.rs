@@ -112,19 +112,12 @@ pub const OUTSIDE: &[(&str, Reach)] = &[
     ("kubernetes:", Reach::Tool("kubectl", "QUARB_KUBECTL")),
 ];
 
-/// The reading prefixes a target may wear over what it reaches
-/// (`web:postgres://…`): the switch looks under them.
-const READINGS: &[&str] = &[
-    "web:", "text:", "corpus:", "lit:", "koine:", "lines:", "code:",
-];
-
 /// How `target` reaches outside, or `None` for a target on this
 /// machine's disk.
 pub fn reach(target: &str) -> Option<(&'static str, Reach)> {
-    let mut t = target;
-    while let Some(rest) = READINGS.iter().find_map(|r| t.strip_prefix(r)) {
-        t = rest;
-    }
+    // the switch looks under the reading prefixes a target wears
+    // (`web:postgres://…`, `json2:https://…`): the engine's one list
+    let t = quarb::source::behind_readings(target);
     OUTSIDE
         .iter()
         .find(|(prefix, _)| t.starts_with(prefix))
@@ -246,6 +239,21 @@ mod tests {
             assert_eq!(reach(t), None, "{t}");
             assert_eq!(refused(t, Offline::All, none), None, "{t}");
         }
+    }
+
+    /// The switch looks under every reading prefix, the property
+    /// readings too: its own list had seven of the eleven, and
+    /// `json2:https://…` was taken for a target on the disk.
+    #[test]
+    fn a_reading_prefix_hides_nothing() {
+        for reading in quarb::source::READINGS {
+            let t = format!("{reading}:https://example.org/works.json");
+            assert!(reach(&t).is_some(), "{t}");
+            assert!(refused(&t, Offline::All, none).is_some(), "{t}");
+            let t = format!("{reading}:works.json");
+            assert_eq!(reach(&t), None, "{t}");
+        }
+        assert!(reach("web:text:https://example.org/").is_some());
     }
 
     #[test]

@@ -99,7 +99,7 @@ impl Kind {
     }
 }
 
-/// A list item's name: its one-based position ([`quarb::item_name`]).
+/// A list item's name: its ordinal ([`quarb::item_name`]).
 fn item_name(index: u32) -> String {
     quarb::item_name(index as usize)
 }
@@ -617,7 +617,6 @@ impl JsonAdapter {
         Ok(b.finish(reading))
     }
 
-    /// The reading this adapter took.
     /// One value — an element of a streamed array, its text spanning
     /// lines or not — as the one element of an array root, the shape
     /// [`parse_lines_as`](Self::parse_lines_as) gives a line: the root
@@ -659,6 +658,7 @@ impl JsonAdapter {
         Ok(b.finish(reading))
     }
 
+    /// The reading this adapter took.
     pub fn reading(&self) -> Reading {
         self.reading
     }
@@ -1040,14 +1040,14 @@ impl AstAdapter for JsonAdapter {
         }
     }
 
-    /// `:::type` (the JSON type) and `:::length` (element count for a
-    /// container, character count for a string).
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
         &["type", "length"]
     }
 
+    /// `:::type` (the JSON type) and `:::length` (element count for a
+    /// container, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
         match key {

@@ -984,7 +984,6 @@ pub fn scale_expr_with(
     None
 }
 
-/// Whether a base expansion holds an opaque factor.
 /// The written unit of a product (`mul` true) or quotient of two
 /// quantities written in `a` and `b`: the compound spelling quanto
 /// composes (`km/h`, `m^2`), the empty text when every term cancels.
@@ -1014,6 +1013,7 @@ pub(crate) fn compose_base(a: &str, b: &str, mul: bool) -> Option<String> {
     Some(table.spell(&d))
 }
 
+/// Whether a base expansion holds an opaque factor.
 pub fn has_opaque_factor(base: &str) -> bool {
     base_factors(base)
         .iter()
@@ -1263,11 +1263,17 @@ fn intern_base_name(name: &str) -> &'static str {
 /// number in disguise, and pure time belongs to span text and the
 /// durational reading.
 pub fn parse_unit_text(s: &str) -> Option<(f64, String, f64, String)> {
-    // the run's resolver first, so a declared unit reads here as it
-    // does under `convert`; the built-in table outside a run
-    parse_unit_text_with(s, &|e| {
-        crate::value::ambient::unit_scale(e).unwrap_or_else(|| scale_expr(e))
-    })
+    parse_unit_text_with(s, &scale_in_run)
+}
+
+/// The scale of a unit expression as the run reads it: the run's
+/// resolver first, so a declared unit reads as it does under
+/// `convert`; the built-in table where no run installed one (the
+/// calculator's door installs none). Two readers took "no resolver"
+/// for "no unit" there, so unit text keyed a correlation and a label
+/// as plain text at the calculator and by magnitude everywhere else.
+pub(crate) fn scale_in_run(e: &str) -> Option<(f64, String)> {
+    crate::value::ambient::unit_scale(e).unwrap_or_else(|| scale_expr(e))
 }
 
 /// [`parse_unit_text`] with an explicit unit-expression resolver —

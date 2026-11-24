@@ -998,15 +998,15 @@ impl Lower {
 
     fn chain<T>(&self, id: i32, pick: impl Fn(&Style) -> Option<T>) -> Option<T> {
         let mut cur = Some(id);
-        let mut hops = 0;
+        let mut followed = 0;
         while let Some(i) = cur {
             let st = self.styles.get(&i)?;
             if let Some(v) = pick(st) {
                 return Some(v);
             }
             cur = st.based_on.filter(|b| *b != i);
-            hops += 1;
-            if hops > 32 {
+            followed += 1;
+            if followed > 32 {
                 return None;
             }
         }

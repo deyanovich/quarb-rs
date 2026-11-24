@@ -110,8 +110,16 @@ fn positional_predicates() {
         via_xpath("//chapter[last()-1]"),
         vec!["/EXAMPLE/chapter[2]"]
     );
-    // the last p in the whole document (per-source descendant list)
-    assert_eq!(via_xpath("//p[last()]"), vec!["/EXAMPLE/chapter[3]/p"]);
+    // the last p of each parent, as XPath counts a position on
+    // `//` (it was the last p of the whole document, with a note)
+    assert_eq!(
+        via_xpath("//p[last()]"),
+        vec![
+            "/EXAMPLE/chapter[1]/p[2]",
+            "/EXAMPLE/chapter[2]/p",
+            "/EXAMPLE/chapter[3]/p"
+        ]
+    );
     assert_eq!(
         via_xpath("//chapter[position() > 1]"),
         vec!["/EXAMPLE/chapter[2]", "/EXAMPLE/chapter[3]"]
@@ -139,15 +147,22 @@ fn index_predicates() {
         via_xpath("/EXAMPLE/chapter[1]/p[2]"),
         vec!["/EXAMPLE/chapter[1]/p[2]"]
     );
-    // abbreviated //: all chapters share one parent, so [2] agrees
-    // with XPath here — but the importer still notes the general
-    // divergence
+    // abbreviated //: XPath positions within each parent, and the
+    // translation is written so, with no note
     let tr = quarb_xpath::translate("//chapter[2]").unwrap();
-    assert!(tr.notes.iter().any(|n| n.contains("within each parent")));
+    assert_eq!(tr.query, "(/*)*/chapter[2]");
+    assert!(tr.notes.is_empty(), "{:?}", tr.notes);
     assert_eq!(via_xpath("//chapter[2]"), vec!["/EXAMPLE/chapter[2]"]);
-    // ... and //p[1] is the first p in the whole document (XPath's
-    // //p[1] would be one p per chapter)
-    assert_eq!(via_xpath("//p[1]"), vec!["/EXAMPLE/chapter[1]/p[1]"]);
+    // ... and //p[1] is one p per chapter, as XPath answers (it was
+    // the first p of the whole document)
+    assert_eq!(
+        via_xpath("//p[1]"),
+        vec![
+            "/EXAMPLE/chapter[1]/p[1]",
+            "/EXAMPLE/chapter[2]/p",
+            "/EXAMPLE/chapter[3]/p"
+        ]
+    );
 }
 
 /// `text()` is the element's immediate text nodes: `:::texts`, the
@@ -173,11 +188,11 @@ fn text_is_the_immediate_text_runs() {
             .iter()
             .any(|n| n.contains("':::texts' lists the element's immediate text runs"))
     );
-    // a function reads the first text node in XPath: noted
+    // a function reads the first text node in XPath: the first run
     let t = tr("//p[contains(text(), 'chapter')]");
-    assert_eq!(t.query, "//p[:::texts *= \"chapter\"]");
+    assert_eq!(t.query, "//p[(:::texts | first) *= \"chapter\"]");
     assert!(
-        t.notes
+        !t.notes
             .iter()
             .any(|n| n.contains("XPath reads the first text node"))
     );
@@ -299,4 +314,38 @@ fn lenient_reads_a_relative_path_and_node() {
     assert!(tr.warnings.is_empty());
     // what has no near construct stays refused under the flag
     assert!(quarb_xpath::translate_lenient("/EXAMPLE/following::p").is_err());
+}
+
+/// Valid XPath the translator has no form for is refused by the
+/// code of the reason (the review of 2026-11-23): arithmetic in a
+/// predicate was told as a predicate left open, "expected ']' to
+/// close the predicate". A negative number has an exact translation
+/// and is translated; it was "expected a predicate operand, found
+/// -".
+#[test]
+fn xpath_with_no_translation_is_not_a_syntax_error() {
+    for (xpath, op) in [
+        ("//chapter[price div 2 > 5]", "div"),
+        ("//chapter[position() mod 2 = 0]", "mod"),
+        ("//chapter[price + 1 = 10]", "+"),
+        ("//chapter[price * 2 > 5]", "*"),
+        ("//chapter[@n - 1 = 5]", "-"),
+    ] {
+        let e = quarb_xpath::translate(xpath).unwrap_err();
+        let reason = format!("arithmetic (the '{op}' operator)");
+        assert_eq!(
+            e.not_translated(),
+            Some((
+                quarb::diagnostic::CONSTRUCT_NOT_TRANSLATED,
+                reason.as_str(),
+                false
+            )),
+            "{xpath}: {e}"
+        );
+    }
+    assert_eq!(
+        quarb_xpath::translate("//chapter[@n=-750]").unwrap().query,
+        "//chapter[::n = -750]"
+    );
+    assert!(via_xpath("//chapter[@n=-750]").is_empty());
 }

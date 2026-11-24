@@ -11,7 +11,7 @@
 //! the sibling reach family (`>>` → `following-sibling::`, `<<` →
 //! `preceding-sibling::`), predicates (comparisons over attributes
 //! and child text, `and`/`or`/`not`, existence, indexes → `[n]` /
-//! `[last()]`, ranges → `position()`), the leaf anchor →
+//! `[last()]`, ranges → `position()`), the leaf test `[:is-leaf]` →
 //! `[not(*)]`, unions (`|`), terminal projections (`::a` → `/@a`,
 //! `:::texts` → `/text()`, the bare `::` → `/text()` with a note),
 //! and the `count` / `sum` aggregates as function wrappers.
@@ -27,8 +27,7 @@ use quarb::{AstAdapter, NodeId, Value};
 
 /// Translate a Quarb query to an XPath 1.0 expression.
 pub fn export(quarb: &str) -> Result<Translation, XPathError> {
-    let arbor = QueryArbor::parse(quarb)
-        .map_err(|e| XPathError::Syntax(0, format!("parsing Quarb: {e}")))?;
+    let arbor = QueryArbor::parse(quarb).map_err(|e| XPathError::Query(e.to_string()))?;
     if has_group(&arbor) {
         return Err(XPathError::Syntax(
             0,
@@ -143,7 +142,7 @@ impl Exporter {
                 "sum" => format!("sum({out})"),
                 other => {
                     return Err(XPathError::Unsupported(format!(
-                        "the '{other}' aggregate (XPath 1.0 has count() and sum())"
+                        "the '{other}' command after '@|' (XPath 1.0 has count() and sum())"
                     )));
                 }
             };
@@ -218,13 +217,23 @@ impl Exporter {
         };
         let mut out = match self.prop_s(s, "axis").as_str() {
             "/" => format!("/{name}"),
+            // XPath's `//name` is `/descendant-or-self::node()/name`:
+            // the name's among the children of the context or of its
+            // descendants, which are its proper descendants, as
+            // Quarb's are. (A note said otherwise and named no
+            // difference in the answers.) A POSITION on it differs:
+            // XPath counts `//name[1]` within each parent, Quarb
+            // among all the descendants one origin reached, which is
+            // the explicit axis, `/descendant::name[1]`.
             "//" => {
-                self.notes.push(
-                    "//: Quarb selects proper descendants; XPath's // is \
-                     descendant-or-self"
-                        .to_string(),
-                );
-                format!("//{name}")
+                let positioned = self
+                    .kids(s, "predicate")
+                    .into_iter()
+                    .any(|p| matches!(self.prop_s(p, "kind").as_str(), "index" | "range"));
+                match positioned {
+                    true => format!("/descendant::{name}"),
+                    false => format!("//{name}"),
+                }
             }
             "\\" => format!("/parent::{name}"),
             "\\\\" => format!("/ancestor::{name}"),
@@ -241,9 +250,6 @@ impl Exporter {
         }
         for p in self.kids(s, "predicate") {
             out.push_str(&self.predicate(p)?);
-        }
-        if self.prop(s, "leaf") == Some(Value::Bool(true)) {
-            out.push_str("[not(*)]");
         }
         Ok(out)
     }
@@ -267,6 +273,20 @@ impl Exporter {
                 };
                 if from.is_some_and(|n| n < 0) || to.is_some_and(|n| n < 0) {
                     return Err(XPathError::Unsupported("negative range ends".into()));
+                }
+                // a closed range is the ordinals it lists, in their
+                // order (ruling 2026-11-24): a node set keeps the
+                // document's order and has no stride
+                if self.prop(p, "stride").is_some() {
+                    return Err(XPathError::Unsupported("a range with a stride".into()));
+                }
+                if let (Some(a), Some(b)) = (from, to)
+                    && (a > b || a == 0)
+                {
+                    return Err(XPathError::Unsupported(
+                        "a range that runs backwards (a node set keeps the document's order)"
+                            .into(),
+                    ));
                 }
                 Ok(match (from, to) {
                     (Some(a), Some(b)) => {
@@ -328,7 +348,7 @@ impl Exporter {
                     "=" | "<" | "<=" | ">" | ">=" => format!("{l} {op} {r}"),
                     "!=" => format!("{l} != {r}"),
                     "*=" => format!("contains({l}, {r})"),
-                    "==" | "!==" | "=~" | "!~" => {
+                    "==" | "!==" => {
                         return Err(XPathError::Unsupported(
                             "regex matching (XPath 1.0 has contains/starts-with)".into(),
                         ));
@@ -344,10 +364,15 @@ impl Exporter {
 
     fn operand(&mut self, o: NodeId) -> Result<String, XPathError> {
         match self.kind(o).as_str() {
+            // A text as XPath 1.0 reads it: the language has no
+            // escape, so the literal takes the quote the text does
+            // not hold, and `concat()` where it holds both. It was
+            // written between double quotes as it stood, and a
+            // double quote in it ended the literal.
             "literal" => {
                 let v = self.prop(o, "value").unwrap_or(Value::Null);
                 Ok(match self.prop_s(o, "type").as_str() {
-                    "text" => format!("\"{v}\""),
+                    "text" => xpath_string(&v.to_string()),
                     _ => v.to_string(),
                 })
             }
@@ -357,7 +382,15 @@ impl Exporter {
                 for s in &steps {
                     out.push_str(&self.step(*s)?);
                 }
-                let out = out.trim_start_matches('/').to_string();
+                // A path in a predicate is relative to the
+                // candidate: a child path loses its slash, and one
+                // that opens with `//` searches below the candidate,
+                // `.//name`. Both slashes were taken, and a
+                // descendant search became a child test.
+                let out = match out.strip_prefix("//") {
+                    Some(below) => format!(".//{below}"),
+                    None => out.trim_start_matches('/').to_string(),
+                };
                 match self.kid(o, "projection") {
                     Some(p) => {
                         let proj = self.projection(p)?;
@@ -370,9 +403,37 @@ impl Exporter {
                     None => Ok(if out.is_empty() { ".".into() } else { out }),
                 }
             }
+            // `[:is-leaf]`: a node with no children, XPath's
+            // `not(*)`. (The leaf anchor `name$` was written so
+            // until 0.74, where it is retired for this test.) Every
+            // other core field is Quarb's.
+            "field"
+                if self.prop_s(o, "name") == "is-leaf"
+                    && self
+                        .arbor
+                        .children(o)
+                        .iter()
+                        .all(|c| self.kind(*c) == "topic") =>
+            {
+                Ok("not(*)".to_string())
+            }
             other => Err(XPathError::Unsupported(format!(
-                "the '{other}' operand (registers and topics are Quarb-side state)"
+                "the '{other}' operand (pushed values and topics are Quarb-side state)"
             ))),
         }
     }
+}
+
+/// A text as an XPath 1.0 string literal.
+fn xpath_string(text: &str) -> String {
+    if !text.contains('"') {
+        return format!("\"{text}\"");
+    }
+    if !text.contains('\'') {
+        return format!("'{text}'");
+    }
+    // both quotes: the pieces between the double quotes, each in
+    // double quotes, joined by a double quote in single quotes
+    let pieces: Vec<String> = text.split('"').map(|p| format!("\"{p}\"")).collect();
+    format!("concat({})", pieces.join(", '\"', "))
 }

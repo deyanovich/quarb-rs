@@ -698,3 +698,31 @@ mod window_tests {
         let _ = std::fs::remove_file(path);
     }
 }
+
+/// The reading prefixes a target may wear over what it reaches, as
+/// on the command line: `text:FILE`, `corpus:DIR`, `lines:FILE`,
+/// `web:URL`, `json2:FILE`. A path behind one is a path still. One
+/// list for every host: a model's mounts and the offline switch kept
+/// one each, and the switch's lacked the four property readings.
+pub const READINGS: &[&str] = &[
+    "text", "corpus", "lit", "koine", "lines", "code", "web", "json2", "yaml2", "toml2", "cbor2",
+];
+
+/// What the literary reading reads, as its refusals open: one
+/// sentence for every host (nine messages said it in three contents,
+/// two without USFM and two without FictionBook, both of which it
+/// reads).
+pub const LIT_READS: &str =
+    "lit: reads TEI, USX, OSIS, USFM, FictionBook, RNC, OpenCorpora, PROIEL and litogramma";
+
+/// What stands behind a target's reading prefixes, every one of them
+/// taken off (`web:text:https://…` is `https://…`).
+pub fn behind_readings(target: &str) -> &str {
+    let mut behind = target;
+    while let Some((reading, rest)) = behind.split_once(':')
+        && READINGS.contains(&reading)
+    {
+        behind = rest;
+    }
+    behind
+}

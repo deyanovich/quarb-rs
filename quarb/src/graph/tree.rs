@@ -260,7 +260,7 @@ impl<A: AstAdapter> Drawer<'_, A> {
         false
     }
 
-    /// A node's label: its name; a nameless node its position among
+    /// A node's label: its name; a nameless node its ordinal among
     /// its siblings, as the predicate that selects it writes it
     /// (`[1]` the first).
     fn label(&self, node: NodeId) -> String {

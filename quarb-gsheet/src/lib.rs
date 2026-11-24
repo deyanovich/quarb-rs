@@ -29,7 +29,7 @@ pub enum GsheetError {
     #[error("gsheet: {0}")]
     Api(String),
     #[error("gsheet target: {0} (expected gsheet://SPREADSHEET_ID[?key=APIKEY])")]
-    Target(String),
+    Target(quarb::target::Quoted),
 }
 
 /// A spreadsheet, exposed as an arbor of sheets and rows.
@@ -70,13 +70,13 @@ impl GsheetAdapter {
     pub fn connect(target: &str) -> Result<Self, GsheetError> {
         let rest = target
             .strip_prefix("gsheet://")
-            .ok_or_else(|| GsheetError::Target(target.to_string()))?;
+            .ok_or_else(|| GsheetError::Target(quarb::target::Quoted::of(target)))?;
         let (id, query) = match rest.split_once('?') {
             Some((i, q)) => (i, Some(q)),
             None => (rest, None),
         };
         if id.is_empty() {
-            return Err(GsheetError::Target(target.to_string()));
+            return Err(GsheetError::Target(quarb::target::Quoted::of(target)));
         }
         let key = query
             .and_then(|q| {

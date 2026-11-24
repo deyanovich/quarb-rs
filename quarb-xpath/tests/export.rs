@@ -27,7 +27,11 @@ fn translations() {
     assert_eq!(x("//book[::pages > 500]::id"), "//book[@pages > 500]/@id");
     assert_eq!(x("//book @| count"), "count(//book)");
     assert_eq!(x("//book::pages @| sum"), "sum(//book/@pages)");
-    assert_eq!(x("//book[-1]::id"), "//book[last()]/@id");
+    // a position on `//` is counted among all the descendants: the
+    // explicit axis (XPath's own `//book[last()]` is the last of
+    // each parent)
+    assert_eq!(x("//book[-1]::id"), "/descendant::book[last()]/@id");
+    assert_eq!(x("//shelf/book[-1]::id"), "//shelf/book[last()]/@id");
     assert_eq!(x("//h2>>p::"), "//h2/following-sibling::p/text()");
     assert_eq!(
         x("//book[!(::pages > 400)]::id"),
@@ -41,7 +45,9 @@ fn translations() {
         x("//shelf/book[1..2]::id"),
         "//shelf/book[position() >= 1 and position() <= 2]/@id"
     );
-    assert_eq!(x("//book$ @| count"), "count(//book[not(*)])");
+    // a node with no children (the leaf anchor `//book$` until 0.74)
+    assert_eq!(x("//book[:is-leaf] @| count"), "count(//book[not(*)])");
+    assert_eq!(x("//book[!:is-leaf]"), "//book[not(not(*))]");
 }
 
 #[test]
@@ -133,4 +139,39 @@ fn the_text_runs_export_as_text() {
     assert!(export("//book:::tag").is_err());
     // and a spread after anything else is still a pipeline
     assert!(export("//book::id | ...").is_err());
+}
+
+/// A text is written as XPath 1.0 reads it, which has no escape: in
+/// the quote the text does not hold, and by `concat()` where it
+/// holds both (the review of 2026-11-23). It stood between double
+/// quotes as it was, and a double quote in it ended the literal.
+#[test]
+fn a_text_takes_the_quote_it_does_not_hold() {
+    assert_eq!(x(r#"//book[::id = "plain"]"#), r#"//book[@id = "plain"]"#);
+    assert_eq!(
+        x(r#"//book[::id = "say \"hi\""]"#),
+        r#"//book[@id = 'say "hi"']"#
+    );
+    assert_eq!(
+        x(r#"//book[::id = "it's \"x\""]"#),
+        r#"//book[@id = concat("it's ", '"', "x", '"', "")]"#
+    );
+}
+
+/// A predicate path that opens with `//` searches below the
+/// candidate, `.//name`: both slashes were taken, and the search
+/// became a test of the children.
+#[test]
+fn a_predicate_path_keeps_its_descent() {
+    assert_eq!(x("//book[//tag]::id"), "//book[.//tag]/@id");
+    assert_eq!(x("//book[/tag]::id"), "//book[tag]/@id");
+}
+
+/// A Quarb query that does not parse is told as that, not as a
+/// syntax error of XPath.
+#[test]
+fn a_query_that_does_not_parse_is_the_parsers_error() {
+    let e = export("//book[").unwrap_err().to_string();
+    assert!(e.starts_with("parse error: "), "{e}");
+    assert!(!e.contains("XPath syntax error"), "{e}");
 }

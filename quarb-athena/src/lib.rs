@@ -39,7 +39,7 @@ pub enum AthenaError {
     #[error("{0}")]
     Plan(String),
     #[error("athena target: {0} (expected athena://DATABASE[?region=R&workgroup=W&output=s3://…])")]
-    Target(String),
+    Target(quarb::target::Quoted),
     #[error(
         "athena: no credentials in the chain (set AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY or ~/.aws/credentials)"
     )]
@@ -61,13 +61,13 @@ fn parse_target(target: &str) -> Result<Target, AthenaError> {
     let rest = target
         .strip_prefix("athena://")
         .or_else(|| target.strip_prefix("athena:"))
-        .ok_or_else(|| AthenaError::Target(target.to_string()))?;
+        .ok_or_else(|| AthenaError::Target(quarb::target::Quoted::of(target)))?;
     let (database, query) = match rest.split_once('?') {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
     if database.is_empty() {
-        return Err(AthenaError::Target(target.to_string()));
+        return Err(AthenaError::Target(quarb::target::Quoted::of(target)));
     }
     let param = |k: &str| {
         query.and_then(|q| {

@@ -34,13 +34,6 @@
 use quarb::{AstAdapter, NodeId, Value};
 use std::collections::{HashMap, HashSet};
 
-/// Parse a declared-references document — the client-side rung of
-/// the reference-provenance ladder, for substrates whose catalog
-/// cannot hold the mapping (a schemaless store, or a schema whose
-/// containers are views): `{"refs": {"field": "container", ...}}`.
-/// A field is a bare column name, or `table.column` to scope the
-/// declaration to one table. Returns the (field, container) pairs
-/// in document order.
 /// The statement a driver last executed, verbatim — recorded at
 /// the moment of execution because the ORDER BY key is a
 /// catalog lookup each driver makes for itself, so the final SQL
@@ -63,6 +56,13 @@ pub fn take_executed() -> Option<String> {
     executed::SQL.with(|c| c.borrow_mut().take())
 }
 
+/// Parse a declared-references document — the client-side rung of
+/// the reference-provenance ladder, for substrates whose catalog
+/// cannot hold the mapping (a schemaless store, or a schema whose
+/// containers are views): `{"refs": {"field": "container", ...}}`.
+/// A field is a bare column name, or `table.column` to scope the
+/// declaration to one table. Returns the (field, container) pairs
+/// in document order.
 pub fn parse_refs(text: &str) -> Result<Vec<(String, String)>, String> {
     let doc: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
@@ -455,11 +455,6 @@ pub fn quote_backtick(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-/// The order a pushed plan owes, for the driver that runs it. A plan
-/// answers what the scan answers, row for row, so the order of its
-/// rows is part of it, and the keys that decide the order are a
-/// catalog's to name: the driver looks them up and appends the
-/// clause ([`order_clause`]).
 /// Whether the columns a first-witness join binds on the joined
 /// table hold one of that table's unique keys whole: the condition
 /// for running such a join as SQL. The engine's `<=>` binds the
@@ -518,6 +513,11 @@ impl FloatSum<'_> {
     }
 }
 
+/// The order a pushed plan owes, for the driver that runs it. A plan
+/// answers what the scan answers, row for row, so the order of its
+/// rows is part of it, and the keys that decide the order are a
+/// catalog's to name: the driver looks them up and appends the
+/// clause ([`order_clause`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PlanOrder<'a> {
     /// The table whose key orders the rows: the FROM table. `None`
@@ -699,7 +699,7 @@ impl RelationalModel {
     /// driver's dialect.
     ///
     /// The keyed read is declined for a table without a
-    /// single-column primary key (its rows are named by position,
+    /// single-column primary key (its rows are named by ordinal,
     /// which a keyed read cannot know) and for a value with no
     /// portable literal; a statement the server rejects (a text
     /// literal against a strictly typed number column) declines it
@@ -730,7 +730,7 @@ impl RelationalModel {
                 }))
                 .with_key_fetcher(Box::new(move |t, spec, col, values| {
                     let Some(pk) = spec.pk else {
-                        return Err("rows are named by position".to_string());
+                        return Err("rows are named by ordinal".to_string());
                     };
                     let column = quote(&spec.columns[col.unwrap_or(pk)]);
                     let literals: Option<Vec<String>> = values.iter().map(sql_literal).collect();
@@ -862,7 +862,7 @@ impl RelationalModel {
             }
         }
         // A table without a single-column primary key names its
-        // rows by position, and a filtered listing's positions are
+        // rows by ordinal, and a filtered listing's ordinals are
         // not the table's: a later whole read would meet the wrong
         // rows under the same keys. Such a table is read whole (the
         // engine re-applies the pushed predicates anyway), as the
@@ -962,7 +962,7 @@ impl RelationalModel {
             return Ok(());
         }
         // A table without a single-column primary key names its
-        // rows by position, and a filtered listing's positions are
+        // rows by ordinal, and a filtered listing's ordinals are
         // not the table's: a later whole read would meet the wrong
         // rows under the same keys. Such a table is read whole (the
         // engine re-applies the pushed predicates anyway), as the
@@ -1418,9 +1418,6 @@ impl AstAdapter for RelationalModel {
         }
     }
 
-    /// A child by name without the scan: a table by its name, a row
-    /// by its key (`/books/7` reads one row, not the table), a cell
-    /// by its column.
     /// A child step under a table with one leading equality on a
     /// column (`/invoices/*[::customer = "Emma"]`): the rows holding
     /// the value, read by key when the table is not whole, in the
@@ -1610,6 +1607,9 @@ impl AstAdapter for RelationalModel {
         counter(t, &self.tables[t].spec).ok()
     }
 
+    /// A child by name without the scan: a table by its name, a row
+    /// by its key (`/books/7` reads one row, not the table), a cell
+    /// by its column.
     fn children_named(&self, node: NodeId, name: &str) -> Vec<NodeId> {
         if node.0 == 0 {
             return self
@@ -1736,7 +1736,7 @@ impl AstAdapter for RelationalModel {
             Some((t, Some(r))) => match key {
                 "table" => Some(Value::Str(self.tables[t].spec.name.clone())),
                 // A row read by key from a driver that names rows
-                // by position carries no row id yet: its place in
+                // by ordinal carries no row id yet: its place in
                 // the table is its row id, and finding it reads the
                 // table.
                 "rowid" => Some(Value::Int(match self.row_at(t, r)?.rowid {

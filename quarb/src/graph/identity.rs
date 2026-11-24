@@ -1,4 +1,6 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Identities: a node's name-path from its root, and the canonical
+//! identity of what a document is mounted from (a path folded and
+//! made absolute, a URL kept as written).
 
 use super::*;
 

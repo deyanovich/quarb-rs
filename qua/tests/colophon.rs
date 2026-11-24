@@ -43,17 +43,17 @@ fn qua(query: &str, target: &str) -> String {
     out
 }
 
-const TITLE: &str = "The History of the Decline and Fall of the Roman Empire";
+const TITLE: &str = "La divina commedia";
 
 /// A TEI edition whose header's publication statement is `stmt`.
 fn tei(stmt: &str) -> String {
     format!(
         "<?xml version=\"1.0\"?>\n<TEI xmlns=\"http://www.tei-c.org/ns/1.0\"><teiHeader>\
-         <fileDesc><titleStmt><title>{TITLE}</title><author>Edward Gibbon</author></titleStmt>\
+         <fileDesc><titleStmt><title>{TITLE}</title><author>Dante Alighieri</author></titleStmt>\
          <publicationStmt>{stmt}</publicationStmt><sourceDesc><p>x</p></sourceDesc>\
          </fileDesc></teiHeader><text><body><div><head>Chapter I</head>\
-         <p>In the second century of the Christian Aera, the empire of Rome comprehended \
-         the fairest part of the earth.</p></div></body></text></TEI>"
+         <p>Nel mezzo del cammin di nostra vita mi ritrovai per una selva oscura, ché la \
+         diritta via era smarrita.</p></div></body></text></TEI>"
     )
 }
 
@@ -64,19 +64,15 @@ fn editions(name: &str) -> PathBuf {
     let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
     write(
         "printed.tei.xml",
-        &tei(
-            "<publisher>Strahan and Cadell</publisher><pubPlace>London</pubPlace>\
-              <date when=\"1776-02-17\">17 February 1776</date>",
-        ),
+        &tei("<publisher>Fulgoni</publisher><pubPlace>Rome</pubPlace>\
+              <date when=\"1791-02-17\">17 February 1791</date>"),
     );
     write(
         "iso.tei.xml",
-        &tei(
-            "<publisher>Strahan and Cadell</publisher><pubPlace>London</pubPlace>\
-              <date>1776-02-17</date>",
-        ),
+        &tei("<publisher>Fulgoni</publisher><pubPlace>Rome</pubPlace>\
+              <date>1791-02-17</date>"),
     );
-    write("prose.tei.xml", &tei("<p>Published in London.</p>"));
+    write("prose.tei.xml", &tei("<p>Published in Rome.</p>"));
     // dates whose value is no single day
     write(
         "span.tei.xml",
@@ -93,11 +89,11 @@ fn editions(name: &str) -> PathBuf {
     );
     write(
         "year.tei.xml",
-        &tei("<publisher>Strahan and Cadell</publisher><date>1776</date>"),
+        &tei("<publisher>Fulgoni</publisher><date>1791</date>"),
     );
     write(
         "month.tei.xml",
-        &tei("<publisher>Strahan and Cadell</publisher><date when=\"1776-02\"/>"),
+        &tei("<publisher>Fulgoni</publisher><date when=\"1791-02\"/>"),
     );
     write(
         "smith.docbook.xml",
@@ -112,10 +108,10 @@ fn editions(name: &str) -> PathBuf {
     // a native document writes its colophon itself, here under an
     // alias of the first field's name
     write(
-        "gibbon.atd",
-        "@@@!litogramma\n\nIn the second century of the Christian Aera.\n\n\
-         @@@!(kolophon)\n@: publisher\nStrahan and Cadell\n:@\n@: locus\nLondon\n:@\n\
-         @: datum\n1776-02-17\n:@\n!@@@\n",
+        "dante.atd",
+        "@@@!litogramma\n\nNel mezzo del cammin di nostra vita.\n\n\
+         @@@!(kolophon)\n@: publisher\nFulgoni\n:@\n@: locus\nRome\n:@\n\
+         @: datum\n1791-02-17\n:@\n!@@@\n",
     );
     dir
 }
@@ -129,9 +125,9 @@ fn the_colophon_is_the_heads() {
         assert_eq!(
             qua("^ | ::head", &at("printed.tei.xml", reading)),
             format!(
-                "%(title = \"{TITLE}\"; author = \"Edward Gibbon\"; \
-                 officina = \"Strahan and Cadell\"; locus = \"London\"; \
-                 datum = \"17 February 1776\")"
+                "%(title = \"{TITLE}\"; author = \"Dante Alighieri\"; \
+                 officina = \"Fulgoni\"; locus = \"Rome\"; \
+                 datum = \"17 February 1791\")"
             ),
             "{reading}"
         );
@@ -140,25 +136,25 @@ fn the_colophon_is_the_heads() {
                 "^ | %(::head:officina; ::head:locus)",
                 &at("iso.tei.xml", reading)
             ),
-            r#"%(officina = "Strahan and Cadell"; locus = "London")"#,
+            r#"%(officina = "Fulgoni"; locus = "Rome")"#,
             "{reading}"
         );
         // a date that is an ISO date is the curated `published`
         assert_eq!(
             qua("^ | ::published", &at("iso.tei.xml", reading)),
-            "1776-02-17",
+            "1791-02-17",
             "{reading}"
         );
         // and so is the value a date carries beside its wording (TEI's
         // `when`, the chronos atrep 0.4 opens the field with): the
         // head's text stays the wording, the value is no part of it
-        // (it read "1776-02-1717 February 1776", and no instant)
+        // (it read "1791-02-1717 February 1791", and no instant)
         assert_eq!(
             qua(
                 "^ | %(::head:datum; ::published)",
                 &at("printed.tei.xml", reading)
             ),
-            r#"%(datum = "17 February 1776"; published = 1776-02-17)"#,
+            r#"%(datum = "17 February 1791"; published = 1791-02-17)"#,
             "{reading}"
         );
         // an interval is the list of its two ends (the user,
@@ -200,7 +196,7 @@ fn the_colophon_is_the_heads() {
                 "^ | %(::head:datum; ::published)",
                 &at("month.tei.xml", reading)
             ),
-            r#"%(datum = "1776-02"; published = 1776-02)"#,
+            r#"%(datum = "1791-02"; published = 1791-02)"#,
             "{reading}"
         );
         assert_eq!(
@@ -208,7 +204,7 @@ fn the_colophon_is_the_heads() {
                 "^ | %(::published; kind = (::published | type))",
                 &at("year.tei.xml", reading)
             ),
-            r#"%(published = 1776; kind = "period")"#,
+            r#"%(published = 1791; kind = "period")"#,
             "{reading}"
         );
         // a period orders against a date as the stretch it is
@@ -220,7 +216,7 @@ fn the_colophon_is_the_heads() {
         // a statement in prose declares nothing
         assert_eq!(
             qua("^ | ::head", &at("prose.tei.xml", reading)),
-            format!("%(title = \"{TITLE}\"; author = \"Edward Gibbon\")"),
+            format!("%(title = \"{TITLE}\"; author = \"Dante Alighieri\")"),
             "{reading}"
         );
     }
@@ -268,7 +264,7 @@ fn the_colophon_is_no_part_of_an_imported_text() {
         );
         assert_eq!(
             qua(
-                r#"//token[::lower = "strahan"] @| count"#,
+                r#"//token[::lower = "fulgoni"] @| count"#,
                 &at(file, "corpus")
             ),
             "0",
@@ -284,13 +280,13 @@ fn the_colophon_is_no_part_of_an_imported_text() {
 #[test]
 fn a_native_document_keeps_its_colophon_and_declares_it() {
     let dir = editions("native");
-    let target = format!("text:{}", dir.join("gibbon.atd").display());
+    let target = format!("text:{}", dir.join("dante.atd").display());
     // declared under the canonical names, whatever alias wrote them
     assert_eq!(
         qua("^ | ::head", &target),
-        r#"%(officina = "Strahan and Cadell"; locus = "London"; datum = "1776-02-17")"#
+        r#"%(officina = "Fulgoni"; locus = "Rome"; datum = "1791-02-17")"#
     );
-    assert_eq!(qua("^ | ::published", &target), "1776-02-17");
+    assert_eq!(qua("^ | ::published", &target), "1791-02-17");
     // and a block of its text, as its title line would be
     assert_eq!(
         qua(r#"//* | :name @| unique @| join(" ")"#, &target),
@@ -307,7 +303,7 @@ fn a_tag_opened_inside_a_tag_is_refused() {
     let file = dir.join("broken.tei.xml");
     std::fs::write(
         &file,
-        tei("<p>x</p>").replace("<p>In the", "<p rend=\"a\" <hi>In</hi> the"),
+        tei("<p>x</p>").replace("<p>Nel mezzo", "<p rend=\"a\" <hi>Nel</hi> mezzo"),
     )
     .unwrap();
     let (success, _, err) = run(&["//paragraph::", &format!("text:{}", file.display())]);

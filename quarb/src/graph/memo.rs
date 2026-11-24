@@ -1,4 +1,6 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! What a run remembers about a scope it reads more than once: the
+//! nodes a reverse arrow or a value match selects, by the key they
+//! are asked under.
 
 use super::*;
 

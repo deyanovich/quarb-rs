@@ -349,7 +349,7 @@ pub fn word_at(text: &str, line: u32, col: u32) -> Option<String> {
 
 /// LSP SymbolKind from the lowering tables' informative column.
 /// Function is Method inside a type or impl — computed here, by
-/// position, exactly as the spec's one sentence says.
+/// ordinal, exactly as the spec's one sentence says.
 pub fn symbol_kind(construct: &str, kind: &str, inside_type: bool) -> u32 {
     match construct {
         "function" | "lambda" if inside_type => 6, // Method

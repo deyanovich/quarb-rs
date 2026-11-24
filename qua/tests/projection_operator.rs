@@ -69,7 +69,7 @@ fn the_shape_after_the_colon_reads_on_the_value() {
             "#(@(index; name);\n  %(2; \"Emma\"))"
         ]
     );
-    // (a JSON array names its items by position, from one: the
+    // (a JSON array names its items by ordinal, from one: the
     // name and the index agree)
     assert_eq!(
         one("/rows/*:%(:name; :index) @| #"),

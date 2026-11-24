@@ -2,10 +2,10 @@
 //! projector's expression items evaluate per row (`$_` the table in
 //! the glued form); `:*` is the rest of the columns or fields; `map`
 //! over a table reads the row and `--to=:new` appends a column,
-//! `--to=:::keys` renames the header; a record takes positions;
+//! `--to=:::keys` renames the header; a record takes ordinals;
 //! comparisons distribute over a list in value position, a predicate
 //! reads them as any, `any` / `all` reduce them; `corr` over a table
-//! value; a stage projector with a rename, `map(split)`, `map` inside
+//! value; a projector after the pipe with a rename, `map(split)`, `map` inside
 //! parentheses.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -62,7 +62,7 @@ const T: &str = "/row/* @| #";
 
 /// An expression item of a table projector evaluates per row, the
 /// bare `:k` the row's cell; `$_` written out is the table, so a
-/// column-wide read is `($_:Age | mean)`; the stage form answers as
+/// column-wide read is `($_:Age | mean)`; the form after the pipe answers as
 /// the glued one, a rename included.
 #[test]
 fn projector_items_evaluate_per_row() {
@@ -81,7 +81,7 @@ fn projector_items_evaluate_per_row() {
         ),
         "#(@(Age; over30; z);\n  %(22; false; -8.25);\n  %(38; true; 7.75))"
     );
-    // a spreading command then a position: the piece of each row
+    // a spreading command then an ordinal: the piece of each row
     assert_eq!(
         ok(
             &d,
@@ -89,7 +89,7 @@ fn projector_items_evaluate_per_row() {
         ),
         "#(@(Sex; head);\n  %(\"male\"; \"m\");\n  %(\"female\"; \"fem\"))"
     );
-    // the stage form, a rename first: the projector all the same
+    // the form after the pipe, a rename first: the projector all the same
     assert_eq!(
         ok(&d, &format!("{T} | #(S = :Sex; :Age)[..2]")),
         "#(@(S; Age);\n  %(\"male\"; 22);\n  %(\"female\"; 38))"
@@ -198,7 +198,7 @@ fn map_reads_the_row_and_appends() {
     );
 }
 
-/// A record takes positions as a list of its fields does, keys kept:
+/// A record takes ordinals as a list of its fields does, keys kept:
 /// `[n]` the value, a range the record; `first` / `last` the value,
 /// with a count the record.
 #[test]

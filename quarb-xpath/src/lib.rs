@@ -52,6 +52,10 @@ use std::fmt::Write as _;
 pub enum XPathError {
     #[error("XPath syntax error at offset {0}: {1}")]
     Syntax(usize, String),
+    /// A Quarb query handed to the exporter that does not parse: the
+    /// parser's own error, which is no syntax error of XPath.
+    #[error("{0}")]
+    Query(String),
     #[error("unsupported XPath construct: {0}")]
     Unsupported(String),
     /// A construct of XPath with no Quarb translation: the
@@ -354,6 +358,13 @@ fn lex(input: &str) -> Result<Vec<(Tok, usize)>, XPathError> {
                     tokens.push((Tok::Name(text, calls), at));
                 }
             }
+            // an addition is XPath, with no translation
+            '+' => {
+                return Err(XPathError::NotTranslated(
+                    d::CONSTRUCT_NOT_TRANSLATED,
+                    "arithmetic (the '+' operator)".into(),
+                ));
+            }
             other => {
                 return Err(XPathError::Syntax(at, format!("unexpected '{other}'")));
             }
@@ -366,9 +377,20 @@ fn lex(input: &str) -> Result<Vec<(Tok, usize)>, XPathError> {
 
 /// The divergence note for a positional predicate on an abbreviated
 /// `//` step.
-const ABBREV_INDEX_NOTE: &str = "[n] on //: XPath's abbreviated // positions within each \
-     parent; Quarb positions within the step's whole result list \
-     (equal when all matches share one parent)";
+/// A position on an abbreviated `//` step is counted within each
+/// parent in XPath: `//book[1]` is the first book of every parent.
+/// Quarb counts a `//` step's position among all the descendants one
+/// origin reached, and a child step's among the children of one
+/// parent, so the step is written as a child step after any depth of
+/// children, `(/*)*/book[1]` (ruling 2026-11-24: where an exact form
+/// exists it is the translation; it was `//book[1]` with a note,
+/// the first book of the whole document). `at` is where the step's
+/// separator stands in `out`.
+fn within_each_parent(out: &mut String, at: usize) {
+    if out[at..].starts_with("//") {
+        out.replace_range(at..at + 2, "(/*)*/");
+    }
+}
 
 struct Parser {
     tokens: Vec<(Tok, usize)>,
@@ -385,6 +407,23 @@ struct Parser {
 impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos).map(|(t, _)| t)
+    }
+
+    /// Refuse an arithmetic operator where the cursor stands, by the
+    /// reason's code: `price div 2 > 5` and `position() mod 2 = 0`
+    /// are XPath with no translation, and were told as a predicate
+    /// left open.
+    fn refuse_arithmetic(&self) -> Result<(), XPathError> {
+        let op = match self.peek() {
+            Some(Tok::Name(n, false)) if n == "div" || n == "mod" => n.clone(),
+            Some(Tok::Star) => "*".to_string(),
+            Some(Tok::Minus) => "-".to_string(),
+            _ => return Ok(()),
+        };
+        Err(XPathError::NotTranslated(
+            d::CONSTRUCT_NOT_TRANSLATED,
+            format!("arithmetic (the '{op}' operator)"),
+        ))
     }
 
     fn peek2(&self) -> Option<&Tok> {
@@ -425,6 +464,17 @@ impl Parser {
                     return Ok(format!("{inner} @| count"));
                 }
                 "sum" => {
+                    // XPath's sum is NaN where a node of the set holds
+                    // no number (an empty element); Quarb's leaves it
+                    // out. No exact form: refused unless `--lenient`
+                    // (ruling 2026-11-24), the difference told.
+                    let differs = "sum: XPath's sum is NaN where an element holds no number, \
+                                   where Quarb's sum leaves it out";
+                    if self.lenient {
+                        self.warnings.push(differs.into());
+                    } else {
+                        return Err(XPathError::Lenient(d::SUM_NOT_TRANSLATED, differs.into()));
+                    }
                     self.pos += 1;
                     self.expect(Tok::LParen, "'(' after sum")?;
                     let (inner, projected) = self.path()?;
@@ -475,14 +525,16 @@ impl Parser {
         }
     }
 
-    /// A function over `text()` reads the first text node in XPath;
-    /// the list's set reading holds when any run satisfies it.
-    fn note_first_text(&mut self, subject: &str, function: &str) {
-        if subject.ends_with(":::texts") {
-            self.notes.push(format!(
-                "{function}(text(), …): XPath reads the first text node; ':::texts' holds \
-                 when any of the element's runs satisfies it"
-            ));
+    /// A function over `text()` reads the first text node in XPath:
+    /// the first of the element's runs, `(:::texts | first)`, null
+    /// where the element has no text of its own, as the function is
+    /// false there. (The list itself was compared, which holds when
+    /// ANY run satisfies the test, with a note: `contains(text(),
+    /// "edition")` kept a title whose second run held the word.)
+    fn first_text(subject: String) -> String {
+        match subject.strip_suffix(":::texts") {
+            Some(node) => format!("({node}:::texts | first)"),
+            None => subject,
         }
     }
 
@@ -610,7 +662,7 @@ impl Parser {
                 return Ok(StepOut::Projection(format!("::{}", quarb_name(&name))));
             }
             "self" | "parent" | "ancestor" | "following-sibling" | "preceding-sibling" => {
-                let hop = match axis {
+                let step = match axis {
                     "parent" => "\\",
                     "ancestor" => "\\\\",
                     "following-sibling" => ">>",
@@ -624,19 +676,19 @@ impl Parser {
                     }
                     Some(Tok::Star) if axis == "self" => {}
                     Some(Tok::Name(n, false)) => {
-                        write!(out, "{hop}{}", quarb_name(&n)).unwrap();
+                        write!(out, "{step}{}", quarb_name(&n)).unwrap();
                     }
                     // any node on the axis: the upward steps are
                     // canonical bare (`\`, `\\`), the sibling steps
                     // keep their star (`>>*`, `<<*`)
                     Some(Tok::Star) => {
-                        write!(out, "{hop}{}", wildcard(hop)).unwrap();
+                        write!(out, "{step}{}", wildcard(step)).unwrap();
                     }
                     Some(Tok::Name(n, true)) if n == "node" => {
                         self.expect(Tok::LParen, "'('")?;
                         self.expect(Tok::RParen, "')'")?;
                         if axis != "self" {
-                            write!(out, "{hop}{}", wildcard(hop)).unwrap();
+                            write!(out, "{step}{}", wildcard(step)).unwrap();
                         }
                     }
                     _ => {
@@ -649,6 +701,7 @@ impl Parser {
         }
 
         // The child/descendant axis.
+        let step_at = out.len();
         match self.bump() {
             Some(Tok::Name(n, false)) => {
                 write!(out, "{sep}{}", quarb_name(&n)).unwrap();
@@ -711,7 +764,8 @@ impl Parser {
         // Predicates.
         while self.peek() == Some(&Tok::LBracket) {
             self.pos += 1;
-            self.predicate(abbreviated_descendant, out)?;
+            self.predicate(abbreviated_descendant.then_some(step_at), out)?;
+            self.refuse_arithmetic()?;
             self.expect(Tok::RBracket, "']' to close the predicate")?;
         }
         Ok(StepOut::Element)
@@ -720,10 +774,12 @@ impl Parser {
     /// One `[...]` predicate on an element step. Quarb's predicate
     /// model matches XPath's (sequential, positions among the step's
     /// results) except on an abbreviated `//` step, where XPath
-    /// positions within each parent.
+    /// positions within each parent: there the step is rewritten
+    /// ([`within_each_parent`]), `abbreviated_descendant` holding
+    /// where its separator stands.
     fn predicate(
         &mut self,
-        abbreviated_descendant: bool,
+        abbreviated_descendant: Option<usize>,
         out: &mut String,
     ) -> Result<(), XPathError> {
         // Positional forms first.
@@ -736,8 +792,8 @@ impl Parser {
                         format!("the non-integer position [{n}]"),
                     ));
                 }
-                if abbreviated_descendant {
-                    self.notes.push(ABBREV_INDEX_NOTE.into());
+                if let Some(at) = abbreviated_descendant {
+                    within_each_parent(out, at);
                 }
                 self.pos += 1;
                 write!(out, "[{n}]").unwrap();
@@ -767,8 +823,8 @@ impl Parser {
                 } else {
                     0
                 };
-                if abbreviated_descendant {
-                    self.notes.push(ABBREV_INDEX_NOTE.into());
+                if let Some(at) = abbreviated_descendant {
+                    within_each_parent(out, at);
                 }
                 write!(out, "[-{}]", back + 1).unwrap();
                 return Ok(());
@@ -778,6 +834,7 @@ impl Parser {
                 self.pos += 1;
                 self.expect(Tok::LParen, "'('")?;
                 self.expect(Tok::RParen, "')'")?;
+                self.refuse_arithmetic()?;
                 let op = match self.bump() {
                     Some(Tok::Cmp(op)) => op,
                     _ => {
@@ -801,8 +858,8 @@ impl Parser {
                         ));
                     }
                 };
-                if abbreviated_descendant {
-                    self.notes.push(ABBREV_INDEX_NOTE.into());
+                if let Some(at) = abbreviated_descendant {
+                    within_each_parent(out, at);
                 }
                 match op {
                     "=" => write!(out, "[{n}]").unwrap(),
@@ -897,7 +954,7 @@ impl Parser {
                     needle
                 };
                 self.expect(Tok::RParen, "')' to close contains")?;
-                self.note_first_text(&hay, "contains");
+                let hay = Self::first_text(hay);
                 Ok((format!("{hay} *= {needle}"), false))
             }
             Some(Tok::Name(f, true)) if f == "starts-with" => {
@@ -924,7 +981,7 @@ impl Parser {
                     ));
                 }
                 self.expect_nothing_weird(&prefix)?;
-                self.note_first_text(&subject, "starts-with");
+                let subject = Self::first_text(subject);
                 Ok((
                     format!("{subject} == (/^{}/)", regex_escape(&prefix)),
                     false,
@@ -944,6 +1001,15 @@ impl Parser {
                 let n = n.clone();
                 self.pos += 1;
                 Ok((n, false))
+            }
+            // a negative number: `[@year=-750]` is `[::year = -750]`
+            // (it was "expected a predicate operand, found -")
+            Some(Tok::Minus) if matches!(self.peek2(), Some(Tok::Number(_))) => {
+                let Some(Tok::Number(n)) = self.peek2().cloned() else {
+                    unreachable!("peeked a number")
+                };
+                self.pos += 2;
+                Ok((format!("-{n}"), false))
             }
             _ => self.pred_path(),
         }
@@ -1053,36 +1119,20 @@ enum StepOut {
 
 /// The wildcard after a step, as the engine's canon writes it: none
 /// after the upward steps, a star after the others.
-fn wildcard(hop: &str) -> &'static str {
-    if hop.starts_with('\\') { "" } else { "*" }
+fn wildcard(step: &str) -> &'static str {
+    if step.starts_with('\\') { "" } else { "*" }
 }
 
-/// Render a name as a Quarb name segment, quoting it when it
-/// contains characters outside Quarb's bare-name set (e.g. the `:`
-/// of a namespace-prefixed name).
+/// A key as a Quarb name segment: the engine's writer of a name
+/// ([`quarb::quote_name`]).
 fn quarb_name(name: &str) -> String {
-    let bare = name
-        .chars()
-        .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if bare {
-        name.to_string()
-    } else {
-        format!("'{name}'")
-    }
+    quarb::quote_name(name)
 }
 
-/// Render a string literal as a Quarb quoted literal.
+/// A string literal as a Quarb literal that reads back as the same
+/// text: the engine's writer of a text ([`quarb::quote_text`]).
 fn quarb_literal(s: &str) -> Result<String, XPathError> {
-    if !s.contains('"') {
-        Ok(format!("\"{s}\""))
-    } else if !s.contains('\'') {
-        Ok(format!("'{s}'"))
-    } else {
-        Err(XPathError::NotTranslated(
-            d::LITERAL_NOT_TRANSLATED,
-            "a literal containing both quote characters".into(),
-        ))
-    }
+    Ok(quarb::quote_text(s))
 }
 
 /// Escape regex metacharacters in a literal (for `starts-with`).
@@ -1148,8 +1198,10 @@ mod tests {
 
     #[test]
     fn predicates() {
-        assert_eq!(t("//chapter[2]"), "//chapter[2]");
-        assert_eq!(t("//*[2]"), "//*[2]");
+        // a position on an abbreviated `//` counts within each
+        // parent in XPath: a child step after any depth of children
+        assert_eq!(t("//chapter[2]"), "(/*)*/chapter[2]");
+        assert_eq!(t("//*[2]"), "(/*)*/*[2]");
         assert_eq!(
             t("//chapter[@id='chapter2']"),
             "//chapter[::id = \"chapter2\"]"
@@ -1191,25 +1243,48 @@ mod tests {
 
     #[test]
     fn positional_predicates() {
-        assert_eq!(t("//chapter[position() = 2]"), "//chapter[2]");
-        assert_eq!(t("//chapter[last()]"), "//chapter[-1]");
-        assert_eq!(t("//chapter[last()]/@id"), "//chapter[-1]::id");
-        assert_eq!(t("//chapter[last()]/title"), "//chapter[-1]/title");
-        assert_eq!(t("//chapter[last()-1]"), "//chapter[-2]");
-        assert_eq!(t("//chapter[position() > 2]"), "//chapter[3..]");
-        assert_eq!(t("//chapter[position() >= 2]"), "//chapter[2..]");
-        assert_eq!(t("//chapter[position() < 3]"), "//chapter[..2]");
-        assert_eq!(t("//chapter[position() <= 3]"), "//chapter[..3]");
+        assert_eq!(t("//chapter[position() = 2]"), "(/*)*/chapter[2]");
+        assert_eq!(t("//chapter[last()]"), "(/*)*/chapter[-1]");
+        assert_eq!(t("//chapter[last()]/@id"), "(/*)*/chapter[-1]::id");
+        assert_eq!(t("//chapter[last()]/title"), "(/*)*/chapter[-1]/title");
+        assert_eq!(t("//chapter[last()-1]"), "(/*)*/chapter[-2]");
+        assert_eq!(t("//chapter[position() > 2]"), "(/*)*/chapter[3..]");
+        assert_eq!(t("//chapter[position() >= 2]"), "(/*)*/chapter[2..]");
+        assert_eq!(t("//chapter[position() < 3]"), "(/*)*/chapter[..2]");
+        // mid-path, and after a condition
+        assert_eq!(t("//book//p[1]"), "//book(/*)*/p[1]");
+        assert_eq!(t("//p[@id][1]"), "(/*)*/p[::id][1]");
+        assert_eq!(t("//chapter[position() <= 3]"), "(/*)*/chapter[..3]");
         // positional predicates mid-path are ordinary predicates now
-        assert_eq!(t("//chapter[1]/p[last()]/img"), "//chapter[1]/p[-1]/img");
+        assert_eq!(
+            t("//chapter[1]/p[last()]/img"),
+            "(/*)*/chapter[1]/p[-1]/img"
+        );
     }
 
     #[test]
     fn unions_and_aggregates() {
         assert_eq!(t("//title | //p"), "//title || //p");
         assert_eq!(t("count(//chapter)"), "//chapter @| count");
-        assert_eq!(t("sum(//book/@pages)"), "//book::pages @| sum");
-        assert_eq!(t("sum(//population)"), "//population:: @| sum");
+        // XPath's sum is NaN where an element holds no number:
+        // refused unless `--lenient`, which tells the difference
+        assert!(matches!(
+            translate("sum(//book/@pages)"),
+            Err(XPathError::Lenient(code, _)) if code == d::SUM_NOT_TRANSLATED
+        ));
+        let sum = translate_lenient("sum(//book/@pages)").unwrap();
+        assert_eq!(sum.query, "//book::pages @| sum");
+        assert!(
+            sum.warnings
+                .iter()
+                .any(|w| w.starts_with("sum: XPath's sum is NaN")),
+            "{:?}",
+            sum.warnings
+        );
+        assert_eq!(
+            translate_lenient("sum(//population)").unwrap().query,
+            "//population:: @| sum"
+        );
     }
 
     #[test]
@@ -1229,13 +1304,13 @@ mod tests {
 
     #[test]
     fn notes_flag_divergences() {
-        // [n] on an abbreviated // step: XPath positions per parent.
+        // [n] on an abbreviated // step: XPath positions per parent,
+        // and the translation is written so, with no note.
         let tr = translate("//p[1]").unwrap();
-        assert_eq!(tr.query, "//p[1]");
-        assert_eq!(tr.notes.len(), 1);
-        assert!(tr.notes[0].contains("within each parent"));
-        assert_eq!(translate("//*[2]").unwrap().notes.len(), 1);
-        // ... but child-axis and explicit descendant:: [n] are exact.
+        assert_eq!(tr.query, "(/*)*/p[1]");
+        assert!(tr.notes.is_empty(), "{:?}", tr.notes);
+        assert!(translate("//*[2]").unwrap().notes.is_empty());
+        // Child-axis and explicit descendant:: [n] were exact already.
         assert!(translate("/a/b[1]").unwrap().notes.is_empty());
         assert!(translate("/a/*[2]").unwrap().notes.is_empty());
         assert!(translate("/descendant::p[1]").unwrap().notes.is_empty());

@@ -1,5 +1,5 @@
 //! A table without a single-column primary key names its rows by
-//! position, and a filtered listing's positions are not the
+//! ordinal, and a filtered listing's ordinals are not the
 //! table's: before the decline, a `WITHOUT ROWID` table read under
 //! a pushed-down filter and then whole met the wrong rows under the
 //! same keys. Now such a table is read whole (the engine re-applies

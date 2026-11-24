@@ -1,11 +1,12 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! The regex test behind `==` and `!==`, its patterns compiled
+//! once.
 
 use crate::value::Value;
 use regex::Regex;
 use std::collections::HashMap;
 
 thread_local! {
-    /// Compiled-pattern memo. `=~` predicates evaluate per node,
+    /// Compiled-pattern memo. `==` predicates evaluate per node,
     /// and recompiling one pattern for every candidate made a
     /// workspace-wide regex filter ~10x its equality twin; a
     /// query's patterns are few, so the memo stays tiny. The
@@ -43,7 +44,7 @@ pub(crate) fn regex_test(a: &Value, b: &Value, want: bool) -> bool {
     // A null subject or pattern doesn't participate — the match is
     // undefined, so null-propagate rather than stringifying to "":
     // a null pattern would otherwise compile to the empty regex and
-    // match everything. `=~` (want = true) yields false, `!~`
+    // match everything. `==` (want = true) yields false, `!==`
     // (want = false) yields true, mirroring `=` / `!=` on null.
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return !want;

@@ -1,8 +1,8 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Part of the executor: see `pipeline/mod.rs`.
 
 use crate::pipeline::*;
 
-/// The provenance of a capsa's effective topic: the topic's, else
+/// The provenance of a thread's effective topic: the topic's, else
 /// the node read at this command.
 pub(crate) fn effective_prov<H: Host>(host: &H, c: &Thread<H::Ext>) -> Prov {
     match &c.topic {
@@ -25,12 +25,12 @@ pub(crate) fn effective_topic<H: Host>(c: &Thread<H::Ext>, host: &H) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Partition the context for `window` / `shift`: for each capsa, the
+/// Partition the context for `window` / `shift`: for each thread, the
 /// ordered list of context indices it may reach and its own position
 /// within that list. Without a key there is one list — the whole
-/// context. With a key, capsae whose keys compare equal share a
+/// context. With a key, threads whose keys compare equal share a
 /// list, in original context order; a null key matches nothing, so
-/// its capsa stands alone (the ordering counterpart of "a missing
+/// its thread stands alone (the ordering counterpart of "a missing
 /// key does not compete").
 pub(crate) fn peer_lists<H: Host>(
     caps: &[Thread<H::Ext>],
@@ -45,14 +45,14 @@ pub(crate) fn peer_lists<H: Host>(
         let of = (0..caps.len()).map(|i| (0, i)).collect();
         return (vec![all], of);
     };
-    // One probe per capsa: the partition key's sort key hashes, so
+    // One probe per thread: the partition key's sort key hashes, so
     // 8,000 string keys cost 8,000 lookups, not a scan of every
-    // partition formed so far per capsa.
+    // partition formed so far per thread.
     let mut lists: Vec<Vec<usize>> = Vec::new();
     let mut slots: HashMap<crate::value::SortKey, usize> = HashMap::new();
     let mut of = Vec::with_capacity(caps.len());
     for (i, c) in caps.iter().enumerate() {
-        let scope = c.scope(Some(i + 1), peers, outer);
+        let scope = c.scope_at(i + 1, peers, outer);
         let k = operand_scalar(host, &c.ext, key, trace, scope);
         // A null key partitions alone (no two nulls share a list).
         let slot = if matches!(k, Value::Null) {
@@ -92,7 +92,7 @@ pub(crate) fn window_args(call: &FnCall) -> (Option<i64>, Option<i64>, Option<&O
     }
 }
 
-/// `@| window(span[, key])`: populate each capsa's members with its
+/// `@| window(span[, key])`: populate each thread's members with its
 /// reachable neighbors at offsets within the span (0 = self; an open
 /// end runs to the partition edge; a short edge window holds what
 /// exists), and set the list topic from their effective topics.
@@ -140,8 +140,8 @@ pub(crate) fn window_command<H: Host>(
         .collect()
 }
 
-/// `@| shift(n[, key])`: replace each capsa's topic with the
-/// effective topic of the capsa `n` positions back in its partition
+/// `@| shift(n[, key])`: replace each thread's topic with the
+/// effective topic of the thread `n` positions back in its partition
 /// (negative `n` looks forward; null past the edge). Consumes any
 /// members — they no longer correspond to the topic.
 pub(crate) fn shift_command<H: Host>(
@@ -190,16 +190,16 @@ pub(crate) fn shift_command<H: Host>(
 
 /// `@| timeline(EXPR[; ANCHOR][; forward])` (spec: The Timeline): walk
 /// the context in order holding one period, the narrative point.
-/// `EXPR` names each capsa's time expression — a `timex` record, or
+/// `EXPR` names each thread's time expression — a `timex` record, or
 /// a value with a calendar reading (a complete date). A complete
 /// date is its own result; a relative expression, a time of day and
 /// a date with fields left out are valued against the point; a
 /// duration, a vague expression and a null stay unvalued. A result
 /// becomes the point — under `forward`, only where it is not behind
-/// it. `ANCHOR`, evaluated per capsa, cuts the context into runs of
+/// it. `ANCHOR`, evaluated per thread, cuts the context into runs of
 /// one value: each run is a chain that starts with its anchor as
 /// the point. Each topic becomes the expression's record with
-/// `when` (the period, or null) and `from` (the `$ORD` of the capsa
+/// `when` (the period, or null) and `from` (the `$THREAD` of the thread
 /// whose result was the point, 0 for the anchor, null for a
 /// complete date or an unvalued one). Consumes any members.
 pub(crate) fn timeline_command<H: Host>(
@@ -235,7 +235,7 @@ pub(crate) fn timeline_command<H: Host>(
                 | Arg::Pairs { .. }
                 | Arg::Hole(_) => Value::Null,
                 Arg::Expr(e) => {
-                    operand_scalar(host, &c.ext, e, trace, c.scope(Some(i + 1), peers, outer))
+                    operand_scalar(host, &c.ext, e, trace, c.scope_at(i + 1, peers, outer))
                 }
             };
             let expr = match args.first() {
@@ -245,7 +245,7 @@ pub(crate) fn timeline_command<H: Host>(
             (expr, args.get(1).map(read))
         })
         .collect();
-    // The fold: the point, and the position of the capsa that set it.
+    // The fold: the point, and the position of the thread that set it.
     let mut point: Option<(Period, i64)> = None;
     let mut run: Option<&Value> = None;
     let mut out: Vec<(Option<Period>, Option<i64>)> = Vec::with_capacity(rows.len());
@@ -302,11 +302,6 @@ pub(crate) fn timeline_command<H: Host>(
         .collect()
 }
 
-/// `@| outline[(level; text; --style="1.")]`: each capsa's topic
-/// becomes its line of the outline, the level and the text read per
-/// capsa (`depth` and `title` of a record without them), numbered
-/// `1`, `1.1`, `1.2`, `2` under `--style` (the `@| number` reading is
-/// retired: `number` is the locale cast alone).
 /// `@| threads[(-d=n; -c)]` — the thread tree (spec: The Pipeline,
 /// the thread tree): the lineage the run recorded for the context's
 /// threads, drawn as one text — every step a level, the forks
@@ -322,16 +317,15 @@ pub(crate) fn threads_command<H: Host>(
         origins.insert(host.origin_at(&c.ext));
     }
     match host.render_threads(&caps, &spec) {
-        Ok(text) => vec![Thread::<H::Ext> {
-            prov: Prov::leaf(origins),
-            register: shared_register(&caps),
-            topic: Some(Value::Str(text)),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
+        Ok(text) => vec![
             // the drawing's one thread has no position
-            ext: host.unplaced_ext(),
-        }],
+            Thread::reduced(
+                host.unplaced_ext(),
+                shared_register(&caps),
+                Some(Value::Str(text)),
+                Prov::leaf(origins),
+            ),
+        ],
         Err(why) => {
             record_refusal(why);
             Vec::new()
@@ -361,14 +355,14 @@ pub(crate) fn tree_command<H: Host>(
     }
     let spec = crate::graph::tree::TreeSpec::from_call(call);
     // The scope a column expression evaluates under: the first
-    // capsa's (its register is the context's); the root's where the
+    // thread's (its register is the context's); the root's where the
     // context is empty, the top line still printing.
     let anchor = caps
         .first()
         .cloned()
         .unwrap_or_else(|| Thread::bare(host.root_ext(), None));
     let column = |ext: &H::Ext, op: &Operand| {
-        operand_value(host, ext, op, trace, anchor.scope(None, peers, outer))
+        operand_value(host, ext, op, trace, anchor.scope_unnumbered(peers, outer))
     };
     let starts: Vec<H::Ext> = caps.iter().map(|c| c.ext.bare()).collect();
     let mut origins = Origins::default();
@@ -376,16 +370,15 @@ pub(crate) fn tree_command<H: Host>(
         origins.insert(host.origin_at(&c.ext));
     }
     match host.render_tree(&starts, &spec, &column) {
-        Ok(text) => vec![Thread::<H::Ext> {
-            prov: Prov::leaf(origins),
-            register: shared_register(&caps),
-            topic: Some(Value::Str(text)),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
+        Ok(text) => vec![
             // the drawing's one thread has no position
-            ext: host.unplaced_ext(),
-        }],
+            Thread::reduced(
+                host.unplaced_ext(),
+                shared_register(&caps),
+                Some(Value::Str(text)),
+                Prov::leaf(origins),
+            ),
+        ],
         Err(why) => {
             record_refusal(why);
             Vec::new()
@@ -421,7 +414,7 @@ pub(crate) fn tree_thread_command<H: Host>(
         let drawn = {
             // a column expression reads under the thread's own capsa
             let column = |ext: &H::Ext, op: &Operand| {
-                operand_value(host, ext, op, trace, c.scope(Some(i + 1), peers, outer))
+                operand_value(host, ext, op, trace, c.scope_at(i + 1, peers, outer))
             };
             host.render_tree(&[c.ext.bare()], &spec, &column)
         };
@@ -473,15 +466,12 @@ pub(crate) fn graph_table_command<H: Host>(
         origins.insert(host.origin_at(&c.ext));
     }
     match host.graph_table(&starts, &what, trace) {
-        Ok(table) => vec![Thread::<H::Ext> {
-            prov: Prov::leaf(origins),
-            register: shared_register(&caps),
-            topic: Some(Value::Table(std::sync::Arc::new(table))),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
-            ext: host.unplaced_ext(),
-        }],
+        Ok(table) => vec![Thread::reduced(
+            host.unplaced_ext(),
+            shared_register(&caps),
+            Some(Value::Table(std::sync::Arc::new(table))),
+            Prov::leaf(origins),
+        )],
         Err(why) => {
             record_refusal(why);
             Vec::new()
@@ -564,7 +554,7 @@ pub(crate) fn graph_library_command<H: Host>(
     let seeds: Vec<<H::Ext as Attachment>::Key> = match &what {
         GraphTable::Distance { from, .. } | GraphTable::Route { from, .. } => {
             let seed = seed_capsa(&caps, host);
-            let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+            let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
             let root = host.unplaced_ext();
             discard(|| host.operand_keys(&root, from, trace, scope))
         }
@@ -589,10 +579,10 @@ pub(crate) fn graph_library_command<H: Host>(
             _ => match host.graph_table(&starts, &what, trace) {
                 Ok(t) => {
                     let t = std::sync::Arc::new(t);
-                    if let Some((scope, hop, measure)) = &declared.key {
+                    if let Some((scope, step, measure)) = &declared.key {
                         host.store_graph_measure(
                             scope,
-                            hop,
+                            step,
                             measure,
                             &starts,
                             &[Value::Table(t.clone())],
@@ -606,15 +596,12 @@ pub(crate) fn graph_library_command<H: Host>(
                 }
             },
         };
-        return vec![Thread::<H::Ext> {
-            prov: Prov::leaf(origins),
-            register: shared_register(&caps),
-            topic: Some(Value::Table(table)),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
-            ext: host.unplaced_ext(),
-        }];
+        return vec![Thread::reduced(
+            host.unplaced_ext(),
+            shared_register(&caps),
+            Some(Value::Table(table)),
+            Prov::leaf(origins),
+        )];
     }
     if what.answers_one() {
         // the partition the attached regula names, one part index per
@@ -630,7 +617,7 @@ pub(crate) fn graph_library_command<H: Host>(
             if part_of[position].is_some() {
                 continue;
             }
-            let v = operand_scalar(host, &c.ext, by, trace, c.scope(Some(i + 1), peers, outer));
+            let v = operand_scalar(host, &c.ext, by, trace, c.scope_at(i + 1, peers, outer));
             part_of[position] = Some(match v {
                 Value::Null => {
                     parts.push(Value::Null);
@@ -647,15 +634,12 @@ pub(crate) fn graph_library_command<H: Host>(
         }
         let part: Vec<usize> = part_of.into_iter().map(|p| p.unwrap_or(0)).collect();
         return match host.graph_reduce(&starts, &what, &part, trace) {
-            Ok(value) => vec![Thread::<H::Ext> {
-                prov: Prov::leaf(origins),
-                register: shared_register(&caps),
-                topic: Some(value),
-                members: Vec::new(),
-                captures: Vec::new(),
-                named: Vec::new(),
-                ext: host.unplaced_ext(),
-            }],
+            Ok(value) => vec![Thread::reduced(
+                host.unplaced_ext(),
+                shared_register(&caps),
+                Some(value),
+                Prov::leaf(origins),
+            )],
             Err(why) => {
                 record_refusal(why);
                 Vec::new()
@@ -666,8 +650,8 @@ pub(crate) fn graph_library_command<H: Host>(
         Some(v) if v.len() == starts.len() => v,
         _ => match host.graph_values(&starts, &what, &seeds, trace) {
             Ok(v) => {
-                if let Some((scope, hop, measure)) = &declared.key {
-                    host.store_graph_measure(scope, hop, measure, &starts, &v);
+                if let Some((scope, step, measure)) = &declared.key {
+                    host.store_graph_measure(scope, step, measure, &starts, &v);
                 }
                 v
             }
@@ -705,15 +689,15 @@ fn split_measure(m: &str) -> (&str, Option<&str>) {
 }
 
 /// A declared measure read as the engine reads a command: the text
-/// `graph:NAME(HOP; OPTIONS)` through the parser.
+/// `graph:NAME(STEP; OPTIONS)` through the parser.
 fn parse_declared(
-    hop: &str,
+    step: &str,
     name: &str,
     options: Option<&str>,
 ) -> Result<crate::graph::edges::GraphTable, String> {
     // a head the parser accepts stands in for the context
     let text = format!(
-        "/x @| graph:{name}({hop}{})",
+        "/x @| graph:{name}({step}{})",
         options
             .filter(|o| !o.is_empty())
             .map(|o| format!("; {o}"))
@@ -748,7 +732,7 @@ fn scope_keys<H: Host>(
         return Err("a scope is one path".to_string());
     };
     let seed = seed_capsa(caps, host);
-    let scope = seed.scope(Some(crate::pipeline::run::group_ordinal()), peers, outer);
+    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
     let root = host.unplaced_ext();
     Ok(discard(|| host.operand_keys(&root, &op, trace, scope)))
 }
@@ -781,13 +765,13 @@ fn declared_measure<H: Host>(
             }
             let shown = format!(
                 "{mname}({}{})",
-                d.hop,
+                d.step,
                 mopts
                     .filter(|o| !o.is_empty())
                     .map(|o| format!("; {o}"))
                     .unwrap_or_default()
             );
-            match parse_declared(&d.hop, mname, mopts) {
+            match parse_declared(&d.step, mname, mopts) {
                 Err(why) => {
                     reason = Some(format!(
                         "the declared {shown} on {} is not read: {why}",
@@ -831,7 +815,7 @@ fn declared_measure<H: Host>(
                 });
                 continue;
             }
-            return match host.graph_measure(&d.scope, &d.hop, m, starts) {
+            return match host.graph_measure(&d.scope, &d.step, m, starts) {
                 Some(values) => {
                     record_diagnostic(Diagnostic::info(
                         crate::diagnostic::PUSHED,
@@ -854,7 +838,7 @@ fn declared_measure<H: Host>(
                         ),
                     ));
                     Declared {
-                        key: Some((d.scope.clone(), d.hop.clone(), m.clone())),
+                        key: Some((d.scope.clone(), d.step.clone(), m.clone())),
                         answer: None,
                     }
                 }
@@ -871,6 +855,11 @@ fn declared_measure<H: Host>(
     Declared::default()
 }
 
+/// `@| outline[(level; text; --style="1.")]`: each thread's topic
+/// becomes its line of the outline, the level and the text read per
+/// thread (`depth` and `title` of a record without them), numbered
+/// `1`, `1.1`, `1.2`, `2` under `--style` (the `@| number` reading is
+/// retired: `number` is the locale cast alone).
 pub(crate) fn outline_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -909,7 +898,7 @@ pub(crate) fn outline_command<H: Host>(
         .enumerate()
         .map(|(i, c)| {
             let read = |e: &Operand| {
-                operand_scalar(host, &c.ext, e, trace, c.scope(Some(i + 1), peers, outer))
+                operand_scalar(host, &c.ext, e, trace, c.scope_at(i + 1, peers, outer))
             };
             let level = match exprs.first() {
                 Some(e) => read(e),
@@ -964,9 +953,9 @@ pub(crate) fn outline_command<H: Host>(
         .collect()
 }
 
-/// `@| zscore([sample][, key])`: each capsa's topic becomes the
+/// `@| zscore([sample][, key])`: each thread's topic becomes the
 /// standard score of its numeric reading over its partition (the
-/// whole context without a key); a capsa with no reading, or a
+/// whole context without a key); a thread with no reading, or a
 /// partition with no spread, scores null. Consumes any members.
 pub(crate) fn zscore_command<H: Host>(
     call: &FnCall,
@@ -1004,7 +993,7 @@ pub(crate) fn zscore_command<H: Host>(
         .collect()
 }
 
-/// The capsae whose read of a key was a list, which is no number
+/// The threads whose read of a key was a list, which is no number
 /// and pairs nothing: how many, and the first list.
 #[derive(Default)]
 struct ListReads {
@@ -1013,8 +1002,8 @@ struct ListReads {
 }
 
 /// The paired numeric readings of an association call's two
-/// expressions, one pair per capsa that reads on both sides,
-/// noting the capsae a list read left unpaired.
+/// expressions, one pair per thread that reads on both sides,
+/// noting the threads a list read left unpaired.
 fn pair_readings_noting<H: Host>(
     call: &FnCall,
     caps: &[Thread<H::Ext>],
@@ -1047,7 +1036,7 @@ fn pair_readings_noting<H: Host>(
                     &c.ext,
                     e,
                     trace,
-                    c.scope(Some(i + 1), peers, outer),
+                    c.scope_at(i + 1, peers, outer),
                 )
             };
             let (a, b) = (read(exprs[0]), read(exprs[1]));
@@ -1061,7 +1050,7 @@ fn pair_readings_noting<H: Host>(
 }
 
 /// The paired values of an agreement call's two expressions, one
-/// pair per capsa that reads on both sides (a label may be any
+/// pair per thread that reads on both sides (a label may be any
 /// value; only a null drops the pair).
 pub(crate) fn pair_values<H: Host>(
     call: &FnCall,
@@ -1086,7 +1075,7 @@ pub(crate) fn pair_values<H: Host>(
         .enumerate()
         .filter_map(|(i, c)| {
             let read = |e: &Operand| {
-                let v = operand_scalar(host, &c.ext, e, trace, c.scope(Some(i + 1), peers, outer));
+                let v = operand_scalar(host, &c.ext, e, trace, c.scope_at(i + 1, peers, outer));
                 (!matches!(v, Value::Null)).then_some(v)
             };
             Some((read(exprs[0])?, read(exprs[1])?))
@@ -1094,7 +1083,7 @@ pub(crate) fn pair_values<H: Host>(
         .collect()
 }
 
-/// An association or agreement call reduced over a set of capsae.
+/// An association or agreement call reduced over a set of threads.
 pub(crate) fn associate_caps<H: Host>(
     call: &FnCall,
     caps: &[Thread<H::Ext>],
@@ -1109,13 +1098,54 @@ pub(crate) fn associate_caps<H: Host>(
             &pair_values(call, caps, host, trace, outer, peers),
         )
     } else {
-        let mut lists = ListReads::default();
-        let pairs = pair_readings_noting(call, caps, host, trace, outer, peers, &mut lists);
-        if !pairs.is_empty() {
-            skipped_beside_pairs(&call.name, &lists);
-        }
-        stdlib::associate(&call.name, &pairs)
+        // after the plain pipe the pairs are the items of the one
+        // list the thread holds
+        let name = &call.name;
+        association_of(
+            call,
+            caps,
+            host,
+            trace,
+            outer,
+            peers,
+            &format!(
+                "'| {name}(a; b)' pairs one number with one number for each item of the \
+                 list it is handed"
+            ),
+        )
     }
+}
+
+/// The association of a set of threads by the two reads: the pairs
+/// made, a list read beside them skipped and said (LISTS_SKIPPED),
+/// and where nothing pairs and a read is a list, a refusal, as the
+/// numeric reducers refuse a stream of lists (rulings 2026-11-22,
+/// "1. refuse, as you recommend", for the aggregation pipe; and
+/// 2026-11-23, "refuse", for the plain pipe, which answered a null
+/// without a word). One function for both pipes: the refusal stood
+/// in one of two copies. `advice` says what the form pairs.
+fn association_of<H: Host>(
+    call: &FnCall,
+    caps: &[Thread<H::Ext>],
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+    peers: Option<&Peers<H::Ext>>,
+    advice: &str,
+) -> Value {
+    let mut lists = ListReads::default();
+    let pairs = pair_readings_noting(call, caps, host, trace, outer, peers, &mut lists);
+    if !pairs.is_empty() {
+        // a read that is a list is skipped beside reads that are
+        // numbers, as `sum` skips a list among numbers
+        skipped_beside_pairs(&call.name, &lists);
+    } else if lists.count > 0 {
+        let name = &call.name;
+        record_refusal(format!(
+            "{name}: the reads are lists, not numbers — {advice}"
+        ));
+    }
+    stdlib::associate(&call.name, &pairs)
 }
 
 /// The warning of the list reads an association skipped beside the
@@ -1128,7 +1158,57 @@ fn skipped_beside_pairs(name: &str, lists: &ListReads) {
     }
 }
 
-/// `@| corr(:a; :b)` over the whole context: one capsa whose topic
+/// What to write where the two reads of an association are lists:
+/// a thread that holds two lists pairs their items as the columns
+/// of a table, whose rows the association then reads. (The refusal
+/// named `| corr(a; b)`, "pairs the items each thread holds", which
+/// answered null for a node or a record without a word, and `| ...
+/// @| corr(a; b)`, which meets the same lists again.)
+fn two_lists_advice(call: &FnCall) -> String {
+    let keys: Vec<String> = call
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Expr(e) => Some(crate::syntax::unparse::operand_text(e)),
+            _ => None,
+        })
+        .collect();
+    let name = &call.name;
+    let (a, b) = match keys.as_slice() {
+        [a, b] => (a.as_str(), b.as_str()),
+        _ => ("…", "…"),
+    };
+    format!(
+        "a thread that holds two lists pairs their items as a table's columns, \
+         '| %(a = {a}; b = {b}) | # | {name}(:a; :b)'"
+    )
+}
+
+/// An association after the plain pipe over one thread that has no
+/// rows of its own to pair (a node, a record, a scalar): its two
+/// reads are the one pair, and where they are lists the association
+/// is refused, as after the aggregation pipe (ruling 2026-11-23:
+/// "refuse"; it answered null without a word).
+pub(crate) fn associate_one<H: Host>(
+    call: &FnCall,
+    c: &Thread<H::Ext>,
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+    peers: Option<&Peers<H::Ext>>,
+) -> Value {
+    association_of(
+        call,
+        std::slice::from_ref(c),
+        host,
+        trace,
+        outer,
+        peers,
+        &two_lists_advice(call),
+    )
+}
+
+/// `@| corr(:a; :b)` over the whole context: one thread whose topic
 /// is the association and whose origins are every input's.
 pub(crate) fn association_command<H: Host>(
     call: &FnCall,
@@ -1141,25 +1221,15 @@ pub(crate) fn association_command<H: Host>(
     let value = if stdlib::agreement(&call.name) {
         associate_caps(call, &caps, host, trace, outer, peers)
     } else {
-        let mut lists = ListReads::default();
-        let pairs = pair_readings_noting(call, &caps, host, trace, outer, peers, &mut lists);
-        if !pairs.is_empty() {
-            // a thread whose read is a list is skipped beside threads
-            // that read numbers, as `sum` skips a list among numbers:
-            // said (LISTS_SKIPPED)
-            skipped_beside_pairs(&call.name, &lists);
-        } else if lists.count > 0 {
-            // Nothing paired and a key's read is a list: refused, as
-            // the numeric reducers refuse a stream of lists, where the
-            // answer was a null without a word (ruling 2026-11-22: "1.
-            // refuse, as you recommend").
-            let name = &call.name;
-            record_refusal(format!(
-                "{name}: the reads are lists, not numbers — '| {name}(a; b)' pairs the items \
-                 each thread holds, '| ... @| {name}(a; b)' the items as threads"
-            ));
-        }
-        stdlib::associate(&call.name, &pairs)
+        association_of(
+            call,
+            &caps,
+            host,
+            trace,
+            outer,
+            peers,
+            &two_lists_advice(call),
+        )
     };
     let mut origins = Origins::default();
     for c in &caps {
@@ -1173,7 +1243,7 @@ pub(crate) fn association_command<H: Host>(
     let node = host.unplaced_ext();
     vec![Thread::<H::Ext> {
         prov: Prov::leaf(origins),
-        // the regulae every capsa shares, as every other reduction
+        // the regulae every thread shares, as every other reduction
         // keeps them (`| .n(1) @| corr(…) | $.n` answered null where
         // `@| sum(…) | $.n` answers 1)
         register: shared_register(&caps),

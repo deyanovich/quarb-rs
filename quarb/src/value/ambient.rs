@@ -79,7 +79,6 @@ pub fn now_secs() -> i64 {
     }
 }
 
-/// The session's sentence bonds, set once by the tool layer.
 /// The unit resolver of the run in progress: the mounted
 /// document's own declared units beside the built-in table, so the
 /// one quantity coercion (a typed column, a unital reading, a
@@ -128,6 +127,7 @@ pub fn unit_scale(expr: &str) -> Option<Option<(f64, String)>> {
     ptr.map(|p| unsafe { (*p)(expr) })
 }
 
+/// The session's sentence bonds, set once by the tool layer.
 pub fn set_sentence_bonds(bonds: Option<Rc<dyn SentenceBonds>>) {
     SENTENCE_BONDS.with(|b| *b.borrow_mut() = bonds);
 }
@@ -141,6 +141,13 @@ pub fn sentence_bonds() -> Option<Rc<dyn SentenceBonds>> {
 pub(crate) struct Ambient {
     pub(crate) collation: Option<String>,
     pub(crate) bonds: Option<Rc<dyn SentenceBonds>>,
+    /// The first execution refusal recorded during the run.
+    /// Evaluation is single-threaded per query and has no error
+    /// channel below the entry points; this carries a refusal
+    /// (e.g. a quantifier walk cut off at the bound) out to
+    /// [`eval`]'s callers, which convert it to an error. First
+    /// write wins.
+    ///
     /// The first refusal, as the diagnostic it is (an error).
     pub(crate) refusal: Option<Diagnostic>,
     /// Whether withheld data was met this run: one warning at the
@@ -167,7 +174,7 @@ pub(crate) struct Ambient {
     /// met, per spelling: one warning each when the run ends.
     pub(crate) unconverted: Vec<Unconverted>,
     /// The threads standing on a node with nothing projected that
-    /// each stage reading a value met; warned once per stage.
+    /// each command reading a value met; warned once per command.
     pub(crate) unprojected: Vec<Unprojected>,
     /// The lists a reducer or an association skipped beside the
     /// values it takes, per command: one warning each when the run
@@ -183,11 +190,11 @@ pub(crate) struct Ambient {
     /// source that declares nothing is not recorded, its containers
     /// being as many as its nodes.
     pub(crate) surfaced: std::collections::HashMap<u64, Vec<(String, bool)>>,
-    /// How deep the run stands in a test of presence (`[::name]`,
+    /// How deep the run stands in a flag predicate (`[::name]`,
     /// `[!::name]`): a name a surface lacks is the answer there, and
     /// a mistake only when nothing asked has it.
     pub(crate) presence: u32,
-    /// What the run's tests of presence met, by name, in the order
+    /// What the run's flag predicates met, by name, in the order
     /// first tested: the verdict falls when the run ends.
     pub(crate) tested: Vec<Tested>,
     /// The field names the run read on records, in the order first
@@ -527,17 +534,17 @@ pub(crate) fn record_lone_list(
     );
 }
 
-/// The threads one stage met standing on a node with nothing
+/// The threads one command met standing on a node with nothing
 /// projected, where it reads a value (NOT_A_VALUE, ruling
 /// 2026-11-21: "warn"): `//title | cc` answers null for every title,
 /// since a thread that never projected holds no topic.
 pub(crate) struct Unprojected {
     /// What the warning is counted by: the command's name, or the
-    /// stage's text where it is an expression.
+    /// command's text where it is an expression.
     key: String,
-    /// The stage as written: `cc`, `+ 2`, `> 10`, `sum`.
-    stage: String,
-    /// The pipe the stage stands after, `|` or `@|`.
+    /// The command as written: `cc`, `+ 2`, `> 10`, `sum`.
+    command: String,
+    /// The pipe the command stands after, `|` or `@|`.
     pipe: &'static str,
     /// What became of them.
     answer: Unread,
@@ -546,10 +553,10 @@ pub(crate) struct Unprojected {
     first: String,
 }
 
-/// What a stage answers a thread it could read no value from.
+/// What a command answers a thread it could read no value from.
 #[derive(Clone, Copy)]
 pub(crate) enum Unread {
-    /// The stage answers null.
+    /// The command answers null.
     Null,
     /// A comparison answers false.
     False,
@@ -577,7 +584,7 @@ impl Unread {
 impl Unprojected {
     fn warning(&self) -> Diagnostic {
         let Unprojected {
-            stage,
+            command,
             pipe,
             answer,
             count,
@@ -598,7 +605,9 @@ impl Unprojected {
         Diagnostic::warning(
             crate::diagnostic::NOT_A_VALUE,
             "pipeline",
-            format!("'{stage}' reads a value: {met}; project the value first: ':: {pipe} {stage}'"),
+            format!(
+                "'{command}' reads a value: {met}; project the value first: ':: {pipe} {command}'"
+            ),
         )
     }
 }
@@ -639,7 +648,7 @@ impl Drop for AmbientGuard {
                 .map(SkippedLists::warning)
                 .collect();
             done.diagnostics.extend(skipped);
-            // the verdict of the tests of presence: a name nothing
+            // the verdict of the flag predicates: a name nothing
             // asked has is told of, container by container; one that
             // something has was the question the test put
             for t in std::mem::take(&mut done.tested) {
@@ -717,9 +726,6 @@ pub fn record_refusal_coded(code: &str, site: impl Into<String>, msg: String) {
     });
 }
 
-/// Raise a warning or an info beside the answer (spec:
-/// Diagnostics): kept in raising order and handed back with the
-/// run's outcome. An error goes through [`record_refusal_coded`].
 /// Push the omission warning once, unless the run refused as OMITTED.
 fn omitted_warning(a: &mut Ambient) {
     let refused = a
@@ -761,7 +767,7 @@ pub fn with_keying<R>(f: impl FnOnce() -> R) -> R {
     with_ambient(|a| a.keying = a.keying.saturating_sub(1));
     out
 }
-/// Run `f` as a test of presence: a predicate that is a property
+/// Run `f` as a flag predicate: a predicate that is a property
 /// alone asks whether it is there, so a declared surface that lacks
 /// the name is not told of at once. The warning is kept, and raised
 /// when the run ends only if nothing the test asked has the name
@@ -774,11 +780,11 @@ pub(crate) fn with_presence<R>(f: impl FnOnce() -> R) -> R {
     with_ambient(|a| a.presence = a.presence.saturating_sub(1));
     out
 }
-/// Whether the run stands in a test of presence.
+/// Whether the run stands in a flag predicate.
 pub(crate) fn in_presence() -> bool {
     with_ambient(|a| a.presence > 0)
 }
-/// Whether a test of presence already put `name` to the declared
+/// Whether a flag predicate already put `name` to the declared
 /// surface of `container`.
 pub(crate) fn presence_asked(container: u64, name: &str) -> bool {
     with_ambient(|a| {
@@ -787,7 +793,7 @@ pub(crate) fn presence_asked(container: u64, name: &str) -> bool {
             .any(|t| t.name == name && t.asked.contains(&container))
     })
 }
-/// A test of presence put `name` to the declared surface of
+/// A flag predicate put `name` to the declared surface of
 /// `container`: it has the property, or the warning that it lacks
 /// it is kept for the verdict.
 pub(crate) fn presence_ask(container: u64, name: &str, lacking: Option<Diagnostic>) {
@@ -800,7 +806,7 @@ pub(crate) fn presence_ask(container: u64, name: &str, lacking: Option<Diagnosti
         }
     });
 }
-/// A test of presence read `name` on a node: something has it.
+/// A flag predicate read `name` on a node: something has it.
 pub(crate) fn presence_found(name: &str) {
     with_ambient(|a| {
         // the common case first: the name already found
@@ -864,6 +870,9 @@ pub fn refuse_omitted() {
         crate::diagnostic::OMITTED_TEXT.to_string(),
     );
 }
+/// Raise a warning or an info beside the answer (spec:
+/// Diagnostics): kept in raising order and handed back with the
+/// run's outcome. An error goes through [`record_refusal_coded`].
 pub fn record_diagnostic(d: Diagnostic) {
     with_ambient(|a| a.diagnostics.push(d));
 }
@@ -968,14 +977,14 @@ pub(crate) fn record_unconverted(
     );
 }
 
-/// A thread standing on a node with nothing projected that the stage
-/// `stage` read a value from: it answered `answer`, and the run warns
-/// once for the stage, counting such threads and naming the first.
+/// A thread standing on a node with nothing projected that the command
+/// `command` read a value from: it answered `answer`, and the run warns
+/// once for the command, counting such threads and naming the first.
 pub(crate) fn record_unprojected(
     key: &str,
     pipe: &'static str,
     answer: Unread,
-    stage: impl FnOnce() -> String,
+    command: impl FnOnce() -> String,
     first: impl FnOnce() -> String,
 ) {
     with_ambient(|a| {
@@ -987,7 +996,7 @@ pub(crate) fn record_unprojected(
             Some(u) => u.count += 1,
             None => a.unprojected.push(Unprojected {
                 key: key.to_string(),
-                stage: stage(),
+                command: command(),
                 pipe,
                 answer,
                 count: 1,

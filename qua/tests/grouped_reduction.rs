@@ -1,6 +1,6 @@
 //! The grouped-reduction round (ruling 2026-11-05): `.%(body)` files
 //! one anonymous regula (the spec stands); the context accessors stand
-//! as a stage after either pipe and as an operand; `--by=:col` on the
+//! as a command after either pipe and as an operand; `--by=:col` on the
 //! per-column reducers answers a table indexed by the keys, each
 //! other column `col_reducer`; `++` between two tables follows the
 //! header rule (the same header appends rows, disjoint headers
@@ -178,7 +178,7 @@ fn the_grouped_reduction() {
 /// `++` between two tables follows the header rule (ruling
 /// 2026-11-05): the same header appends the right side's rows, the
 /// index kept; disjoint headers append its columns, aligned by label
-/// where both tables are indexed and by position otherwise, on
+/// where both tables are indexed and by ordinal otherwise, on
 /// tables of one height; headers that overlap without being equal
 /// are refused naming the shared columns. `++!` follows the rule and
 /// overwrites where `++` would repeat or refuse: under the same
@@ -284,7 +284,7 @@ fn tables_concatenate_by_the_header_rule() {
         ok(&d, "= (#(@(1; 2); @(3; 4)) ++! #(@(5; 6); @(7; 8))) | dim"),
         "@(4; 2)"
     );
-    // disjoint headers, not both indexed: the columns by position, the left's index kept
+    // disjoint headers, not both indexed: the columns by ordinal, the left's index kept
     assert_eq!(
         ok(
             &d,
@@ -484,7 +484,7 @@ fn count_under_by_and_its_flags() {
 
 /// `autoindex` makes the implicit index explicit (ruling 2026-11-05):
 /// a column `index` of consecutive labels prepended and named the
-/// index — positions from 1, `--start` where to begin, `--step` the
+/// index — ordinals from 1, `--start` where to begin, `--step` the
 /// step (1 for a number; required for a quantity or an instant).
 #[test]
 fn autoindex_labels_the_rows() {

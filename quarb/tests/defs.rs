@@ -63,7 +63,7 @@ fn expansion_errors() {
         let e = err(&format!("def &f(${name}): /row[${name} > 1]; &f(1)"));
         assert!(
             e.contains(&format!("parameter name '${name}' is in capitals"))
-                && e.contains("the language's ('$ORD', '$STEPS')"),
+                && e.contains("the language's ('$THREAD', '$STEPS')"),
             "{name}: {e}"
         );
     }
@@ -226,7 +226,7 @@ fn path_splice() {
         exp("def &clean: (<-cookie->ip<-ip->cookie); /cookies/C&clean+ @| count"),
         "/cookies/C(<-cookie->ip<-ip->cookie)+ @| count"
     );
-    // trailing predicate group-wraps (expression predicates only)
+    // trailing predicate group-wraps (conditional predicates only)
     assert_eq!(exp("def &a: /row; &a[::x > 1]"), "(/row)[::x > 1]");
     // trailing projection: the body ends the branch
     assert_eq!(exp("def &a: /row; &a::name"), "/row::name");
@@ -302,7 +302,7 @@ fn predicate_splice() {
         exp("def &deep: [::d > 2]; /x(/wrap)+&deep"),
         "/x(/wrap)+[::d > 2]"
     );
-    // ... and rides the plain pipe as a per-capsa filter
+    // ... and rides the plain pipe as a per-thread filter
     assert_eq!(
         exp("def &vis: [!::style == (/none/)]; //div | &vis | ::id"),
         "//div @| [!(::style == (/none/))] | ::id"
@@ -345,7 +345,7 @@ fn path_splice_errors() {
     // ... nor stand in a group alternative
     assert!(err("def &p: /a::x; /root(&p|/b)").contains("group alternative walks on"));
     // positional refinement keeps the group teaching error
-    assert!(err("def &a: /row; &a[2]").contains("expression predicates only"));
+    assert!(err("def &a: /row; &a[2]").contains("conditional predicates only"));
     // the trait refusal is unchanged (a step carries traits; a
     // splice has no single step)
     assert!(err("def &a: /row; &a<block>").contains("trailing trait selector"));
@@ -416,10 +416,10 @@ fn macros() {
     // a computed splice: the hole's arithmetic runs at expansion
     assert_eq!(
         exp(
-            r#"macro &sample($pct): ^ | "| [\$ORD mod ${100 idiv $pct} = 1]";
+            r#"macro &sample($pct): ^ | "| [\$THREAD mod ${100 idiv $pct} = 1]";
              /row | &sample(25) @| count"#
         ),
-        "/row @| [$ORD mod 4 = 1] @| count"
+        "/row @| [$THREAD mod 4 = 1] @| count"
     );
     // literal args bind by value; form args splice as their text
     assert_eq!(
@@ -542,11 +542,11 @@ fn unparse_fixpoint() {
     let queries = [
         "/row[::Age >= 18] @| count",
         "//book[::pages > 200]:::ident",
-        "//*<block>[:index = 2][1..3]$",
+        "//*<block>[:index = 2][1..3]",
         "/items/*[/price:: * /qty:: > 15]/name::",
         "/a || /b::x | upper @| join(\", \")",
         "/row | .Pclass(::Pclass) @|{.Pclass} top(2, ::Fare) | %($.Pclass; ::Name)",
-        "/row | .who | [$ORD mod 2 = 1] | $.who",
+        "/row | .who | [$THREAD mod 2 = 1] | $.who",
         "/row | .a(::x) | %. @| [2..-1]",
         "/row | .(::x) | .b(::y) | %%.",
         "/users/* | .total(/orders/*/amt:: @| sum) | $.total",
@@ -576,9 +576,7 @@ fn unparse_fixpoint() {
         // string stays a constant topic; quoted trait names reprint
         // quoted; `<-` keeps its axis before a digit-led matcher; a
         // dash-led name after the sibling step `<` reprints quoted
-        // (spaced, `<` would be the comparison); a trailing leaf
-        // anchor regroups before a plain pipe instead of reparsing
-        // as the map pipe.
+        // (spaced, `<` would be the comparison).
         "/a | (3)",
         "/a | (now())",
         "/a | (- 3)",
@@ -588,7 +586,6 @@ fn unparse_fixpoint() {
         "//a <- 3",
         "//a<\"-x\"",
         "//a<-3",
-        "def &f: /a$; &f | upper",
         // Path-position splices: the expansions must
         // themselves round-trip.
         "def &clean: (<-a->b); /x&clean+ @| count",
@@ -710,12 +707,103 @@ fn a_predicate_fragment_after_a_pipe_expands_to_its_brackets() {
     );
     let e = err("def &first: [1]; /row | &first");
     assert!(
-        e.contains("holds a position ('[1]'), and after '|' a bracket is a condition"),
+        e.contains("is an ordinal predicate ('[1]'), and after '|' a bracket is a condition"),
         "{e}"
     );
     let e = err("def &mix: [::x > 1][2]; /row @| &mix");
     assert!(
         e.contains("each selection is written after its own pipe, '@| [cond] @| [n]'"),
         "{e}"
+    );
+}
+
+/// A predicate fragment whose bracket holds a short comparison is
+/// read where it stands (the review of 2026-11-23; ruling
+/// 2026-11-22: "@| &pred should work exactly like pred's actual
+/// expansion in that position"). After a pipe and in a value's
+/// bracket the subject is the topic; at a step it is a node, and the
+/// step's refusal names the fragment. The definition itself was
+/// refused, by the step's rule.
+#[test]
+fn a_short_comparison_in_a_predicate_fragment_is_read_where_it_stands() {
+    assert_eq!(
+        exp(r#"def &p: [> "p"]; /* | ::tags @| &p"#),
+        exp(r#"/* | ::tags @| [> "p"]"#)
+    );
+    assert_eq!(
+        exp(r#"def &p: [> "p"]; /* | ::tags @| &p"#),
+        r#"/* | ::tags @| [$_ > "p"]"#
+    );
+    assert_eq!(
+        exp(r#"def &p: [> "p"]; /* | ::tags | &p"#),
+        r#"/* | ::tags @| [$_ > "p"]"#
+    );
+    assert_eq!(exp("def &p($m): [> $m]; = 5 @| &p(3)"), "= 5 @| [$_ > 3]");
+    assert_eq!(
+        exp("def &p: [> 1][< 9]; = 5 @| &p"),
+        "= 5 @| [$_ > 1 && $_ < 9]"
+    );
+    assert_eq!(
+        exp("def &p: [> 1]; = 5 @| [&p && < 9]"),
+        "= 5 @| [($_ > 1) && $_ < 9]"
+    );
+    for q in [r#"def &p: [> "p"]; /*&p"#, r#"def &p: [> "p"]; /*[&p]"#] {
+        let e = expand(q, &Defs::default()).unwrap_err().to_string();
+        assert!(
+            e.contains(r#"'&p': '[> "p"]' at a step: the short comparison compares a value"#),
+            "{q}: {e}"
+        );
+    }
+    // a fragment that names its subject is as it was, at both sites
+    assert_eq!(exp("def &p: [::n > 1]; /*&p"), "/*[::n > 1]");
+    assert_eq!(exp("def &p: [::n > 1]; /* @| &p"), "/* @| [::n > 1]");
+}
+
+/// The short comparison's refusal at a step quotes the bracket as it
+/// was written: the print is canonical, and `[*= "x"]` was told as
+/// '[== *"x"*]', which nobody wrote.
+#[test]
+fn the_short_comparisons_refusal_quotes_what_was_written() {
+    let refused = |q: &str| expand(q, &Defs::default()).unwrap_err().to_string();
+    let e = refused(r#"/a[*= "x"]"#);
+    assert!(
+        e.contains(r#"'[*= "x"]' at a step"#) && e.contains(r#"'[:: *= "x"]'"#),
+        "{e}"
+    );
+    let e = refused(r#"/a[!*= "x"]"#);
+    assert!(e.contains(r#"'[!*= "x"]' at a step"#), "{e}");
+    let e = refused("/a[> 3]");
+    assert!(
+        e.contains("'[> 3]' at a step") && e.contains("'[:: > 3]'"),
+        "{e}"
+    );
+}
+
+/// A thread filter right after a written list is refused in both
+/// its spellings (ruling 2026-11-24: the plain `| [cond]` gets the
+/// guard of its canonical twin `@| [cond]`), the plain one named as
+/// it was written; so no expansion prints one. A head the data
+/// decides prints the canonical form. (The plain spelling answered,
+/// and printed with its plain pipe since the canonical one did not
+/// read back.)
+#[test]
+fn a_filter_after_a_written_list_is_refused_in_both_spellings() {
+    let refused = |q: &str| expand(q, &Defs::default()).unwrap_err().to_string();
+    let e = refused("= (@(1;2;3) | [> 1])");
+    assert!(
+        e.contains(
+            "'(@(1; …) | [$_ > 1])': a list written there is one thread, and a bracket after \
+             a pipe selects among threads; the bracket on the list reads it, \
+             '@(1; …)[$_ > 1]', and '| ... @| [$_ > 1]' opens it into threads first"
+        ),
+        "{e}"
+    );
+    for q in ["= (@(1;2;3) @| [> 1])", "= (@_ | [> 1])"] {
+        let e = refused(q);
+        assert!(e.contains("a list written there is one thread"), "{q}: {e}");
+    }
+    assert_eq!(
+        exp("/* | (::tags | [count > 2])"),
+        "/* | (::tags @| [(count) > 2])"
     );
 }

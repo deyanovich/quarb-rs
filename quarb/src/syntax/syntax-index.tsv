@@ -24,14 +24,14 @@ resolve	-->	cross-reference resolution	разрешение перекрёстн
 rresolve	<--	reverse cross-reference resolution	обратное разрешение перекрёстной ссылки	sec:reverse-resolution	resolution	step	Finds the nodes whose property resolves to the position.	Находит узлы, чьё свойство разрешается в позицию.
 tsearch	^//	tree search	поиск по дереву	sec:search-syntax	tree-search	path	Lands on every matching node of the tree, the root's descendants.	Встаёт на каждый совпавший узел дерева, на потомков корня.
 root	^	root anchor	якорь корня	sec:anchors-syntax	root-anchor	anchor	Starts a branch at the root of the arbor.	Начинает ветвь в корне арбора.
-leaf	$	leaf anchor	якорь листа	sec:name-matching	-	retired		
-mark	.⟨name⟩	mark	метка	sec:marks	mark	push	Files the current position in the capsa under the name, to come back to later.	Кладёт текущую позицию в капсу под именем, чтобы потом к ней вернуться.
-nodename	$$.⟨name⟩	named mark	именованная метка	sec:marks	mark	sigil	Reads the node filed under the name, the latest mark of that name.	Читает узел, положенный под именем, последнюю метку с этим именем.
-noden	$$.⟨N⟩	mark by position	метка по позиции	sec:marks	mark	sigil	Reads the mark at a position among the marks of the capsa.	Читает метку на позиции среди меток капсы.
+leaf	$	leaf anchor	якорь листа	see:meta	-	retired		
+mark	.⟨name⟩	mark	метка	sec:marks	mark	push	Marks the current position in the capsa under the name, to come back to later.	Кладёт текущую позицию в капсу под именем, чтобы потом к ней вернуться.
+nodename	$$.⟨name⟩	named mark	именованная метка	sec:marks	mark	sigil	Reads the node marked under the name, the latest mark of that name.	Читает узел, положенный под именем, последнюю метку с этим именем.
+noden	$$.⟨N⟩	mark by ordinal	метка по ординалу	sec:marks	mark	sigil	Reads a mark by its ordinal among the marks of the capsa.	Читает метку по её ординалу среди меток капсы.
 nodetop	$$.	latest mark	последняя метка	sec:marks	mark	sigil	Reads the latest mark.	Читает последнюю метку.
 mark-anchor	((⟨name⟩))	rounded named mark	округлённая именованная метка	see:nodename	mark	sigil		
 envcmd	sh:⟨name⟩(⟨args⟩)	environment command	команда окружения	sec:environment-commands	shell-command	call	Pipes the topic through an external program, behind a gate set for the run.	Пропускает топик через внешнюю программу, если запуск это разрешил.
-r-noden	((.⟨N⟩))	rounded mark by position	округлённая метка по позиции	see:noden	mark	sigil		
+r-noden	((.⟨N⟩))	rounded mark by ordinal	округлённая метка по ординалу	see:noden	mark	sigil		
 r-nodetop	((.))	rounded latest mark	округлённая последняя метка	see:nodetop	mark	sigil		
 node-anchor	((!⟨expr⟩))	node-id anchor	якорь по идентификатору узла	sec:anchors-syntax	node-id-anchor	anchor	Starts a branch at the node with the given node id.	Начинает ветвь в узле с данным идентификатором.
 anchored	^␣	anchored operand	заякоренный операнд	sec:anchored-operands	root-anchor	anchor	Evaluates an operand's path from the root instead of from the node under test.	Вычисляет путь операнда от корня, а не от проверяемого узла.
@@ -50,33 +50,39 @@ capture	$⟨N⟩	match capture	захват сопоставления	sec:match
 pipe	|	pipe	пайп	sec:pipelines-syntax	pipe	pipe	Hands each thread to the command or expression on its right: its topic to a value command, its position to a node command.	Отдаёт каждую нить команде или выражению справа: топик команде над значением, позицию команде над узлом.
 agg	@|	aggregation pipe	агрегирующий пайп	sec:aggregating-pipe	aggregation-pipe	pipe	Hands the command on its right the topics of every thread at once, as one list in context order.	Отдаёт команде справа топики всех нитей сразу, одним списком в порядке контекста.
 tfilter	@| [⟨cond⟩]	thread filter	фильтр нитей	sec:predicates-syntax	predicate	pipe	Keeps the threads for which the condition holds, each judged on its own topic, node and capsa.	Оставляет нити, для которых выполняется условие; о каждой судит по её собственным топику, узлу и капсе.
+tfilter-plain	| [⟨cond⟩]	thread filter	фильтр нитей	see:tfilter	predicate	pipe		
 fold	@|{.⟨name⟩}	fold by a regula	свёртка по регуле	sec:aggregating-pipe	fold	pipe	Runs the command once for each value of a pushed regula, each answer a thread that keeps the value.	Запускает команду по разу на каждое значение положенной пушем регулы; каждый ответ становится нитью, хранящей это значение.
 fold-last	@|{.}	fold by the last push	свёртка по последнему пушу	sec:aggregating-pipe	fold	pipe	Folds by the last value pushed, as the fold by a name does by that name.	Сворачивает по последнему положенному значению, как свёртка по имени сворачивает по имени.
-fold-pos	@|{.N}	fold by a position	свёртка по позиции	sec:aggregating-pipe	fold	pipe	Folds by the value regula at a position in the capsa.	Сворачивает по регуле значения на позиции в капсе.
+fold-pos	@|{.N}	fold by an ordinal	свёртка по ординалу	sec:aggregating-pipe	fold	pipe	Folds by a value regula named by its ordinal in the capsa.	Сворачивает по регуле значения, названной ординалом в капсе.
 fold-tuple	@|{.⟨a⟩; .⟨b⟩}	fold by a tuple	свёртка по кортежу	sec:aggregating-pipe	fold	pipe	Folds by the tuple of several regulae, all of them kept on the folded thread.	Сворачивает по кортежу нескольких регул; все они остаются на свёрнутой нити.
 map	$|	iteration pipe	пайп итерации	sec:pipelines-syntax	map-pipe	pipe	Hands the command on its right one element of the topic at a time, within the thread.	Отдаёт команде справа по одному элементу топика, внутри нити.
+efilter	$| [⟨cond⟩]	element filter	фильтр элементов	sec:pipelines-syntax	map-pipe	pipe	Keeps the elements of the topic for which the condition holds, within the thread.	Оставляет элементы топика, для которых выполняется условие, внутри нити.
 concat	++	concatenation operator	оператор конкатенации	sec:concatenation	concatenation	operator	Extends a list, a table, a record or a text by what follows, the left side deciding how.	Продолжает список, таблицу, запись или текст тем, что следует; как именно, решает левая сторона.
 concat-bang	++!	overwriting concatenation	перезаписывающая конкатенация	sec:concatenation	concatenation	operator	Extends a record or a table, the right side replacing a field or a labelled row the left already has.	Продолжает запись или таблицу, причём правая сторона заменяет поле или строку с меткой, которые слева уже есть.
 concat-keep	++?	keeping concatenation	сохраняющая конкатенация	sec:concatenation	concatenation	operator	Extends a record or a table, the left side keeping a field or a labelled row it already has.	Продолжает запись или таблицу, причём левая сторона сохраняет поле или строку с меткой, которые у неё уже есть.
 elem-append	+@+	element append	добавление элементом	sec:concatenation	concatenation	operator	Appends the right side to a list as one item, whatever it is.	Добавляет правую сторону в список одним элементом, чем бы она ни была.
 spread	| ...	spread	раскрытие	sec:pipelines-syntax	spread	pipe	Forks a list topic into one thread for each element.	Разветвляет топик-список на нити, по одной на элемент.
 ospread	| ...?	outer spread	внешнее раскрытие	sec:pipelines-syntax	spread	pipe	Forks a list topic into one thread for each element, and keeps one thread with a null topic where the list is empty or null.	Разветвляет топик-список на нити, по одной на элемент, а там, где список пуст или равен null, оставляет одну нить с топиком null.
-push	.	push	пуш	sec:capsa-in-action	push	push	Files the topic in the thread's capsa, anonymously or under the name that follows.	Кладёт топик в капсу нити, анонимно или под идущим следом именем.
-spush	.⟨name⟩(␣)	subcontext push	пуш подконтекста	sec:subcontexts	push	push	Runs the body from the thread's position, reduces it to one value and files that value under the name, leaving the topic as it was.	Запускает тело от позиции нити, сводит его к одному значению и кладёт это значение под именем, оставляя топик прежним.
-rpush	.%(␣)	record push	пуш записи	sec:record-construction	push	push	Builds a record and files it in the capsa.	Строит запись и кладёт её в капсу.
-fpush	.%	fields push	пуш полей	sec:record-construction	push	push	Files each field of the topic record as a named regula.	Кладёт каждое поле топика-записи как именованную регулу.
+push	.	push	пуш	sec:capsa-in-action	push	push	Pushes the topic into the thread's capsa, anonymously or under the name that follows.	Кладёт топик в капсу нити, анонимно или под идущим следом именем.
+spush	.⟨name⟩(␣)	subcontext push	пуш подконтекста	sec:subcontexts	push	push	Runs the body from the thread's position, reduces it to one value and pushes that value under the name, leaving the topic as it was.	Запускает тело от позиции нити, сводит его к одному значению и кладёт это значение под именем, оставляя топик прежним.
+rpush	.%(␣)	record push	пуш записи	sec:record-construction	push	push	Builds a record and pushes it into the capsa.	Строит запись и кладёт её в капсу.
+fpush	.%	fields push	пуш полей	sec:record-construction	push	push	Pushes each field of the topic record as a named regula.	Кладёт каждое поле топика-записи как именованную регулу.
 qpush	.⟨name⟩(␣){⟨N⟩}	quantified push	квантифицированный пуш	sec:quantified-push	quantified-push	push	Repeats a push for a fixed number of rounds, or until the capsae stop changing.	Повторяет пуш заданное число раундов или до тех пор, пока капсы не перестанут меняться.
 topic	$_	topic	топик	sec:topic	topic	sigil	Reads the thread's topic, the value one command hands the next.	Читает топик нити, значение, которое одна команда передаёт следующей.
-register	@.	pushed values	значения пушей	sec:context-accessors	capsa-list	sigil	Lists every value pushed, in filing order.	Перечисляет все положенные значения в порядке пушей.
+register	@.	pushed values	значения пушей	sec:context-accessors	capsa-list	sigil	Lists every value pushed, in the order of the pushes.	Перечисляет все положенные значения в порядке пушей.
 nodelist	@@.	pushed nodes	узлы пушей	sec:register-record-view	capsa-list	sigil	Lists every mark, as node references.	Перечисляет все метки ссылками на узлы.
 topreg	$.	top reg	верхний рег	sec:capsa-in-action	value-recall	sigil	Reads the latest value pushed.	Читает последнее положенное значение.
-regn	$.⟨N⟩	reg by position	рег по позиции	sec:context-accessors	value-recall	sigil	Reads the value pushed at a position, counted from one in filing order.	Читает значение, положенное на позиции, считая с единицы в порядке пушей.
+regn	$.⟨N⟩	reg by ordinal	рег по ординалу	sec:context-accessors	value-recall	sigil	Reads a pushed value by its ordinal, counted from one in the order of the pushes.	Читает положенное значение по его ординалу, считая с единицы в порядке пушей.
 regname	$.⟨name⟩	named reg	именованный рег	sec:context-accessors	value-recall	sigil	Reads the latest value pushed under the name.	Читает последнее значение, положенное под именем.
 regrec	%.	capsa record	запись капсы	sec:register-record-view	capsa-record	sigil	Gives the named pushes as a record, the latest value for each name.	Даёт именованные пуши записью, последнее значение на каждое имя.
 noderec	%%.	node record	запись узлов	sec:register-record-view	capsa-record	sigil	Gives the named marks as a record, the latest node for each name.	Даёт именованные метки записью, последний узел на каждое имя.
-regrec-full	%.*	full capsa record	полная запись капсы	sec:register-record-view	capsa-record	sigil	Gives every push as a record, the anonymous ones keyed by their position.	Даёт все пуши записью, анонимные под ключом своей позиции.
-noderec-full	%%.*	full node record	полная запись узлов	sec:register-record-view	capsa-record	sigil	Gives every mark as a record, the anonymous ones keyed by their position.	Даёт все метки записью, анонимные под ключом своей позиции.
-ordinal	$ORD	thread ordinal	порядковый номер нити	sec:context-accessors	context-accessors	sigil	Reads the thread's ordinal in the context, counted from one.	Читает порядковый номер нити в контексте, считая с единицы.
+regrec-full	%.*	full capsa record	полная запись капсы	sec:register-record-view	capsa-record	sigil	Gives every push as a record, the anonymous ones keyed by their ordinal.	Даёт все пуши записью, анонимные под ключом своего ординала.
+noderec-full	%%.*	full node record	полная запись узлов	sec:register-record-view	capsa-record	sigil	Gives every mark as a record, the anonymous ones keyed by their ordinal.	Даёт все метки записью, анонимные под ключом своего ординала.
+ordinal	$THREAD	thread ordinal	ординал нити	sec:context-accessors	ordinal	sigil	Reads the thread's ordinal in the context, counted from one.	Читает ординал нити в контексте, считая с единицы.
+pthread	$thread	thread ordinal in a group	ординал нити в группе	sec:context-accessors	ordinal	sigil	Reads the thread's ordinal among those a group or a subcontext has in flight.	Читает ординал нити среди тех, что ведёт группа или подконтекст.
+lordinal	$ord	ordinal	ординал	sec:context-accessors	ordinal	sigil	Reads the ordinal of an item or a node inside a condition in brackets or an iteration pipe.	Читает ординал элемента или узла внутри условия в квадратных скобках или пайпа итерации.
+ord-old	$ORD	thread ordinal	ординал нити	see:ordinal	-	retired		
+ordinal-old	$ordinal	thread ordinal	ординал нити	see:ordinal	-	retired		
 gsteps	$STEPS	step count	счёт шагов	sec:context-accessors	context-accessors	sigil	Reads the number of steps the thread has taken since the query began.	Читает число шагов, которые нить сделала с начала запроса.
 topics	@_	all topics	все топики	sec:context-accessors	context-accessors	sigil	Lists the topics of every thread of the context.	Перечисляет топики всех нитей контекста.
 positions	@@_	all positions	все позиции	sec:context-accessors	context-accessors	sigil	Lists the positions of every thread of the context, as node references.	Перечисляет позиции всех нитей контекста ссылками на узлы.
@@ -98,14 +104,23 @@ joined	$$⟨k⟩	joined node	присоединённый узел	sec:correlati
 edge	$-	arrived-by edge	ребро прихода	sec:edge-accessor	edge-accessor	sigil	Reads the label of the edge the thread most recently walked.	Читает метку ребра, по которому нить прошла последним.
 edges	@-	final-step edges	рёбра последнего шага	sec:edge-accessor	edge-accessor	sigil	Lists the labels of all the edges that reached the current node on the walk's final step.	Перечисляет метки всех рёбер, достигших текущего узла на последнем шаге обхода.
 edgefact	$-:⟨fact⟩	edge fact	факт ребра	sec:edge-accessor	edge-accessor	sigil	Reads a fact of the edge the thread arrived by: its label, its weights or one of its two ends.	Читает факт ребра, по которому прибыла нить: его лейбл, его веса или один из двух его концов.
+edge-steps-old	$-:steps	walk steps	шаги обхода	see:wsteps	-	retired		
+edge-hops-old	$-:hops	walk steps	шаги обхода	see:wsteps	-	retired		
+edge-round-old	$-:round	iteration counter	счётчик итераций	see:iter	-	retired		
+edge-total-old	$-:total	walk total	сумма обхода	see:wtotal	-	retired		
+edge-costs-old	$-:costs	walk totals	суммы обхода	see:wcosts	-	retired		
 iter	$iter	iteration counter	счётчик итераций	sec:walk-accessors	walk-accessors	sigil	Reads the repetition a quantifier is in, counted from one.	Читает повторение, в котором находится квантификатор, считая с единицы.
 itern	$iter⟨N⟩	outer iteration counter	внешний счётчик итераций	sec:walk-accessors	walk-accessors	sigil	Reads the iteration of an enclosing quantifier, numbered outward from the innermost.	Читает итерацию охватывающего квантификатора, считая наружу от самого внутреннего.
 wsteps	$steps	walk steps	шаги обхода	sec:walk-accessors	walk-accessors	sigil	Reads the number of steps a quantified walk has taken inside its group.	Читает число шагов, которые квантифицированный обход сделал внутри своей группы.
+wstepsn	$steps⟨N⟩	outer walk steps	внешние шаги обхода	sec:walk-accessors	walk-accessors	sigil	Reads the steps a walk has taken under an enclosing quantifier, numbered outward from the innermost.	Читает шаги, которые обход сделал под охватывающим квантификатором, считая наружу от самого внутреннего.
 monus	-.	truncated subtraction	усечённое вычитание	sec:operators	monus	operator	Subtracts the right value from the left and answers zero where the difference would be negative.	Вычитает правое значение из левого и отвечает нулём там, где разность была бы отрицательной.
 wtotal	$total	walk total	сумма обхода	sec:walk-accessors	walk-accessors	sigil	Reads the cost a walk has run up under the last brace of its quantifier.	Читает стоимость, которую обход набрал под последними скобками своего квантификатора.
+wtotaln	$total⟨N⟩	outer walk total	внешняя сумма обхода	sec:walk-accessors	walk-accessors	sigil	Reads the cost a walk has run up under an enclosing quantifier, numbered outward from the innermost.	Читает стоимость, которую обход набрал под охватывающим квантификатором, считая наружу от самого внутреннего.
+wtotalu	$total<_⟨unit⟩>	walk total in a unit	сумма обхода в единице	sec:walk-accessors	walk-accessors	sigil	Reads the walk's total converted to the unit named.	Читает сумму обхода, переведённую в названную единицу.
 wcosts	@total	walk totals	суммы обхода	sec:walk-accessors	walk-accessors	sigil	Lists the costs a walk has run up under every brace of its quantifier.	Перечисляет стоимости, которые обход набрал под каждыми скобками своего квантификатора.
+wcostsn	@total⟨N⟩	outer walk totals	внешние суммы обхода	sec:walk-accessors	walk-accessors	sigil	Lists the costs a walk has run up under every brace of an enclosing quantifier, numbered outward from the innermost.	Перечисляет стоимости, которые обход набрал под каждыми скобками охватывающего квантификатора, считая наружу от самого внутреннего.
 xread	⟨X⟩:.⟨r⟩	node read	чтение узла	sec:cross-capsa-reads	cross-capsa-read	sigil	Reads the regula attached to the node that the expression before the colon reaches.	Читает регулу, прикреплённую к узлу, которого достигает выражение перед двоеточием.
-attach	.:⟨name⟩	attaching push	прикрепляющий пуш	sec:cross-capsa-reads	cross-capsa-read	push	Files a value in the capsa under the name and attaches it to the current node, where any thread that reaches the node can read it.	Кладёт значение в капсу под именем и прикрепляет его к текущему узлу, где его прочтёт любая нить, достигшая узла.
+attach	.:⟨name⟩	attaching push	прикрепляющий пуш	sec:cross-capsa-reads	cross-capsa-read	push	Pushes a value into the capsa under the name and attaches it to the current node, where any thread that reaches the node can read it.	Кладёт значение в капсу под именем и прикрепляет его к текущему узлу, где его прочтёт любая нить, достигшая узла.
 group	(␣)	group	группа	sec:path-patterns-syntax	path-group	group	Groups steps into one unit, for an alternation or a quantifier to apply to.	Объединяет шаги в одну единицу, к которой применяется альтернация или квантификатор.
 alt	(/⟨a⟩|/⟨b⟩)	path alternation	альтернация путей	sec:path-patterns-syntax	path-alternation	group	Takes either of several steps, each with its own navigation operator.	Берёт любой из нескольких шагов, каждый со своим оператором навигации.
 union	||	union	объединение	sec:traits	edge-label-algebra	group	Unites two classes of traits, labels or names in their algebra.	Объединяет два класса трейтов, меток или имён в их алгебре.
@@ -120,7 +135,7 @@ qprox	?	proximal reach	ближайший охват	sec:path-patterns-syntax	pr
 qdist	!	distal reach	дальний охват	sec:path-patterns-syntax	proximal-distal	quantifier	Keeps only the farthest matches of a walk, the longest paths.	Оставляет только самые дальние совпадения обхода, длиннейшие пути.
 pred	[␣]	predicate	предикат	sec:predicates-syntax	predicate	predicate	Keeps the nodes or the threads for which the condition holds.	Оставляет те узлы или нити, для которых выполняется условие.
 shortcmp	[⟨op⟩ ⟨v⟩]	short comparison	краткое сравнение	sec:predicates-syntax	predicate	predicate	Compares the topic or the item itself, left unwritten before the operator.	Сравнивает сам топик или элемент, не написанный перед оператором.
-index	[⟨n⟩]	index predicate	индексный предикат	sec:index-predicates	index-predicate	predicate	Keeps a step's matches by position: one, several or a range, counted from either end.	Оставляет совпадения шага по позиции: одно, несколько или диапазон, считая с любого конца.
+index	[⟨n⟩]	ordinal predicate	порядковый предикат	sec:ordinal-predicates	ordinal-predicate	predicate	Selects a step's matches by ordinal: one, several or a range, in the order written, counted from either end.	Выбирает совпадения шага по ординалу: одно, несколько или диапазон, в написанном порядке, считая с любого конца.
 eq	=	equal to	равно	sec:relations	comparison	operator	Holds when the two values are equal.	Истинно, когда два значения равны.
 ne	!=	not equal to	не равно	sec:relations	comparison	operator	Holds when the two values are not equal.	Истинно, когда два значения не равны.
 lt	<	less than	меньше	sec:relations	comparison	operator	Holds when the left value is less than the right.	Истинно, когда левое значение меньше правого.
@@ -132,6 +147,7 @@ contains	>>=	contains	содержит	sec:containment	contains	operator	Holds w
 nwithin	!<<=	not element of	не содержится в	sec:containment	element-of	operator	Holds when the left value does not lie within the period, range or list on the right.	Истинно, когда левое значение не лежит в периоде, диапазоне или списке справа.
 ncontains	!>>=	does not contain	не содержит	sec:containment	contains	operator	Holds when the period, range or list on the left does not hold the value on the right.	Истинно, когда период, диапазон или список слева не содержит значения справа.
 tcontains	*=	text contains	содержит текст	sec:relations	substring-match	operator	Holds when the text on the right occurs within the text on the left.	Истинно, когда текст справа встречается в тексте слева.
+ntcontains	!*=	text does not contain	не содержит текста	sec:relations	substring-match	operator	Holds when the text on the right does not occur within the text on the left.	Истинно, когда текст справа не встречается в тексте слева.
 pmatch	==	pattern match	сопоставление с шаблоном	sec:pattern-literals	pattern-match	operator	Holds when the value matches the pattern: a pattern literal, a regex literal or a pattern read from the data.	Истинно, когда значение совпадает с образцом: литералом образца, регулярным литералом или образцом, прочитанным из данных.
 pnmatch	!==	pattern non-match	несопоставление с шаблоном	sec:pattern-literals	pattern-match	operator	Holds when the value does not match the pattern.	Истинно, когда значение не совпадает с образцом.
 and	&&	and	и	sec:predicate-logic	boolean-operators	operator	Holds when both conditions hold.	Истинно, когда выполняются оба условия.
@@ -167,8 +183,8 @@ param	$⟨p⟩	fragment parameter	параметр фрагмента	sec:fragme
 fragment	(=⟨name⟩)	rounded fragment invocation	округлённый вызов фрагмента	see:fcall	fragment-invocation	call		
 r-mcall	(=⟨name⟩!)	rounded macro invocation	округлённый вызов макроса	see:mcall	fragment-invocation	call		
 r-param	_⟨p⟩	rounded fragment parameter	округлённый параметр фрагмента	see:param	fragment-parameter	sigil		
-sespush	,⟨name⟩	session push	сессионная запись	sec:session-memory	session-memory	push	Files the topic under the name for the rest of the session.	Кладёт топик под именем до конца сессии.
-sread	$,⟨name⟩	session read	сессионное чтение	sec:session-memory	session-memory	sigil	Reads a value filed in the session's memory.	Читает значение, положенное в память сессии.
+sespush	,⟨name⟩	session push	сессионная запись	sec:session-memory	session-memory	push	Pushes the topic under the name for the rest of the session.	Кладёт топик под именем до конца сессии.
+sread	$,⟨name⟩	session read	сессионное чтение	sec:session-memory	session-memory	sigil	Reads a value pushed into the session's memory.	Читает значение, положенное в память сессии.
 srec	%,	session record	запись сессии	sec:session-memory	session-memory	sigil	Gives the whole session memory as a record.	Даёт всю память сессии записью.
 r-sread	(,⟨name⟩)	rounded session read	округлённое сессионное чтение	see:sread	session-memory	sigil		
 fcall	&⟨name⟩	fragment invocation	вызов фрагмента	sec:fragments	fragment-invocation	call	Expands a defined fragment here, with arguments for its parameters where it has any.	Раскрывает здесь определённый фрагмент, с аргументами для его параметров, если они есть.
@@ -221,8 +237,8 @@ r-pipe	__	rounded pipe	округлённый пайп	see:pipe	pipe	pipe
 r-agg	*__	rounded aggregation pipe	округлённый агрегирующий пайп	see:agg	aggregation-pipe	pipe		
 r-fold	*__(.⟨name⟩)	rounded fold by a regula	округлённая свёртка по регуле	see:fold	fold	pipe		
 r-fold-tuple	*__(.⟨a⟩; .⟨b⟩)	rounded fold by a tuple	округлённая свёртка по кортежу	see:fold-tuple	fold	pipe		
-aggpush	.⟨name⟩@(⟨body⟩)	aggregate push	агрегирующий пуш	sec:register-ops	push	push	Reduces the whole context in the body and files the answer on every thread, keeping the threads.	Редуцирует весь контекст в теле и кладёт ответ на каждую нить, сохраняя нити.
-aggpush-fold	.⟨name⟩@{.⟨x⟩}(⟨body⟩)	aggregate push per partition	агрегирующий пуш по частям	sec:register-ops	push	push	Reduces each partition of the context in the body and files its answer on every thread of that partition.	Редуцирует каждую часть контекста в теле и кладёт её ответ на каждую нить этой части.
+aggpush	.⟨name⟩@(⟨body⟩)	aggregate push	агрегирующий пуш	sec:register-ops	push	push	Reduces the whole context in the body and pushes the answer on every thread, keeping the threads.	Редуцирует весь контекст в теле и кладёт ответ на каждую нить, сохраняя нити.
+aggpush-fold	.⟨name⟩@{.⟨x⟩}(⟨body⟩)	aggregate push per partition	агрегирующий пуш по частям	sec:register-ops	push	push	Reduces each partition of the context in the body and pushes its answer on every thread of that partition.	Редуцирует каждую часть контекста в теле и кладёт её ответ на каждую нить этой части.
 r-aggpush	.⟨name⟩*(⟨body⟩)	rounded aggregate push	округлённый агрегирующий пуш	see:aggpush	push	push		
 r-aggpush-fold	.⟨name⟩*(.⟨x⟩)(⟨body⟩)	rounded aggregate push per partition	округлённый агрегирующий пуш по частям	see:aggpush-fold	push	push		
 r-map	,__	rounded iteration pipe	округлённый пайп итерации	see:map	map-pipe	pipe		
@@ -254,7 +270,7 @@ r-driver	((0))	rounded driver	округлённый ведущий узел	see
 r-joined	((⟨k⟩))	rounded joined node	округлённый присоединённый узел	see:joined	joined-node	sigil		
 r-positions	((*_))	rounded all positions	округлённые все позиции	see:positions	context-accessors	sigil		
 r-regname	(.⟨name⟩)	rounded named reg	округлённый именованный рег	see:regname	value-recall	sigil		
-r-regn	(.⟨N⟩)	rounded reg by position	округлённый рег по позиции	see:regn	value-recall	sigil		
+r-regn	(.⟨N⟩)	rounded reg by ordinal	округлённый рег по ординалу	see:regn	value-recall	sigil		
 r-register	(*.)	rounded pushed values	округлённые значения пушей	see:register	capsa-list	sigil		
 r-list	*(␣)	rounded list constructor	округлённый конструктор списка	see:list	list-constructor	constructor		
 w-and-fr	.et.	and, as a French word	и, французским словом	see:and	boolean-operators	operator		
@@ -303,6 +319,6 @@ dotwild	.	dot wildcard	точечный шаблон	sec:path-patterns-syntax	do
 traitalg	<⟨a⟩ && !⟨b⟩>	trait algebra	алгебра трейтов	sec:traits	trait-algebra	filter	Combines traits with and, or and not inside the angle brackets.	Сочетает трейты через и, или и не внутри угловых скобок.
 labelalg	->(⟨a⟩ || !⟨b⟩)	label algebra	алгебра лейблов	sec:traits	edge-label-algebra	filter	Selects the crosslinks to follow by and, or and not over their labels.	Выбирает ссылки для шага через и, или и не над их метками.
 namealg	(⟨a⟩ || !⟨b⟩)	name algebra	алгебра имён	sec:name-algebra	name-algebra	filter	Selects the names a step matches by and, or and not over names, globs and regex literals.	Выбирает имена для шага через и, или и не над именами, глобами и регулярными литералами.
-stepname	⟨name⟩	step name	имя шага	sec:name-characters	step-names	name	Names what a step matches: a bare name, a position, a quoted name or a designator.	Называет то, с чем совпадает шаг: голое имя, позицию, имя в кавычках или обозначение.
+stepname	⟨name⟩	step name	имя шага	sec:name-characters	step-names	name	Names what a step matches: a bare name, an ordinal, a quoted name or a designator.	Называет то, с чем совпадает шаг: голое имя, ординал, имя в кавычках или обозначение.
 plit	*"␣"*	pattern literal	литерал шаблона	sec:pattern-literals	pattern-literal	name	Matches a text by a glob of quoted strings and stars, after a pattern comparison.	Сопоставляет текст с глобом из строк в кавычках и звёздочек, после сравнения с образцом.
 usearch	*//	universal search	поиск по арбору	sec:search-syntax	tree-search	path	Lands on every matching node of the arbor, the root and the nodes outside the tree included.	Встаёт на каждый совпавший узел арбора, включая корень и узлы вне дерева.

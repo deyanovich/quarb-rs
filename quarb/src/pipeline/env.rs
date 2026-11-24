@@ -8,9 +8,9 @@
 //! Every kind fills one contract: resolution (what a name denotes),
 //! translation (operands as words in order, options first in the
 //! callee's own form, the void option onto nothing) and framing
-//! (after `|` once per capsa on the topic's text, stdout minus one
+//! (after `|` once per thread on the topic's text, stdout minus one
 //! trailing newline as the value; after `@|` once over the context,
-//! one line per capsa on stdin, every stdout line a value, each
+//! one line per thread on stdin, every stdout line a value, each
 //! carrying the shared regulae). The text kinds, `exec:` and
 //! `shell:`, run here; `python:`, a module file or an import path
 //! with the native framing, is parsed here and bound by the host,

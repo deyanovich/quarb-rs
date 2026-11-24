@@ -1,4 +1,4 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Part of the executor: see `pipeline/mod.rs`.
 
 use crate::pipeline::*;
 
@@ -18,14 +18,14 @@ pub(crate) fn is_hidden(r: &Reg) -> bool {
 
 /// What a register reference recalls, read through `part` (the
 /// regula's value, or its provenance): the latest regula, one by
-/// position or name, the whole side as a list, the named view as a
+/// ordinal or name, the whole side as a list, the named view as a
 /// record, or the full view — the named regulae as `%.` lays them
-/// out plus each anonymous one keyed `.N` by its 1-based position
+/// out plus each anonymous one keyed `.N` by its ordinal
 /// on its side (`.` cannot head a push name; names MAY be numeric).
 /// Every read but the named one sees one side of the register:
 /// the values (`$.`, `@.`, `%.`, `%..`) or the references (`@@.`,
-/// `%%.`, `%%..`); positions count on that side. A name reads the
-/// latest regula filed under it, of either kind. `none` stands for
+/// `%%.`, `%%..`); ordinals count on that side. A name reads the
+/// latest regula pushed under it, of either kind. `none` stands for
 /// a miss.
 pub(crate) fn recall_part<T: Clone>(
     register: &[Reg],
@@ -45,9 +45,9 @@ pub(crate) fn recall_part<T: Clone>(
     };
     let full = |refs: bool| {
         let mut fields: Vec<(String, T)> = Vec::new();
-        // an anonymous regula is keyed by its position among the
-        // side's regulae, the positions `$.N` count — a hidden one
-        // is shown by its name and takes no position
+        // an anonymous regula is keyed by its ordinal among the
+        // side's regulae, the ordinals `$.N` count — a hidden one
+        // is shown by its name and takes no ordinal
         let mut position = 0;
         for reg in register.iter().filter(|r| is_reference(r) == refs) {
             if !is_hidden(reg) {
@@ -119,7 +119,7 @@ fn named_side<T: Clone>(
 }
 
 /// `$,name` / `%,` — the session memory read (spec: Capsa Operations,
-/// "Session memory", draft 166): the value filed under the name, or
+/// "Session memory", draft 166): the value pushed under the name, or
 /// the whole memory as a record; a name the memory lacks refuses
 /// saying which memory it looked in, and a run with no session
 /// memory refuses naming the hosts that keep one.
@@ -153,7 +153,7 @@ pub(crate) fn session_recall(r: &RegRef) -> Value {
 }
 
 /// The index of the one regula a reference names — the latest by
-/// name, one by position on the value side — or none for a view
+/// name, one by ordinal on the value side — or none for a view
 /// (`$.`, `%.`, …) or a miss. What the suffixed appliers window the
 /// capsa before (spec: Quarqs, the held quarq's appliers).
 pub(crate) fn recall_index(register: &[Reg], r: &RegRef) -> Option<usize> {
@@ -176,7 +176,7 @@ pub(crate) fn recall_index(register: &[Reg], r: &RegRef) -> Option<usize> {
 
 /// The regula a fold selector names (spec: The Pipeline, the fold by a
 /// regula), as the capsa reference finds it: a name as the recall does,
-/// `.` the last value regula, the positions counting the value side
+/// `.` the last value regula, the ordinals counting the value side
 /// alone, as `$.N` does — never a mark; a fold by a mark names it.
 pub(crate) fn fold_index(register: &[Reg], r: &RegRef) -> Option<usize> {
     recall_index(register, r)
@@ -223,7 +223,7 @@ pub(crate) fn recall_origins(register: &[Reg], r: &RegRef) -> Origins {
 /// part's own, the rest of the tree untouched.
 pub(crate) fn recall_field_origins(register: &[Reg], r: &RegRef, name: &str) -> Origins {
     // the regula the recall reads, by the recall's own count: the
-    // positions on the value side, a mark and a hidden regula out
+    // ordinals on the value side, a mark and a hidden regula out
     // (the review of 2026-11-10, pipeline F10: the raw register was
     // indexed, so with a mark pushed first `$.1:a` answered the
     // record's field under the mark's origin)
@@ -287,16 +287,16 @@ pub(crate) fn named_register_all(register: &[Reg]) -> Vec<(String, Value)> {
     named_register(register, |r| &r.value)
 }
 
-/// A register rendered as a hashable dedup key: names plus value
-/// text (Value carries floats, so it cannot be a key itself).
 /// A register's identity: its regulae's names and value texts.
 pub(crate) type RegKey = Vec<(Option<String>, String)>;
 
-/// What a round of a quantified push may change on a capsa: its
+/// What a round of a quantified push may change on a thread: its
 /// node, its topic, the named view of its register, and the regulae
 /// attached to its node.
 pub(crate) type RoundState<K> = (K, Option<Value>, Vec<(String, Value)>, Vec<(String, Value)>);
 
+/// A register rendered as a hashable dedup key: names plus value
+/// text (Value carries floats, so it cannot be a key itself).
 pub(crate) fn reg_key(register: &[Reg]) -> RegKey {
     register
         .iter()
@@ -305,8 +305,8 @@ pub(crate) fn reg_key(register: &[Reg]) -> RegKey {
 }
 
 /// A value's text for the key — except a large list, whose text
-/// would be rendered once per capsa per command: a list pushed from
-/// a sub-pipeline is shared by every capsa of the context, so its
+/// would be rendered once per thread per command: a list pushed from
+/// a sub-pipeline is shared by every thread of the context, so its
 /// key is a digest of its items computed once per list (equal lists
 /// digest equal, so the dedup is unchanged).
 fn value_key(v: &Value) -> String {

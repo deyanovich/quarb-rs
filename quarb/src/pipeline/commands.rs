@@ -1,13 +1,10 @@
-//! Part of the executor: see `exec/mod.rs`.
+//! Part of the executor: see `pipeline/mod.rs`.
 
 use crate::pipeline::*;
 use crate::syntax::ast::IndexSpec;
 use crate::syntax::parser::{PipeMode, command_mode_out};
 
-/// One field of a record — or of every record in a list, so a
-/// group's member list reads elementwise; anything
-/// else is null.
-/// The properties a command projects directly on the capsa's node:
+/// The properties a command projects directly on the thread's node:
 /// every `::name` operand in its expressions (a bare relative path
 /// with no steps and a named projection).
 fn projected_properties(command: &Command) -> Vec<String> {
@@ -40,7 +37,7 @@ fn projected_properties(command: &Command) -> Vec<String> {
 }
 
 /// Whether a command's expressions read the context (`@_`, `@@_`,
-/// `#*`, `##*`; directly or through a pipe tail) — the trigger
+/// `#.*`, `##.*`; directly or through a pipe tail) — the trigger
 /// for materializing the input snapshot. The node read (`X:.name`)
 /// is not one: it reads the run's attachments, not the context.
 /// Subcontext and push bodies are excluded: their commands get
@@ -83,11 +80,14 @@ pub(crate) fn command_reads_context(command: &Command) -> bool {
     v.0
 }
 
+/// One field of a record — or of every record in a list, so a
+/// group's member list reads elementwise; anything
+/// else is null.
 pub(crate) fn record_field(v: Value, name: &str) -> Value {
     match v {
         // A frame's column by name, as a list — on an indexed table
-        // the record keyed by the labels (draft 166); an array has
-        // none.
+        // the record keyed by the labels (draft 166); a headerless
+        // table has none.
         Value::Table(t) => match t.column_value(name) {
             Ok(v) => v,
             Err(why) => {
@@ -113,14 +113,6 @@ pub(crate) fn record_field(v: Value, name: &str) -> Value {
     }
 }
 
-/// Apply one pipeline command to the capsa context.
-/// Run `commands` in order. `@| group(…)` directly followed by
-/// `| count` is one fused step: the groups are tallied as they
-/// form, and no group materializes its member list, its
-/// provenance list, or its topic list only for `count` to take
-/// the length. The result — topic, register, provenance — is the
-/// one the two commands produce; a word count over a novel spends
-/// its time on the words instead of on lists it then discards.
 /// The info of a spelling accepted beside its canonical form
 /// (CANONICAL_FORM, ruling 2026-11-21): a condition after the plain
 /// pipe is the thread filter, whose canonical spelling stands after
@@ -140,6 +132,27 @@ pub(crate) fn accepted_spelling(command: &Command) {
     }
 }
 
+/// Whether a thread has no count of steps of its own after the
+/// command: after an aggregation it stands for many paths (`$STEPS`,
+/// ruling 2026-11-21, by the letter: every command of the
+/// aggregation pipe and every fold, one that keeps each thread whole
+/// included). Asked by both command loops, the pipeline's and the
+/// one of a pipeline inside an expression: the second did not ask,
+/// and `$STEPS` after `@| count` was refused at the top of the query
+/// and answered inside parentheses.
+pub(crate) fn ends_paths(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Agg(_)
+            | Command::AggPush { .. }
+            | Command::AggRecord { .. }
+            | Command::AggExpr(_)
+            | Command::AggRecall(_)
+            | Command::Fold { .. }
+    )
+}
+
+/// Run `commands` in order.
 pub(crate) fn apply_commands<H: Host>(
     commands: &[Command],
     mode: PipeMode,
@@ -158,6 +171,9 @@ pub(crate) fn apply_commands<H: Host>(
     // a run of commands reduces its own context: an enclosing fold's
     // group is not these commands' group
     let _own_ground = crate::pipeline::run::fresh_group();
+    // and numbers its own threads, from one or from the place it was
+    // handed
+    let _own_numbers = crate::pipeline::run::own_numbers();
     let mut i = 0;
     while i < commands.len() {
         if top {
@@ -177,26 +193,13 @@ pub(crate) fn apply_commands<H: Host>(
             host.note_step(&commands[i], &inputs, &mut caps);
         }
         mode = command_mode_out(&commands[i], mode);
-        // After an aggregation a thread stands for many paths and
-        // has no count of steps of its own (`$STEPS`, ruling
-        // 2026-11-21, by the letter: every command of the
-        // aggregation pipe and every fold, one that keeps each
-        // thread whole included).
-        if matches!(
-            &commands[i],
-            Command::Agg(_)
-                | Command::AggPush { .. }
-                | Command::AggRecord { .. }
-                | Command::AggExpr(_)
-                | Command::AggRecall(_)
-                | Command::Fold { .. }
-        ) {
+        if ends_paths(&commands[i]) {
             for c in &mut caps {
                 c.ext.lose_path();
             }
         }
         // A walk's facts are in scope for the one command after it:
-        // a navigation stage's own walk (`| (->e)+`) is read by the
+        // a navigation command's own walk (`| (->e)+`) is read by the
         // command that follows it, as the head's walk is.
         if !matches!(&commands[i], Command::Nav(_)) {
             for c in &mut caps {
@@ -246,6 +249,7 @@ pub(crate) fn apply_command<H: Host>(
     apply_command_in(command, PipeMode::Nav, caps, host, trace, outer)
 }
 
+/// Apply one pipeline command to the thread context.
 pub(crate) fn apply_command_in<H: Host>(
     command: &Command,
     mode: PipeMode,
@@ -254,12 +258,23 @@ pub(crate) fn apply_command_in<H: Host>(
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
-    // The `@*` snapshot: materialized only when the command actually
-    // reads the context (the scan is cheap; the clone is not).
-    let snapshot = command_reads_context(command).then(|| Peers::new(caps.clone()));
+    // The context's snapshot (`@_`): materialized only when the command actually
+    // reads the context (the scan is cheap; the clone is not). A
+    // wrapper hands the command it wraps to a run of its own, which
+    // takes the snapshot that command reads: the wrapper's own was
+    // cloned and never passed on, one whole copy of the context for
+    // every `$|` and every fold whose command reads `@_`.
+    let wraps = matches!(
+        command,
+        Command::Iterate(_)
+            | Command::Repeat { .. }
+            | Command::Attach { .. }
+            | Command::Fold { .. }
+    );
+    let snapshot = (!wraps && command_reads_context(command)).then(|| Peers::new(caps.clone()));
     let peers = snapshot.as_ref();
     // The properties this command projects (`::x`), read on every
-    // capsa's node: a remote host may fetch them for the whole
+    // thread's node: a remote host may fetch them for the whole
     // frontier first.
     let names = projected_properties(command);
     if !names.is_empty() {
@@ -267,10 +282,94 @@ pub(crate) fn apply_command_in<H: Host>(
         host.prefetch(&caps, &names);
     }
     match command {
+        // A value a command takes once, written as an expression
+        // (ruling 2026-11-24: "every operand that takes a number
+        // takes an expression, read the way `sample` and `repeat`
+        // already read it"): read before the command runs, and the
+        // call that results held to the shape a written call is held
+        // to. After the aggregation pipe one value serves the whole
+        // context: an expression that reads nothing of a thread is
+        // read once, any other on every thread, and the command is
+        // refused where two threads disagree. (`first(1 + 1)` was
+        // refused, or taken for no count: `bins(1 + 1)` answered ten
+        // bins.)
+        Command::Agg(call) if writes_a_computed_value(call) => {
+            let read = values_for_the_context(call, &caps, host, trace, outer, peers)
+                .and_then(|read| {
+                    crate::syntax::parser::resolved_shape(&read, true).map(|()| read)
+                });
+            match read {
+                Ok(read) => apply_command_in(&Command::Agg(read), mode, caps, host, trace, outer),
+                Err(why) => {
+                    record_refusal(why);
+                    Vec::new()
+                }
+            }
+        }
+        // After the plain pipe each thread reads its own: `| ::v |
+        // first(::n)` is the first n of each row's list. Where every
+        // thread reads the same, the command runs once over them, as
+        // it does written. (`sample`, `shuffle`, `combinations` and
+        // `permutations` read theirs where they run, each thread
+        // with its own random stream: `agg_as_func_command`.)
+        Command::Func(call)
+            if writes_a_computed_value(call)
+                && !matches!(
+                    call.name.as_str(),
+                    "sample" | "shuffle" | "combinations" | "permutations"
+                ) =>
+        {
+            let read: Vec<FnCall> = caps
+                .iter()
+                .enumerate()
+                .map(|(at, c)| {
+                    with_values_read(call, &mut |e| {
+                        as_one(eval_operand(
+                            host,
+                            &c.ext,
+                            e,
+                            trace,
+                            c.scope_at(at + 1, peers, outer),
+                        ))
+                    })
+                })
+                .collect();
+            let text = crate::syntax::unparse::fn_call_text;
+            if let Some(first) = read.first()
+                && read.iter().all(|r| text(r) == text(first))
+            {
+                return match crate::syntax::parser::resolved_shape(first, false) {
+                    Ok(()) => apply_command_in(
+                        &Command::Func(first.clone()),
+                        mode,
+                        caps,
+                        host,
+                        trace,
+                        outer,
+                    ),
+                    Err(why) => refuse_all::<H>(caps, &why),
+                };
+            }
+            caps.into_iter()
+                .zip(read)
+                .enumerate()
+                .flat_map(|(at, (c, read))| {
+                    if let Err(why) = crate::syntax::parser::resolved_shape(&read, false) {
+                        return refuse_all::<H>(vec![c], &why);
+                    }
+                    // the thread keeps its number in the context
+                    crate::pipeline::run::hand_ordinal_base(
+                        crate::pipeline::run::ordinal_base() + at,
+                    );
+                    let _own = crate::pipeline::run::own_numbers();
+                    apply_command_in(&Command::Func(read), mode, vec![c], host, trace, outer)
+                })
+                .collect()
+        }
         // `sh('cmd')` — the shell command (gated: [`gate_shell`]
         // refused it long before we got here unless the host
         // allows it). The command — one argument, evaluated per
-        // capsa, so an interpolated string parameterizes it — runs
+        // thread, so an interpolated string parameterizes it — runs
         // under `sh -c`; the topic (as text) is its stdin, its
         // stdout (one trailing newline trimmed) the new topic; a
         // failing command yields null, propagating. stderr passes
@@ -294,10 +393,10 @@ pub(crate) fn apply_command_in<H: Host>(
         // clipboard): `qua`, the notebook and the browser hosts take
         // it off the end and copy what they would have printed.
         // Reaching the executor means the host does not copy, or
-        // the command stood inside a body.
+        // the command stood inside a subcontext's body.
         Command::Func(call) if call.name == "copy" => {
             record_refusal(
-                "copy stands last and is the tool's: the host that prints the output applies it; this host does not copy, or the command stood inside a body"
+                "copy stands last and is the tool's: the host that prints the output applies it; this host does not copy, or the command stood inside a subcontext's body"
                     .into(),
             );
             Vec::new()
@@ -323,7 +422,7 @@ pub(crate) fn apply_command_in<H: Host>(
             caps.into_iter()
                 .map(|mut c| {
                     let Some(topic) = c.topic.take() else {
-                        record_refusal("shift moves the values of a list, a record or a table; a node has none (after '@|' it moves the capsae)".into());
+                        record_refusal("shift moves the values of a list, a record or a table; a node has none (after '@|' it moves the threads' topics)".into());
                         c.topic = Some(Value::Null);
                         return c;
                     };
@@ -397,7 +496,7 @@ pub(crate) fn apply_command_in<H: Host>(
                 c
             })
             .collect(),
-        // `| link`: the capsa's node as a clickable result — the
+        // `| link`: the thread's node as a clickable result — the
         // host's `::link` record (title, href, text), whatever
         // the topic was, so `::lemma | link` still links the
         // section. An host with no notion of a link yields null.
@@ -452,7 +551,7 @@ pub(crate) fn apply_command_in<H: Host>(
         // before evaluation is the early refusal, this is the one
         // no query shape can walk around.
         // An environment command: the host's namespace under the
-        // alias runs it (`sh:tr`, `go:mytool`), per capsa or over
+        // alias runs it (`sh:tr`, `go:mytool`), per thread or over
         // the context by the control operator.
         Command::Func(call) if crate::pipeline::env::split_env(&call.name).is_some() => {
             env_command(call, caps, host, trace, outer, peers)
@@ -461,8 +560,8 @@ pub(crate) fn apply_command_in<H: Host>(
             env_agg_command(call, caps, host, trace, outer, peers)
         }
         // `@| sum(--of=::n)` — the option's expression is read on
-        // each capsa in turn, as a key is, and the reduction runs
-        // over the results (draft 164): the capsae carry the results
+        // each thread in turn, as a key is, and the reduction runs
+        // over the results (draft 164): the threads carry the results
         // as their topics into the reduction's own arm.
         Command::Agg(call) if call.of_expr().is_some() => {
             let expr = call.of_expr().expect("checked");
@@ -470,9 +569,9 @@ pub(crate) fn apply_command_in<H: Host>(
             apply_command(&Command::Agg(call.without_of()), caps, host, trace, outer)
         }
         // `#(--header=(t | header))` — a header computed elsewhere
-        // (spec: The Table): read in the capsa's scope, then the
+        // (spec: The Table): read in the thread's scope, then the
         // table is built under it as under a written one. After
-        // `@|` the stream's first capsa reads it.
+        // `@|` the stream's first thread reads it.
         Command::Func(call) | Command::Agg(call)
             if call.name == "#" && matches!(call.args.iter().find(|a| !matches!(a, Arg::Opt { .. })), Some(Arg::Expr(_))) =>
         {
@@ -486,7 +585,7 @@ pub(crate) fn apply_command_in<H: Host>(
             let mut stream = Vec::with_capacity(n);
             for (i, c) in caps.into_iter().enumerate() {
                 if built.is_none() || !agg {
-                    let scope = c.scope(Some(i + 1), peers, outer);
+                    let scope = c.scope_at(i + 1, peers, outer);
                     let value = group_value(host, &c.ext, expr, trace, scope);
                     let arg = match stdlib::computed_header(value) {
                         Ok(arg) => arg,
@@ -521,7 +620,7 @@ pub(crate) fn apply_command_in<H: Host>(
         }
         // `default(fallback)`: the topic when non-null, else the
         // fallback — which may be an expression evaluated against
-        // the capsa's own node, making `(a) | default$$.b` the
+        // the thread's own node, making `(a) | default$$.b` the
         // coalesce idiom (chainable). Literal
         // fallbacks keep working through stdlib for host-free
         // callers.
@@ -600,20 +699,39 @@ pub(crate) fn apply_command_in<H: Host>(
             }
             caps
         }
-        // `project(expr)` (spec: Projectors): the operand,
-        // evaluated on the cursor, is a projector or a list of
-        // them, read on the same cursor; `--record` keys the values
-        // by the projections' bare keys.
-        Command::Func(call) if call.name == "project" => {
-            project_command(call, caps, host, trace, outer, peers)
-        }
         // `map(command; --to=…)` (spec: The Table, "Mapping over the
         // cells"): the command applied to every value one level deep.
         Command::Func(call) if call.name == "map" => {
             map_cells_command(call, caps, host, trace, outer, peers)
         }
+        // `unit(U; --to=target)`, and `convert` and `magnitude` the
+        // same (rulings 2026-11-24: "--to agreed", "yes, convert and
+        // magnitude take --to as well"): the command applied to one
+        // part of a structure, named as `map` names it. It is
+        // `map(unit(U); --to=target)`.
+        Command::Func(call)
+            if call.name != "map"
+                && crate::syntax::parser::names_a_part(&call.name)
+                && call
+                    .args
+                    .iter()
+                    .any(|a| matches!(a, Arg::Opt { name, .. } if name == "--to")) =>
+        {
+            // a part the structure has not is refused (ruling
+            // 2026-11-24: "--to should refuse a column or field that
+            // is missing"): the three do not make a column as `map`
+            // does, and a unit applied to nothing was a column of
+            // nulls
+            if let Some(why) = caps
+                .iter()
+                .find_map(|c| part_lacking(call, c.topic.as_ref()))
+            {
+                return refuse_all::<H>(caps, &why);
+            }
+            map_cells_command(&targeted_as_map(call), caps, host, trace, outer, peers)
+        }
         // `| [n]` built by a template or a constructor (`q(… |
-        // [${$_}])` filled with a position): the written form is
+        // [${$_}])` filled with an ordinal): the written form is
         // refused when the query is parsed, and the built one here,
         // in the same words
         Command::Func(call)
@@ -629,7 +747,7 @@ pub(crate) fn apply_command_in<H: Host>(
             Vec::new()
         }
         // `| [$.pos]` — brackets that look at no node, read per
-        // capsa: any value but a position is the condition it always
+        // thread: any value but an ordinal is the condition it always
         // was, judged by truthiness. An integer or a list of integers
         // selected the rows or items of the topic until 0.73: retired
         // with the written `| [n]` (ruling 2026-11-21: "Piping into a
@@ -644,20 +762,37 @@ pub(crate) fn apply_command_in<H: Host>(
             caps.into_iter()
                 .enumerate()
                 .flat_map(|(i, c)| {
-                    let value =
-                        operand_scalar(host, &c.ext, op, trace, c.scope(Some(i + 1), peers, outer));
-                    match crate::pipeline::positions_of(&value) {
-                        Some(_) => {
+                    let read = |o: &Operand| {
+                        crate::pipeline::operand::operand_value(
+                            host,
+                            &c.ext,
+                            o,
+                            trace,
+                            c.scope_at(i + 1, peers, outer),
+                        )
+                    };
+                    match crate::pipeline::computed_pick(op, &read) {
+                        Err(why) => {
+                            record_refusal(why);
+                            Vec::new()
+                        }
+                        Ok(Some(_)) => {
                             let written = crate::syntax::unparse::operand_text(op);
+                            // (a range is told as written; any other
+                            // expression with the value it holds)
+                            let held = match op {
+                                Operand::Range { .. } => String::new(),
+                                _ => format!(" ({})", read(op)),
+                            };
                             record_refusal(format!(
-                                "'| [{written}]' holds a position here ({value}), and after a \
+                                "'| [{written}]' holds an ordinal here{held}, and after a \
                                  pipe a bracket is a condition on the thread: inside the value \
                                  it is written without the pipe, '$_[{written}]'; the threads \
                                  are selected with '@| [{written}]'"
                             ));
                             Vec::new()
                         }
-                        None => filter_command(
+                        Ok(None) => filter_command(
                             &PredExpr::Truthy(op.clone()),
                             vec![c],
                             host,
@@ -669,14 +804,14 @@ pub(crate) fn apply_command_in<H: Host>(
                 })
                 .collect()
         }
-        // `record(...)` (alias `rec`) builds a record per capsa: expression fields
-        // evaluate against the capsa's node, auto-named by their
+        // `record(...)` (alias `rec`) builds a record per thread: expression fields
+        // evaluate against the thread's node, auto-named by their
         // projection or named by a preceding literal.
         Command::Func(call) if matches!(call.name.as_str(), "record" | "rec") => caps
             .into_iter()
             .enumerate()
             .map(|(i, mut c)| {
-                let scope = c.scope(Some(i + 1), peers, outer);
+                let scope = c.scope_at(i + 1, peers, outer);
                 match crate::pipeline::operand::record_build(&call.args, host, &c.ext, trace, scope) {
                     Ok((record, provs)) => {
                         let (_, prov) = split_fields(
@@ -698,13 +833,13 @@ pub(crate) fn apply_command_in<H: Host>(
         // the args after in written order, an arg overriding a
         // register field that shares its name.
         Command::RecordWith(call) => record_with_command(call, caps, host, trace, outer, peers),
-        // A keyed aggregate on the plain pipe works per capsa on the
-        // capsa's *members* (a group's rows): reorder or filter them,
+        // A keyed aggregate on the plain pipe works on each thread's
+        // *members* (a group's rows): reorder or filter them,
         // rebuild the list topic from the survivors. A memberless
-        // capsa ranks the rows of its table topic or the items of its
+        // thread ranks the rows of its table topic or the items of its
         // list topic, the table (the list) answered, the index kept
         // (ruling 2026-11-05: `| mean(--by=:Sex) | sort_by(:::index)`);
-        // any other memberless capsa is refused with the pointer.
+        // any other memberless thread is refused with the pointer.
         Command::Func(call) if stdlib::known_keyed(&call.name) => {
             if caps.iter().any(|c| {
                 c.members.is_empty() && !matches!(c.topic, Some(Value::Table(_) | Value::List(_)))
@@ -730,7 +865,6 @@ pub(crate) fn apply_command_in<H: Host>(
                     trace,
                     outer,
                     peers,
-                    false,
                 );
                 c.topic = Some(Value::list(
                     members
@@ -747,10 +881,10 @@ pub(crate) fn apply_command_in<H: Host>(
             .collect()
         }
         // An association aggregate on the plain pipe reads its two
-        // expressions off each capsa's *members* (a list topic of
-        // records) — `| :rows | corr(:x; :y)`. A memberless capsa has
+        // expressions off each thread's *members* (a list topic of
+        // records) — `| :rows | corr(:x; :y)`. A memberless thread has
         // no pairs to associate: null.
-        // A memberless capsa with a table (a list of records) as its
+        // A memberless thread with a table (a list of records) as its
         // topic reads the pairs off its rows (its items), each a
         // record (finding 2026-11-05: `$,t | corr(:a; :b)` answered
         // null where the mount form answered).
@@ -759,7 +893,7 @@ pub(crate) fn apply_command_in<H: Host>(
             .map(|mut c| {
                 let mut members = std::mem::take(&mut c.members);
                 if members.is_empty() {
-                    let rows: Vec<Value> = match c.topic.take() {
+                    let rows: Vec<Value> = match &c.topic {
                         Some(Value::Table(t)) => {
                             let names: Vec<String> =
                                 (0..t.width()).map(|j| t.column_name(j)).collect();
@@ -780,28 +914,25 @@ pub(crate) fn apply_command_in<H: Host>(
                     };
                     members = rows
                         .into_iter()
-                        .map(|v| Thread::<H::Ext> {
-                            prov: c.prov.clone(),
-                            register: c.register.clone(),
-                            topic: Some(v),
-                            members: Vec::new(),
-                            captures: c.captures.clone(),
-                            named: c.named.clone(),
-                            ext: c.ext.clone(),
-                        })
+                        .map(|v| c.with_topic(Some(v), c.prov.clone()))
                         .collect();
                 }
-                c.topic = Some(if members.is_empty() {
+                c.topic = Some(if !members.is_empty() {
+                    associate_caps(call, &members, host, trace, outer, peers)
+                } else if stdlib::agreement(&call.name) {
                     Value::Null
                 } else {
-                    associate_caps(call, &members, host, trace, outer, peers)
+                    // no rows to pair: the thread's own two reads, told
+                    // where they are lists (a node or a record holding
+                    // two lists answered null without a word)
+                    crate::pipeline::context::associate_one(call, &c, host, trace, outer, peers)
                 });
                 c.prov = c.prov.flat();
                 c
             })
             .collect(),
-        // A reducing aggregate on the plain pipe reduces each capsa's
-        // *list* topic (a group's members) — per-capsa work, so it
+        // A reducing aggregate on the plain pipe reduces each thread's
+        // *list* topic (a group's members) — per-thread work, so it
         // rides `|`. A non-list topic reduces as a singleton. The
         // reduction consumes the members: they no longer correspond
         // to the topic.
@@ -837,7 +968,31 @@ pub(crate) fn apply_command_in<H: Host>(
                 )
             };
             caps.into_iter()
-            .map(|mut c| {
+            .enumerate()
+            .flat_map(|(at, mut c)| {
+                // Decided per thread: a thread that holds a plain
+                // value takes the plain pipe's own route, the one it
+                // takes where no thread of the context stands on a
+                // node. (The guard above asks whether ANY thread
+                // does, and every thread then took this arm: a
+                // number under `| %` passed untouched, by what a
+                // sibling thread held, where it is refused.) The
+                // thread keeps its number in the context.
+                let on_a_node = match &c.topic {
+                    None => true,
+                    Some(Value::Node(_)) => call.name == "%",
+                    Some(Value::List(items)) => {
+                        call.name == "%" && items.iter().any(|v| matches!(v, Value::Node(_)))
+                    }
+                    _ => false,
+                };
+                if !on_a_node {
+                    crate::pipeline::run::hand_ordinal_base(
+                        crate::pipeline::run::ordinal_base() + at,
+                    );
+                    let _own = crate::pipeline::run::own_numbers();
+                    return agg_as_func_command(call, vec![c], host, trace, outer, peers);
+                }
                 let v = match c.topic.take() {
                     // A node is a node however it arrives (ruling
                     // 2026-11-18): a witness by number (`$$1 | %`)
@@ -926,7 +1081,7 @@ pub(crate) fn apply_command_in<H: Host>(
                 };
                 c.prov = effective_prov(host, &c);
                 c.topic = Some(v);
-                c
+                vec![c]
             })
             .collect()
         }
@@ -949,22 +1104,22 @@ pub(crate) fn apply_command_in<H: Host>(
         }
         Command::Func(call)
             if stdlib::known_agg(&call.name)
-                // `| [$.pos]` reads its expression per capsa: the
+                // `| [$.pos]` reads its expression per thread: the
                 // scalar route resolves the argument
                 && !matches!(call.name.as_str(), "ngrams" | "csv" | "table" | "pretty" | "[]") =>
         {
             agg_as_func_command(call, caps, host, trace, outer, peers)
         }
-        // Per-capsa scalar transform; a command may expand one topic
-        // into several (e.g. `lines`), forking the capsa.
+        // Per-thread scalar transform; a command may expand one topic
+        // into several (e.g. `lines`), forking the thread.
         Command::Func(call) => func_command(call, caps, host, trace, outer, peers),
-        // The map pipe: the inner command runs once per element of
-        // the topic, per capsa — capsae unchanged, the list
+        // The iteration pipe: the inner command runs once per element
+        // of the topic, per thread — threads unchanged, the list
         // reassembled (an expanding inner command flattens). Inside,
-        // `$_` is the element and `@*` reads the element-context.
+        // `$_` is the element and `@_` reads the element-context.
         // `.v(body){N}` — the iteration loop: the push
         // applied round after round, every round a command of its own
-        // (its own snapshot, so each capsa reads the previous
+        // (its own snapshot, so each thread reads the previous
         // round's values); exactly N rounds for `{N}`, else at least
         // `min` and on until a round repoints no name and changes
         // no topic, or `max` (the quantifier bound when open).
@@ -975,14 +1130,14 @@ pub(crate) fn apply_command_in<H: Host>(
         } => repeat_command(inner, min, max, caps, host, trace, outer),
         // `.:name(body)` — the attaching push (spec: Attached
         // Regulae): the push it wraps runs as itself, then the
-        // regula it filed is attached to each thread's node; the
+        // regula it pushed is attached to each thread's node; the
         // attachments commit when the command ends, so the body's
         // reads saw the previous command's.
         Command::Attach {
             name,
             command: inner,
         } => attach_command(name.as_deref(), inner, caps, host, trace, outer),
-        Command::Map(inner) => map_command(inner, caps, host, trace, outer),
+        Command::Iterate(inner) => iterate_command(inner, caps, host, trace, outer),
         // The spread: fork a list topic into one thread per
         // element; null forks to nothing, a non-list scalar passes
         // through, a record passes whole. The outer form `...?`
@@ -1010,18 +1165,10 @@ pub(crate) fn apply_command_in<H: Host>(
                         }
                     })
                     .collect();
-                values.into_iter().zip(provs).map(move |(v, prov)| Thread::<H::Ext> {
-                    prov,
-                    register: c.register.clone(),
-                    topic: Some(v),
-                    members: Vec::new(),
-                    captures: c.captures.clone(),
-                    named: c.named.clone(),
-                    ext: c.ext.clone(),
-                })
+                values.into_iter().zip(provs).map(move |(v, prov)| c.with_topic(Some(v), prov))
             })
             .collect(),
-        // A navigation command: resume navigation from each capsa's
+        // A navigation command: resume navigation from each thread's
         // node (or from `^` / its `(name)` mark), registers and
         // marks carried forward — the pipeline spelling of a path
         // continuation. The parser admits it only in navigation
@@ -1047,7 +1194,7 @@ pub(crate) fn apply_command_in<H: Host>(
         }
         // Push the topic onto the register — or, in a node context
         // (no topic), MARK the node: `.name` is `.name($$_)`, a
-        // reference to the position filed as a regula like any
+        // reference to the position pushed as a regula like any
         // value (spec: The Capsa, one memory, one name pool).
         Command::Push(name) => caps
             .into_iter()
@@ -1074,7 +1221,7 @@ pub(crate) fn apply_command_in<H: Host>(
         Command::Subcontext { name, body } => {
             subcontext_command(name, body, caps, host, trace, outer, peers)
         }
-        // A value expression against the capsa's node becomes the
+        // A value expression against the thread's node becomes the
         // topic.
         Command::Expr(expr) => expr_command(
             expr,
@@ -1134,7 +1281,7 @@ pub(crate) fn apply_command_in<H: Host>(
         // `@| .name(body)` — the aggregation pipe's push (ruling
         // 2026-11-04): the context collapses to the one thread the
         // pipe answers, standing nowhere, its topic the list it was
-        // handed, the body's value filed on it under the name.
+        // handed, the body's value pushed on it under the name.
         Command::AggPush {
             name,
             body,
@@ -1146,7 +1293,7 @@ pub(crate) fn apply_command_in<H: Host>(
             }
             let mut seed = seed_capsa(&caps, host);
             let scope = seed
-                .scope(Some(crate::pipeline::run::group_ordinal()), peers, outer)
+                .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
                 .whole_of(&caps);
             let (value, o) = capture(|| operand_value(host, &seed.ext, body, trace, scope));
             seed.ext = host.unplaced_ext();
@@ -1160,10 +1307,10 @@ pub(crate) fn apply_command_in<H: Host>(
             vec![seed]
         }
         // `| .name@(body)` — the aggregate push: the body runs once
-        // over the context as a whole, and its value is filed under
-        // the name on every capsa; the context passes on unchanged.
+        // over the context as a whole, and its value is pushed under
+        // the name on every thread; the context passes on unchanged.
         // `| .name@{.x}(body)` runs it per partition of the selector's
-        // regulae, filing each partition's value on its members.
+        // regulae, pushing each partition's value on its members.
         Command::AggPush {
             name, body, regs, ..
         } => {
@@ -1173,7 +1320,7 @@ pub(crate) fn apply_command_in<H: Host>(
             if regs.is_empty() {
                 let seed = seed_capsa(&caps, host);
                 // the whole context is the one group
-                let scope = seed.scope(Some(1), peers, outer).whole_of(&caps);
+                let scope = seed.scope_at(1, peers, outer).whole_of(&caps);
                 let (value, o) =
                     capture(|| operand_value(host, &seed.ext, body, trace, scope));
                 let prov = Prov::leaf(o);
@@ -1194,7 +1341,7 @@ pub(crate) fn apply_command_in<H: Host>(
             let Some(groups) = partition_by(regs, &caps, host) else {
                 return Vec::new();
             };
-            let mut filed: Vec<Option<(Value, Prov)>> = vec![None; caps.len()];
+            let mut pushed: Vec<Option<(Value, Prov)>> = vec![None; caps.len()];
             for (k, (_, members)) in groups.into_iter().enumerate() {
                 let seed_members: Vec<Thread<H::Ext>> =
                     members.iter().map(|&i| caps[i].clone()).collect();
@@ -1203,24 +1350,24 @@ pub(crate) fn apply_command_in<H: Host>(
                 // partition's, as the fold has them (spec: the
                 // selector "feeds the body each partition"): `@@_`
                 // and `@_` read its members. They were handed the
-                // whole context's, so `.t@{.c}(@@_::n | sum)` filed
+                // whole context's, so `.t@{.c}(@@_::n | sum)` pushed
                 // the context's sum on every partition.
                 let part = Peers::new(seed_members);
                 // the partition's ordinal in the selector's order
                 let scope = seed
-                    .scope(Some(k + 1), peers.is_some().then_some(&part), outer)
+                    .scope_at(k + 1, peers.is_some().then_some(&part), outer)
                     .whole_of(&part.caps);
                 let (value, o) =
                     capture(|| operand_value(host, &seed.ext, body, trace, scope));
                 let prov = Prov::leaf(o);
                 for i in members {
-                    filed[i] = Some((value.clone(), prov.clone()));
+                    pushed[i] = Some((value.clone(), prov.clone()));
                 }
             }
             caps.into_iter()
                 .enumerate()
                 .map(|(i, mut c)| {
-                    let (value, prov) = filed[i].take().expect("every capsa in one partition");
+                    let (value, prov) = pushed[i].take().expect("every thread in one partition");
                     c.register.push(Reg {
                         prov,
                         site: host.origin_at(&c.ext),
@@ -1233,12 +1380,12 @@ pub(crate) fn apply_command_in<H: Host>(
                 .collect()
         }
         // `@| %(…)` — the aggregate record: every field a body over
-        // the context as a whole; one capsa, the record its topic,
+        // the context as a whole; one thread, the record its topic,
         // the shared regulae its register.
         Command::AggRecord { call, enriched } => {
             let seed = seed_capsa(&caps, host);
             let scope = seed
-                .scope(Some(crate::pipeline::run::group_ordinal()), peers, outer)
+                .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
                 .whole_of(&caps);
             let built = match record_fields_prov(&call.args, host, &seed.ext, trace, scope) {
                 Ok(f) => f,
@@ -1272,8 +1419,8 @@ pub(crate) fn apply_command_in<H: Host>(
             vec![out]
         }
         // `@| @(0; $_)`, `@| 0` — an expression over the context as
-        // a whole: the seed capsa's topic is the list of the topics,
-        // and the one capsa out holds the expression's value.
+        // a whole: the seed thread's topic is the list of the topics,
+        // and the one thread out holds the expression's value.
         Command::AggExpr(expr) => {
             let seed = seed_capsa(&caps, host);
             expr_command_at(
@@ -1289,17 +1436,17 @@ pub(crate) fn apply_command_in<H: Host>(
             )
         }
         // `@| %.` / `@| $.name` — a register accessor after the
-        // aggregation pipe reads once: the regulae every capsa
-        // shares, as one capsa.
+        // aggregation pipe reads once: the regulae every thread
+        // shares, as one thread.
         Command::AggRecall(r) => {
             let mut out = seed_capsa(&caps, host);
             out.topic = Some(recall(&out.register, r));
             out.prov = recall_prov(&out.register, r);
             vec![out]
         }
-        // `@| ungroup` flattens groups back to their member capsae,
+        // `@| ungroup` flattens groups back to their member threads,
         // each inheriting the group's key registers. A memberless
-        // capsa passes through unchanged.
+        // thread passes through unchanged.
         Command::Agg(call) if call.name == "ungroup" => caps
             .into_iter()
             .flat_map(|c| {
@@ -1316,30 +1463,30 @@ pub(crate) fn apply_command_in<H: Host>(
                     .collect()
             })
             .collect(),
-        // `@| window(span[, key])` — each capsa gains its context
+        // `@| window(span[, key])` — each thread gains its context
         // neighbors at ordinal offsets within the span as members
         // (partial near the edges), with the list of their effective
-        // topics as its topic: the group shape, so the per-capsa
+        // topics as its topic: the group shape, so the per-thread
         // aggregate machinery rolls for free. With a partition key,
-        // neighbors are the nearest capsae whose key compares equal,
+        // neighbors are the nearest threads whose key compares equal,
         // original order preserved.
         Command::Agg(call) if call.name == "window" => {
             window_command(call, caps, host, trace, outer, peers)
         }
-        // `@| shift(n[, key])` — each capsa's topic becomes the
-        // effective topic of the capsa `n` positions back (negative
+        // `@| shift(n[, key])` — each thread's topic becomes the
+        // effective topic of the thread `n` positions back (negative
         // looks forward; null where none exists). Registers and
-        // captures stay the capsa's own.
+        // captures stay the thread's own.
         Command::Agg(call) if call.name == "shift" => {
             shift_command(call, caps, host, trace, outer, peers)
         }
-        // `@| zscore([sample][, key])` — each capsa's topic becomes
+        // `@| zscore([sample][, key])` — each thread's topic becomes
         // its standard score over the context, or over its
         // partition. Row-aligned like `shift`.
         Command::Agg(call) if call.name == "zscore" => {
             zscore_command(call, caps, host, trace, outer, peers)
         }
-        // `@| outline[(level; text; --style="1.")]` — each capsa's
+        // `@| outline[(level; text; --style="1.")]` — each thread's
         // topic becomes its line of the outline, numbered under
         // `--style`. Row-aligned like `shift`.
         Command::Agg(call) if call.name == "outline" => {
@@ -1365,22 +1512,22 @@ pub(crate) fn apply_command_in<H: Host>(
             graph_table_command(call, caps, host, trace)
         }
         // `@| timeline(EXPR[; ANCHOR][; forward])` — the narrative
-        // point carried from capsa to capsa. Row-aligned like
+        // point carried from thread to thread. Row-aligned like
         // `shift`.
         Command::Agg(call) if call.name == "timeline" => {
             timeline_command(call, caps, host, trace, outer, peers)
         }
-        // `@| corr(:a; :b)` and its kin reduce two per-capsa
+        // `@| corr(:a; :b)` and its kin reduce two per-thread
         // expressions to one number over the whole context.
         Command::Agg(call) if stdlib::association(&call.name) => {
             association_command(call, caps, host, trace, outer, peers)
         }
-        // Keyed aggregates reorder or filter the capsae themselves,
+        // Keyed aggregates reorder or filter the threads themselves,
         // preserving nodes, registers, and topics.
         Command::Agg(call) if stdlib::known_keyed(&call.name) => {
-            keyed_agg(call, caps, host, trace, outer, peers, false)
+            keyed_agg(call, caps, host, trace, outer, peers)
         }
-        // The order/selection family is capsa-preserving too: it
+        // The order/selection family is thread-preserving too: it
         // reorders or picks, never reduces, so nodes and registers
         // ride along (making `@| sort_by(…) @| reverse | [..n]`
         // compose). The effective topic is baked in, keeping value
@@ -1393,39 +1540,53 @@ pub(crate) fn apply_command_in<H: Host>(
             if matches!(
                 call.name.as_str(),
                 "sort" | "unique" | "reverse" | "first" | "last" | "sample" | "shuffle"
-            )
-                // a count written as an expression is read first, by
-                // the arm below
-                && !(call.name == "sample"
-                    && call.args.iter().any(|a| matches!(a, Arg::Expr(_)))) =>
+            ) =>
         {
             order_command(call, caps, host)
         }
-        // Positional selection from the whole context, with the same
+        // Selection by ordinal from the whole context, with the same
         // numbering as the navigation-side predicates.
-        Command::Select(pred @ (Predicate::Index(_) | Predicate::Range(_, _) | Predicate::Positions(_))) => {
+        Command::Select(pred @ (Predicate::Index(_) | Predicate::Range(..) | Predicate::Positions(_))) => {
             positional(caps, pred)
         }
         // A computed bracket (`@| [$.pos]`, `@| [@(2; 4)]`) reads no
-        // node: its value, read once against the first capsa's
-        // scope, is the position or the position list; any other
+        // node: its value, read once against the first thread's
+        // scope, is the ordinal or the ordinal list; any other
         // value filters by truthiness as a condition would.
         // (resolved at the invocation; never evaluated)
         Command::Select(Predicate::RangeForm(_, _)) => Vec::new(),
         Command::Select(Predicate::Computed(op)) => {
-            let value = match caps.first() {
-                Some(c) => operand_scalar(host, &c.ext, op, trace, c.scope(None, peers, outer)),
+            // the bracket's value whole: a range lists several
+            // ordinals (`@| [1..($.n)]`), and the first of them alone
+            // was read
+            let picked = match caps.first() {
+                Some(c) => {
+                    let read = |o: &Operand| {
+                        crate::pipeline::operand::operand_value(
+                            host,
+                            &c.ext,
+                            o,
+                            trace,
+                            c.scope_unnumbered(peers, outer),
+                        )
+                    };
+                    crate::pipeline::computed_pick(op, &read)
+                }
                 None => return caps,
             };
-            match crate::pipeline::positions_of(&value) {
-                Some(pred) => positional(caps, &pred),
-                None => apply_command(
+            match picked {
+                Ok(Some(pred)) => positional(caps, &pred),
+                Ok(None) => apply_command(
                     &Command::Filter(PredExpr::Truthy(op.clone())),
                     caps,
                     host,
                     trace,
                     outer,
                 ),
+                Err(why) => {
+                    record_refusal(why);
+                    Vec::new()
+                }
             }
         }
         // `@| [cond]` — a condition in select position is the thread
@@ -1435,52 +1596,11 @@ pub(crate) fn apply_command_in<H: Host>(
         Command::Select(Predicate::Expr(e)) => {
             filter_command(e, caps, host, trace, outer, peers)
         }
-        // Per-capsa filter: each capsa is kept iff the condition
+        // Per-thread filter: each thread is kept iff the condition
         // holds against its node.
         Command::Filter(cond) => filter_command(cond, caps, host, trace, outer, peers),
-        // `jaccard(EXPR)`: the other set from an expression — a
-        // register holding a list, a sub-pipeline's values — read
-        // once, against the first capsa's scope (every capsa of a
-        // context shares the register the set was bound in).
-        // `combinations($.k)`, `permutations($.k)`: the size as an
-        // expression, read the same way (ruling 2026-11-15).
-        Command::Agg(call)
-            if matches!(
-                call.name.as_str(),
-                "jaccard" | "combinations" | "permutations" | "sample"
-            ) && call.args.iter().any(|a| matches!(a, Arg::Expr(_))) =>
-        {
-            let resolved = match caps.first() {
-                Some(c) => FnCall {
-                    headless: false,
-                    name: call.name.clone(),
-                    args: call
-                        .args
-                        .iter()
-                        .map(|a| match a {
-                            Arg::Expr(e) => {
-                                let mut vs =
-                                    eval_operand(host, &c.ext, e, trace, c.scope(None, peers, outer));
-                                Arg::Lit(if vs.len() == 1 {
-                                    vs.pop().expect("one value")
-                                } else {
-                                    Value::list(vs)
-                                })
-                            }
-                            other => other.clone(),
-                        })
-                        .collect(),
-                },
-                None => call.clone(),
-            };
-            if resolved.name == "sample" {
-                order_command(&resolved, caps, host)
-            } else {
-                agg_command(&resolved, caps, host)
-            }
-        }
         // `@| #(-c=$.cols)`, `@| #(-i=$.levels)`: an option holding an
-        // expression reads it once, against the first capsa's scope
+        // expression reads it once, against the first thread's scope
         // (ruling 2026-11-06: a list held by any expression reads as
         // the several values)
         Command::Agg(call)
@@ -1490,7 +1610,7 @@ pub(crate) fn apply_command_in<H: Host>(
                 ) =>
         {
             let resolved = match caps.first() {
-                Some(c) => resolve_options(call, host, &c.ext, trace, c.scope(None, peers, outer)),
+                Some(c) => resolve_options(call, host, &c.ext, trace, c.scope_unnumbered(peers, outer)),
                 None => call.clone(),
             };
             agg_command(&resolved, caps, host)
@@ -1519,7 +1639,7 @@ pub(crate) fn apply_command_in<H: Host>(
         // several file the list of their topics — and the threads
         // pass on untouched. (Its own rule, not the gather's: `@| @`
         // answers a list of one for one thread since the ruling of
-        // 2026-11-22, and the push keeps filing the one topic.)
+        // 2026-11-22, and the push keeps taking the one topic.)
         Command::SessionPush(name) => {
             let Some(memory) = run_option(|o| o.session.clone()) else {
                 return refuse_all::<H>(
@@ -1542,7 +1662,7 @@ pub(crate) fn apply_command_in<H: Host>(
             caps
         }
         // `| &$.p` — the quarq the register holds runs here on each
-        // capsa, its body the next commands (spec: Quarqs); late
+        // thread, its body the next commands (spec: Quarqs); late
         // bound, so the registers and the cursor are read now.
         // a parameter in command position never reaches the
         // evaluator: substitution fills it or the parser refuses
@@ -1571,11 +1691,12 @@ pub(crate) fn apply_command_in<H: Host>(
         // every command of the body reads it, whatever it rebuilds.
         // (It was a mark on the thread, a visible prefix, which every
         // command but an expression dropped: `q(abs | $_ * $.k)`
-        // read the applying capsa's `k`, `q(%.)` its whole register,
+        // read the applying thread's `k`, `q(%.)` its whole register,
         // and a body's own push stood past the prefix, unseen.)
         Command::SpliceAs { reg: r, shot } => caps
             .into_iter()
-            .flat_map(|mut c| {
+            .enumerate()
+            .flat_map(|(at, mut c)| {
                 let Some(index) = crate::pipeline::register::recall_index(&c.register, r) else {
                     record_refusal(format!(
                         "&{}{} applies a quarq held by one regula, and the reference names none",
@@ -1604,7 +1725,7 @@ pub(crate) fn apply_command_in<H: Host>(
                         c.ext.clone()
                     };
                     let read = {
-                        let scope = c.scope(None, None, outer);
+                        let scope = c.scope_unnumbered(None, outer);
                         crate::pipeline::operand::apply_held(host, &ext, held, trace, scope)
                     };
                     c.topic = Some(read);
@@ -1639,6 +1760,10 @@ pub(crate) fn apply_command_in<H: Host>(
                 }
                 let photograph = c.ext.clone();
                 let mode = start_mode(std::slice::from_ref(&c));
+                // the body runs on this one thread, which keeps its
+                // number in the context (`$THREAD` read 1 on every
+                // thread, the review of 2026-11-23)
+                crate::pipeline::run::hand_ordinal_base(crate::pipeline::run::ordinal_base() + at);
                 let mut out =
                     apply_commands(&q.body, mode, 0, false, vec![c], host, trace, outer);
                 for t in &mut out {
@@ -1700,12 +1825,17 @@ pub(crate) fn apply_command_in<H: Host>(
             .flat_map(|(i, mut c)| match recall(&c.register, r) {
                 Value::Quarq(q) => {
                     let mode = start_mode(std::slice::from_ref(&c));
+                    // threads holding different quarqs are read each
+                    // on its own, and each keeps its number
+                    crate::pipeline::run::hand_ordinal_base(
+                        crate::pipeline::run::ordinal_base() + i,
+                    );
                     apply_commands(&q.body, mode, 0, false, vec![c], host, trace, outer)
                 }
-                // a projector is the simplest quarq: read on the capsa
+                // a projector is the simplest quarq: read on the thread
                 v if v.holds_projector() => {
                     let read = {
-                        let scope = c.scope(Some(i + 1), peers, outer);
+                        let scope = c.scope_at(i + 1, peers, outer);
                         crate::pipeline::operand::apply_held(host, &c.ext, v, trace, scope)
                     };
                     c.topic = Some(read);
@@ -1735,7 +1865,8 @@ pub(crate) fn default_command<H: Host>(
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
     caps.into_iter()
-        .map(|mut c| {
+        .enumerate()
+        .map(|(at, mut c)| {
             let topic = c.topic.take().unwrap_or(Value::Null);
             // the null guard broadcasts one level deep as `??` does
             // (draft 166): a structure's null items, fields or cells
@@ -1759,23 +1890,15 @@ pub(crate) fn default_command<H: Host>(
                             &c.ext,
                             e,
                             trace,
+                            // the thread's scope, its ordinals with it
+                            // (`default($THREAD)` answered null), the
+                            // topic aside: it is what is missing
                             Scope {
-                                whole: false,
                                 prov: None,
-                                register: &c.register,
-                                members: &c.members,
                                 topic: None,
-                                ordinal: None,
-                                captures: &c.captures,
-                                named: &c.named,
-                                peers,
-                                outer,
-                                driver: None,
-                                ext: &c.ext,
-                                view: c.ext.view(),
                                 crossing: None,
                                 walk: None,
-                                witness: None,
+                                ..c.scope_at(at + 1, peers, outer)
                             },
                         ),
                         _ => Value::Null,
@@ -1831,7 +1954,7 @@ pub(crate) fn record_with_command<H: Host>(
     caps.into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             let built = match record_fields_prov(&call.args, host, &c.ext, trace, scope) {
                 Ok(f) => f,
                 Err(why) => {
@@ -1859,7 +1982,7 @@ pub(crate) fn record_with_command<H: Host>(
         .collect()
 }
 
-/// An aggregate name used as a per-capsa command over a list topic. `apply_command`'s arm.
+/// An aggregate name used as a per-thread command over a list topic. `apply_command`'s arm.
 pub(crate) fn agg_as_func_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -1925,13 +2048,13 @@ pub(crate) fn agg_as_func_command<H: Host>(
     }
     // `| sample`, `| shuffle` on each thread's list: a stream of its
     // own per thread, by its position (spec: Random Values)
-    let positioned = matches!(call.name.as_str(), "sample" | "shuffle")
-        && (caps.len() > 1 || crate::pipeline::with_run(|s| s.random_position.is_none()));
+    let seated = matches!(call.name.as_str(), "sample" | "shuffle")
+        && (caps.len() > 1 || crate::pipeline::with_run(|s| s.random_seat.is_none()));
     caps.into_iter()
         .enumerate()
         .map(|(at, mut c)| {
             let _position =
-                positioned.then(|| crate::pipeline::random_position(at as u64 + 1));
+                seated.then(|| crate::pipeline::random_seat(at as u64 + 1));
             // `| mean(--by=:Sex)` — the grouped reduction (ruling
             // 2026-11-05): the table's rows grouped by the key
             // column(s), one row per distinct key in order of first
@@ -1941,10 +2064,10 @@ pub(crate) fn agg_as_func_command<H: Host>(
             // table indexed by the keys; an index the input had is
             // dropped unless `--by` names it.
             if let Some(keys) = by_option(call, &|e| {
-                operand_scalar(host, &c.ext, e, trace, c.scope(None, peers, outer))
+                operand_scalar(host, &c.ext, e, trace, c.scope_at(at + 1, peers, outer))
             }) {
                 let topic = c.topic.take();
-                let scope = c.scope(None, peers, outer);
+                let scope = c.scope_at(at + 1, peers, outer);
                 let grouped = match topic {
                     Some(Value::Table(t)) => grouped_reduction(call, of, &t, &keys, host, &c.ext, trace, scope),
                     Some(topic @ Value::List(_)) => match stdlib::table_reading_shaped(
@@ -1991,14 +2114,14 @@ pub(crate) fn agg_as_func_command<H: Host>(
             // Construction, draft 166); the column view is a bare
             // record topic's
             // `| #(-c=$.cols)`: an option holding an expression reads it
-            // in the capsa's scope (ruling 2026-11-06)
+            // in the thread's scope (ruling 2026-11-06)
             let resolved_hash;
             let call = if call.name == "#"
                 && call.args.iter().any(
                     |a| matches!(a, Arg::Opt { value: Some(v), .. } if !matches!(v, Operand::Lit(_))),
                 )
             {
-                resolved_hash = resolve_options(call, host, &c.ext, trace, c.scope(None, peers, outer));
+                resolved_hash = resolve_options(call, host, &c.ext, trace, c.scope_at(at + 1, peers, outer));
                 &resolved_hash
             } else {
                 call
@@ -2022,6 +2145,9 @@ pub(crate) fn agg_as_func_command<H: Host>(
             // whether the reducer stands on a list: its ordering
             // and cutting commands then answer a list
             let on_a_list = matches!(c.topic, Some(Value::List(_))) || !c.members.is_empty();
+            // the topic is one list, whose items the reducer is handed
+            let on_one_list =
+                matches!(c.topic, Some(Value::List(_))) && c.members.is_empty() && of.is_none();
             // the list view always answers a list (rulings of
             // 2026-11-22: a table read as rows is the list of its
             // rows, of one row too; "| @ and @| @ should always
@@ -2046,7 +2172,7 @@ pub(crate) fn agg_as_func_command<H: Host>(
             }
             let items = match of {
                 // `| sum(--of=:n)` after `group`: the expression is
-                // read on each member in turn (each its own capsa),
+                // read on each member in turn (each its own thread),
                 // or on each item of a list topic as the topic, a
                 // table's rows, a record's values (draft 164).
                 // a bare column read over a table: the column's cells
@@ -2091,16 +2217,9 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         c.topic.take();
                         members
                     } else {
-                        let as_thread = |topic: Option<Value>, prov: Prov| Thread::<H::Ext> {
-                            prov,
-                            register: c.register.clone(),
-                            topic,
-                            members: Vec::new(),
-                            captures: c.captures.clone(),
-                            named: c.named.clone(),
-                            ext: c.ext.clone(),
-                        };
-                        match c.topic.take() {
+                        let topic = c.topic.take();
+                        let as_thread = |topic: Option<Value>, prov: Prov| c.with_topic(topic, prov);
+                        match topic {
                             Some(l @ Value::List(_)) => l
                                 .into_items()
                                 .unwrap_or_default()
@@ -2156,7 +2275,7 @@ pub(crate) fn agg_as_func_command<H: Host>(
                     // 166: a list of one item is a list)
                     Some(l @ Value::List(_)) if call.name == "type" => vec![l],
                     Some(l @ Value::List(_)) => l.into_items().unwrap_or_default(),
-                    // a record topic takes positions as a list of its
+                    // a record topic takes ordinals as a list of its
                     // fields does (ruling 2026-11-05): `| first` its
                     // first value, `| first(n)` the record of n; a list
                     // of one record stays the list, its item the answer
@@ -2173,6 +2292,34 @@ pub(crate) fn agg_as_func_command<H: Host>(
                             ) =>
                     {
                         c.topic = Some(v);
+                        c.prov = c.prov.flat();
+                        c.members = Vec::new();
+                        return c;
+                    }
+                    // a value that is no list, no record and no table
+                    // has no fields, keys or values, and is refused by
+                    // its own kind: it went on as a list of one, and
+                    // the refusal named text or a number "a list"
+                    Some(other)
+                        if matches!(call.name.as_str(), "keys" | "values" | "fields")
+                            && !matches!(
+                                other,
+                                Value::Null
+                                    | Value::List(_)
+                                    | Value::Record(_)
+                                    | Value::Table(_)
+                                    | Value::Foreign(_)
+                            ) =>
+                    {
+                        let read = match call.name.as_str() {
+                            "keys" => stdlib::keys_reading(other),
+                            "values" => stdlib::values_reading(other),
+                            _ => stdlib::fields_reading(other),
+                        };
+                        c.topic = Some(read.unwrap_or_else(|why| {
+                            record_refusal(format!("{}: {why}", call.name));
+                            Value::Null
+                        }));
                         c.prov = c.prov.flat();
                         c.members = Vec::new();
                         return c;
@@ -2205,7 +2352,7 @@ pub(crate) fn agg_as_func_command<H: Host>(
                                 &c.ext,
                                 e,
                                 trace,
-                                c.scope(None, peers, outer),
+                                c.scope_at(at + 1, peers, outer),
                             )),
                             // `sample(--share=$.x)`, `shuffle(--seed=$.s)`
                             Arg::Opt {
@@ -2218,7 +2365,7 @@ pub(crate) fn agg_as_func_command<H: Host>(
                                     &c.ext,
                                     e,
                                     trace,
-                                    c.scope(None, peers, outer),
+                                    c.scope_at(at + 1, peers, outer),
                                 ))),
                             },
                             other => other.clone(),
@@ -2229,6 +2376,25 @@ pub(crate) fn agg_as_func_command<H: Host>(
             } else {
                 call
             };
+            // One list that holds lists and nothing the reducer
+            // takes: refused here, with the two forms that reduce a
+            // list of lists. The context's refusal names the forms
+            // for threads that hold lists, and the first of them is
+            // `| sum`, the spelling refused here.
+            if on_one_list
+                && let Some(taken) =
+                    stdlib::lists_and_nothing_taken(&call.name, &items, &|e| host.scale_of(e))
+            {
+                let name = &call.name;
+                record_refusal(format!(
+                    "{name}: the list holds lists, not {taken} — '$| {name}' reduces each \
+                     list, '| flatten | {name}' reduces all their items"
+                ));
+                c.topic = Some(Value::Null);
+                c.prov = c.prov.flat();
+                c.members = Vec::new();
+                return c;
+            }
             let mut out = stdlib::apply(call, items, &|e| host.scale_of(e));
             c.topic = Some(match out.len() {
                 // a reducer that answers a list keeps it, of one
@@ -2250,11 +2416,10 @@ pub(crate) fn agg_as_func_command<H: Host>(
         .collect()
 }
 
-/// `| repeat(...)` — the iteration command. `apply_command`'s arm.
 /// `.:name(body)` / `.:%` — `apply_command`'s arm: the wrapped push,
-/// then the attachment of what it filed to the node each thread
+/// then the attachment of what it pushed to the node each thread
 /// stands at — the regula under the name, or every regula the
-/// fields push filed — committed as the command's (spec: Attached
+/// fields push made — committed as the command's (spec: Attached
 /// Regulae). A thread standing nowhere (after the aggregation pipe) has no
 /// node to attach to and refuses; threads standing at one node must
 /// agree (`commit`).
@@ -2277,7 +2442,7 @@ pub(crate) fn attach_command<H: Host>(
             ));
             return Vec::new();
         }
-        let filed: Vec<&Reg> = match name {
+        let pushed: Vec<&Reg> = match name {
             Some(n) => c
                 .register
                 .iter()
@@ -2285,7 +2450,7 @@ pub(crate) fn attach_command<H: Host>(
                 .find(|r| r.name.as_deref() == Some(n))
                 .into_iter()
                 .collect(),
-            // every regula this command filed: the fields push
+            // every regula this command pushed: the fields push
             // neither forks nor drops a thread, so the registers
             // line up with the input's
             None => c.register[before.get(i).copied().unwrap_or(0).min(c.register.len())..]
@@ -2293,7 +2458,7 @@ pub(crate) fn attach_command<H: Host>(
                 .filter(|r| r.name.is_some())
                 .collect(),
         };
-        for r in filed {
+        for r in pushed {
             attach(
                 c.ext.key(),
                 Attached {
@@ -2314,6 +2479,7 @@ pub(crate) fn attach_command<H: Host>(
     }
 }
 
+/// `| repeat(...)` — the iteration command. `apply_command`'s arm.
 pub(crate) fn repeat_command<H: Host>(
     inner: &Command,
     min: &usize,
@@ -2355,7 +2521,7 @@ pub(crate) fn repeat_command<H: Host>(
     let limit = max.unwrap_or(n_max);
     let exact = *max == Some(*min);
     // An open loop (`{m;}`) runs to the bound; reaching it with the
-    // capsae still changing is the quantifier's refusal (spec:
+    // threads still changing is the quantifier's refusal (spec:
     // Quantifier bound), never a silent trail. An explicit ceiling
     // inside the bound is the user's ask: complete at n, silent.
     let open = max.is_none();
@@ -2423,7 +2589,7 @@ pub(crate) fn repeat_command<H: Host>(
     caps
 }
 
-/// `| (body)` — a subcontext run per capsa. `apply_command`'s arm.
+/// `| (body)` — a subcontext run per thread. `apply_command`'s arm.
 pub(crate) fn subcontext_command<H: Host>(
     name: &Option<String>,
     body: &Query,
@@ -2436,10 +2602,10 @@ pub(crate) fn subcontext_command<H: Host>(
     caps.into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            // The body sees this capsa as its enclosing scope:
-            // `$.name` / `$$_` / `$$ORD` reach it (correlated
+            // The body sees this thread as its enclosing scope:
+            // `$.name` / `$$_` / `$$THREAD` reach it (correlated
             // subqueries).
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             let (value, prov) = host.subcontext_traced(body, &c.ext, trace, Some(&scope));
             c.register.push(Reg {
                 prov,
@@ -2474,7 +2640,7 @@ pub(crate) fn expr_command<H: Host>(
 
 /// [`expr_command`] with the ordinal its scopes stand at: `None` for
 /// each thread's place in the context, `Some(g)` for a reducing
-/// command's seed, which stands for the group `g` (`@| ($ORD)`).
+/// command's seed, which stands for the group `g` (`@| ($THREAD)`).
 #[allow(clippy::too_many_arguments)]
 fn expr_command_at<H: Host>(
     expr: &Operand,
@@ -2500,14 +2666,14 @@ fn expr_command_at<H: Host>(
             // thread stands at. The mode is the parser's, static: after
             // a push the thread is in navigation mode with its topic
             // kept (draft 154), and `| .:r | [:.r = null] | ::name`
-            // reads the node whatever was filed. Any other topic
+            // reads the node whatever was pushed. Any other topic
             // leaves `::key` the position's property, as the colon
             // ladder has it, and an expression around the projection
             // (`?? ::b`) still reads the node.
             if value_mode && matches!(c.topic, Some(Value::Null)) && bare_projection(expr) {
                 return vec![c];
             }
-            let scope = c.scope(group.or(Some(i + 1)), peers, outer);
+            let scope = c.scope_at(group.unwrap_or(i + 1), peers, outer);
             let scope = match whole {
                 Some(members) => scope.whole_of(members),
                 None => scope,
@@ -2530,7 +2696,7 @@ fn expr_command_at<H: Host>(
                         })
                         .collect::<Vec<_>>();
                 }
-                // an operator at the head of the stage (`| + 2`,
+                // an operator at the head of the command (`| + 2`,
                 // `| > 10`) reads the topic as a command does: on a
                 // thread standing on a node with nothing projected it
                 // read null (NOT_A_VALUE), a comparison answering false
@@ -2542,9 +2708,9 @@ fn expr_command_at<H: Host>(
                         _ => None,
                     };
                     if let Some(answer) = answer {
-                        // the stage as it is written after its pipe: a
+                        // the command as it is written after its pipe: a
                         // condition without the parentheses it prints in
-                        let stage = || {
+                        let written = || {
                             let text =
                                 crate::syntax::unparse::command(&Command::Expr(expr.clone()));
                             let text = text.strip_prefix("| ").unwrap_or(&text);
@@ -2558,10 +2724,10 @@ fn expr_command_at<H: Host>(
                             .to_string()
                         };
                         crate::value::ambient::record_unprojected(
-                            &stage(),
+                            &written(),
                             "|",
                             answer,
-                            stage,
+                            written,
                             || node_path(&c, host),
                         );
                     }
@@ -2629,9 +2795,9 @@ fn reduces_values(name: &str) -> bool {
     })
 }
 
-/// Whether a stage's expression is headed by the topic: an arithmetic,
+/// Whether a command's expression is headed by the topic: an arithmetic,
 /// a concatenation or a comparison whose first operand is the topic,
-/// as an operator at the head of a stage reads it (`| + 2`, `| > 10`).
+/// as an operator at the head of a command reads it (`| + 2`, `| > 10`).
 fn topic_headed(expr: &Operand) -> bool {
     fn pred(p: &PredExpr) -> bool {
         match p {
@@ -2665,12 +2831,81 @@ fn bare_projection(expr: &Operand) -> bool {
     )
 }
 
-/// `| project(expr)` / `| project(expr; --record)` (spec: Projection
-/// Values): the operand evaluated on the cursor, every projection
-/// value in it, at any depth of lists, records and tables, replaced
-/// by that projection's reading on the same cursor, every other
-/// value kept. `-r` keys a list operand's values by the projections'
-/// bare keys. `apply_command`'s arm.
+/// The first column or field that a `--to` of `call` names and
+/// `topic` has not, as the command's refusal.
+fn part_lacking(call: &FnCall, topic: Option<&Value>) -> Option<String> {
+    use crate::syntax::ast::Operand;
+    let names: Vec<&str> = call
+        .args
+        .iter()
+        .filter_map(|a| match a {
+            Arg::Opt {
+                name,
+                value: Some(v),
+            } if name == "--to" => Some(v),
+            _ => None,
+        })
+        .flat_map(|v| match v {
+            Operand::List(items) => items.iter().collect::<Vec<_>>(),
+            one => vec![one],
+        })
+        .filter_map(|o| match o {
+            Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) => {
+                Some(name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    match topic? {
+        Value::Table(t) => {
+            let header = t.header.as_ref()?;
+            let missing = names.iter().find(|n| !header.iter().any(|c| c == *n))?;
+            Some(format!(
+                "{}: no column '{missing}' (the header: {})",
+                call.name,
+                header.join(", ")
+            ))
+        }
+        Value::Record(fields) => {
+            let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
+            let missing = names.iter().find(|n| !keys.contains(n))?;
+            Some(format!(
+                "{}: no field '{missing}' (the fields: {})",
+                call.name,
+                keys.join(", ")
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// A command written with the part it applies to, `cmd(operands;
+/// --to=target)`, as the `map` it stands for: `map(cmd(operands);
+/// --to=target)`.
+fn targeted_as_map(call: &FnCall) -> FnCall {
+    use crate::syntax::ast::Operand;
+    let (to, own): (Vec<Arg>, Vec<Arg>) = call
+        .args
+        .iter()
+        .cloned()
+        .partition(|a| matches!(a, Arg::Opt { name, .. } if name == "--to"));
+    let body = Operand::Piped {
+        expr: Box::new(Operand::Seed),
+        commands: vec![Command::Func(FnCall {
+            headless: false,
+            name: call.name.clone(),
+            args: own,
+        })],
+    };
+    let mut args = vec![Arg::Expr(body)];
+    args.extend(to);
+    FnCall {
+        headless: false,
+        name: "map".into(),
+        args,
+    }
+}
+
 /// `map(command; --to=:col)` — the element-wise map: the command,
 /// read as if a pipe preceded it, applied to every value one level
 /// deep — the cells of a table, the items of a list, the fields of a
@@ -2730,7 +2965,7 @@ pub(crate) fn map_cells_command<H: Host>(
         /// `--to=:::index`: the labels are the mapped part (draft 166)
         Labels,
         /// `--to=:::keys`: the header's names (a record's keys) are
-        /// the mapped part — renaming by a function (ruling
+        /// the mapped part — renaming by a command (ruling
         /// 2026-11-05: `map(lower; --to=:::keys)`)
         Keys,
     }
@@ -2826,7 +3061,7 @@ pub(crate) fn map_cells_command<H: Host>(
                 return c;
             }
             let topic = c.topic.take().unwrap_or(Value::Null);
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             if let Some(typing) = &redeclare {
                 let redeclared: Result<Value, String> = match &topic {
                     Value::Table(t) => {
@@ -3110,7 +3345,7 @@ pub(crate) fn map_cells_command<H: Host>(
             }
             // `--to=:::keys` (ruling 2026-11-05): the header's names
             // (a record's keys) each the topic in turn, the results
-            // the new names — renaming by a function
+            // the new names — renaming by a command
             if let Some(To::Keys) = &to {
                 let renamed = (|| -> Result<Value, String> {
                     let name_of = |k: &str| -> Result<String, String> {
@@ -3317,12 +3552,11 @@ pub(crate) fn map_cells_command<H: Host>(
         .collect()
 }
 
-/// Every thread refused with one message, the topic null.
 /// `| graft(NOTATION)` — grafting on demand (spec: Grafting): each
 /// thread's text topic (a node's text where it has none) parses as
 /// the notation named, or as it declares itself when none is, and
 /// the thread then stands on the parsed document's root in
-/// navigation mode, as a filing leaves it, its register and origins
+/// navigation mode, as a push leaves it, its register and origins
 /// kept, so a step walks on into what a program or a column handed
 /// over as text. A text that does not parse as asked refuses the
 /// query; a null topic stays null; a topic that is no text refuses
@@ -3337,7 +3571,7 @@ fn graft_command<H: Host>(
 ) -> Vec<Thread<H::Ext>> {
     let mut out = Vec::with_capacity(caps.len());
     for (i, mut c) in caps.into_iter().enumerate() {
-        let scope = c.scope(Some(i + 1), peers, outer);
+        let scope = c.scope_at(i + 1, peers, outer);
         let notation = match call.args.first() {
             None => None,
             Some(Arg::Lit(v) | Arg::Key(v)) => Some(v.to_string()),
@@ -3416,6 +3650,7 @@ fn is_graft_operand(written: &str) -> bool {
     }
 }
 
+/// Every thread refused with one message, the topic null.
 fn refuse_all<H: Host>(caps: Vec<Thread<H::Ext>>, why: &str) -> Vec<Thread<H::Ext>> {
     record_refusal(why.into());
     caps.into_iter()
@@ -3424,202 +3659,6 @@ fn refuse_all<H: Host>(caps: Vec<Thread<H::Ext>>, why: &str) -> Vec<Thread<H::Ex
             c
         })
         .collect()
-}
-
-pub(crate) fn project_command<H: Host>(
-    call: &FnCall,
-    caps: Vec<Thread<H::Ext>>,
-    host: &H,
-    trace: &H::Trace,
-    outer: Option<&Scope<'_, H::Ext>>,
-    peers: Option<&Peers<H::Ext>>,
-) -> Vec<Thread<H::Ext>> {
-    use crate::syntax::ast::{Anchor, Operand, Projection};
-    let as_record = call
-        .args
-        .iter()
-        .any(|a| matches!(a, Arg::Opt { name, .. } if name == "--record" || name == "-r"));
-    let Some(expr) = call.args.iter().find_map(|a| match a {
-        Arg::Expr(e) => Some(e.clone()),
-        Arg::Lit(v) => Some(Operand::Lit(v.clone())),
-        _ => None,
-    }) else {
-        record_refusal(
-            "project takes the value to read the projections of: project(:fields; --record), project(%(n = :name))".into(),
-        );
-        return Vec::new();
-    };
-    // A projection written bare, `:name` / `::title` / `:::size`,
-    // as an item of a list operand: the evaluation reads it, and its
-    // key names the record's field under -r.
-    let bare = |op: &Operand| -> Option<(u8, String)> {
-        match op {
-            Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) => {
-                Some((1, name.clone()))
-            }
-            Operand::Rel {
-                steps,
-                projection: Some(p),
-                anchor: Anchor::Current,
-            } if steps.is_empty() => Some(match p {
-                Projection::CoreMeta(k) => (1, k.clone()),
-                Projection::Property(Some(k)) => (2, k.clone()),
-                Projection::Property(None) => (2, String::new()),
-                Projection::AdapterMeta(k) => (3, k.clone()),
-            }),
-            _ => None,
-        }
-    };
-    let written: Vec<Option<(u8, String)>> = match &expr {
-        Operand::List(items) => items.iter().map(bare).collect(),
-        _ => Vec::new(),
-    };
-    // the projection as it would be written on the cursor: `:key`
-    // is the field read (a record's field, a table's column, a
-    // node's core field), `::key` and `:::key` the node's ladders
-    let as_operand = |ladder: u8, key: &str| match ladder {
-        1 => Operand::Field {
-            base: Box::new(Operand::Topic),
-            name: key.to_string(),
-            bare: true,
-        },
-        _ => Operand::Rel {
-            steps: Vec::new(),
-            projection: Some(match ladder {
-                2 => Projection::Property(Some(key.to_string())),
-                _ => Projection::AdapterMeta(key.to_string()),
-            }),
-            anchor: Anchor::Current,
-        },
-    };
-    // every projector, at any depth, read on the cursor
-    fn walk(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Value {
-        match v {
-            Value::Projection { ladder, key, .. } => read(ladder, &key),
-            Value::List(items) => {
-                Value::list(items.iter().cloned().map(|x| walk(x, read)).collect())
-            }
-            Value::Record(fields) => Value::Record(
-                fields
-                    .into_iter()
-                    .map(|(k, x)| (k, walk(x, read)))
-                    .collect(),
-            ),
-            Value::Table(t) => {
-                let rows = t
-                    .rows()
-                    .map(|r| r.iter().map(|x| walk(x, read)).collect())
-                    .collect();
-                Value::table(t.with_rows(rows))
-            }
-            other => other,
-        }
-    }
-    let mut out = Vec::new();
-    for (i, c) in caps.into_iter().enumerate() {
-        // the operand on the cursor; several values fork under the
-        // standing rule, each its own capsa
-        let (values, o) = capture(|| {
-            eval_operand(
-                host,
-                &c.ext,
-                &expr,
-                trace,
-                c.scope(Some(i + 1), peers, outer),
-            )
-        });
-        let values = if values.is_empty() {
-            vec![Value::Null]
-        } else {
-            values
-        };
-        for v in values {
-            let mut k = c.clone();
-            let read = |ladder: u8, key: &str| -> Value {
-                let op = as_operand(ladder, key);
-                capture(|| {
-                    group_value(host, &k.ext, &op, trace, k.scope(Some(i + 1), peers, outer))
-                })
-                .0
-            };
-            let answer: Result<Value, String> = if !as_record {
-                Ok(walk(v, &read))
-            } else {
-                match v {
-                    // the keys: a projector's bare key, or the
-                    // projection written bare at that place
-                    Value::List(items) => {
-                        let mut fields: Vec<(String, Value)> = Vec::with_capacity(items.len());
-                        let mut err = None;
-                        for (j, item) in items.iter().enumerate() {
-                            let key = match (item, written.get(j)) {
-                                (Value::Projection { key, .. }, _) => Some(key.clone()),
-                                (_, Some(Some((_, key)))) => Some(key.clone()),
-                                _ => None,
-                            };
-                            let Some(key) = key else {
-                                err = Some(format!(
-                                    "project(--record): item {} of the list is no projector ({}), so it has no key",
-                                    j + 1,
-                                    item.display_form()
-                                ));
-                                break;
-                            };
-                            if fields.iter().any(|(f, _)| *f == key) {
-                                let spelled = |x: &Value, w: Option<&Option<(u8, String)>>| match (x, w) {
-                                    (Value::Projection { ladder, key, .. }, _) => Value::projection_spelling(*ladder, key),
-                                    (_, Some(Some((l, k)))) => Value::projection_spelling(*l, k),
-                                    _ => String::new(),
-                                };
-                                let first = items
-                                    .iter()
-                                    .enumerate()
-                                    .find(|(_, x)| match x {
-                                        Value::Projection { key: k2, .. } => *k2 == key,
-                                        _ => false,
-                                    })
-                                    .map(|(j2, x)| spelled(x, written.get(j2)))
-                                    .or_else(|| {
-                                        written.iter().find_map(|w| match w {
-                                            Some((l, k2)) if *k2 == key => Some(Value::projection_spelling(*l, k2)),
-                                            _ => None,
-                                        })
-                                    })
-                                    .unwrap_or_default();
-                                err = Some(format!(
-                                    "project(--record): two projections share the bare key '{key}' ({first} and {}); the record keys by it",
-                                    spelled(item, written.get(j))
-                                ));
-                                break;
-                            }
-                            fields.push((key, walk(item.clone(), &read)));
-                        }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(Value::Record(fields.into())),
-                        }
-                    }
-                    Value::Record(_) => Err(
-                        "project(--record) keys a list by its projections' bare keys; the record has its keys already"
-                            .into(),
-                    ),
-                    other => Err(format!(
-                        "project(--record) keys a list by its projections' bare keys, and {} is no list",
-                        stdlib::kind_of(&other)
-                    )),
-                }
-            };
-            match answer {
-                Ok(value) => {
-                    k.topic = Some(value);
-                    k.prov = Prov::leaf(o.clone());
-                    out.push(k);
-                }
-                Err(e) => record_refusal(e),
-            }
-        }
-    }
-    out
 }
 
 /// `.name(expr)` — push an expression's value. `apply_command`'s arm.
@@ -3635,7 +3674,7 @@ pub(crate) fn expr_push_command<H: Host>(
     caps.into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             let (value, o) = capture(|| operand_value(host, &c.ext, expr, trace, scope));
             // a pushed quarq records the pushing thread's topic: what
             // `&$.x#` applies it to (the position rides the site)
@@ -3657,8 +3696,8 @@ pub(crate) fn expr_push_command<H: Host>(
             // it is: the topic before the push is the topic after
             // it (spec: Def Capsa, draft 154). The PUSH is still
             // what returns the thread to navigation mode: a
-            // following step is legal and rebuilds the capsae, the
-            // filed value safe in the register (spec: Execution
+            // following step is legal and rebuilds the threads, the
+            // pushed value safe in the register (spec: Execution
             // Modes).
             c
         })
@@ -3679,7 +3718,7 @@ pub(crate) fn record_push_command<H: Host>(
     caps.into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             let built = match record_fields_prov(&call.args, host, &c.ext, trace, scope) {
                 Ok(f) => f,
                 Err(why) => {
@@ -3721,7 +3760,6 @@ pub(crate) fn record_push_command<H: Host>(
         .collect()
 }
 
-/// The order and selection family (`sort_by`, `reverse`, `first`, …): capsa-preserving, the effective topic baked in. `apply_command`'s arm.
 /// `@| collapse`: one thread per distinct node among the context's
 /// threads, in order of first arrival; its `@-` the union of their
 /// arriving edges, its capsa the gathering the merge used to make
@@ -3751,8 +3789,11 @@ pub(crate) fn collapse_command<H: Host>(
     // a regula whose own value is a list is one value like any other
     // (the first thread's list was taken for "the items so far", so
     // `.x(::tags)` collapsed to one flat list with the later lists
-    // nested in it, and a list beside a scalar lost the scalar)
-    let mut gathered: Vec<Vec<bool>> = Vec::new();
+    // nested in it, and a list beside a scalar lost the scalar).
+    // The items gathered so far are kept here until the end: the
+    // regula's list was cloned, scanned and rebuilt at every merge,
+    // so n threads on one node cost n squared in copies.
+    let mut gathered: Vec<Vec<Option<Vec<Value>>>> = Vec::new();
     let mut index: HashMap<(<H::Ext as Attachment>::Key, Option<String>), usize> = HashMap::new();
     for c in caps {
         let key = (
@@ -3768,29 +3809,41 @@ pub(crate) fn collapse_command<H: Host>(
                 // gathered as a list of the distinct values
                 for (j, (a, b)) in kept.register.iter_mut().zip(c.register).enumerate() {
                     a.prov.origins.union(&b.prov.origins);
-                    if gathered[i][j] {
-                        let mut items = a.value.clone().into_items().unwrap_or_default();
-                        if !items.contains(&b.value) {
-                            items.push(b.value);
-                            a.value = Value::list(items);
+                    match &mut gathered[i][j] {
+                        Some(items) => {
+                            if !items.contains(&b.value) {
+                                items.push(b.value);
+                            }
                         }
-                    } else if a.value != b.value {
-                        a.value = Value::list(vec![a.value.clone(), b.value]);
-                        gathered[i][j] = true;
+                        slot @ None => {
+                            if a.value != b.value {
+                                *slot = Some(vec![a.value.clone(), b.value]);
+                            }
+                        }
                     }
                 }
             }
             None => {
                 index.insert(key, out.len());
-                gathered.push(vec![false; c.register.len()]);
+                gathered.push(vec![None; c.register.len()]);
                 out.push(c);
             }
         }
     }
-    let _ = host;
+    // each gathering becomes its regula's value, once
+    for (kept, lists) in out.iter_mut().zip(gathered) {
+        for (reg, items) in kept.register.iter_mut().zip(lists) {
+            if let Some(items) = items {
+                reg.value = Value::list(items);
+            }
+        }
+    }
     out
 }
 
+/// The order and selection family (`sort_by`, `reverse`, `first`, …):
+/// thread-preserving, the effective topic baked in. `apply_command`'s
+/// arm.
 pub(crate) fn order_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -3827,7 +3880,7 @@ pub(crate) fn order_command<H: Host>(
         });
         return vec![c];
     }
-    // Which capsae are still nodes (no topic yet): `unique`
+    // Which threads are still nodes (no topic yet): `unique`
     // tells nodes apart by identity, values by value. An ordering
     // reduction over nodes acts on the NODES and yields node
     // threads (spec: Lists, draft 164): a node stands by its name
@@ -3916,9 +3969,14 @@ pub(crate) fn order_command<H: Host>(
             }
             caps = kept;
         }
-        // `first` / `last`: one capsa, the first / last n, or a rank
+        // `first` / `last`: one thread, the first / last n, or a rank
         // band (`first(11..20)`, `last(2..3)`; a negative rank from
-        // the other end).
+        // the other end). An operand that is neither is refused, as
+        // after the plain pipe: `@| first($.n)` answered one thread.
+        "first" | "last" if stdlib::rank_operand_refusal(call).is_some() => {
+            record_refusal(stdlib::rank_operand_refusal(call).expect("checked"));
+            return Vec::new();
+        }
         "first" => {
             let (s, e) = stdlib::rank_span(call.args.first(), caps.len(), false)
                 .unwrap_or((0, caps.len().min(1)));
@@ -3934,6 +3992,261 @@ pub(crate) fn order_command<H: Host>(
         _ => {}
     }
     caps
+}
+
+/// Whether a call writes an expression where its command takes a
+/// value once: a positional operand the registry lists
+/// ([`crate::syntax::registry::value_operand`]) or a numeric option
+/// ([`crate::syntax::registry::value_option`]).
+fn writes_a_computed_value(call: &FnCall) -> bool {
+    use crate::syntax::registry::{value_operand, value_option};
+    let mut place = 0;
+    call.args.iter().any(|a| match a {
+        Arg::Opt { name, value } => {
+            matches!(value, Some(v) if !matches!(v, Operand::Lit(_)))
+                && value_option(&call.name, name)
+        }
+        Arg::Named { .. } => false,
+        positional => {
+            place += 1;
+            matches!(positional, Arg::Expr(_)) && value_operand(&call.name, place - 1)
+        }
+    })
+}
+
+/// The call with each such expression replaced by the value `read`
+/// gives it.
+fn with_values_read(call: &FnCall, read: &mut dyn FnMut(&Operand) -> Value) -> FnCall {
+    use crate::syntax::registry::{value_operand, value_option};
+    let mut place = 0;
+    let mut out = FnCall {
+        headless: call.headless,
+        name: call.name.clone(),
+        args: call
+            .args
+            .iter()
+            .map(|a| match a {
+                Arg::Opt {
+                    name,
+                    value: Some(e),
+                } if !matches!(e, Operand::Lit(_)) && value_option(&call.name, name) => Arg::Opt {
+                    name: name.clone(),
+                    value: Some(Operand::Lit(read(e))),
+                },
+                Arg::Opt { .. } | Arg::Named { .. } => a.clone(),
+                positional => {
+                    place += 1;
+                    match positional {
+                        Arg::Expr(e) if value_operand(&call.name, place - 1) => Arg::Lit(read(e)),
+                        other => other.clone(),
+                    }
+                }
+            })
+            .collect(),
+    };
+    // a count that comes to a whole float is that integer (ruling
+    // 2026-11-24): `first(4 div 2)` is `first(2)`
+    crate::syntax::parser::cast_integers(&mut out);
+    out
+}
+
+/// What an expression yields, as the one value a command takes: the
+/// value where it yields one, the list of them otherwise. (None is
+/// the empty list, which no count is: a count that reads nothing is
+/// refused as that list, not taken for no count.)
+fn as_one(mut values: Vec<Value>) -> Value {
+    if values.len() == 1 {
+        values.pop().expect("one value")
+    } else {
+        Value::list(values)
+    }
+}
+
+/// A call's computed values read for a whole context, after the
+/// aggregation pipe: one value serves every thread. An expression
+/// that reads nothing of a thread ([`reads_a_thread`]) is read once;
+/// any other on every thread, and two threads that disagree refuse
+/// the command, the two values named. With no thread, the context
+/// as a whole reads it, standing on the root.
+fn values_for_the_context<H: Host>(
+    call: &FnCall,
+    caps: &[Thread<H::Ext>],
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+    peers: Option<&Peers<H::Ext>>,
+) -> Result<FnCall, String> {
+    let scale = |e: &str| host.scale_of(e);
+    let mut disagreed: Option<String> = None;
+    let read = with_values_read(call, &mut |e| {
+        let Some(first) = caps.first() else {
+            let seed = seed_capsa(caps, host);
+            return as_one(eval_operand(
+                host,
+                &seed.ext,
+                e,
+                trace,
+                seed.scope_unnumbered(peers, outer),
+            ));
+        };
+        if !reads_a_thread(e) {
+            return as_one(eval_operand(
+                host,
+                &first.ext,
+                e,
+                trace,
+                first.scope_unnumbered(peers, outer),
+            ));
+        }
+        let value = as_one(eval_operand(
+            host,
+            &first.ext,
+            e,
+            trace,
+            first.scope_at(1, peers, outer),
+        ));
+        if disagreed.is_none() {
+            let key = value.sort_key_with(&scale);
+            for (i, c) in caps.iter().enumerate().skip(1) {
+                let other = as_one(eval_operand(
+                    host,
+                    &c.ext,
+                    e,
+                    trace,
+                    c.scope_at(i + 1, peers, outer),
+                ));
+                if other.sort_key_with(&scale) != key {
+                    disagreed = Some(format!(
+                        "{}: '{}' is read on each thread, and the threads disagree: {value} on \
+                         the first, {other} on thread {}. One value for the context is pushed \
+                         before the pipe, or reduced inside the operand",
+                        call.name,
+                        crate::syntax::unparse::operand_text(e),
+                        i + 1
+                    ));
+                    break;
+                }
+            }
+        }
+        value
+    });
+    match disagreed {
+        Some(why) => Err(why),
+        None => Ok(read),
+    }
+}
+
+/// Whether an operand reads anything of the thread it is evaluated
+/// on: its node, its topic, a regula, a mark, an ordinal. Numbers,
+/// text, arithmetic and lists of them read none, nor does a path
+/// from the root (`^/a/b`), inside whose own brackets the current
+/// node is the candidate's, nor a pipe tail on such a path whose
+/// commands answer from what they are handed (`(^/b//w::lower @|
+/// unique)`, the other side of a `jaccard`). Anything not known to
+/// read none is taken to read one: it is then read on every thread,
+/// which answers the same and costs a read for each. (That cost is
+/// the whole operand's: a tail on a root path was read once for each
+/// thread of the context, and a comparison of two vocabularies that
+/// took a third of a second did not end.)
+fn reads_a_thread(op: &Operand) -> bool {
+    use crate::syntax::ast::Anchor;
+    struct Reads {
+        found: bool,
+        in_path: usize,
+    }
+    impl visit::Visitor for Reads {
+        fn operand(&mut self, o: &Operand) {
+            match o {
+                Operand::Lit(_) | Operand::Pattern(_) | Operand::Now => {}
+                Operand::Arith { .. }
+                | Operand::Concat { .. }
+                | Operand::Neg(_)
+                | Operand::Desc(_)
+                | Operand::List(_)
+                | Operand::Range { .. }
+                | Operand::Coalesce { .. }
+                | Operand::Cond { .. }
+                | Operand::Group(_)
+                | Operand::Typed { .. }
+                | Operand::InUnit { .. }
+                | Operand::InOffset { .. } => visit::walk_operand(self, o),
+                Operand::Rel {
+                    anchor: Anchor::Root,
+                    ..
+                } => {
+                    self.in_path += 1;
+                    visit::walk_operand(self, o);
+                    self.in_path -= 1;
+                }
+                Operand::Rel {
+                    anchor: Anchor::Current,
+                    ..
+                } if self.in_path > 0 => visit::walk_operand(self, o),
+                // A pipe tail on a path from the root: its threads
+                // stand on the path's own nodes, so a command of the
+                // tail reads the enclosing thread only through an
+                // operand the walk finds (a recall, a mark, the
+                // topic), or by being a command that reads more than
+                // it is handed.
+                Operand::Piped { expr, commands }
+                    if matches!(
+                        **expr,
+                        Operand::Rel {
+                            anchor: Anchor::Root,
+                            ..
+                        }
+                    ) =>
+                {
+                    self.operand(expr);
+                    self.in_path += 1;
+                    for c in commands {
+                        match c {
+                            Command::Func(call) | Command::Agg(call)
+                                if answers_from_its_input(c, call) =>
+                            {
+                                visit::walk_call(self, call)
+                            }
+                            _ => self.found = true,
+                        }
+                    }
+                    self.in_path -= 1;
+                }
+                _ => self.found = true,
+            }
+        }
+    }
+    let mut reads = Reads {
+        found: false,
+        in_path: 0,
+    };
+    visit::Visitor::operand(&mut reads, op);
+    reads.found
+}
+
+/// Whether a command of a pipe tail answers from the values it is
+/// handed and its own operands alone: a registered command of the
+/// value layer that reduces, or after the plain pipe reads one
+/// value. Not a draw at random, which is seated on the thread the
+/// expression is read on (spec: Random Values); not a command that
+/// reads the context's threads or a node's place, nor a name the
+/// registry does not hold, nor a call with a named item, which the
+/// walk does not enter.
+fn answers_from_its_input(command: &Command, call: &FnCall) -> bool {
+    use crate::syntax::registry::{Agg, Layer, canonical, spec};
+    let Some(row) = spec(&call.name) else {
+        return false;
+    };
+    if row.layer != Layer::Value
+        || matches!(canonical(&call.name), "rnd" | "sample" | "shuffle")
+        || call.args.iter().any(|a| matches!(a, Arg::Named { .. }))
+    {
+        return false;
+    }
+    match row.agg {
+        Some(Agg::Reducing) => true,
+        None => row.scalar && matches!(command, Command::Func(_)),
+        Some(_) => false,
+    }
 }
 
 /// The call with every option's expression read in `scope` into its
@@ -3967,7 +4280,7 @@ pub(crate) fn resolve_options<H: Host>(
     }
 }
 
-/// `| f(...)` — a per-capsa command on the topic: `apply_command`'s simple-command arm.
+/// `| f(...)` — a per-thread command on the topic: `apply_command`'s simple-command arm.
 pub(crate) fn func_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -3981,15 +4294,15 @@ pub(crate) fn func_command<H: Host>(
     // alone keeps the position its surroundings gave it: a call
     // inside an expression stands on one thread of the enclosing
     // context, whose position it is.
-    let positioned = call.name == "rnd"
-        && (caps.len() > 1 || crate::pipeline::with_run(|s| s.random_position.is_none()));
+    let seated = call.name == "rnd"
+        && (caps.len() > 1 || crate::pipeline::with_run(|s| s.random_seat.is_none()));
     caps.into_iter()
         .enumerate()
         .flat_map(|(at, c)| {
-            let _position = positioned.then(|| crate::pipeline::random_position(at as u64 + 1));
+            let _seat = seated.then(|| crate::pipeline::random_seat(at as u64 + 1));
             let topic = c.topic.clone().unwrap_or(Value::Null);
             let prov = c.prov.flat();
-            // Expression arguments evaluate per capsa, against
+            // Expression arguments evaluate per thread, against
             // its node and register (the spec's Expression
             // Arguments): `levenshtein(::alt)`, `lpad(::width)`;
             // an option's expression value too (`duration(--to=::died)`,
@@ -4019,7 +4332,7 @@ pub(crate) fn func_command<H: Host>(
                                 &c.ext,
                                 e,
                                 trace,
-                                c.scope(None, peers, outer),
+                                c.scope_at(at + 1, peers, outer),
                             )),
                             Arg::Opt {
                                 name,
@@ -4031,7 +4344,7 @@ pub(crate) fn func_command<H: Host>(
                                     &c.ext,
                                     e,
                                     trace,
-                                    c.scope(None, peers, outer),
+                                    c.scope_at(at + 1, peers, outer),
                                 ))),
                             },
                             other => other.clone(),
@@ -4080,21 +4393,15 @@ pub(crate) fn func_command<H: Host>(
                     || node_path(&c, host),
                 );
             }
-            out.into_iter().map(move |v| Thread::<H::Ext> {
-                prov: prov.clone(),
-                register: c.register.clone(),
-                topic: Some(v),
-                members: Vec::new(),
-                captures: c.captures.clone(),
-                named: c.named.clone(),
-                ext: c.ext.clone(),
-            })
+            out.into_iter()
+                .map(move |v| c.with_topic(Some(v), prov.clone()))
         })
         .collect()
 }
 
-/// `| f -> inner` — the mapped command over each member: `apply_command`'s map arm.
-pub(crate) fn map_command<H: Host>(
+/// `$| inner` — the iteration pipe's command over each member of the
+/// topic: `apply_command`'s arm for `Command::Iterate`.
+pub(crate) fn iterate_command<H: Host>(
     inner: &Command,
     caps: Vec<Thread<H::Ext>>,
     host: &H,
@@ -4102,7 +4409,8 @@ pub(crate) fn map_command<H: Host>(
     outer: Option<&Scope<'_, H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
     caps.into_iter()
-        .map(|mut c| {
+        .enumerate()
+        .map(|(k, mut c)| {
             let (items, was_list) = match c.topic.take() {
                 Some(l @ Value::List(_)) => (l.into_items().unwrap_or_default(), true),
                 Some(Value::Null) | None => {
@@ -4124,15 +4432,7 @@ pub(crate) fn map_command<H: Host>(
             let pseudo: Vec<Thread<H::Ext>> = items
                 .into_iter()
                 .zip(provs)
-                .map(|(v, prov)| Thread::<H::Ext> {
-                    prov,
-                    register: c.register.clone(),
-                    topic: Some(v),
-                    members: Vec::new(),
-                    captures: c.captures.clone(),
-                    named: c.named.clone(),
-                    ext: c.ext.clone(),
-                })
+                .map(|(v, prov)| c.with_topic(Some(v), prov))
                 .collect();
             // each item is its thread's topic: value mode (spec: the
             // iteration pipe leaves "a thread in value mode"). The
@@ -4141,6 +4441,13 @@ pub(crate) fn map_command<H: Host>(
             // answered the title twice where `map(::title)` answers
             // null for the null (the review of 2026-11-10, pipeline
             // F14).
+            // The items are numbered for `$ord`, and `$THREAD` stays
+            // this thread's (ruling 2026-11-23; under an enclosing
+            // iteration pipe, the thread's that one runs for).
+            let _items = crate::pipeline::run::items_of_thread(
+                crate::pipeline::run::items_of()
+                    .unwrap_or(k + 1 + crate::pipeline::run::ordinal_base()),
+            );
             let (mut out, mut provs): (Vec<Value>, Vec<Prov>) =
                 apply_command_in(inner, PipeMode::Value, pseudo, host, trace, outer)
                     .into_iter()
@@ -4181,6 +4488,71 @@ pub(crate) fn filter_command<H: Host>(
         crate::value::ambient::refuse_omitted();
         return Vec::new();
     }
+    // A number made of an ordinal word other than the bracket's own
+    // picks by the bracket's own ordinal (ruling 2026-11-23): the
+    // items' `$ord` in an iteration pipe's bracket, `$thread` inside
+    // parentheses, `$THREAD` at the top of the query. So inside
+    // parentheses `@| [$THREAD]` picks as `[$thread = $THREAD]`
+    // would. The number is a word of what stands around the bracket,
+    // one for all its threads: read once, against the first, as a
+    // computed bracket's is (`@| [$.pos]`), a negative one counted
+    // from the end. The own word in arithmetic stays the condition
+    // it was (`@| [$THREAD mod 2]`, the odd threads); alone it was
+    // refused at the parse.
+    if let PredExpr::Truthy(op) = cond {
+        let own = if crate::pipeline::run::items_of().is_some() {
+            Operand::LocalOrdinal
+        } else if outer.is_some() {
+            Operand::GroupOrdinal
+        } else {
+            Operand::ThreadOrdinal
+        };
+        if crate::syntax::local_ordinal::picks_by(op, &own) {
+            let Some(first) = caps.first() else {
+                return caps;
+            };
+            let picked = {
+                let read = |o: &Operand| {
+                    operand_scalar(
+                        host,
+                        &first.ext,
+                        o,
+                        trace,
+                        first.scope_unnumbered(peers, outer),
+                    )
+                };
+                crate::pipeline::computed_pick(op, &read)
+            };
+            // (no ordinal where no thread is numbered: the null is
+            // the condition it was, and holds for nothing)
+            match picked {
+                Ok(Some(pred)) => return positional(caps, &pred),
+                Ok(None) => {}
+                Err(why) => {
+                    record_refusal(why);
+                    return Vec::new();
+                }
+            }
+        }
+        // a range one of whose bounds is the brackets' own ordinal
+        // (`@| [1..($THREAD)]` at the top of the query): read once
+        // it has no thread to read it for. It was judged by its
+        // truth and kept every thread.
+        if matches!(op, Operand::Range { .. }) {
+            let word = match own {
+                Operand::LocalOrdinal => "$ord",
+                Operand::GroupOrdinal => "$thread",
+                _ => "$THREAD",
+            };
+            record_refusal(
+                crate::syntax::parser::range_reads_a_candidate(op, Some(word))
+                    .to_string()
+                    .trim_start_matches("parse error: ")
+                    .to_string(),
+            );
+            return Vec::new();
+        }
+    }
     crate::value::ambient::with_keying(|| filter_threads(cond, caps, host, trace, outer, peers))
 }
 
@@ -4215,7 +4587,7 @@ fn properties_read_of_the_cursor(cond: &PredExpr) -> Vec<String> {
 /// The rows of a table that a condition keeps, as a table under the
 /// same header (spec: Indexing a Value, `t[cond]`): each row stands
 /// as the cursor record (`:Age` its cell), keyed by the header or by
-/// position on the array face, and `holds` judges it; a table of
+/// ordinal on the array face, and `holds` judges it; a table of
 /// none is empty. A read of a column the table lacks is refused
 /// there (ruling 2026-11-11), and so is a property read (`::floor`)
 /// where the table has a column of that name and the thread's node
@@ -4292,8 +4664,8 @@ fn filter_threads<H: Host>(
                 ));
                 return None;
             }
-            let scope = c.scope(Some(i + 1), peers, outer);
-            // A capsa that carries a correlation witness is
+            let scope = c.scope_at(i + 1, peers, outer);
+            // A thread that carries a correlation witness is
             // tested UNDER it — the pipeline filter is the
             // WHERE clause, null-propagating over a null
             // witness slot (so `[not $*1::x]` is the anti-
@@ -4308,14 +4680,11 @@ fn filter_threads<H: Host>(
             if !hit {
                 return None;
             }
-            // A successful `=~` in the filter binds its groups
-            // for later commands ($1 …); a filter without one
-            // leaves earlier captures intact. A NAMED group is
-            // a named push: `(?<year>…)` files its
-            // text into the register under `year`, read back as
-            // `$.year` / `(.year)` and seen by `%.`.
+            // A successful pattern match in the filter binds its
+            // groups for later commands ($1 …); a filter without one
+            // leaves earlier captures intact.
             // A named group is a capture, not a push: `%+:year`
-            // is the match's, `$.year` the capsa's — filing is
+            // is the match's, `$.year` the capsa's — the push is
             // explicit (`| .year(%+:year)`, or `| %+ | .%`).
             let groups = extract_captures(cond, host, &c.ext, trace, scope);
             if let Some((groups, named)) = groups {
@@ -4327,17 +4696,6 @@ fn filter_threads<H: Host>(
         .collect()
 }
 
-/// `@| f(...)` — an aggregate over the whole context (or each partition): `apply_command`'s aggregate arm.
-/// `--of=expr` (spec: Aggregating Pipe, draft 164): the expression
-/// read on each capsa in turn — its own topic, position and memory
-/// in reach — as the value the reduction takes; a null result is a
-/// missing value, as the reduction treats one.
-/// A keyed thread command over a table or list VALUE (ruling
-/// 2026-11-05): the rows (the items) stand as threads, each its
-/// record (its item) as the topic, ranked as the command ranks
-/// threads; the survivors rebuild the table with its index, name
-/// and declarations (the list). `:::index` as a key is the row's
-/// label — the index column, the tuple of them under several.
 /// The column a bare field read names on a table (`:col`, the form
 /// an index key is rewritten to): the fast paths' key.
 fn bare_column(e: &Operand, t: &crate::Table) -> Option<usize> {
@@ -4412,6 +4770,12 @@ fn keyed_by_columns<H: Host>(call: &FnCall, t: &crate::Table, host: &H) -> Optio
     Some(Value::table(t.take_rows(&idx)))
 }
 
+/// A keyed thread command over a table or list VALUE (ruling
+/// 2026-11-05): the rows (the items) stand as threads, each its
+/// record (its item) as the topic, ranked as the command ranks
+/// threads; the survivors rebuild the table with its index, name
+/// and declarations (the list). `:::index` as a key is the row's
+/// label — the index column, the tuple of them under several.
 fn keyed_over_value<H: Host>(
     call: &FnCall,
     mut c: Thread<H::Ext>,
@@ -4421,15 +4785,7 @@ fn keyed_over_value<H: Host>(
     peers: Option<&Peers<H::Ext>>,
 ) -> Thread<H::Ext> {
     let topic = c.topic.take();
-    let make = |v: Value| Thread::<H::Ext> {
-        prov: c.prov.clone(),
-        register: c.register.clone(),
-        topic: Some(v),
-        members: Vec::new(),
-        captures: c.captures.clone(),
-        named: c.named.clone(),
-        ext: c.ext.clone(),
-    };
+    let make = |v: Value| c.with_topic(Some(v), c.prov.clone());
     let answer = match topic {
         Some(Value::Table(t)) => {
             let names: Vec<String> = (0..t.width()).map(|j| t.column_name(j)).collect();
@@ -4450,7 +4806,7 @@ fn keyed_over_value<H: Host>(
             // the row (ruling 2026-11-11)
             let kept =
                 crate::pipeline::run::with_table_rows(names.clone(), t.header.is_some(), || {
-                    keyed_agg(&call, rows, host, trace, outer, peers, false)
+                    keyed_agg(&call, rows, host, trace, outer, peers)
                 });
             let rows: Vec<Vec<Value>> = kept
                 .iter()
@@ -4472,7 +4828,7 @@ fn keyed_over_value<H: Host>(
         }
         Some(Value::List(items)) => {
             let threads: Vec<Thread<H::Ext>> = items.iter().cloned().map(make).collect();
-            let kept = keyed_agg(call, threads, host, trace, outer, peers, false);
+            let kept = keyed_agg(call, threads, host, trace, outer, peers);
             Value::list(
                 kept.iter()
                     .map(|m| crate::pipeline::effective_topic(m, host))
@@ -4757,6 +5113,10 @@ fn grouped_reduction<H: Host>(
         .map(|nt| Value::table(nt.with_index(n).with_levels(t.levels)))
 }
 
+/// `--of=expr` (spec: Aggregating Pipe, draft 164): the expression
+/// read on each thread in turn — its own topic, position and memory
+/// in reach — as the value the reduction takes; a null result is a
+/// missing value, as the reduction treats one.
 fn of_values<H: Host>(
     expr: &Operand,
     caps: Vec<Thread<H::Ext>>,
@@ -4768,7 +5128,7 @@ fn of_values<H: Host>(
     caps.into_iter()
         .enumerate()
         .map(|(i, mut c)| {
-            let scope = c.scope(Some(i + 1), peers, outer);
+            let scope = c.scope_at(i + 1, peers, outer);
             let (value, o) = capture(|| group_value(host, &c.ext, expr, trace, scope));
             c.topic = Some(value);
             c.prov = Prov::leaf(o);
@@ -4778,14 +5138,17 @@ fn of_values<H: Host>(
 }
 
 /// The aggregates that reveal nothing of the values they are given
-/// (spec: omitted data): a count, the structural ones, the renderers
-/// that print what is there.
+/// (spec: omitted data): a count, and the renderers that print what
+/// is there. Of the commands `agg_command` is handed: the selections
+/// and the structural ones (`first`, `collapse`, `tree`, `edges`, …)
+/// have arms of their own before it.
 const OMISSION_SAFE: &[&str] = &[
-    "count", "collapse", "first", "last", "nodes", "edges", "tree", "outline", "json", "jsonl",
-    "kaiv", "yaml", "toml", "xml", "csv", "tsv", "md", "html", "text", "atrep", "copy", "explain",
-    "timeline",
+    "count", "json", "jsonl", "kaiv", "yaml", "toml", "xml", "csv", "tsv", "md", "html", "text",
+    "atrep", "copy", "explain",
 ];
 
+/// `@| f(...)` — an aggregate over the whole context (or each
+/// partition): `apply_command`'s aggregate arm.
 pub(crate) fn agg_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -4811,7 +5174,7 @@ pub(crate) fn agg_command<H: Host>(
     }
     if call.name == "copy" {
         record_refusal(
-            "copy stands last and is the tool's: the host that prints the output applies it; this host does not copy, or the command stood inside a body"
+            "copy stands last and is the tool's: the host that prints the output applies it; this host does not copy, or the command stood inside a subcontext's body"
                 .into(),
         );
         return Vec::new();
@@ -4900,10 +5263,7 @@ pub(crate) fn agg_command<H: Host>(
     // input's origins, so `((!$_:%origin:id))` after `@| max`
     // lands on the winner; a computed reduction (sum, count,
     // avg) keeps the union.
-    let selects = matches!(
-        call.name.as_str(),
-        "max" | "min" | "first" | "last" | "unique" | "sort" | "reverse"
-    );
+    let selects = matches!(call.name.as_str(), "max" | "min");
     let per_input: Vec<Origins> = if selects {
         caps.iter()
             .map(|c| match &c.topic {
@@ -4920,8 +5280,8 @@ pub(crate) fn agg_command<H: Host>(
     };
     let inputs = if selects { topics.clone() } else { Vec::new() };
     // The reduction keeps the regulae its inputs all share: a
-    // single capsa keeps its whole register across an aggregate,
-    // and what every row filed alike is still readable after.
+    // single thread keeps its whole register across an aggregate,
+    // and what every row pushed alike is still readable after.
     let register = shared_register(&caps);
     // `@| #` over the rows of a source whose rows are of one shape
     // keeps the source's column order, a column a row lacks null
@@ -4968,20 +5328,15 @@ pub(crate) fn agg_command<H: Host>(
     }
     outputs
         .into_iter()
-        .map(|v| Thread::<H::Ext> {
-            prov: Prov::leaf(
+        .map(|v| {
+            let prov = Prov::leaf(
                 inputs
                     .iter()
                     .position(|t| *t == v)
                     .map(|i| per_input[i].clone())
                     .unwrap_or_else(|| origins.clone()),
-            ),
-            register: register.clone(),
-            topic: Some(v),
-            members: Vec::new(),
-            captures: Vec::new(),
-            named: Vec::new(),
-            ext: node.clone(),
+            );
+            Thread::reduced(node.clone(), register.clone(), Some(v), prov)
         })
         .collect()
 }
@@ -5009,11 +5364,11 @@ fn gathers_as_items(topics: &[Value]) -> bool {
 pub(crate) type FoldSlot = (Value, Option<String>, Origins);
 
 /// The context partitioned by the value the selector's regulae
-/// recall on each capsa — by the tuple of the values when it names
+/// recall on each thread — by the tuple of the values when it names
 /// several — in first-appearance order: a node by its identity, any
 /// other value by equality, null one group of its own. Per partition
 /// its slots (in selector order) and its members' positions in
-/// `caps`. None when a position past the capsa is refused.
+/// `caps`. None when an ordinal past the capsa is refused.
 pub(crate) fn partition_by<H: Host>(
     regs: &[RegRef],
     caps: &[Thread<H::Ext>],
@@ -5036,7 +5391,7 @@ pub(crate) fn partition_by<H: Host>(
             let index = crate::pipeline::register::fold_index(&c.register, reg);
             if matches!(reg, RegRef::Top | RegRef::Index(_) | RegRef::Back(_)) && index.is_none() {
                 record_refusal(format!(
-                    "no regula at position '{}': the capsa holds {} regulae",
+                    "no regula has the ordinal '{}': the capsa holds {} regulae",
                     crate::syntax::unparse::fold_selector(std::slice::from_ref(reg)),
                     c.register.len()
                 ));
@@ -5068,13 +5423,13 @@ pub(crate) fn partition_by<H: Host>(
 
 /// The fold by a regula (spec: The Pipeline, the fold by a regula):
 /// the context partitioned by the value the selector recalls on each
-/// capsa — by the tuple of the values when the selector names
+/// thread — by the tuple of the values when the selector names
 /// several — in first-appearance order (`partition_by`); the command
 /// run per partition exactly as `@|` runs it over the whole context;
 /// the folding regulae staying where they were pushed, holding the
 /// group's values with the members' origins for them (deduplicated),
 /// and an answer standing on the node when a regula holds one (the
-/// last such in the selector). A position past the capsa is refused.
+/// last such in the selector). An ordinal past the capsa is refused.
 ///
 /// Nothing is pushed on the folded thread (ruling 2026-11-10). The
 /// regulae were pushed again on top of each answer, from the days a
@@ -5114,7 +5469,7 @@ pub(crate) fn fold_command<H: Host>(
                 }
             }
         }
-        // the group's ordinal, for `$ORD` in a reducing command
+        // the group's ordinal, for `$THREAD` in a reducing command
         let before = crate::pipeline::with_run(|s| s.fold_ordinal.replace(k + 1));
         let mut folded = apply_command_in(command, mode, members, host, trace, outer);
         crate::pipeline::with_run(|s| s.fold_ordinal = before);
@@ -5132,9 +5487,9 @@ pub(crate) fn fold_command<H: Host>(
     out
 }
 
-/// The regulae every capsa of the context shares — the first
-/// capsa's register, kept where each other capsa filed the same
-/// name with an equal value. One capsa shares its whole register;
+/// The regulae every thread of the context shares — the first
+/// thread's register, kept where each other thread pushed the same
+/// name with an equal value. One thread shares its whole register;
 /// none share nothing.
 pub(crate) fn shared_register<X: Attachment>(caps: &[Thread<X>]) -> Vec<Reg> {
     let Some((first, rest)) = caps.split_first() else {
@@ -5157,7 +5512,7 @@ pub(crate) fn shared_register<X: Attachment>(caps: &[Thread<X>]) -> Vec<Reg> {
 /// The seed of a body fed by the aggregation pipe: the context as a
 /// whole — its topic the list of the peers' topics (a node standing
 /// by its name), its provenance theirs, its register the shared
-/// regulae, standing on the first capsa's node (the root when there
+/// regulae, standing on the first thread's node (the root when there
 /// is none).
 pub(crate) fn seed_capsa<H: Host>(caps: &[Thread<H::Ext>], host: &H) -> Thread<H::Ext> {
     let (topics, provs): (Vec<Value>, Vec<Prov>) = caps
@@ -5183,14 +5538,11 @@ pub(crate) fn seed_capsa<H: Host>(caps: &[Thread<H::Ext>], host: &H) -> Thread<H
     }
 }
 
-/// Apply a keyed aggregate: reorder or filter the capsae by keys
-/// evaluated per capsa against its node, preserving nodes,
+/// Apply a keyed aggregate: reorder or filter the threads by keys
+/// evaluated per thread against its node, preserving nodes,
 /// registers, and topics. Sorting is stable; a composite key
 /// compares lexicographically; a null key sorts like empty text
 /// (consistent with `Value::compare` everywhere else).
-/// `counting`: the fused `group | count` (see [`apply_commands`]) —
-/// each group's topic is its member count, its provenance the
-/// members' origins, and no member is kept.
 pub(crate) fn keyed_agg<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -5198,7 +5550,6 @@ pub(crate) fn keyed_agg<H: Host>(
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
-    counting: bool,
 ) -> Vec<Thread<H::Ext>> {
     // a rank over values from a withheld property would reveal them
     // by who stands where (spec: omitted data)
@@ -5230,10 +5581,10 @@ pub(crate) fn keyed_agg<H: Host>(
         })
         .collect();
     // a quarq written as a key (`sort_by(q(::fare))`) is applied on
-    // the capsa, as `sort_by(&$.key)` splices a held one; a bare
+    // the thread, as `sort_by(&$.key)` splices a held one; a bare
     // register is its value (spec: Quarqs)
     let key_of = |c: &Thread<H::Ext>, i: usize| -> Vec<Value> {
-        let scope = c.scope(Some(i + 1), peers, outer);
+        let scope = c.scope_at(i + 1, peers, outer);
         key_args
             .iter()
             .filter_map(|a| match a {
@@ -5277,13 +5628,13 @@ pub(crate) fn keyed_agg<H: Host>(
 
     // A missing key does not compete — the ordering counterpart of
     // the numeric aggregates skipping non-numeric values. Extremes
-    // and top/bottom exclude null-keyed capsae; sort_by keeps them,
+    // and top/bottom exclude null-keyed threads; sort_by keeps them,
     // last; unique_by treats null as its own group.
     // One table under a keyed aggregate ranks its ROWS (spec: The
     // Table): each row is keyed as the cursor record (`:Age` its
     // cell, as the predicate reads it), and the rows that come out
     // answer as a table under the same header on the same thread.
-    if caps.len() == 1 && matches!(caps[0].topic, Some(Value::Table(_))) && !counting {
+    if caps.len() == 1 && matches!(caps[0].topic, Some(Value::Table(_))) {
         let mut caps = caps;
         let mut c = caps.pop().unwrap();
         let t: crate::Table = match c.topic.take() {
@@ -5361,7 +5712,7 @@ pub(crate) fn keyed_agg<H: Host>(
             None => (1..=t.width()).map(|j| j.to_string()).collect(),
         };
         let kept = crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
-            keyed_agg(call, probes, host, trace, outer, peers, false)
+            keyed_agg(call, probes, host, trace, outer, peers)
         });
         let rows: Vec<Vec<Value>> = kept
             .into_iter()
@@ -5414,7 +5765,7 @@ fn rank_keyed<T>(
 ) -> Vec<(Vec<Value>, T)> {
     let has_null = |k: &[Value]| k.iter().any(|v| matches!(v, Value::Null));
     let has_nan = |k: &[Value]| k.iter().any(stdlib::is_nan);
-    // First capsa per distinct key, in original order.
+    // First thread per distinct key, in original order.
     if call.name == "unique_by" {
         let mut seen: HashSet<Vec<SortKey>> = HashSet::new();
         keyed.retain(|(k, _)| {
@@ -5482,7 +5833,7 @@ fn rank_keyed<T>(
             ranked.truncate(e);
             ranked.drain(..s);
         }
-        // Every capsa achieving the extreme key (ties included); a
+        // Every thread achieving the extreme key (ties included); a
         // null or NaN key is never an extreme.
         _ => {
             ranked.retain(|r| !has_null(&r.0) && !has_nan(&r.0));
@@ -5519,9 +5870,10 @@ pub(crate) fn exchange_command<H: Host>(
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
     caps.into_iter()
-        .map(|mut c| {
+        .enumerate()
+        .map(|(at, mut c)| {
             let topic = c.topic.take().unwrap_or(Value::Null);
-            let scope = c.scope(None, peers, outer);
+            let scope = c.scope_at(at + 1, peers, outer);
             let arg = |n: usize| -> Option<Value> {
                 match call.args.get(n) {
                     Some(Arg::Lit(v)) => Some(v.clone()),
@@ -5564,11 +5916,6 @@ pub(crate) fn session_settings(call: &FnCall) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// The reading options of `| #` on a node: `--null=@("—"; "n/a")`
-/// (a list or one text) replaces the document table's default
-/// vocabulary, `--locale=de` names the number convention, `-i`
-/// given (even empty) turns the row-header index rule off so the
-/// option decides; `--width` is refused, a node having its rows.
 /// The options a document table applied as it was read, taken off
 /// the call before the table command runs on the result: `--null`,
 /// `--locale`, and the title rules (a second title pass would find
@@ -5601,6 +5948,11 @@ fn is_read_option(name: &str) -> bool {
     )
 }
 
+/// The reading options of `| #` on a node: `--null=@("—"; "n/a")`
+/// (a list or one text) replaces the document table's default
+/// vocabulary, `--locale=de` names the number convention, `-i`
+/// given (even empty) turns the row-header index rule off so the
+/// option decides; `--width` is refused, a node having its rows.
 fn table_read_options(
     call: &crate::syntax::ast::FnCall,
 ) -> Result<crate::graph::tabula::ReadOptions, String> {

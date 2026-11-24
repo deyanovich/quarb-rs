@@ -13,12 +13,12 @@ fn t(sql: &str) -> String {
 fn translations() {
     assert_eq!(
         t("SELECT title, price FROM tracks WHERE price < 1 ORDER BY title"),
-        "/tracks/*[::price < 1] @| sort_by(::title) | %(::title; ::price)"
+        "/tracks/*[::price < 1] @| sort_by(::title) | %(::title; ::price) @| #"
     );
     assert_eq!(t("SELECT COUNT(*) FROM tracks"), "/tracks/* @| count");
     assert_eq!(
         t("SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer HAVING total > 1"),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %."
+        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %. @| #"
     );
     assert_eq!(
         t(
@@ -26,7 +26,7 @@ fn translations() {
            WHERE t.secs > 400"
         ),
         "/albums/* <=>* /tracks/*[::album_id = $$0::id && ::secs > 400] \
-         | %(::title; \"t.title\" = $$1::title)"
+         | %(::title; \"t.title\" = $$1::title) @| #"
     );
     assert_eq!(
         t("SELECT DISTINCT country FROM artists"),
@@ -34,17 +34,17 @@ fn translations() {
     );
     assert_eq!(
         t("SELECT title FROM tracks WHERE title LIKE '%o%' AND secs >= 200"),
-        "/tracks/*[::title == (/(?i)o/) && ::secs >= 200] | %(::title)"
+        "/tracks/*[::title == (/(?i)o/) && ::secs >= 200] | ::title"
     );
     // `IS [NOT] NULL` → `= null` / `!= null`: exact under Quarb's
     // value_eq (truthiness would also drop 0 and '').
     assert_eq!(
         t("SELECT name FROM artists WHERE country IS NOT NULL"),
-        "/artists/*[::country != null] | %(::name)"
+        "/artists/*[::country != null] | ::name"
     );
     assert_eq!(
         t("SELECT name FROM artists WHERE country IS NULL"),
-        "/artists/*[::country = null] | %(::name)"
+        "/artists/*[::country = null] | ::name"
     );
     // DISTINCT dedups before LIMIT (SQL's order of operations).
     assert_eq!(
@@ -54,7 +54,7 @@ fn translations() {
     // `AS` table aliases.
     assert_eq!(
         t("SELECT t.title FROM tracks AS t WHERE t.secs > -10"),
-        "/tracks/*[::secs > -10] | %(::title)"
+        "/tracks/*[::secs > -10] | ::title"
     );
     // HAVING may name the aggregate by call, alias, or function.
     assert_eq!(
@@ -62,12 +62,12 @@ fn translations() {
             "SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer \
            HAVING SUM(qty) > 1"
         ),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %."
+        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %. @| #"
     );
     // An aliased group key names the key field.
     assert_eq!(
         t("SELECT country AS c, COUNT(*) FROM artists GROUP BY country"),
-        "/artists/* | .c(::country) @|{.c} count | .count | %."
+        "/artists/* | .c(::country) @|{.c} count | .count | %. @| #"
     );
     // An outer join keeps the driver's rows with no pair, and its
     // WHERE reads the joined rows, so it stands after the join.
@@ -77,55 +77,55 @@ fn translations() {
            WHERE t.secs IS NULL"
         ),
         "/artists/* <=>*? /tracks/*[::artist_id = $$0::id] @| [$$1::secs = null] \
-         | %(::name; \"t.title\" = $$1::title)"
+         | %(::name; \"t.title\" = $$1::title) @| #"
     );
     // RIGHT is LEFT with the tables' places exchanged.
     assert_eq!(
         t("SELECT a.name, t.title FROM tracks t RIGHT JOIN artists a ON t.artist_id = a.id"),
-        "/artists/* <=>*? /tracks/*[::artist_id = $$0::id] | %(::name; \"t.title\" = $$1::title)"
+        "/artists/* <=>*? /tracks/*[::artist_id = $$0::id] | %(::name; \"t.title\" = $$1::title) @| #"
     );
     // Every pair, and a join on any condition.
     assert_eq!(
         t("SELECT a.name, t.title FROM artists a CROSS JOIN tracks t"),
-        "/artists/* <=>* /tracks/* | %(::name; \"t.title\" = $$1::title)"
+        "/artists/* <=>* /tracks/* | %(::name; \"t.title\" = $$1::title) @| #"
     );
     assert_eq!(
         t("SELECT a.name, t.title FROM artists a JOIN tracks t ON t.artist_id > a.id"),
-        "/artists/* <=>* /tracks/*[::artist_id > $$0::id] | %(::name; \"t.title\" = $$1::title)"
+        "/artists/* <=>* /tracks/*[::artist_id > $$0::id] | %(::name; \"t.title\" = $$1::title) @| #"
     );
     // SQL's third truth value: a comparison with a NULL is neither
     // true nor false, so `<>` is guarded and a negation is carried
     // inward to the comparisons.
     assert_eq!(
         t("SELECT name FROM artists WHERE country <> 'GB'"),
-        "/artists/*[::country != null && ::country != \"GB\"] | %(::name)"
+        "/artists/*[::country != null && ::country != \"GB\"] | ::name"
     );
     assert_eq!(
         t("SELECT title FROM tracks WHERE NOT (artist_id > 1 AND secs > 100)"),
-        "/tracks/*[(::artist_id <= 1 || ::secs <= 100)] | %(::title)"
+        "/tracks/*[(::artist_id <= 1 || ::secs <= 100)] | ::title"
     );
     assert_eq!(
         t("SELECT name FROM artists WHERE country = 'GB' OR country = 'HU'"),
-        "/artists/*[(::country = \"GB\" || ::country = \"HU\")] | %(::name)"
+        "/artists/*[(::country = \"GB\" || ::country = \"HU\")] | ::name"
     );
     assert_eq!(
         t("SELECT name FROM artists WHERE country NOT IN ('GB', 'HU')"),
-        "/artists/*[::country != null && ::country != \"GB\" && ::country != \"HU\"] | %(::name)"
+        "/artists/*[::country != null && ::country != \"GB\" && ::country != \"HU\"] | ::name"
     );
     // Any LIKE pattern: anchored at both ends, `%` a run and `_` one
     // character; the simple forms keep their short spelling.
     assert_eq!(
         t("SELECT title FROM tracks WHERE title LIKE 'M_r%s'"),
-        "/tracks/*[::title == (/(?is)^M.r.*s$/)] | %(::title)"
+        "/tracks/*[::title == (/(?is)^M.r.*s$/)] | ::title"
     );
     assert_eq!(
         t("SELECT title FROM tracks WHERE title NOT LIKE '%s'"),
-        "/tracks/*[::title != null && !(::title == (/(?i)s$/))] | %(::title)"
+        "/tracks/*[::title != null && !(::title == (/(?i)s$/))] | ::title"
     );
     // DISTINCT over several columns: the rows as records.
     assert_eq!(
         t("SELECT DISTINCT price, artist_id FROM tracks ORDER BY price LIMIT 3"),
-        "/tracks/* @| sort_by(::price) | %(::price; ::artist_id) @| unique @| [..3]"
+        "/tracks/* @| sort_by(::price) | %(::price; ::artist_id) @| unique @| [..3] @| #"
     );
     // UNION ALL of two tables is a branch union; UNION removes the
     // duplicate values.
@@ -143,7 +143,7 @@ fn translations() {
     // SQL strings escape into Quarb string syntax.
     assert_eq!(
         t("SELECT a FROM t WHERE a = 'say \"hi\" for $5'"),
-        "/t/*[::a = \"say \\\"hi\\\" for \\$5\"] | %(::a)"
+        "/t/*[::a = \"say \\\"hi\\\" for \\$5\"] | ::a"
     );
 }
 
@@ -335,13 +335,25 @@ fn differential_against_sqlite() {
         };
         let mut quarb_rows: Vec<String> = got
             .iter()
-            .map(|v| match v {
-                quarb::Value::Record(fields) => fields
-                    .iter()
-                    .map(|(_, v)| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join("|"),
-                other => other.to_string(),
+            .flat_map(|v| match v {
+                // a SELECT's rows are closed into one table
+                quarb::Value::Table(t) => t
+                    .rows()
+                    .map(|r| {
+                        (0..t.width())
+                            .map(|j| r.get(j).to_string())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    })
+                    .collect::<Vec<_>>(),
+                quarb::Value::Record(fields) => vec![
+                    fields
+                        .iter()
+                        .map(|(_, v)| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join("|"),
+                ],
+                other => vec![other.to_string()],
             })
             .collect();
         if !ordered {
@@ -555,7 +567,9 @@ fn export_translations() {
 fn export_refusals() {
     let err = |q: &str| export(q).unwrap_err().to_string();
     assert!(err("/tracks/* | %(::album_id-->::title)").contains("schema"));
-    assert!(err("/tracks/* | ::price @| window(3) | mean").contains("aggregate"));
+    assert!(
+        err("/tracks/* | ::price @| window(3) | mean").contains("the 'window' command after '@|'")
+    );
     assert!(err("/a/*[::x == (/y/)]").contains("regex"));
     assert!(err("//tracks/*::title").contains("/table/*"));
     // SUM(*) is not SQL: bare-row aggregates beyond count refuse.
@@ -680,13 +694,23 @@ fn identifiers_are_gated() {
     assert!(t.notes.iter().any(|n| n.contains("double-quoted")));
 }
 
+/// The words `__AGG__` and `__LEFT__` in a query's text are text.
+/// They were the exporter's placeholders for the HAVING aggregate
+/// and the join's left table, and a query that held either was kept
+/// off every plan; the exporter writes neither any more (the review
+/// of 2026-11-23), so the literal is a literal.
 #[test]
-fn refuses_the_internal_agg_marker() {
-    // "__AGG__" is the exporter's placeholder for the HAVING
-    // aggregate — same spoofing hazard as "__LEFT__".
+fn a_former_placeholder_in_a_literal_is_text() {
+    let t = export("/t/*[::note = '__AGG__']::x").unwrap();
+    assert_eq!(t.query, "SELECT x FROM t WHERE note = '__AGG__'");
+    assert!(quarb_sql::pushdown("/t/*[::note = '__AGG__']::x", None).is_some());
+    // a text against a fold's answer is refused for what it is
     let q = "/t/* | ::q | .k(::k) @|{.k} sum | .s | [$_ = \"__AGG__\"] | %.";
-    assert!(export(q).unwrap_err().to_string().contains("__AGG__"));
-    assert!(quarb_sql::pushdown(q, None).is_none());
+    let e = export(q).unwrap_err().to_string();
+    assert!(
+        e.contains("HAVING compares with a number written in the query"),
+        "{e}"
+    );
 }
 
 /// Round-trip differential: the Quarb query through the engine, its
@@ -1040,22 +1064,20 @@ fn pushdown_refuses_keyword_aliases() {
 }
 
 #[test]
-fn refuses_the_internal_left_marker() {
+fn a_former_placeholder_in_a_joins_literal_is_text() {
     use quarb_sql::export;
-    let pushdown = |q: &str| quarb_sql::pushdown(q, None);
-    let pushdown_explained = |q: &str| quarb_sql::pushdown_explained(q, None);
-    // "__LEFT__" is the exporter's internal placeholder for the
-    // join's left table: query text containing it would be
-    // rewritten inside its own literals and could spoof the join
-    // obligation, so it stays on the scan path.
+    // `__LEFT__` was the placeholder for the join's left table; the
+    // join names its tables by themselves now, and the literal
+    // stays in its quotes
     let q =
         "/albums/* <=> /tracks/*[::note = '__LEFT__.id' && ::album_id = $$0::id] | %($$1::title)";
-    assert!(pushdown(q).is_none());
-    let Err(err) = pushdown_explained(q) else {
-        panic!("marker in a literal must refuse")
-    };
-    assert!(format!("{err}").contains("__LEFT__"), "{err}");
-    assert!(export(q).is_err(), "export substitutes too; must refuse");
+    assert_eq!(
+        export(q).unwrap().query,
+        "SELECT tracks.title FROM albums JOIN tracks ON tracks.album_id = albums.id \
+         WHERE tracks.note = '__LEFT__.id'"
+    );
+    let plan = quarb_sql::pushdown_explained(q, None).unwrap();
+    assert!(plan.sql.contains("'__LEFT__.id'"), "{}", plan.sql);
 }
 
 #[test]
@@ -1220,7 +1242,7 @@ fn pushdown_reads_the_marks_of_a_join() {
          ON tracks.album_id = albums.id"
     );
     // a mark read the translation has no row for stays on the scan:
-    // by position, of a mark on the table, of a mark with no name
+    // by ordinal, of a mark on the table, of a mark with no name
     for q in [
         "/tracks/* .t <=> /albums/*[::id = $$.t::album_id] .al | %(n = $$.2::title)",
         "/tracks/* .t <=> /albums/*[::id = $$.t::album_id] . | %(n = $$.::title)",
@@ -1545,4 +1567,87 @@ fn a_plan_names_its_sums_over_a_column() {
         order("/t/* <=>* /t/*[::boss = $$0::id] | $$1::x @| sum"),
         ("t".to_string(), vec![pair("t", "t"), pair("t", "t_2")])
     );
+}
+
+/// MIN and MAX translate with a note (the review of 2026-11-23): of
+/// a text column SQL answers by its collation, and Quarb's `min` and
+/// `max` compare the values that read as numbers. The translation
+/// went ahead unnoted. A count carries no such note.
+#[test]
+fn min_and_max_are_noted() {
+    let t = quarb_sql::translate("SELECT MAX(name) FROM items").unwrap();
+    assert_eq!(t.query, "/items/* | ::name @| max");
+    assert!(
+        t.notes
+            .iter()
+            .any(|n| n.starts_with("MIN, MAX: of a text column")),
+        "{:?}",
+        t.notes
+    );
+    let t = quarb_sql::translate("SELECT COUNT(*) FROM items").unwrap();
+    assert!(
+        !t.notes.iter().any(|n| n.starts_with("MIN, MAX")),
+        "{:?}",
+        t.notes
+    );
+}
+
+/// Valid SQL the translator has no form for is refused by the code
+/// of the reason (the review of 2026-11-23): `BETWEEN` was "expected
+/// an operator, found 'BETWEEN'", an addition "unexpected character
+/// '+'", and a scalar function "expected FROM". A word that is no
+/// SQL where an operator is read is a syntax error still.
+#[test]
+fn sql_with_no_translation_is_not_a_syntax_error() {
+    use quarb::diagnostic::{CONSTRUCT_NOT_TRANSLATED, FUNCTION_NOT_TRANSLATED};
+    for (sql, code, reason) in [
+        (
+            "SELECT * FROM t WHERE a BETWEEN 1 AND 2",
+            CONSTRUCT_NOT_TRANSLATED,
+            "the BETWEEN predicate",
+        ),
+        (
+            "SELECT qty + 1 FROM t",
+            CONSTRUCT_NOT_TRANSLATED,
+            "arithmetic (the '+' operator)",
+        ),
+        (
+            "SELECT a FROM t WHERE b * 2 > 1",
+            CONSTRUCT_NOT_TRANSLATED,
+            "arithmetic (the '*' operator)",
+        ),
+        (
+            "SELECT a FROM t WHERE b - 1 > 1",
+            CONSTRUCT_NOT_TRANSLATED,
+            "arithmetic (the '-' operator)",
+        ),
+        (
+            "SELECT UPPER(name) FROM t",
+            FUNCTION_NOT_TRANSLATED,
+            "the UPPER function",
+        ),
+        (
+            "SELECT a FROM t WHERE UPPER(b) = 1",
+            FUNCTION_NOT_TRANSLATED,
+            "a function call in a condition",
+        ),
+    ] {
+        let e = quarb_sql::translate(sql).unwrap_err();
+        assert_eq!(
+            e.not_translated(),
+            Some((code, reason, false)),
+            "{sql}: {e}"
+        );
+    }
+    // a negative literal is no subtraction
+    assert_eq!(
+        quarb_sql::translate("SELECT a FROM t WHERE b = -1")
+            .unwrap()
+            .query,
+        "/t/*[::b = -1] | ::a"
+    );
+    assert!(matches!(
+        quarb_sql::translate("SELECT a FROM t WHERE b FOO 1"),
+        Err(quarb_sql::SqlError::Syntax(_))
+    ));
 }

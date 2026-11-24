@@ -1,5 +1,5 @@
 //! `$_` inside the predicate of a path operand evaluated from a
-//! value context is the enclosing capsa's topic: a lookup written
+//! value context is the enclosing thread's topic: a lookup written
 //! as `%(form = $_; country = (^//*[::city = $_]::country))` reads
 //! the topic where the predicate's own scope has none.
 
