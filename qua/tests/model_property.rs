@@ -144,7 +144,7 @@ fn a_declared_property_reads_its_expression_at_the_node() {
 }
 
 #[test]
-fn a_type_trait_casts_and_refuses_at_read() {
+fn a_type_trait_casts_and_tells_what_does_not_read() {
     let d = fixture("cast");
     model(&d, "count.model", "property /legs/*::count<int> = ::n;\n");
     let m = ["--model", "count.model"];
@@ -152,37 +152,52 @@ fn a_type_trait_casts_and_refuses_at_read() {
         ok(&d, &[m[0], m[1], "/legs/*[1] | ::count", "legs.json"]),
         "7"
     );
-    // the load check passes on the first node; a later bad value
-    // refuses at read, as a declared column does
-    let err = refused(&d, &[m[0], m[1], "/legs/*[2] | ::count", "legs.json"]);
-    assert!(
-        err.contains(
-            "property /legs/*::count<int>: the expression yields \"x\" at /legs/2, which does \
-             not cast to int"
-        ),
-        "{err}"
-    );
-    let err = refused(&d, &[m[0], m[1], "/legs/* @| # | :count", "legs.json"]);
-    assert!(err.contains("which does not cast to int"), "{err}");
+    // a value that does not read under the type is null, told when
+    // the run ends with the property statement as the site, and the
+    // model loads whatever its data holds (the user's ruling of
+    // 2026-11-29, relayed by lang: "answer null for casting errors,
+    // with a runtime warning on data not fitting the cast"). It
+    // refused: at load on the first node, at the read on a later one.
+    const TOLD: &str = "warning NOT_OF_TYPE (property /legs/*::count<int>): '<int>' reads a \
+                        value as int: 1 value does not read as int (\"x\" at /legs/2) and \
+                        answers null.";
+    for (query, answer) in [
+        ("/legs/*[2] | ::count", "null"),
+        ("/legs/* @| # | :count", "@(7; null; 9)"),
+        ("/legs/*::count @| sum", "16"),
+    ] {
+        let (success, out, err) = qua(&d, &[m[0], m[1], query, "legs.json"]);
+        assert!(success, "{query}: {err}");
+        assert_eq!(out, answer, "{query}");
+        assert!(err.contains(TOLD), "{query}: {err}");
+    }
 }
 
 #[test]
 fn the_load_check_refuses_by_name() {
     let d = fixture("load");
-    // another dimension
+    // what the DATA holds is no refusal (the ruling of 2026-11-29):
+    // a quantity of another dimension and a value that is no number
+    // answer null under a unit trait and are told when the run ends,
+    // as a value that does not cast is under a type. Both refused,
+    // the first at load.
     model(&d, "dim.model", "property /legs/*::speed<_mph> = ::fare;\n");
-    let err = refused(
+    let (success, out, err) = qua(
         &d,
         &["--model", "dim.model", "/legs/*[1] | ::speed", "legs.json"],
     );
+    assert!(success, "{err}");
+    assert_eq!(out, "null");
     assert!(
         err.contains(
-            "property /legs/*::speed<_mph>: the expression yields 155 EUR at /legs/1 — a \
-             quantity of another dimension"
+            "warning NOT_OF_TYPE (property /legs/*::speed<_mph>): '<_mph>' reads a value as a \
+             quantity in mph: 1 value does not read as a quantity in mph (\"155 EUR\" at \
+             /legs/1) and answers null."
         ),
         "{err}"
     );
-    // a non-number under a unit trait: minted when numeric text, refused otherwise
+    // a non-number under a unit trait: minted when numeric text,
+    // null and told otherwise
     model(&d, "num.model", "property /legs/*::x<_km> = ::n;\n");
     assert_eq!(
         ok(
@@ -191,13 +206,14 @@ fn the_load_check_refuses_by_name() {
         ),
         "7_km"
     );
-    let err = refused(
-        &d,
-        &["--model", "num.model", "/legs/*[2] | ::x", "legs.json"],
-    );
+    let (success, out, err) = qua(&d, &["--model", "num.model", "/legs/*::x", "legs.json"]);
+    assert!(success, "{err}");
+    assert_eq!(out, "7_km\nnull\n9_km");
     assert!(
         err.contains(
-            "property /legs/*::x<_km>: the expression yields \"x\" at /legs/2, which is no number"
+            "warning NOT_OF_TYPE (property /legs/*::x<_km>): '<_km>' reads a value as a \
+             quantity in km: 1 value does not read as a quantity in km (\"x\" at /legs/2) and \
+             answers null."
         ),
         "{err}"
     );

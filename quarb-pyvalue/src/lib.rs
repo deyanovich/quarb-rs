@@ -148,6 +148,7 @@ pub fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
             value,
             base,
             written,
+            ..
         } => Quantity {
             magnitude: *value,
             unit: base.clone(),
@@ -238,12 +239,13 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if let Ok(q) = obj.extract::<Quantity>() {
         let written = q.written.as_ref().and_then(|w| {
             let (m, u) = w.split_once(' ')?;
-            Some((m.parse::<f64>().ok()?, u.to_string()))
+            Some((m.parse::<f64>().ok()?, u.into()))
         });
         return Ok(Value::Quantity {
             value: q.magnitude,
             base: q.unit,
             written,
+            glued: false,
         });
     }
     if obj.cast::<PyList>().is_ok() || obj.cast::<PyTuple>().is_ok() {

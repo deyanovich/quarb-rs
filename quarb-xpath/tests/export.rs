@@ -17,8 +17,10 @@ const DOC: &str = r#"<?xml version="1.0"?>
   </shelf>
 </library>"#;
 
+/// The expression the exporter shows, the forms that answer
+/// otherwise admitted (`--lenient`).
 fn x(quarb: &str) -> String {
-    export(quarb).unwrap().query
+    quarb_xpath::export_lenient(quarb).unwrap().query
 }
 
 #[test]
@@ -45,6 +47,15 @@ fn translations() {
         x("//shelf/book[1..2]::id"),
         "//shelf/book[position() >= 1 and position() <= 2]/@id"
     );
+    // a negated ordering is its ordering negated whole
+    assert_eq!(
+        x("//book[::pages !> 500]::id"),
+        "//book[not(@pages > 500)]/@id"
+    );
+    assert_eq!(
+        x("//book[::pages !< 500 && ::pages !>= 600]::id"),
+        "//book[(not(@pages < 500) and not(@pages >= 600))]/@id"
+    );
     // a node with no children (the leaf anchor `//book$` until 0.74)
     assert_eq!(x("//book[:is-leaf] @| count"), "count(//book[not(*)])");
     assert_eq!(x("//book[!:is-leaf]"), "//book[not(not(*))]");
@@ -62,6 +73,13 @@ fn refusals() {
     // a branch's own chain of fields after its projection: the
     // attribute would be answered for the field
     assert!(err("/a::head:year || /b::title").contains("a field read after a projection"));
+    // a negation takes what stands right after it: as a comparison's
+    // side it is a truth value, and the refusal says how the
+    // comparison is negated
+    assert!(
+        err("//book[!::pages > 500]::id")
+            .contains("a negation as an operand: '!' takes what stands right after it")
+    );
 }
 
 #[test]
@@ -83,6 +101,16 @@ fn differential_against_xmllint() {
         "//book[::pages > 500] @| count",
         "//shelf[::label = \"gothic\"]/book @| count",
         "//book[!(::pages > 500)] @| count",
+        // the negated orderings, an attribute no book has among them
+        // (nothing is greater: every book), and a path that reaches
+        // several nodes (the shelf where no book is over 600 pages)
+        "//book[::pages !> 500] @| count",
+        "//book[::pages !<= 512] @| count",
+        "//book[::pages !< 512] @| count",
+        "//book[::pages !>= 606] @| count",
+        "//book[::year !> 1800] @| count",
+        "//shelf[/book::pages !> 600] @| count",
+        "//shelf[!(/book::pages > 600)] @| count",
     ];
     for quarb in cases {
         let xpath = export(quarb).unwrap().query;
@@ -129,11 +157,19 @@ fn the_text_runs_export_as_text() {
         x("//book[/title:::texts = \"Emma\"]::id"),
         "//book[title/text() = \"Emma\"]/@id"
     );
-    let t = export("//book/title:::texts | ...").unwrap();
+    // without `--lenient` the text runs are refused by their code:
+    // `text()` keeps the white space `:::texts` leaves out
+    assert!(matches!(
+        export("//book/title:::texts | ..."),
+        Err(quarb_xpath::XPathError::Lenient(code, _)) if code == "TEXTS_NOT_TRANSLATED"
+    ));
+    let t = quarb_xpath::export_lenient("//book/title:::texts | ...").unwrap();
     assert!(
-        t.notes
+        t.warnings
             .iter()
-            .any(|n| n.contains("':::texts' lists the element's immediate text runs"))
+            .any(|n| n.contains("':::texts' lists the element's immediate text runs")),
+        "{:?}",
+        t.warnings
     );
     // the other facts have no XPath
     assert!(export("//book:::tag").is_err());
@@ -174,4 +210,73 @@ fn a_query_that_does_not_parse_is_the_parsers_error() {
     let e = export("//book[").unwrap_err().to_string();
     assert!(e.starts_with("parse error: "), "{e}");
     assert!(!e.contains("XPath syntax error"), "{e}");
+}
+
+/// One of the bridge's programs run on a query: whether it answered,
+/// what it wrote, what it told.
+fn program(exe: &str, args: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(exe)
+        .env("QUARB_LOCALE", "C")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// The programs tell a refusal and a lenient translation's warning by
+/// the lines `qua` prints for them.
+#[test]
+fn the_programs_tell_by_the_coded_lines() {
+    let q = "//book/title:::texts";
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_quarb2xpath"), &[q]);
+    assert!(!ok, "{out}");
+    assert!(
+        err.starts_with("error TEXTS_NOT_TRANSLATED (xpath): text(): ':::texts' lists")
+            && err
+                .trim_end()
+                .ends_with("Or pass --lenient: qua man TEXTS_NOT_TRANSLATED"),
+        "{err}"
+    );
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_quarb2xpath"), &["--lenient", q]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "//book/title/text()\n");
+    assert!(
+        err.starts_with("warning LENIENT_TRANSLATION (xpath): text(): ':::texts' lists")
+            && err
+                .trim_end()
+                .ends_with("The strict form: qua man LENIENT_TRANSLATION"),
+        "{err}"
+    );
+    // the program that reads XPath: a union with no one walk
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_xpath2quarb"), &["//a | //b | //x/c"]);
+    assert!(!ok, "{out}");
+    assert!(
+        err.starts_with("error PATH_UNION_NOT_TRANSLATED (xpath): a union of paths")
+            && err
+                .trim_end()
+                .ends_with("Or pass --lenient: qua man PATH_UNION_NOT_TRANSLATED"),
+        "{err}"
+    );
+    let (ok, out, err) = program(
+        env!("CARGO_BIN_EXE_xpath2quarb"),
+        &["--lenient", "//a | //b | //x/c"],
+    );
+    assert!(ok, "{err}");
+    assert_eq!(out, "//a || //b || //x/c\n");
+    assert!(
+        err.starts_with("warning LENIENT_TRANSLATION (xpath): a union of paths")
+            && err
+                .trim_end()
+                .ends_with("The strict form: qua man LENIENT_TRANSLATION"),
+        "{err}"
+    );
+    // and the exact form says nothing
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_xpath2quarb"), &["//title | //author"]);
+    assert!(ok, "{err}");
+    assert_eq!((out.as_str(), err.as_str()), ("//(title || author)\n", ""));
 }

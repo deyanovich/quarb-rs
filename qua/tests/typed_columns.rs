@@ -39,7 +39,7 @@ fn a_typed_projector_is_a_projector_with_its_declaration() {
         assert!(refuse(q).contains("nothing to project from"), "{q}");
     }
     assert_eq!(
-        one("= @(:zip<text>; :amount<*; float>; :paid<*>)"),
+        one("= q(@(:zip<text>; :amount<*; float>; :paid<*>))"),
         "@(:zip<text>; :amount<*; float>; :paid<*>)"
     );
     // the type words are checked when the query is read
@@ -50,25 +50,35 @@ fn a_typed_projector_is_a_projector_with_its_declaration() {
     );
 }
 
+/// A type stands on a read as a unit does (the user's ruling of
+/// 2026-11-29, relayed by lang: "A property should be interpreted as
+/// an instant just like units are: ::length<_km> or ::date<instant>").
+/// The value is read under the type, a list item by item; what does
+/// not read is null, and the key right of `=` is not declared. It was
+/// refused, "a trait describes a field, never a value". A star or a
+/// level declares a column and stands on no value.
 #[test]
-fn a_typed_projector_is_refused_as_a_value() {
-    // right of `=` the pointer names the declared key and the cast
-    let e = refuse("= %(a = :x<int>)");
+fn a_type_on_a_read_is_the_value_under_the_type() {
+    assert_eq!(one(&format!("= {T} | :age<int>")), "@(22; 35)");
+    assert_eq!(one(&format!("= {T} | :age<text>")), r#"@("22"; "35")"#);
+    assert_eq!(one(r#"= %(x = "5") | %(a = :x<int>)"#), "%(a = 5)");
+    assert_eq!(
+        one(r#"= %(x = "5.5") | %(a = :x<float>; b = :x<text>; c = :x<int>)"#),
+        r#"%(a = 5.5; b = "5.5"; c = null)"#
+    );
+    // the declared key is the declaration it was: a value that does
+    // not fit refuses on build, naming the field
+    let e = refuse(r#"= %(x = "5.5") | %(c<int> = :x)"#);
     assert!(
-        e.contains("declares nothing")
-            && e.contains("'a<int> = :x'")
-            && e.contains("'a = int(:x)'"),
+        e.contains("'c' is declared int, and holds \"5.5\", which does not cast to it"),
         "{e}"
     );
-    // as an operand it is refused at run time
-    let e = refuse(&format!("= {T} | :age<int>"));
+    // a star right of `=` declares nothing
+    let e = refuse("= %(a = :x<*>)");
     assert!(
-        e.contains("declares a field, and stands where a value does") && e.contains("int(:age)"),
+        e.contains("declares nothing") && e.contains("'a<*> = :x'"),
         "{e}"
     );
-    // in a table row literal likewise
-    let e = refuse(r#"= #(@(a); %(a = :x<int>))"#);
-    assert!(e.contains("declares nothing"), "{e}");
 }
 
 #[test]
@@ -210,7 +220,7 @@ fn a_typed_structured_projector_casts_what_it_reads() {
     // the spread of a held header narrows and casts another table
     assert_eq!(
         one(&format!(
-            r#"= @(:age<float>) | .h | {T} | .t | $.t:#($.h...) | header"#
+            r#"= q(@(:age<float>)) | .h | {T} | .t | $.t:#($.h...) | header"#
         )),
         "@(:age<float>)"
     );

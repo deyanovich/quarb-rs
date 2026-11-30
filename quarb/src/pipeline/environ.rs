@@ -10,7 +10,9 @@ use crate::pipeline::env::{CallFailure, Environment};
 use crate::pipeline::*;
 
 /// The call's operands and options as text, evaluated against
-/// `node` under `scope`: the translation's text side.
+/// `node` under `scope`: the translation's text side. Each is one
+/// argument word, framed as a value is on the program's input
+/// ([`crate::pipeline::env::line_of`]): a structure as its JSON.
 fn words<H: Host>(
     call: &FnCall,
     host: &H,
@@ -18,10 +20,11 @@ fn words<H: Host>(
     trace: &H::Trace,
     scope: Scope<'_, H::Ext>,
 ) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    use crate::pipeline::env::line_of;
     let text = |a: &Arg| -> Option<String> {
         match a {
-            Arg::Lit(v) | Arg::Key(v) => Some(v.to_string()),
-            Arg::Expr(e) => Some(operand_scalar(host, ext, e, trace, scope).to_string()),
+            Arg::Lit(v) | Arg::Key(v) => Some(line_of(v)),
+            Arg::Expr(e) => Some(line_of(&operand_scalar(host, ext, e, trace, scope))),
             Arg::Range(a, b) => Some(format!(
                 "{}..{}",
                 a.map(|n| n.to_string()).unwrap_or_default(),
@@ -38,8 +41,8 @@ fn words<H: Host>(
             Arg::Opt { name, value } => Some((
                 name.clone(),
                 value.as_ref().map(|v| match v {
-                    Operand::Lit(l) => l.to_string(),
-                    e => operand_scalar(host, ext, e, trace, scope).to_string(),
+                    Operand::Lit(l) => line_of(l),
+                    e => line_of(&operand_scalar(host, ext, e, trace, scope)),
                 }),
             )),
             _ => None,
@@ -327,11 +330,16 @@ fn lib_agg_command<H: Host>(
         Value::List(_) => value.into_items().unwrap_or_default(),
         other => vec![other],
     };
+    // The answers stand nowhere, as a built-in reducer's do (the
+    // review of 2026-11-26, A1): they were built on the first input
+    // thread's node, so `::year` after `@| sklearn:kmeans(…)` read
+    // the first book beside every row.
+    let node = host.unplaced_ext();
     items
         .into_iter()
         .map(|v| {
             Thread::reduced(
-                seed.ext.bare(),
+                node.clone(),
                 register.clone(),
                 Some(v),
                 Prov::leaf(origins.clone()),
@@ -340,8 +348,27 @@ fn lib_agg_command<H: Host>(
         .collect()
 }
 
-/// `| ALIAS:name(…)` — once per thread on the topic's text; a failed
-/// call yields null, an unknown name refuses. `apply_command`'s arm.
+/// What a text environment reads of a thread, after either pipe: its
+/// topic, or, where the thread stands on a node with nothing
+/// projected, the node as its text (spec: Environments, the framing
+/// of a text kind: "a scalar as its text, a record or a list as its
+/// JSON on one line, a node as its text"). The node reached the
+/// program as an empty line: `/books/*/title @| u:wc(-lc)` counted
+/// three newlines and no title (the review of 2026-11-26, A7), and
+/// after the plain pipe it reached it as the empty text until the
+/// user's ruling of 2026-11-28 ("plain pipe and aggregation pipe
+/// should agree").
+fn text_topic<H: Host>(c: &Thread<H::Ext>, host: &H) -> Value {
+    if c.topic.is_none() && host.node_form(&c.ext).is_none() && host.placed(&c.ext) {
+        return host.project(&c.ext, &crate::syntax::ast::Projection::Property(None));
+    }
+    effective_topic(c, host)
+}
+
+/// `| ALIAS:name(…)` — once per thread, on the line the aggregation
+/// pipe would hand the program for that thread ([`text_topic`],
+/// [`crate::pipeline::env::line_of`]); a failed call yields null, an
+/// unknown name refuses. `apply_command`'s arm.
 pub(crate) fn env_command<H: Host>(
     call: &FnCall,
     caps: Vec<Thread<H::Ext>>,
@@ -362,6 +389,11 @@ pub(crate) fn env_command<H: Host>(
         let lib: &dyn crate::pipeline::library::CommandLibrary = &crate::syntax::construct::SYNTAX;
         return lib_command(lib, name, call, caps, host, trace, outer, peers);
     }
+    // the engine's own text library: it is handed nodes, as `graph:`
+    // is, and asks the source for the prose between them
+    if let Some(("text", name)) = crate::pipeline::env::split_env(&call.name) {
+        return crate::pipeline::textlib::command(name, call, caps, host, trace, outer, peers);
+    }
     // A linked library's prefix wins over a mount of the same name
     // (the host refuses such a mount).
     if let Some((prefix, name)) = crate::pipeline::env::split_env(&call.name)
@@ -379,12 +411,29 @@ pub(crate) fn env_command<H: Host>(
         let ((mut operands, options), o) = capture(|| words(call, host, &c.ext, trace, scope));
         // Headless, the first operand is the stdin slot (spec: The
         // stdin slot): a text callee reads it on its standard input.
+        // (the thread's own value is what the program read, unless
+        // an operand filled the slot)
+        let mut of_node = false;
         let input = if call.headless && !operands.is_empty() {
             operands.remove(0)
         } else {
-            effective_topic(&c, host).to_string()
+            // What the aggregation pipe hands a program for this
+            // thread, as one line (the user's rulings of 2026-11-28,
+            // relayed by lang: "plain pipe and aggregation pipe
+            // should agree", "Agreed, JSON on both pipes"): a scalar
+            // as its text, a record or a list as its JSON, and for a
+            // thread standing on a node with nothing projected the
+            // node's text. (The record was handed in Quarb's
+            // notation, and the node as the empty text, a node's
+            // name being no value: `/books/*/title | u:tr(a-z; A-Z)`
+            // answered three empty lines where `@|` answers the
+            // titles.)
+            of_node = c.topic.is_none();
+            crate::pipeline::env::line_of(&text_topic(&c, host))
         };
         let argv = Environment::argv(&operands, &options);
+        // (the node read is an origin of the answer, as after `@|`)
+        let read = of_node.then(|| host.origin_at(&c.ext));
         c.topic = Some(match env.call(&name, &argv, &input) {
             Ok(text) => Value::Str(trim_one_newline(text)),
             Err(CallFailure::Failed(_)) => Value::Null,
@@ -395,6 +444,9 @@ pub(crate) fn env_command<H: Host>(
         });
         let mut prov = c.prov.flat();
         prov.origins.union(&o);
+        if let Some(read) = read {
+            prov.origins.insert(read);
+        }
         c.prov = prov;
         out.push(c);
     }
@@ -444,11 +496,16 @@ pub(crate) fn env_agg_command<H: Host>(
             None => origins.insert(host.origin_at(&c.ext)),
         }
     }
+    // One line a thread, each with its end (spec: Environments, the
+    // framing after `@|`). (The lines were joined, and the call ends
+    // only a text that has no end: a last thread whose text is empty
+    // lost its line, so three threads of empty text reached the
+    // program as two lines and came back as two, `/books/* @| u:cat
+    // @| count` answering 2; one such thread reached it as no line.)
     let input: String = caps
         .iter()
-        .map(|c| crate::pipeline::env::line_of(&effective_topic(c, host)))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(|c| crate::pipeline::env::line_of(&text_topic(c, host)) + "\n")
+        .collect();
     let text = match env.call(&name, &argv, &input) {
         Ok(text) => text,
         Err(f) => {
@@ -457,7 +514,8 @@ pub(crate) fn env_agg_command<H: Host>(
         }
     };
     let register = shared_register(&caps);
-    let node = seed.ext.bare();
+    // (no place after it, as after the library's command above)
+    let node = host.unplaced_ext();
     text.lines()
         .map(|line| {
             Thread::reduced(

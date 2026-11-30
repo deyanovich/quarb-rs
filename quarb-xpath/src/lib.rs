@@ -21,8 +21,12 @@
 //!   comparisons over attributes, `text()`, `.` and relative
 //!   descending paths, existence tests, `and`/`or`/`not()`,
 //!   `contains()`, `starts-with()`.
-//! - Top level: union `|` becomes `||`; `count(...)` and `sum(...)`
-//!   become `@| count` / `@| sum` aggregations.
+//! - Top level: a union `|` of paths that differ only in the name
+//!   of the last step is one path whose last step holds the names
+//!   (`//title | //author` is `//(title || author)`), with a
+//!   `text()` after that step on every side too; any other union is
+//!   refused, and `||` under `--lenient`. `count(...)` and
+//!   `sum(...)` become `@| count` / `@| sum` aggregations.
 //!
 //! Known semantic divergences are reported as [`Translation::notes`]
 //! rather than errors:
@@ -38,11 +42,14 @@
 //!   text runs (a terminal `text()` spread into one answer per run,
 //!   a compared one read by the list's set reading). The runs are
 //!   collapsed and trimmed and the white-space-only ones dropped,
-//!   where XPath keeps its text nodes as written; and a function
-//!   over `text()` reads the first node in XPath, any run here.
+//!   where XPath keeps its text nodes as written; an element's runs
+//!   stand together, where XPath's text nodes stand in document
+//!   order (they differ where one selected element stands among
+//!   another's text); and a function over `text()` reads the first
+//!   node in XPath, any run here.
 
 mod export;
-pub use export::export;
+pub use export::{export, export_lenient};
 
 use quarb::diagnostic as d;
 use std::fmt::Write as _;
@@ -122,6 +129,7 @@ fn translate_inner(xpath: &str, lenient: bool) -> Result<Translation, XPathError
         texts: false,
         lenient,
         warnings: Vec::new(),
+        named: None,
     };
     let query = parser.top()?;
     if parser.pos < parser.tokens.len() {
@@ -392,6 +400,44 @@ fn within_each_parent(out: &mut String, at: usize) {
     }
 }
 
+/// A location path as it is written, with what a union asks of it.
+struct PathOut {
+    query: String,
+    /// The path ends in a projection (a terminal attribute or
+    /// `text()` step).
+    projected: bool,
+    /// Where the name of the last element step stands in `query`,
+    /// and whether `text()` follows it: set where that step is a
+    /// name alone, on the child or the descendant axis, with no
+    /// predicate, and nothing but a `text()` after it.
+    last_name: Option<(std::ops::Range<usize>, bool)>,
+}
+
+/// The sides of a union written as one walk, where they are the same
+/// path but for the name of the last step: `//title | //author` is
+/// `//(title || author)`, which meets the nodes in document order,
+/// and three sides or more alike (ruling 2026-11-25: "implement 3
+/// sides as well"). So is a union whose every side reads `text()`
+/// after such a step, `//(title || author):::texts`, the elements
+/// met in their order and each one's runs after it. Each last step
+/// is a name alone: a predicate, an attribute or a wildcard on it
+/// has no such form, and neither has a name written twice.
+fn name_algebra(sides: &[PathOut]) -> Option<String> {
+    let (first, texts) = sides.first()?.last_name.clone()?;
+    let before = &sides[0].query[..first.start];
+    let mut names: Vec<&str> = Vec::new();
+    for side in sides {
+        let (at, side_texts) = side.last_name.as_ref()?;
+        let name = &side.query[at.clone()];
+        if *side_texts != texts || &side.query[..at.start] != before || names.contains(&name) {
+            return None;
+        }
+        names.push(name);
+    }
+    let texts = if texts { ":::texts" } else { "" };
+    Some(format!("{before}({}){texts}", names.join(" || ")))
+}
+
 struct Parser {
     tokens: Vec<(Tok, usize)>,
     pos: usize,
@@ -402,6 +448,11 @@ struct Parser {
     /// `--lenient`: translate to the nearest construct and warn.
     lenient: bool,
     warnings: Vec<String>,
+    /// Where the name of the step just read stands in the path being
+    /// written, where the step is a name alone on the child or the
+    /// descendant axis, no predicate on it: what the name algebra of
+    /// a union is written from.
+    named: Option<usize>,
 }
 
 impl Parser {
@@ -477,7 +528,11 @@ impl Parser {
                     }
                     self.pos += 1;
                     self.expect(Tok::LParen, "'(' after sum")?;
-                    let (inner, projected) = self.path()?;
+                    let PathOut {
+                        query: inner,
+                        projected,
+                        ..
+                    } = self.path()?;
                     self.expect(Tok::RParen, "')' to close sum")?;
                     // `sum` needs values; project the node set if the
                     // path did not already end in a projection.
@@ -495,12 +550,43 @@ impl Parser {
     }
 
     fn union(&mut self) -> Result<String, XPathError> {
-        let mut parts = vec![self.path()?.0];
+        let mut parts = vec![self.path()?];
         while self.peek() == Some(&Tok::Union) {
             self.pos += 1;
-            parts.push(self.path()?.0);
+            parts.push(self.path()?);
         }
-        let union = parts.join(" || ");
+        if parts.len() == 1 {
+            let one = parts.pop().expect("one path");
+            return Ok(self.spread(one.query));
+        }
+        // A union answers its nodes in document order in XPath, and
+        // `a || b` answers one branch and then the other (ruling
+        // 2026-11-24: "Agreed, 1 and 2 together"). Where the sides
+        // are one path but for the name of the last step the name
+        // algebra is the exact form, one walk that meets the nodes in
+        // their order: `//title | //author` is `//(title || author)`,
+        // three sides or more alike, and with a `text()` after that
+        // step on every side (rulings 2026-11-25). No other union has
+        // one: refused unless `--lenient`, which writes `||` and
+        // tells the order.
+        if let Some(exact) = name_algebra(&parts) {
+            return Ok(self.spread(exact));
+        }
+        let differs = "a union of paths: XPath answers the nodes in document order, where \
+                       '||' answers one branch and then the other";
+        if self.lenient {
+            self.warnings.push(differs.into());
+        } else {
+            return Err(XPathError::Lenient(
+                d::PATH_UNION_NOT_TRANSLATED,
+                differs.into(),
+            ));
+        }
+        let union = parts
+            .iter()
+            .map(|p| p.query.as_str())
+            .collect::<Vec<_>>()
+            .join(" || ");
         Ok(self.spread(union))
     }
 
@@ -516,12 +602,30 @@ impl Parser {
         }
     }
 
-    fn note_texts(&mut self) {
-        let note = "text(): ':::texts' lists the element's immediate text runs with white \
-                    space collapsed and trimmed; XPath keeps its text nodes as written, the \
-                    white-space-only ones included";
-        if !self.notes.iter().any(|n| n == note) {
-            self.notes.push(note.into());
+    /// The note of `text()`. A terminal `text()` answers the runs
+    /// themselves (`answered`), and its note names their order beside
+    /// the white space (the user, 2026-11-25: "text() and order: as
+    /// you and impl recommended"): `:::texts | ...` answers each
+    /// element's runs together, so `<p>one<p>inner</p>two</p>` under
+    /// `//p/text()` is one, two, inner where XPath answers one,
+    /// inner, two. A compared `text()` reads the list's set, where
+    /// the order says nothing. One note either way: the longer holds
+    /// the shorter.
+    fn note_texts(&mut self, answered: bool) {
+        const RUNS: &str = "text(): ':::texts' lists the element's immediate text runs with \
+                            white space collapsed and trimmed; XPath keeps its text nodes as \
+                            written, the white-space-only ones included";
+        const ORDER: &str = ". An element's text runs stand together, where XPath's text nodes \
+                             stand in document order: the two differ where one selected \
+                             element stands among another's text";
+        let whole = format!("{RUNS}{ORDER}");
+        if answered {
+            self.notes.retain(|n| n != RUNS);
+            if !self.notes.contains(&whole) {
+                self.notes.push(whole);
+            }
+        } else if !self.notes.iter().any(|n| n == RUNS || *n == whole) {
+            self.notes.push(RUNS.into());
         }
     }
 
@@ -540,9 +644,10 @@ impl Parser {
 
     /// An absolute location path. The flag reports whether the path
     /// ends in a projection (a terminal attribute or `text()` step).
-    fn path(&mut self) -> Result<(String, bool), XPathError> {
+    fn path(&mut self) -> Result<PathOut, XPathError> {
         let mut out = String::new();
         let mut projection: Option<String> = None;
+        let mut last_name: Option<(std::ops::Range<usize>, bool)> = None;
 
         let mut sep = match self.peek() {
             Some(Tok::Slash) => {
@@ -579,7 +684,11 @@ impl Parser {
         // A bare `/` selects the document root.
         if self.peek().is_none() || self.peek() == Some(&Tok::Union) {
             if sep == "/" {
-                return Ok(("^".into(), false));
+                return Ok(PathOut {
+                    query: "^".into(),
+                    projected: false,
+                    last_name: None,
+                });
             }
             return Err(XPathError::Syntax(0, "'//' needs a step".into()));
         }
@@ -592,8 +701,17 @@ impl Parser {
                 ));
             }
             match self.step(sep, &mut out)? {
-                StepOut::Element => {}
-                StepOut::Projection(p) => projection = Some(p),
+                StepOut::Element => {
+                    last_name = self.named.take().map(|at| (at..out.len(), false));
+                }
+                // `text()` after a name keeps the name for a union;
+                // an attribute does not
+                StepOut::Projection(p) => {
+                    last_name = last_name
+                        .filter(|_| p == ":::texts")
+                        .map(|(at, _)| (at, true));
+                    projection = Some(p);
+                }
             }
             sep = match self.peek() {
                 Some(Tok::Slash) => "/",
@@ -607,12 +725,17 @@ impl Parser {
         if let Some(p) = projection {
             out.push_str(&p);
         }
-        Ok((out, projected))
+        Ok(PathOut {
+            query: out,
+            projected,
+            last_name,
+        })
     }
 
     /// One location step. Writes navigation into `out`; a terminal
     /// attribute / `text()` step is returned as a projection instead.
     fn step(&mut self, sep: &str, out: &mut String) -> Result<StepOut, XPathError> {
+        self.named = None;
         // Resolve an explicit axis to the Quarb step syntax. XPath's
         // abbreviated `//` expands to a per-parent `child::` step, so
         // positional predicates on it diverge from Quarb's per-source
@@ -702,9 +825,11 @@ impl Parser {
 
         // The child/descendant axis.
         let step_at = out.len();
+        let mut named = None;
         match self.bump() {
             Some(Tok::Name(n, false)) => {
                 write!(out, "{sep}{}", quarb_name(&n)).unwrap();
+                named = Some(step_at + sep.len());
             }
             Some(Tok::Star) => {
                 write!(out, "{sep}*").unwrap();
@@ -723,7 +848,7 @@ impl Parser {
                 // `:::texts`, spread into one answer per run where
                 // the query ends (see `translate`)
                 self.texts = true;
-                self.note_texts();
+                self.note_texts(true);
                 return Ok(StepOut::Projection(":::texts".into()));
             }
             // `node()` under `--lenient`: the elements, the nodes
@@ -764,10 +889,12 @@ impl Parser {
         // Predicates.
         while self.peek() == Some(&Tok::LBracket) {
             self.pos += 1;
+            named = None;
             self.predicate(abbreviated_descendant.then_some(step_at), out)?;
             self.refuse_arithmetic()?;
             self.expect(Tok::RBracket, "']' to close the predicate")?;
         }
+        self.named = named;
         Ok(StepOut::Element)
     }
 
@@ -905,11 +1032,24 @@ impl Parser {
     }
 
     fn pred_cmp(&mut self) -> Result<String, XPathError> {
+        let left_number = self.literal_number_ahead();
+        let left_side = self.side_ahead();
         let (left, left_bare) = self.pred_primary()?;
+        // (the operand just read is a path that ends in an attribute:
+        // `@id`, `image/@href`; a call or a group ends in its `)`)
+        let attribute = self.pos >= 2
+            && matches!(self.tokens.get(self.pos - 2), Some((Tok::At, _)))
+            && matches!(
+                self.tokens.get(self.pos - 1),
+                Some((Tok::Name(_, false), _))
+            );
         if let Some(Tok::Cmp(op)) = self.peek() {
             let op = *op;
             self.pos += 1;
+            let right_number = self.literal_number_ahead();
+            let right_side = self.side_ahead();
             let (right, right_bare) = self.pred_primary()?;
+            self.texts_compared(op, &left_side, &right_side)?;
             // A compared element path is compared by value: project it.
             let left = if left_bare { format!("{left}::") } else { left };
             let right = if right_bare {
@@ -917,10 +1057,105 @@ impl Parser {
             } else {
                 right
             };
+            // An order against a literal that writes a number: XPath
+            // 1.0 orders numbers alone and converts both sides, so
+            // the literal is the number it writes, and the exact form
+            // is that number unquoted. Quoted, the engine ordered a
+            // text that writes none by the text order, where XPath
+            // answers nothing (`[@shelf > "400"]`).
+            let ordered = matches!(op, "<" | "<=" | ">" | ">=");
+            let left = match left_number {
+                Some(n) if ordered => n,
+                _ => left,
+            };
+            let right = match right_number {
+                Some(n) if ordered => n,
+                _ => right,
+            };
+            // An order of two reads: XPath converts both to numbers,
+            // and here two texts order as texts, so each read takes
+            // the type that makes it the number (spec: Orders of
+            // texts, `[::a<float> < ::b<float>]`); what writes no
+            // number is null under it, and the order does not hold,
+            // as it does not for XPath's NaN.
+            if ordered && matches!((&left_side, &right_side), (Side::Read, Side::Read)) {
+                return match (typed_read(&left), typed_read(&right)) {
+                    (Some(l), Some(r)) => Ok(format!("{l} {op} {r}")),
+                    _ => Err(XPathError::NotTranslated(
+                        d::COMPARISON_NOT_TRANSLATED,
+                        "an order of two reads of which one is no single value's read \
+                         (text() answers a list of runs): XPath orders their numbers"
+                            .into(),
+                    )),
+                };
+            }
             return Ok(format!("{left} {op} {right}"));
+        }
+        // An attribute alone tests that it is there: `[@id]` holds
+        // for `id=""` too. The bare read tests "exists and is
+        // truthy" and dropped the empty one; the exact form is the
+        // comparison with null.
+        if attribute {
+            return Ok(format!("{left} != null"));
         }
         // A bare path stays structural: an existence test.
         Ok(left)
+    }
+
+    /// What the operand at the cursor is to a comparison.
+    fn side_ahead(&self) -> Side {
+        match self.peek() {
+            Some(Tok::Literal(s)) => Side::Text(s.clone()),
+            Some(Tok::Number(_)) => Side::Other,
+            Some(Tok::Minus) if matches!(self.peek2(), Some(Tok::Number(_))) => Side::Other,
+            Some(Tok::LParen) => Side::Other,
+            Some(Tok::Name(f, true)) if f != "text" => Side::Other,
+            _ => Side::Read,
+        }
+    }
+
+    /// An order of two texts (spec: Bridges, "Orders of texts"; the
+    /// user's rulings of 2026-11-29). XPath 1.0 orders numbers alone
+    /// and converts both sides. Against a literal that writes a number
+    /// the order is exact, the number written bare ([`xpath_number`]).
+    /// Against a literal that writes none it is never true there, and
+    /// the nearest construct here orders the two texts: refused naming
+    /// `--lenient`, which writes that. (An equality of two texts is
+    /// exact as written, both sides comparing the texts: for a day it
+    /// carried a note, when the engine compared what two texts
+    /// wrote.)
+    fn texts_compared(&mut self, op: &str, left: &Side, right: &Side) -> Result<(), XPathError> {
+        const ORDER: &str = "an order against a literal that writes no number: XPath 1.0 \
+                             orders numbers alone, so it is never true there, where Quarb \
+                             orders the two texts";
+        let ordered = matches!(op, "<" | "<=" | ">" | ">=");
+        let literal = match (left, right) {
+            (Side::Read, Side::Text(t)) | (Side::Text(t), Side::Read) => Some(t),
+            _ => None,
+        };
+        if ordered
+            && let Some(t) = literal
+            && xpath_number(t).is_none()
+        {
+            if self.lenient {
+                self.warnings.push(ORDER.into());
+            } else {
+                return Err(XPathError::Lenient(
+                    d::COMPARISON_NOT_TRANSLATED,
+                    ORDER.into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The number a string literal at the cursor writes, if any, as
+    /// Quarb writes a number ([`xpath_number`]).
+    fn literal_number_ahead(&self) -> Option<String> {
+        match self.peek() {
+            Some(Tok::Literal(s)) => xpath_number(s),
+            _ => None,
+        }
     }
 
     /// A predicate operand or boolean atom. The flag reports a bare
@@ -1060,7 +1295,7 @@ impl Parser {
                     self.expect(Tok::RParen, "')'")?;
                     // a comparison holds when any text node satisfies
                     // it, which is the set reading of the list
-                    self.note_texts();
+                    self.note_texts(false);
                     out.push_str(":::texts");
                     return Ok((out, false));
                 }
@@ -1115,6 +1350,57 @@ impl Parser {
 enum StepOut {
     Element,
     Projection(String),
+}
+
+/// What an operand is to a comparison: a text literal, a read of the
+/// document (an attribute, an element, `text()`, `.`), or anything
+/// else (a number, a group, a function).
+enum Side {
+    Text(String),
+    Read,
+    Other,
+}
+
+/// A read with the type that makes it a number, `::a<float>`, where
+/// it ends in a property's projection or the bare value's; `None`
+/// for a read that answers a list (`:::texts`).
+fn typed_read(read: &str) -> Option<String> {
+    let at = read.rfind("::")?;
+    if read[..at].ends_with(':') {
+        return None;
+    }
+    let name = &read[at + 2..];
+    let named = name.is_empty()
+        || name.starts_with('"')
+        || name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    named.then(|| format!("{read}<float>"))
+}
+
+/// The number a text writes by XPath 1.0's `number()`: white space,
+/// an optional minus, digits with an optional fraction (no sign `+`,
+/// no exponent), written as Quarb writes a number: `0512` is `512`,
+/// `.5` is `0.5`, `5.` is `5`. `None` for any other text, which
+/// `number()` reads as NaN.
+fn xpath_number(text: &str) -> Option<String> {
+    let t = text.trim_matches([' ', '\t', '\r', '\n']);
+    let (sign, digits) = match t.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", t),
+    };
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let all_digits = |s: &str| s.chars().all(|c| c.is_ascii_digit());
+    if (whole.is_empty() && fraction.is_empty()) || !all_digits(whole) || !all_digits(fraction) {
+        return None;
+    }
+    let whole = whole.trim_start_matches('0');
+    let whole = if whole.is_empty() { "0" } else { whole };
+    Some(if fraction.is_empty() {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{fraction}")
+    })
 }
 
 /// The wildcard after a step, as the engine's canon writes it: none
@@ -1196,6 +1482,65 @@ mod tests {
         assert_eq!(t("//title/text()"), "//title:::texts | ...");
     }
 
+    /// Two texts compared (spec: Bridges, "Orders of texts"; the
+    /// user's rulings of 2026-11-29). An equality is exact as
+    /// written and says nothing. An order against a literal that
+    /// writes a number is that number bare; of two reads, each under
+    /// the type that makes it a number; against a literal that
+    /// writes none it is refused by its code, the order of the two
+    /// texts under `--lenient`.
+    #[test]
+    fn two_texts_compared() {
+        for (xpath, quarb) in [
+            (r#"//book[@pages="512"]"#, r#"//book[::pages = "512"]"#),
+            (r#"//book[@shelf="m"]"#, r#"//book[::shelf = "m"]"#),
+            ("//book[@a=@b]", "//book[::a = ::b]"),
+            ("//book[price=author]", "//book[/price:: = /author::]"),
+            ("//book[@pages=512]", "//book[::pages = 512]"),
+            (r#"//book[@pages>"400"]"#, "//book[::pages > 400]"),
+            ("//book[@pages>400]", "//book[::pages > 400]"),
+            // an order of two reads: both as numbers
+            ("//book[@a<@b]", "//book[::a<float> < ::b<float>]"),
+            (
+                "//book[price>=cost]",
+                "//book[/price::<float> >= /cost::<float>]",
+            ),
+        ] {
+            let t = translate(xpath).unwrap();
+            assert_eq!(t.query, quarb, "{xpath}");
+            assert!(
+                t.notes.is_empty() && t.warnings.is_empty(),
+                "{xpath}: {t:?}"
+            );
+        }
+        // an order against a literal that writes no number
+        for xpath in [
+            r#"//book[@shelf > "m"]"#,
+            r#"//book["m" <= @shelf]"#,
+            r#"//book[@weight > "5 kg"]"#,
+            r#"//book[title >= "Iliad"]"#,
+        ] {
+            assert_eq!(
+                translate(xpath)
+                    .unwrap_err()
+                    .not_translated()
+                    .map(|(code, _, lenient)| (code, lenient)),
+                Some(("COMPARISON_NOT_TRANSLATED", true)),
+                "{xpath}"
+            );
+        }
+        let t = translate_lenient(r#"//book[@shelf > "m"]"#).unwrap();
+        assert_eq!(t.query, r#"//book[::shelf > "m"]"#);
+        assert_eq!(
+            t.warnings,
+            [
+                "an order against a literal that writes no number: XPath 1.0 orders numbers \
+              alone, so it is never true there, where Quarb orders the two texts"
+            ]
+        );
+        assert!(t.notes.is_empty(), "{t:?}");
+    }
+
     #[test]
     fn predicates() {
         // a position on an abbreviated `//` counts within each
@@ -1211,7 +1556,29 @@ mod tests {
             t("//chapter[title='Chapter 2']"),
             "//chapter[/title:: = \"Chapter 2\"]"
         );
-        assert_eq!(t("//chapter[@id][image]"), "//chapter[::id][/image]");
+        assert_eq!(
+            t("//chapter[@id][image]"),
+            "//chapter[::id != null][/image]"
+        );
+        // an attribute alone is there or not, empty or not: the
+        // exact form, where the bare read asks for a truthy value too
+        assert_eq!(t("//book[not(@id)]"), "//book[!(::id != null)]");
+        assert_eq!(
+            t("//book[@id and @pages]"),
+            "//book[::id != null && ::pages != null]"
+        );
+        assert_eq!(t("//book[title/@lang]"), "//book[/title::lang != null]");
+        // an order against a literal that writes a number is that
+        // number: XPath 1.0 orders numbers alone
+        assert_eq!(t("//book[@pages > \"400\"]"), "//book[::pages > 400]");
+        assert_eq!(t("//book[\"400\" < @pages]"), "//book[400 < ::pages]");
+        assert_eq!(
+            t("//book[@pages > \" 0400.50 \"]"),
+            "//book[::pages > 400.50]"
+        );
+        assert_eq!(t("//book[@pages >= \"-.5\"]"), "//book[::pages >= -0.5]");
+        // an equality is as written
+        assert_eq!(t("//book[@pages = \"512\"]"), "//book[::pages = \"512\"]");
         assert_eq!(
             t("//chapter[image/@href='linus.gif']/title"),
             "//chapter[/image::href = \"linus.gif\"]/title"
@@ -1253,7 +1620,7 @@ mod tests {
         assert_eq!(t("//chapter[position() < 3]"), "(/*)*/chapter[..2]");
         // mid-path, and after a condition
         assert_eq!(t("//book//p[1]"), "//book(/*)*/p[1]");
-        assert_eq!(t("//p[@id][1]"), "(/*)*/p[::id][1]");
+        assert_eq!(t("//p[@id][1]"), "(/*)*/p[::id != null][1]");
         assert_eq!(t("//chapter[position() <= 3]"), "(/*)*/chapter[..3]");
         // positional predicates mid-path are ordinary predicates now
         assert_eq!(
@@ -1264,7 +1631,80 @@ mod tests {
 
     #[test]
     fn unions_and_aggregates() {
-        assert_eq!(t("//title | //p"), "//title || //p");
+        // a union of paths that differ in the last step's name alone
+        // is one walk, in document order as XPath answers (ruling
+        // 2026-11-24), three sides or more alike (ruling 2026-11-25)
+        assert_eq!(t("//title | //p"), "//(title || p)");
+        assert_eq!(
+            t("/a/b[@k]/title | /a/b[@k]/author"),
+            "/a/b[::k != null]/(title || author)"
+        );
+        assert_eq!(t("//a | //b | //c"), "//(a || b || c)");
+        assert_eq!(
+            t("/lib//book/title | /lib//book/author | /lib//book/year | /lib//book/isbn"),
+            "/lib//book/(title || author || year || isbn)"
+        );
+        // a name is a name however Quarb writes it
+        assert_eq!(
+            t("//dc:title | //first-name | //author"),
+            "//('dc:title' || first-name || author)"
+        );
+        assert_eq!(t("//a/child::b | //a/c"), "//a/(b || c)");
+        // and with `text()` after that step on every side: the
+        // elements in their order, each one's runs after it
+        assert_eq!(
+            t("//title/text() | //author/text()"),
+            "//(title || author):::texts | ..."
+        );
+        assert_eq!(
+            t("//book/title/text() | //book/author/text() | //book/year/text()"),
+            "//book/(title || author || year):::texts | ..."
+        );
+        assert!(
+            !translate("//title/text() | //author/text()")
+                .unwrap()
+                .notes
+                .is_empty()
+        );
+        // any other is refused naming `--lenient`, which writes `||`
+        // and tells the order: `text()` on one side alone, a
+        // predicate, an attribute or a wildcard on a last step,
+        // paths that differ before it, a name written twice
+        for refused in [
+            "//title | //chapter/@id",
+            "//a | /x/a",
+            "//title/text() | //author",
+            "//title[1] | //author",
+            "//book/@id | //book/@pages",
+            "//shelf/book/title | //book/author",
+            "//a | //*",
+            "//a | //b | //a",
+            "//a/.. | //b/..",
+            "//a | //b | //c[@k]",
+        ] {
+            assert!(
+                matches!(
+                    translate(refused),
+                    Err(XPathError::Lenient(code, _)) if code == d::PATH_UNION_NOT_TRANSLATED
+                ),
+                "{refused}"
+            );
+        }
+        let lenient = translate_lenient("//a | //b | //c[@k]").unwrap();
+        assert_eq!(lenient.query, "//a || //b || //c[::k != null]");
+        assert!(
+            lenient
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("a union of paths: XPath answers")),
+            "{:?}",
+            lenient.warnings
+        );
+        // the exact form is the translation under `--lenient` too,
+        // and says nothing
+        let exact = translate_lenient("//a | //b | //c").unwrap();
+        assert_eq!(exact.query, "//(a || b || c)");
+        assert!(exact.warnings.is_empty(), "{:?}", exact.warnings);
         assert_eq!(t("count(//chapter)"), "//chapter @| count");
         // XPath's sum is NaN where an element holds no number:
         // refused unless `--lenient`, which tells the difference
@@ -1316,5 +1756,32 @@ mod tests {
         assert!(translate("/descendant::p[1]").unwrap().notes.is_empty());
         assert_eq!(translate("/descendant::p[1]").unwrap().query, "//p[1]");
         assert!(!translate("//title/text()").unwrap().notes.is_empty());
+        // the note of a terminal `text()` names the order beside the
+        // white space; a compared one the white space alone; both in
+        // one query are one note, the longer
+        let runs = "text(): ':::texts' lists the element's immediate text runs with white \
+                    space collapsed and trimmed; XPath keeps its text nodes as written, the \
+                    white-space-only ones included";
+        let order = ". An element's text runs stand together, where XPath's text nodes stand \
+                     in document order: the two differ where one selected element stands \
+                     among another's text";
+        assert_eq!(
+            translate("//title/text()").unwrap().notes,
+            vec![format!("{runs}{order}")]
+        );
+        assert_eq!(
+            translate("//chapter[text()='x']").unwrap().notes,
+            vec![runs.to_string()]
+        );
+        for both in [
+            "//a[text()='x']/b/text()",
+            "//a/text() | //b[text()='x']/text()",
+        ] {
+            assert_eq!(
+                translate_lenient(both).unwrap().notes,
+                vec![format!("{runs}{order}")],
+                "{both}"
+            );
+        }
     }
 }

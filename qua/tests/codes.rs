@@ -49,6 +49,18 @@ fn told(dir: &Path, query: &str) -> Vec<String> {
     err.lines().map(str::to_string).collect()
 }
 
+/// What a pushed plan keyed by a text column says beside its
+/// statement (the user's ruling of 2026-11-29, relayed by lang:
+/// push, and say so): the scan tells where the texts a command tells
+/// apart write numbers, and a statement reads no value to judge.
+fn keyed_by_text(column: &str) -> String {
+    format!(
+        "info PUSHED (query): the plan is keyed by {column}, which is no numeric column, and \
+         reads no value: where its texts write numbers the scan says so (NUMBERS_AS_TEXT) \
+         and a plan cannot; '--no-pushdown' scans"
+    )
+}
+
 #[test]
 fn a_refusal_is_told_under_its_word_with_the_door_to_its_remedy() {
     let dir = fixture("word");
@@ -228,38 +240,31 @@ fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
         told(&["/a", "nosuch.json"]),
         "Error: reading nosuch.json\n\nCaused by:\n    No such file or directory (os error 2)"
     );
-    // under a host's context the context stays the `Error:` line and
-    // the engine's line stands under it
+    // under a host's context the engine's error is its one line
+    // still, the context in front of the message (the one teller,
+    // the user's word of 2026-11-24: the session's form; it was
+    // `Error: parsing definitions in bad.defs`, a blank line,
+    // `Caused by:` and the engine's line under it)
     assert_eq!(
         told(&["--defs", "bad.defs", "/a", "deep.json"]),
-        "Error: parsing definitions in bad.defs\n\nCaused by:\n    error SYNTAX (query): lex \
-         error: '||' is an operator and takes a space on both sides: write ' || '"
+        "error SYNTAX (query): parsing definitions in bad.defs: lex error: '||' is an \
+         operator and takes a space on both sides: write ' || '"
     );
-    // a cause of several lines (an expansion's error draws the
-    // operand it was given) keeps every line under its first, as the
-    // runtime lays a cause out: the first pin of 0.72 indented the
-    // first line alone
+    // a message of several lines (an expansion's error draws the
+    // operand it was given) is told as the run tells it: the line,
+    // and the drawing under it as the engine laid it
     let several = told(&[
         "macro &show($p): //* @| tree; &show(/a/*[::e > 30])",
         "--expand",
         "deep.json",
     ]);
-    let cause: Vec<&str> = several
-        .split_once("\n\nCaused by:\n")
-        .unwrap_or_else(|| panic!("a cause: {several}"))
-        .1
-        .lines()
-        .collect();
+    let lines: Vec<&str> = several.lines().collect();
     assert!(
-        several.starts_with("Error: expanding the query\n"),
+        lines[0].starts_with("error EXPANSION (query): expansion error: "),
         "{several}"
     );
-    assert!(
-        cause[0].starts_with("    error EXPANSION (query): expansion error: "),
-        "{several}"
-    );
-    assert!(cause.len() > 2, "{several}");
-    assert!(cause.iter().all(|l| l.starts_with("    ")), "{several}");
+    assert!(lines.len() > 2, "{several}");
+    assert!(!several.contains("Caused by"), "{several}");
 }
 
 #[test]
@@ -494,21 +499,40 @@ fn a_numeric_order_is_pushed_and_a_text_one_is_told() {
              Narrow first: qua man SORT_NOT_PUSHED"
         ]
     );
+    // (a fold by a text key is a plan on SQLite since 0.75, where
+    // its keys stay apart: qua/tests/fold_record_pushdown.rs)
     assert_eq!(
         told(&dir, "/books/* | .t(::title) @|{.t} count | .n | %."),
         [
-            "info FOLD_NOT_PUSHED (query): a fold by title, which is no numeric column: two \
-             texts that read as one number are one key to the engine and two to GROUP BY; \
-             scanning. Narrow first: qua man FOLD_NOT_PUSHED"
+            "info PUSHED (query): pushdown: SELECT title AS t, COUNT(*) AS n FROM books GROUP \
+             BY title COLLATE BINARY ORDER BY MIN(books.id)"
+                .to_string(),
+            keyed_by_text("title"),
         ]
     );
+    // (and so is a count of the distinct values of a text the
+    // database compares exactly, since the ruling of 2026-11-29: it
+    // was told UNIQUE_NOT_PUSHED and scanned)
     assert_eq!(
         told(&dir, "/books/*::title @| unique @| count"),
         [
-            "info UNIQUE_NOT_PUSHED (query): a count of the distinct values of title, which \
-             is no numeric column: two texts that read as one number are one value to the \
-             engine and two to DISTINCT; scanning. Narrow first: qua man UNIQUE_NOT_PUSHED"
+            "info PUSHED (query): pushdown: SELECT COUNT(DISTINCT title) + \
+             COALESCE(MAX(CASE WHEN title IS NULL THEN 1 ELSE 0 END), 0) FROM books"
+                .to_string(),
+            keyed_by_text("title"),
         ]
+    );
+    assert_eq!(
+        run(&dir, &["/books/*::title @| unique @| count", "lib.db"]).0,
+        run(
+            &dir,
+            &[
+                "--no-pushdown",
+                "/books/*::title @| unique @| count",
+                "lib.db"
+            ]
+        )
+        .0
     );
 }
 
@@ -685,7 +709,6 @@ fn the_duckdb_door_pushes_a_numeric_key_and_tells_a_text_one() {
             "/books/* | .t(::title) @|{.t} count | .n | %.",
             "FOLD_NOT_PUSHED",
         ),
-        ("/books/*::title @| unique @| count", "UNIQUE_NOT_PUSHED"),
     ] {
         let lines = told(q);
         assert!(
@@ -694,6 +717,17 @@ fn the_duckdb_door_pushes_a_numeric_key_and_tells_a_text_one() {
         );
         same(q);
     }
+    // a count of the distinct values of a text the database compares
+    // exactly is a plan here too, and says what it cannot
+    let q = "/books/*::title @| unique @| count";
+    let lines = told(q);
+    assert!(
+        lines.len() == 2
+            && lines[0].starts_with("info PUSHED (query): pushdown: SELECT COUNT(DISTINCT title)")
+            && lines[1] == keyed_by_text("title"),
+        "{q}: {lines:?}"
+    );
+    same(q);
 }
 
 /// A query that ends on row nodes answers their locators, pushed or

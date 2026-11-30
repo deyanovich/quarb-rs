@@ -209,7 +209,7 @@ fn a_quarq_answers_its_text_through_its_core_field() {
 /// appliers): bare `&$.x` is late bound (the applying capsa and
 /// cursor), `&$.x!` resolves the body's recalls against the capsa
 /// windowed before the regula holding `x` with the applying cursor,
-/// `&$.x#` with the topic recorded at the push; the glued colon and
+/// `&$.x!!` with the topic recorded at the push; the glued colon and
 /// `map` take the suffixes alike; pushes the body makes land in the
 /// applying thread under all three; a never-pushed quarq refuses.
 #[test]
@@ -217,15 +217,15 @@ fn a_held_quarq_applies_late_windowed_or_as_pushed() {
     assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | &$.f"), "15");
     assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | &$.f!"), "10");
     assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!"), "14");
-    assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f#"), "10");
+    assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!!"), "10");
     assert_eq!(
-        one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7 | &$.f#"),
+        one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7 | &$.f!!"),
         "10"
     );
     // the glued sigil and map take the suffixes; the colon projects only
     assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7&$.f"), "21");
     assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7&$.f!"), "14");
-    assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7&$.f#"), "10");
+    assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7&$.f!!"), "10");
     assert_eq!(
         one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | @(1; 2) | map(&$.f!)"),
         "@(2; 4)"
@@ -244,14 +244,48 @@ fn a_held_quarq_applies_late_windowed_or_as_pushed() {
     );
     // the canonical text keeps the suffix
     assert_eq!(
-        fixpoint("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f#"),
-        "= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f#"
+        fixpoint("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!!"),
+        "= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!!"
     );
     assert_eq!(
         fixpoint("= 5 | .k(2) | .f(q($_ * $.k)) | 7&$.f!"),
         "= 5 | .k(2) | .f(q($_ * $.k)) | (7&$.f!)"
     );
     // a never-pushed quarq has no regula to window before
-    let err = run("= 5 | .k(2) | &$.k#").unwrap_err().to_string();
+    let err = run("= 5 | .k(2) | &$.k!!").unwrap_err().to_string();
     assert!(err.contains("quarq"), "{err}");
+}
+
+/// The frozen closure is `!!` (the user's ruling of 2026-11-25): `#`
+/// after a held quarq, its spelling through 0.74, is refused naming
+/// the new one, in each of the three places a held quarq is applied.
+/// The session's `&N#` ran nothing where this one runs the body, and
+/// `#` is the table's sigil: the two took different marks.
+#[test]
+fn a_hash_after_a_held_quarq_is_refused_naming_the_frozen_closure() {
+    for q in [
+        "= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f#",
+        "= 5 | .k(2) | .f(q($_ * $.k)) | 7&$.f#",
+        "= 5 | .k(2) | .f(q($_ * $.k)) | @(7; 8) | map(&$.f#)",
+    ] {
+        let err = run(q).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "'#' after a held quarq is retired: the frozen closure is '!!', as in '&$.f!!'"
+            ),
+            "{q}: {err}"
+        );
+    }
+    // the three forms under the new mark
+    assert_eq!(
+        one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7 | &$.f!!"),
+        "10"
+    );
+    assert_eq!(one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7&$.f!!"), "10");
+    // the closure, and the table's sigil where it is the query's own
+    assert_eq!(
+        one("= 5 | .k(2) | .f(q($_ * $.k)) | .k(3) | 7 | &$.f!"),
+        "14"
+    );
+    assert_eq!(one("= @(%(a = 1)) | # | dim"), "@(1; 1)");
 }

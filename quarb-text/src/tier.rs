@@ -165,9 +165,11 @@ impl TextModel {
         self.tiered
             && block < self.nodes.len()
             && (self.is_prose_block(block) || self.heading_text(block).is_some())
-            // `?notes=omit`: a note's body is left untokenized, as
+            // `?notes=hidden`: a note's body is left untokenized, as
             // the stored tier left it.
             && !(self.notes_omitted && self.in_body(NodeId(block as u64)).is_some())
+            // (and a note nothing connects to the text holds none)
+            && !self.is_dropped(NodeId(block as u64))
     }
 
     /// A heading is a sentence too (the ruling of 2026-10-09: so
@@ -194,10 +196,11 @@ impl TextModel {
     }
 
     /// The text a block's tier is built from: a heading's own text
-    /// on a section, else the block's prose.
+    /// on a section, else the block's own prose
+    /// ([`TextModel::own_prose`]).
     pub(super) fn tier_text(&self, block: usize) -> &str {
         self.heading_text(block)
-            .unwrap_or_else(|| &self.nodes[block].prose)
+            .unwrap_or_else(|| self.own_prose(block))
     }
 
     /// The tier's blocks in reading order: the prose blocks as
@@ -205,12 +208,22 @@ impl TextModel {
     /// the first block that follows it in the document.
     pub(super) fn tier_blocks(&self) -> Vec<usize> {
         let mut headings: Vec<usize> = (0..self.nodes.len())
-            .filter(|&i| self.heading_text(i).is_some())
+            .filter(|&i| self.heading_text(i).is_some() && !self.is_dropped(NodeId(i as u64)))
             .collect();
         headings.reverse();
         let mut out = Vec::new();
+        let mut among_notes = false;
         for b in self.prose_blocks() {
             let block = b.0 as usize;
+            // (mounted notes follow the whole text: a heading that
+            // nothing follows is counted before them, where the tree
+            // has it)
+            if !among_notes && self.notes_holder(b).is_some() {
+                among_notes = true;
+                let in_text = |h: &usize| self.notes_holder(NodeId(*h as u64)).is_none();
+                out.extend(headings.iter().rev().filter(|h| in_text(h)));
+                headings.retain(|h| !in_text(h));
+            }
             while let Some(&h) = headings.last()
                 && h < block
             {
@@ -356,12 +369,27 @@ impl TextModel {
     fn ords(&self) -> &std::collections::HashMap<usize, (u32, u32)> {
         self.ords.get_or_init(|| {
             let mut map = std::collections::HashMap::new();
-            let (mut n, mut s) = (0u32, 0u32);
+            // (a note stands outside the tree and outside the
+            // document's order: the flow's count runs without the
+            // notes, and each note's from one inside it)
+            let mut flow = (0u32, 0u32);
+            let mut note = (0u32, 0u32);
+            let mut counted_in: Option<NodeId> = None;
             for block in self.tier_blocks() {
-                map.insert(block, (n, s));
+                let count = match self.outside_top(NodeId(block as u64)) {
+                    Some(top) => {
+                        if counted_in != Some(top) {
+                            counted_in = Some(top);
+                            note = (0, 0);
+                        }
+                        &mut note
+                    }
+                    None => &mut flow,
+                };
+                map.insert(block, *count);
                 let t = self.tier(block);
-                n += t.toks.len() as u32;
-                s += t.sents.len() as u32;
+                count.0 += t.toks.len() as u32;
+                count.1 += t.sents.len() as u32;
             }
             map
         })
@@ -493,10 +521,10 @@ impl TextModel {
         }
     }
 
-    /// The citation at a virtual node: the block's, at the token's
-    /// byte offset (a sentence's first token's).
-    fn v_cite(&self, v: Virt) -> Option<String> {
-        let (block, at) = match v {
+    /// Where a virtual node stands in the document: its block, and
+    /// the byte of the block's text it starts at.
+    fn v_point(&self, v: Virt) -> Option<(usize, u32)> {
+        Some(match v {
             Virt::Token { block, k } => (block, self.tok(block, k)?.at),
             Virt::Sentence { block, k } => {
                 let t = self.tier(block);
@@ -508,21 +536,26 @@ impl TextModel {
                     .unwrap_or(0);
                 (block, at)
             }
-            Virt::Ann { row } => return self.a_cite_row(row),
-        };
-        self.cite_in_block(block, at)
+            Virt::Ann { row } => {
+                let r = self.ann.get(row as usize)?;
+                (r.block as usize, r.at)
+            }
+        })
     }
 
-    /// The citation at byte `at` of `block`: the structural one
-    /// when no milestone is declared, a note body's as its
-    /// callout, else the milestone in force.
-    pub(super) fn cite_in_block(&self, block: usize, at: u32) -> Option<String> {
-        let b = NodeId(block as u64);
-        let caches = self.caches();
-        if caches.cite_table.is_empty() {
-            return self.structural_cite(b);
+    /// The milestone of one scheme's table in force at byte `at` of
+    /// `block`; in a note body, as the first place the note is cited
+    /// from reads it.
+    pub(super) fn milestone_in_block(
+        &self,
+        table: &[(NodeId, u32, NodeId)],
+        block: usize,
+        at: u32,
+    ) -> Option<String> {
+        if table.is_empty() {
+            return None;
         }
-        // A note body, and everything in it, cites as its callout.
+        let b = NodeId(block as u64);
         let n = &self.nodes[block];
         let body = if matches!(n.kind, Kind::Footnote | Kind::Endnote | Kind::Aside) && !n.deixis {
             Some(b)
@@ -530,10 +563,29 @@ impl TextModel {
             self.note_body_of(b)
         };
         if let Some(body) = body {
-            let callout = caches.callout_of_body.get(&body).copied();
-            return callout.and_then(|c| self.cite(c));
+            let callout = self.caches().callout_of_body.get(&body).copied();
+            return callout.and_then(|c| self.milestone_under(table, c));
         }
-        self.cite_at(b, at, b)
+        self.milestone_at(table, b, at)
+    }
+
+    /// `::cite`, `::milestone` and `::milestones` at byte `at` of
+    /// `block`, for the nodes that are no stored node: a token, a
+    /// sentence, an annotation's row. `None` for another name.
+    pub(super) fn place_property(
+        &self,
+        block: usize,
+        at: u32,
+        name: &str,
+    ) -> Option<Option<Value>> {
+        Some(match name {
+            "cite" => self.cite(NodeId(block as u64)),
+            "milestone" => self
+                .milestone_in_block(self.table_read(), block, at)
+                .map(Value::Str),
+            "milestones" => self.milestones(|table| self.milestone_in_block(table, block, at)),
+            _ => return None,
+        })
     }
 
     /// The sentence's document-wide ordinal.
@@ -542,12 +594,53 @@ impl TextModel {
         Some(s as i64 + k as i64 + 1)
     }
 
+    /// The names a node of the corpus reading lists as its own
+    /// ([`property_names`](quarb::AstAdapter::property_names)): a
+    /// sentence its ordinal; a token its forms and class and the
+    /// fields a cast or places table filed on it; an annotation's
+    /// row its columns. What a token inherits from the spans and
+    /// blocks around it (a speech's `prosopon`) is theirs.
+    pub(super) fn v_property_names(&self, v: Virt) -> Vec<String> {
+        let answered = |name: &str| {
+            self.v_property(v, name)
+                .is_some_and(|value| !matches!(value, Value::Null))
+        };
+        let (own, id): (&[&str], Option<NodeId>) = match v {
+            Virt::Sentence { .. } => (&["taxis"], None),
+            Virt::Token { block, k } => (&["lower", "modern", "class"], Some(token_id(block, k))),
+            Virt::Ann { row } => (
+                &[
+                    "id", "lemma", "upos", "xpos", "feats", "deprel", "deps", "misc", "mwt",
+                    "lower", "modern", "class",
+                ],
+                Some(super::ann::ann_id(row)),
+            ),
+        };
+        let mut names: Vec<String> = own
+            .iter()
+            .filter(|name| answered(name))
+            .map(|name| name.to_string())
+            .collect();
+        for (key, _) in id
+            .and_then(|id| self.virt_fields.get(&id))
+            .into_iter()
+            .flatten()
+        {
+            if !names.contains(key) && answered(key) {
+                names.push(key.clone());
+            }
+        }
+        names
+    }
+
     pub(super) fn v_property(&self, v: Virt, name: &str) -> Option<Value> {
         if let Virt::Ann { row } = v {
             return self.a_property(row, name);
         }
-        if name == "cite" {
-            return self.v_cite(v).map(Value::Str);
+        if let Some((block, at)) = self.v_point(v)
+            && let Some(answer) = self.place_property(block, at, name)
+        {
+            return answer;
         }
         match v {
             Virt::Ann { row } => self.a_property(row, name),
@@ -708,6 +801,7 @@ impl TextModel {
                 .collect();
             self.nodes[span].span_tokens = covered;
         }
+        self.span_backlinks = Default::default();
     }
 
     /// The field a cast or places row sets on a token, stored or

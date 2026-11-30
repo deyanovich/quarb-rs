@@ -772,6 +772,28 @@ impl AstAdapter for GitlabAdapter {
         };
         match plan {
             Plan::Root => {
+                // An anchored target roots its entity here, so its
+                // own name answers first: under `gitlab:tesslab/kettle`
+                // the root lists `kettle`, and `/kettle` must reach
+                // what `/*` lists. A name at the root was always a
+                // group's or a user's, and the step answered nothing,
+                // in silence (lang's finding of 2026-11-28; the GitHub
+                // adapter answered by the name already). Any other
+                // name is a group or a user, as ever.
+                let anchored: Vec<NodeId> = self
+                    .anchor
+                    .iter()
+                    .copied()
+                    .filter(|n| {
+                        self.nodes.borrow()[n.0 as usize]
+                            .name
+                            .as_deref()
+                            .is_some_and(|own| own.eq_ignore_ascii_case(name))
+                    })
+                    .collect();
+                if !anchored.is_empty() {
+                    return anchored;
+                }
                 if let Some(&n) = self.groups.borrow().get(name) {
                     return vec![n];
                 }

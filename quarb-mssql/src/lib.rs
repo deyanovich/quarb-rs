@@ -373,9 +373,10 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
             })
             .flatten();
 
-        // Declared foreign keys from sys.foreign_key_columns:
-        // parent/referenced column ids are parallel, so composite
-        // keys stay paired.
+        // Declared foreign keys from sys.foreign_key_columns, a row
+        // a column of a key. A key of several columns declares no
+        // reference (`quarb_relational::one_column_keys`, said here
+        // in the query: the key's rows counted by its object id).
         let fk_rows = conn
             .query(
                 "SELECT cp.name, tr.name, cr.name \
@@ -387,6 +388,8 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
                  JOIN sys.columns cr ON cr.object_id = fkc.referenced_object_id \
                   AND cr.column_id = fkc.referenced_column_id \
                  WHERE tp.name = @P1 AND schema_name(tp.schema_id) = 'dbo' \
+                   AND (SELECT COUNT(*) FROM sys.foreign_key_columns k2 \
+                        WHERE k2.constraint_object_id = fkc.constraint_object_id) = 1 \
                  ORDER BY fkc.constraint_object_id, fkc.constraint_column_id",
                 &[&name.as_str()],
             )

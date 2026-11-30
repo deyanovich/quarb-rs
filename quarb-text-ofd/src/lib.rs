@@ -917,7 +917,8 @@ impl AstAdapter for OfdText {
             Value::Quantity {
                 value: v / 1000.0,
                 base: "m".to_string(),
-                written: Some((v, "mm".to_string())),
+                written: Some((v, "mm".into())),
+                glued: false,
             }
         }
         match (&self.nodes[node.0 as usize], key) {

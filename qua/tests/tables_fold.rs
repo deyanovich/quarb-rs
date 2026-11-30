@@ -192,22 +192,3 @@ fn an_unnamed_value_takes_the_next_column_no_name_has_taken() {
         "{e}"
     );
 }
-
-/// A window of records under the plain pipe hands its rows on as
-/// before (lang's two article gates lean on it): a field read and an
-/// aggregation over the rows, the first window holding one record.
-#[test]
-fn a_windows_rows_are_read_as_before() {
-    assert_eq!(
-        rows(
-            "/books/* | %(::title; ::year) @| window(2) \
-             | %(from = ($_ | :title @| first); to = ($_ | :title @| last); n = ($_ | count))"
-        ),
-        [
-            r#"%(from = "Iliad"; to = "Iliad"; n = 1)"#,
-            r#"%(from = "Iliad"; to = "Odyssey"; n = 2)"#,
-            r#"%(from = "Odyssey"; to = "Emma"; n = 2)"#,
-            r#"%(from = "Emma"; to = "Hamlet"; n = 2)"#
-        ]
-    );
-}

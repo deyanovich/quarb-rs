@@ -984,7 +984,8 @@ impl AstAdapter for PdfText {
             Value::Quantity {
                 value: v * 0.0254 / 72.0,
                 base: "m".to_string(),
-                written: Some((v, "pt".to_string())),
+                written: Some((v, "pt".into())),
+                glued: false,
             }
         }
         match (&self.nodes[node.0 as usize], key) {
@@ -998,5 +999,46 @@ impl AstAdapter for PdfText {
             (Node::Page { index, .. }, "page") => Some(Value::Int(*index as i64)),
             _ => None,
         }
+    }
+
+    /// The reading's property surface is the adapter's own, never
+    /// grown by a document, so a section's level answers at `::` as
+    /// it does in every text reading (ruling #29; the Readings call
+    /// `::level` the alias of the text model). It answered at `:::`
+    /// alone here: `::level` on a bookmark was null, with a warning
+    /// (the articles' review of 2026-11-26, A13).
+    fn aliased_metadata(&self, _node: NodeId) -> &'static [&'static str] {
+        &["level"]
+    }
+
+    /// A node's own properties, each where the node answers it, as
+    /// the text level lists them: a section its heading, the document
+    /// what its information dictionary says. The default listed a
+    /// node's children by their names, each read as a property and
+    /// null: `//section[1] | %` was `%(line = null; section = null)`,
+    /// and UNKNOWN_PROPERTY named "line, section" as the properties
+    /// there are.
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        let names: &[&str] = match &self.nodes[node.0 as usize] {
+            Node::Section { .. } => &["lemma"],
+            Node::Root { .. } => &[
+                "title",
+                "lang",
+                "author",
+                "description",
+                "tags",
+                "published",
+                "modified",
+            ],
+            _ => &[],
+        };
+        names
+            .iter()
+            .filter(|name| {
+                self.property(node, name)
+                    .is_some_and(|v| !matches!(v, Value::Null))
+            })
+            .map(|name| name.to_string())
+            .collect()
     }
 }

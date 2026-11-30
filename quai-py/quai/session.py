@@ -5,9 +5,9 @@ engine.
 History is the language's own reuse mechanism, not a bolted-on cell
 store: line 3 is the fragment ``&3``, continued through the pipe
 (``&3 | /name::``, ``&3 @| [pred]``, ``&3 @| count``). A standalone
-``&N#`` replays a line's captured output (the frozen footprint); in
+``&N=`` replays a line's captured output (the frozen footprint); in
 this pure-Python front end the source is materialized once, so
-``&N``, ``&N!`` and ``&N#`` coincide for a fixed document.
+``&N``, ``&N!`` and ``&N=`` coincide for a fixed document.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ class Session:
         # The fragment table as definition text, prepended to each query
         # so ``&N`` history resolves inline.
         self.defs_text = ""
-        # Each line's output, captured at commit — what ``&N#`` replays.
+        # Each line's output, captured at commit — what ``&N=`` replays.
         self.snapshots: dict[int, list] = {}
         # The next line's number — the ``&N`` a fresh line will claim.
         self.line_no = 1
@@ -39,7 +39,7 @@ class Session:
 
     def commit(self, line: str, snapshot: list) -> bool:
         """Register an accepted line as ``&N`` and capture its output as
-        the frozen footprint for ``&N#``. Returns whether the line's
+        the frozen footprint for ``&N=``. Returns whether the line's
         shape can be a fragment body (so ``&N`` will resolve); either way
         the line number advances so labels track what the user saw."""
         self.snapshots[self.line_no] = list(snapshot)

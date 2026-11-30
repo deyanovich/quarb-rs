@@ -567,13 +567,14 @@ fn a_unit_in_a_value_s_brackets_keeps_the_items_of_its_dimension() {
     );
     let e = refused(&format!("{l}[<_quux>]"));
     assert!(e.contains("'<_quux>': no unit 'quux'"), "{e}");
-    for q in ["= 5_h | .v | $.v[<_h>]", "= null | $_[<_h>]"] {
-        let e = refused(q);
-        assert!(
-            e.contains("'[<_h>]' keeps the items of a list that measure s"),
-            "{q}: {e}"
-        );
-    }
+    let e = refused("= 5_h | .v | $.v[<_h>]");
+    assert!(
+        e.contains("'[<_h>]' keeps the items of a list that measure s"),
+        "{e}"
+    );
+    // a null in brackets answers null, under every form (ruling
+    // 2026-11-26): a list that is not there is absent data
+    assert_eq!(rows("= null | $_[<_h>]"), ["null"]);
 }
 
 /// The unit trait is split by position (ruling 2026-11-21): where

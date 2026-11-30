@@ -8,7 +8,14 @@ use std::path::Path;
 use quarb::QueryResult;
 use quarb_text_koine::{KoineError, parse_str};
 
+/// The answers of a query. `SPEECH` and `SPOKEN` in its text stand
+/// for the drama block's name and the trait of the speaker's words,
+/// which the model names once each ([`quarb_text::SPEECH`],
+/// [`quarb_text::SPOKEN`]): a test does not spell them.
 fn values(model: &quarb_text::TextModel, q: &str) -> Vec<String> {
+    let q = &q
+        .replace("SPEECH", quarb_text::SPEECH)
+        .replace("SPOKEN", quarb_text::SPOKEN);
     match quarb::run(q, model).unwrap() {
         QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
         QueryResult::Nodes(ns) => ns.iter().map(|n| model.locator(*n)).collect(),
@@ -77,17 +84,20 @@ fn prose_reads_clean() {
 #[test]
 fn the_apparatus_is_shared() {
     let m = mount();
-    assert_eq!(values(&m, "//footnote @| count"), ["2"]);
+    // (a note is one node, its body; its callout is the edge that
+    // leads to it from the paragraph)
+    assert_eq!(values(&m, "*//footnote @| count"), ["1"]);
+    assert_eq!(values(&m, "//*<noteref> | :name"), ["paragraph"]);
     assert_eq!(
         values(&m, "//*<deixis>->footnote::"),
         ["Twenty thousand of them."]
     );
-    assert_eq!(values(&m, "//*<note>::onym"), ["n1"]);
+    assert_eq!(values(&m, "*//*<note>::onym"), ["n1"]);
     assert_eq!(
-        values(&m, r"//*<note><-footnote\*::"),
+        values(&m, "*//*<note><-footnote::"),
         ["The emus advanced on the wheat districts. See second."]
     );
-    assert_eq!(values(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 #[test]
@@ -182,7 +192,7 @@ fn rst_footnotes_join_the_apparatus() {
         values(&m, "//section/paragraph[1]::"),
         ["The emus advanced."]
     );
-    assert_eq!(values(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 #[test]
@@ -288,23 +298,25 @@ fn fictionbook_imports_by_namespace() {
     );
     let m = quarb_text_koine::parse_xml_as(fb2, "fb2").unwrap();
     assert_eq!(values(&m, "//section::title"), ["Глава первая"]);
-    assert_eq!(values(&m, "//strophe @| count"), ["2"]);
-    assert_eq!(values(&m, "//stichos @| count"), ["4"]);
+    assert_eq!(values(&m, "//stanza @| count"), ["2"]);
+    assert_eq!(values(&m, "//line @| count"), ["4"]);
     assert_eq!(
-        values(&m, "//stichos[1]::"),
+        values(&m, "//line[1]::"),
         ["«Мой дядя самых честных правил,"]
     );
     assert_eq!(values(&m, "//blockquote::hypograph"), ["Кн. Вяземский"]);
-    // The note's text stands at its deixis (inside the stanza) and
-    // again as the notes body the importer appends at the end.
-    assert_eq!(
-        values(&m, "//footnote::"),
-        ["Писано в Бессарабии.", "Писано в Бессарабии."]
-    );
-    assert_eq!(values(&m, "//verse/footnote @| count"), ["1"]);
+    // The note is one node, the body the importer appends at the
+    // end; its callout is the edge that leads to it.
+    assert_eq!(values(&m, "*//footnote::"), ["Писано в Бессарабии."]);
+    // (the edge leaves the line the callout stands in, the fourth:
+    // a line's marks were filed on the verse block, with the offsets
+    // they had in their own lines)
+    assert_eq!(values(&m, "//poetry->footnote @| count"), ["0"]);
+    assert_eq!(values(&m, "//line[4]->footnote @| count"), ["1"]);
+    assert_eq!(values(&m, "//line[..3]->footnote @| count"), ["0"]);
     // the literary reading keeps the inline emphasis and the identity
     let l = quarb_text_koine::parse_lit_xml_as(fb2, "fb2").unwrap();
-    assert_eq!(values(&l, "//emphasis::"), ["начинается"]);
+    assert_eq!(values(&l, "*//emphasis::"), ["начинается"]);
     // the description is what the book declares, not its text: no
     // title or author node of the header in either reading
     assert_eq!(values(&l, "//author @| count"), ["0"]);
@@ -318,8 +330,10 @@ fn fictionbook_imports_by_namespace() {
     assert_eq!(values(&l, "^::head:title"), ["Евгений Онегин"]);
 }
 
-/// A TEI speech on the text level: a `<sp><speaker>` block keeps
-/// its printed speech prefix as the paragraph's lemma; a
+/// A TEI speech on the text level: a `<sp><speaker>` block is a
+/// speech that holds its paragraphs, its printed speech prefix
+/// its lemma, as under the literary reading (the user's ruling of
+/// 2026-11-26; it was a paragraph with a lemma there); a
 /// `<said who>` paragraph is a paragraph of the words alone — its
 /// speaker is unseen metadata (at-aphanes), which the text level
 /// leaves out and the literary reading keeps.
@@ -339,7 +353,10 @@ fn tei_speech_on_the_text_level() {
         values(&m, "//paragraph::"),
         ["“Tom!”", "No answer.", "Nothing, aunt."]
     );
-    assert_eq!(values(&m, "//paragraph[::lemma]::lemma"), ["Tom"]);
+    assert_eq!(values(&m, "//SPEECH::lemma"), ["Tom"]);
+    assert_eq!(values(&m, "//SPEECH/paragraph::"), ["Nothing, aunt."]);
+    assert_eq!(values(&m, "//SPEECH::"), ["Nothing, aunt."]);
+    assert_eq!(values(&m, "//paragraph[::lemma] @| count"), ["0"]);
     // The unseen key never leaks into the prose.
     assert_eq!(values(&m, r#"//paragraph[:: *= "polly"] @| count"#), ["0"]);
 }
@@ -377,12 +394,48 @@ fn lit_block_stage_directions_wear_their_sim() {
 ";
     let m = quarb_text_koine::parse_lit_str(atd, std::path::Path::new(".")).unwrap();
     assert_eq!(values(&m, "//paragraph<stage-direction> @| count"), ["2"]);
-    assert_eq!(values(&m, "//stage-direction @| count"), ["1"]);
-    assert_eq!(values(&m, "//dialogue @| count"), ["1"]);
-    assert_eq!(values(&m, "//paragraph @| count"), ["3"]);
-    // The flattening reading is untouched: no traits, no dialogue.
+    // (the inline one is a span: outside the tree)
+    assert_eq!(values(&m, "//stage-direction @| count"), ["0"]);
+    assert_eq!(values(&m, "*//stage-direction @| count"), ["1"]);
+    // the speech holds what the block holds: its two paragraphs
+    // and the block direction between them
+    assert_eq!(values(&m, "//SPEECH @| count"), ["1"]);
+    assert_eq!(values(&m, "//paragraph @| count"), ["4"]);
+    assert_eq!(
+        values(&m, "//SPEECH/paragraph::"),
+        [
+            "Я пригласил вас, господа. Садится.",
+            "Все садятся.",
+            "Пренеприятное известие."
+        ]
+    );
+    assert_eq!(
+        values(&m, "//SPEECH/paragraph<stage-direction>::"),
+        ["Все садятся."]
+    );
+    assert_eq!(
+        values(&m, "//SPEECH/paragraph<!stage-direction>::"),
+        [
+            "Я пригласил вас, господа. Садится.",
+            "Пренеприятное известие."
+        ]
+    );
+    // the speaker's words wear their own trait, the direction inside
+    // the speech does not
+    assert_eq!(
+        values(&m, "//SPEECH/*<SPOKEN>::"),
+        [
+            "Я пригласил вас, господа. Садится.",
+            "Пренеприятное известие."
+        ]
+    );
+    assert_eq!(values(&m, "//*<SPOKEN> @| count"), ["2"]);
+    // The flattening reading wears no traits; the speech is the
+    // same block there.
     let m = quarb_text_koine::parse_str(atd, std::path::Path::new(".")).unwrap();
     assert_eq!(values(&m, "//paragraph<stage-direction> @| count"), ["0"]);
+    assert_eq!(values(&m, "//SPEECH::lemma"), ["Городничий"]);
+    assert_eq!(values(&m, "//SPEECH/paragraph @| count"), ["3"]);
 
     let tei = r##"<TEI xmlns="http://www.tei-c.org/ns/1.0">
 <text><body>
@@ -394,9 +447,11 @@ fn lit_block_stage_directions_wear_their_sim() {
 </body></text></TEI>"##;
     let m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
     assert_eq!(values(&m, "//paragraph<stage-direction> @| count"), ["2"]);
-    assert_eq!(values(&m, "//stage-direction @| count"), ["1"]);
+    // (the inline one is a span: outside the tree)
+    assert_eq!(values(&m, "//stage-direction @| count"), ["0"]);
+    assert_eq!(values(&m, "*//stage-direction @| count"), ["1"]);
     assert_eq!(
-        values(&m, r#"//dialogue[::lemma = "Городничий"] @| count"#),
+        values(&m, r#"//SPEECH[::lemma = "Городничий"] @| count"#),
         ["1"]
     );
 }
@@ -458,7 +513,8 @@ fn lit_cast_layer() {
 }
 
 /// by their litogramma sim, genoses are traits, the aphanes
-/// monosims are properties, and spans nest by containment.
+/// monosims are properties, and a span stands outside the tree, flat,
+/// joined to the text by its two ends.
 #[test]
 fn lit_keeps_the_inline_simmeres() {
     let tei = r##"<TEI xmlns="http://www.tei-c.org/ns/1.0">
@@ -474,26 +530,56 @@ fn lit_keeps_the_inline_simmeres() {
     // The whole-paragraph speech is a dialogue line, the inline
     // one a quotation wearing `<said>`; both know their speaker.
     assert_eq!(values(&m, "//dialogue-line::prosopon"), ["polly"]);
+    // (a line of dialogue is the speaker's words)
+    assert_eq!(values(&m, "//dialogue-line<SPOKEN> @| count"), ["1"]);
     assert_eq!(values(&m, "//dialogue-line::"), ["“Tom!”"]);
+    // A span stands outside the tree (the user's ruling of
+    // 2026-11-27: "it should ... sit outside of it, like milestones
+    // do"; "<span>s have all the properties we are talking about, not
+    // just quotation"): no step of the tree reaches one.
+    assert_eq!(values(&m, "//*<span> @| count"), ["0"]);
     assert_eq!(
-        values(&m, "//quotation<said>::"),
+        values(&m, "*//quotation<said>::"),
         ["“What’s gone with that boy?”", "“Aunt Polly!”"]
     );
-    assert_eq!(values(&m, "//quotation<said>::prosopon"), ["polly", "tom"]);
+    assert_eq!(values(&m, "*//quotation<said>::prosopon"), ["polly", "tom"]);
+    // With no token to lead to, each end leads to the span's block
+    // and carries its place there, in characters; `:::start` and
+    // `:::end` say the same of the span itself.
+    assert_eq!(
+        values(
+            &m,
+            r#"*//quotation<said>[::prosopon = "tom"] | %(to = (->start | :name); at = (->start | $-::at); till = (->end | $-::at); :::start; :::end)"#
+        ),
+        [r#"%(to = "paragraph"; at = 0; till = 13; start = 0; end = 13)"#]
+    );
+    assert_eq!(
+        values(&m, "//paragraph[2]<-start | :name"),
+        ["quotation", "annotation", "annotation"]
+    );
     // The prose of the block is the words alone.
     assert_eq!(
         values(&m, "//paragraph[1]::"),
         ["No answer. “What’s gone with that boy?” she said."]
     );
-    // A name inside a speech is the speech's child; the name's
+    // A name inside a speech is a span of its own, told by its ends
+    // and no child of the speech ("Spans are flat"); the name's
     // referent and the place's are their own fields.
-    assert_eq!(values(&m, "//quotation/annotation<persname>::"), ["Polly"]);
-    assert_eq!(values(&m, "//annotation<persname>::prosopon"), ["polly"]);
-    assert_eq!(values(&m, "//annotation<placename>::chora"), ["garden"]);
-    assert_eq!(values(&m, "//annotation<date>::chronos"), ["1876-06-01"]);
+    assert_eq!(values(&m, "*//annotation<persname>::"), ["Polly"]);
+    assert_eq!(values(&m, "*//quotation/* @| count"), ["0"]);
+    assert_eq!(
+        values(
+            &m,
+            "*//annotation<persname> | %(out = :is-non-tree; up = :parent-name)"
+        ),
+        ["%(out = true; up = null)"]
+    );
+    assert_eq!(values(&m, "*//annotation<persname>::prosopon"), ["polly"]);
+    assert_eq!(values(&m, "*//annotation<placename>::chora"), ["garden"]);
+    assert_eq!(values(&m, "*//annotation<date>::chronos"), ["1876-06-01"]);
     // Foreign is emphasis with the language after the genos.
-    assert_eq!(values(&m, "//emphasis<foreign>:::lang"), ["la"]);
-    assert_eq!(values(&m, "//emphasis::"), ["Sic transit", "glory"]);
+    assert_eq!(values(&m, "*//emphasis<foreign>:::lang"), ["la"]);
+    assert_eq!(values(&m, "*//emphasis::"), ["Sic transit", "glory"]);
     // No key leaks into the prose.
     assert_eq!(values(&m, r#"//paragraph[:: *= "polly"] @| count"#), ["0"]);
 }
@@ -516,22 +602,83 @@ fn lit_spans_reach_their_tokens() {
         values(&m, r#"//dialogue-line[::prosopon = "polly"] @| count"#),
         ["1"]
     );
-    assert_eq!(values(&m, "//quotation<said> @| count"), ["2"]);
+    assert_eq!(values(&m, "*//quotation<said> @| count"), ["2"]);
+    assert_eq!(values(&m, "*//*<span> @| count"), ["3"]);
+    // the tree holds each word once: a block's children are its
+    // sentences
+    assert_eq!(values(&m, "//quotation @| count"), ["0"]);
+    assert_eq!(values(&m, "//paragraph/*<span> @| count"), ["0"]);
+    // The two ends are positions, each told by the token that
+    // follows it ("the end token is not included as the convention is
+    // that the milestone points to the token following the position
+    // it designates"): the first token a span covers, and the token
+    // after its last. Back from a token, the spans that begin at it
+    // and the spans that close just before it.
+    assert_eq!(
+        values(
+            &m,
+            r#"*//quotation<said>[::prosopon = "tom"] | %(s = (->start::); e = (->end::); :::start; :::end)"#
+        ),
+        [r#"%(s = "“"; e = "he"; start = 0; end = 13)"#]
+    );
+    assert_eq!(
+        values(
+            &m,
+            "*//annotation<persname> | %(s = (->start::); e = (->end::); :::start; :::end)"
+        ),
+        [r#"%(s = "Polly"; e = "!"; start = 6; end = 11)"#]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "Polly"]<-start | :name"#),
+        ["annotation"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "!"]<-end | :name"#),
+        ["annotation"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "he"]<-end | :name"#),
+        ["quotation"]
+    );
+    assert_eq!(values(&m, r#"//token[:: = "Polly"]<-end @| count"#), ["0"]);
+    // a span inside another is told by its ends: the names a speech
+    // mentions
+    assert_eq!(
+        values(&m, "*//quotation<said>->token<-start<persname>::"),
+        ["Polly"]
+    );
     // The span reaches its tokens.
     assert_eq!(
         values(
             &m,
-            r#"//quotation<said>[::prosopon = "tom"]->token<word> @| count"#
+            r#"*//quotation<said>[::prosopon = "tom"]->token<word> @| count"#
         ),
         ["2"]
     );
     assert_eq!(
         values(
             &m,
-            r#"//quotation<said>[::prosopon = "polly"]->token<word> @| count"#
+            r#"*//quotation<said>[::prosopon = "polly"]->token<word> @| count"#
         ),
         ["5"]
     );
+    // And a token is reached back by the spans that cover it: the
+    // words of the two speeches, the name by its speech and by its
+    // own span, and no token of a line that is a block (the first
+    // paragraph is a dialogue line, no span).
+    assert_eq!(
+        values(&m, r#"//token<word>[<-token]:: @| join(" ")"#),
+        ["What’s gone with that boy Aunt Polly"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "Polly"]<-token | :name"#),
+        ["quotation", "annotation"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "Aunt"]<-token::prosopon"#),
+        ["tom"]
+    );
+    assert_eq!(values(&m, r#"//token[:: = "Tom"]<-token @| count"#), ["0"]);
     // A token answers the innermost span covering it, else its
     // block: the name's referent on "Polly", the speaker on the
     // rest of Tom's cry, the dialogue line's speaker on "Tom!".
@@ -548,7 +695,7 @@ fn lit_spans_reach_their_tokens() {
 }
 
 /// Ruling #37 through the koine route: core stichoi become
-/// verse/strophe/stichos with the line taxis.
+/// verse/stanza/line with the line taxis.
 #[test]
 fn stichoi_lower_to_the_verse_vocabulary() {
     let m = parse_str(
@@ -556,9 +703,9 @@ fn stichoi_lower_to_the_verse_vocabulary() {
         Path::new("."),
     )
     .unwrap();
-    assert_eq!(values(&m, "//verse @| count"), ["1"]);
+    assert_eq!(values(&m, "//poetry @| count"), ["1"]);
     assert_eq!(
-        values(&m, "//stichos[::taxis = 2]::"),
+        values(&m, "//line[::taxis = 2]::"),
         ["A few paternal acres bound"]
     );
 }
@@ -700,7 +847,7 @@ Polly sighed. Polly's cat slept.</p>
         ["1"]
     );
     assert_eq!(values(&m, r#"//token[::prosopon = "tom"] @| count"#), ["1"]);
-    assert_eq!(values(&m, r#"//dialogue->character::onym"#), ["polly"]);
+    assert_eq!(values(&m, r#"//SPEECH->character::onym"#), ["polly"]);
     assert_eq!(
         values(
             &m,
@@ -835,33 +982,447 @@ fn parsing_pack_proiel() {
     );
 }
 
-/// Citation coordinates: `?scheme=` turns USFM's
-/// chapter and verse markers into milestones with full-path
-/// values under the scheme, and `::cite` answers the coordinate
-/// in force at any node — a token's, a sentence's, a paragraph's;
-/// a container cites as its first milestone.
+/// Citation coordinates: `?scheme=` turns USFM's chapter and verse
+/// markers into milestones with full-path values under the scheme,
+/// and `::milestone` answers the one in force at any node: a token's,
+/// a sentence's, a paragraph's; a container reads its first milestone.
+///
+/// A milestone stands outside the tree and points to the text (the
+/// user's rulings of 2026-11-27: "milestones are not wrappers, they
+/// are single positions ... So milestones as nodes in a tree - no!";
+/// "use scheme's own name, or just "milestone" if not provided";
+/// "next block's first token"): no step of the tree reaches one, its
+/// scheme holds it outside the tree (`*//web/jhn.3.16`, the rulings
+/// of the same day), and each leads by the edge `milestone` to the
+/// token at whose start it stands. `::cite` is the
+/// hierarchy alone ("I don't think ::cite should include the
+/// milestone, only the hierarchy"), and `::milestones` the record of
+/// every scheme ("a record ::milestones for several").
 #[test]
-fn lit_scheme_and_cite() {
+fn lit_scheme_and_milestones() {
     let usfm = "\\id JHN\n\\h John\n\\c 3\n\\p\n\\v 16 For God so loved the world. \\v 17 For God sent the Son.\n\\c 4\n\\p\n\\v 1 The Lord knew.\n";
+    // with no token the edge leads to the block the milestone stands
+    // in, and from one that closes its block (a chapter's, met
+    // between two paragraphs) to the next
+    let m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
+    assert_eq!(
+        values(&m, "*//web/* | %(::value; to = (->milestone | :name))"),
+        [
+            r#"%(value = "jhn.3"; to = "paragraph")"#,
+            r#"%(value = "jhn.3.16"; to = "paragraph")"#,
+            r#"%(value = "jhn.3.17"; to = "paragraph")"#,
+            r#"%(value = "jhn.4"; to = "paragraph")"#,
+            r#"%(value = "jhn.4.1"; to = "paragraph")"#,
+        ]
+    );
+    assert_eq!(
+        values(&m, r#"//paragraph | (<-milestone::value @| join(" "))"#),
+        ["", "", "jhn.3 jhn.3.16 jhn.3.17", "jhn.4 jhn.4.1"]
+    );
     let mut m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
     m.tokenize_with(None);
+    assert_eq!(values(&m, "//milestone @| count"), ["0"]);
     assert_eq!(
-        values(&m, "//milestone::value"),
+        values(&m, "*//web/*::value"),
         ["jhn.3", "jhn.3.16", "jhn.3.17", "jhn.4", "jhn.4.1"]
     );
-    assert_eq!(values(&m, "//milestone[1]::scheme"), ["web"]);
-    assert_eq!(values(&m, r#"//token[:: = "loved"]::cite"#), ["jhn.3.16"]);
-    assert_eq!(values(&m, r#"//token[:: = "sent"]::cite"#), ["jhn.3.17"]);
-    assert_eq!(values(&m, r#"//token[:: = "knew"]::cite"#), ["jhn.4.1"]);
+    // the scheme is the node that holds them, and a milestone is
+    // named by its value
     assert_eq!(
-        values(&m, r#"//sentence[::cite = "jhn.3.17"]::"#),
+        values(
+            &m,
+            "*//*<scheme> | %(:name; :kind; out = :is-non-tree; n = (/* @| count))"
+        ),
+        [r#"%(name = "web"; kind = "scheme"; out = true; n = 5)"#]
+    );
+    assert_eq!(values(&m, "*//web/jhn.3.16->milestone::"), ["For"]);
+    assert_eq!(values(&m, "*//*<milestone> @| count"), ["5"]);
+    assert_eq!(values(&m, "*//milestone @| count"), ["0"]);
+    assert_eq!(
+        values(
+            &m,
+            "*//web/*[1] | %(::scheme; :name; :kind; out = :is-non-tree; up = :parent-name)"
+        ),
+        [r#"%(scheme = "web"; name = "jhn.3"; kind = "milestone"; out = true; up = "web")"#]
+    );
+    // the token at whose start each stands, by its number in the text
+    assert_eq!(
+        values(
+            &m,
+            "*//web/* | %(::value; to = (->milestone::); n = (->milestone:::n))"
+        ),
+        [
+            r#"%(value = "jhn.3"; to = "For"; n = 3)"#,
+            r#"%(value = "jhn.3.16"; to = "For"; n = 3)"#,
+            r#"%(value = "jhn.3.17"; to = "For"; n = 10)"#,
+            r#"%(value = "jhn.4"; to = "The"; n = 16)"#,
+            r#"%(value = "jhn.4.1"; to = "The"; n = 16)"#,
+        ]
+    );
+    assert_eq!(
+        values(
+            &m,
+            r#"//token[:: = "For"] | %(n = :::n; here = (<-milestone::value @| join(" ")))"#
+        ),
+        [
+            r#"%(n = 3; here = "jhn.3 jhn.3.16")"#,
+            r#"%(n = 10; here = "jhn.3.17")"#,
+        ]
+    );
+    // the milestone in force, one identifier; the record of the
+    // schemes; the hierarchy, which a scripture with no section has
+    // none of
+    assert_eq!(
+        values(
+            &m,
+            r#"//token[:: = "loved"] | %(::milestone; ::milestones; ::cite)"#
+        ),
+        [r#"%(milestone = "jhn.3.16"; milestones = %(web = "jhn.3.16"); cite = @())"#]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "sent"]::milestone"#),
+        ["jhn.3.17"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "knew"]::milestone"#),
+        ["jhn.4.1"]
+    );
+    assert_eq!(
+        values(&m, r#"//sentence[::milestone = "jhn.3.17"]::"#),
         ["For God sent the Son."]
     );
-    // Without a scheme the markers stay markers: no milestone, no cite.
+    assert_eq!(
+        values(&m, "//paragraph | %(::milestone; ::cite)"),
+        [
+            "%(milestone = null; cite = @())",
+            "%(milestone = null; cite = @())",
+            r#"%(milestone = "jhn.3.16"; cite = @())"#,
+            r#"%(milestone = "jhn.4.1"; cite = @())"#,
+        ]
+    );
+    assert_eq!(values(&m, "^::milestone"), ["jhn.3"]);
+    // a milestone reads itself, and has no place among the sections
+    assert_eq!(
+        values(&m, "*//web/*[2] | %(::value; ::milestone; ::cite)"),
+        [r#"%(value = "jhn.3.16"; milestone = "jhn.3.16"; cite = null)"#]
+    );
+    // A scripture's markers need no option (the user's rulings of
+    // 2026-11-27: "Agreed with all three recommendations", and of the
+    // scheme's name, "it must have some kind of scheme name"): where
+    // the mount names no scheme they are milestones under `usfm`, for
+    // the book codes. (They were none without `?scheme=`.)
     let mut p = quarb_text_koine::parse_lit_xml_as(usfm, "usfm").unwrap();
     p.tokenize_with(None);
-    assert_eq!(values(&p, "//milestone @| count"), ["0"]);
-    assert_eq!(values(&p, r#"//token[:: = "loved"]::cite"#), [""]);
+    assert_eq!(
+        values(&p, "*//usfm/*::value"),
+        ["jhn.3", "jhn.3.16", "jhn.3.17", "jhn.4", "jhn.4.1"]
+    );
+    // A scripture's marks wear their units, as a Stephanus page and
+    // section do (the user's ruling of 2026-11-28, and atrep 0.5.0,
+    // whose importer gives a chapter's milestone the unit `chapter`
+    // and a verse's `verse`): the trait after the scheme's.
+    assert_eq!(
+        values(&p, "*//usfm/* | %(::value; t = :traits)"),
+        [
+            r#"%(value = "jhn.3"; t = @("milestone"; "usfm"; "chapter"))"#,
+            r#"%(value = "jhn.3.16"; t = @("milestone"; "usfm"; "verse"))"#,
+            r#"%(value = "jhn.3.17"; t = @("milestone"; "usfm"; "verse"))"#,
+            r#"%(value = "jhn.4"; t = @("milestone"; "usfm"; "chapter"))"#,
+            r#"%(value = "jhn.4.1"; t = @("milestone"; "usfm"; "verse"))"#,
+        ]
+    );
+    assert_eq!(values(&p, r"^\usfm/*<chapter>::value"), ["jhn.3", "jhn.4"]);
+    assert_eq!(values(&p, r"^\usfm/*<verse> @| count"), ["3"]);
+    // so a chapter's stretch runs to the next chapter, and a verse's
+    // to the next verse. (With no unit every mark was of one kind,
+    // and a chapter's stretch ended at its own first verse: empty.)
+    assert_eq!(
+        values(&p, r"^\usfm/jhn.3 | text:milestone-span"),
+        ["For God so loved the world. For God sent the Son."]
+    );
+    assert_eq!(
+        values(&p, r"^\usfm/jhn.3.16 | text:milestone-span"),
+        ["For God so loved the world."]
+    );
+    assert_eq!(
+        values(&p, r"^\usfm/jhn.3.17 | text:milestone-span"),
+        ["For God sent the Son."]
+    );
+    assert_eq!(
+        values(
+            &p,
+            r#"//token[:: = "loved"] | %(::milestone; ::milestones; ::cite)"#
+        ),
+        [r#"%(milestone = "jhn.3.16"; milestones = %(usfm = "jhn.3.16"); cite = @())"#]
+    );
+    assert_eq!(
+        values(
+            &p,
+            r#"//token[<-milestone] | (<-milestone::value @| join(" "))"#
+        ),
+        ["jhn.3 jhn.3.16", "jhn.3.17", "jhn.4 jhn.4.1"]
+    );
+    // the text level too
+    let t = quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap();
+    assert_eq!(values(&t, "*//usfm/* @| count"), ["5"]);
+    assert_eq!(
+        values(&t, "//paragraph::milestone"),
+        ["", "", "jhn.3.16", "jhn.4.1"]
+    );
+    // a document that is no scripture gains none
+    let md = quarb_text_koine::parse_markdown("# The Play\n\nA word here.\n").unwrap();
+    assert_eq!(values(&md, "*//*<milestone> @| count"), ["0"]);
+    assert_eq!(values(&md, "*//*<scheme> @| count"), ["0"]);
+}
+
+/// `?scheme=` and `?milestones=inline` under every reading (the
+/// user's words of 2026-11-27: "Let's add a ?milestones=inline mount
+/// option that simply inserts them into the plain text as
+/// "[jhn.3.16]" - that way users can use simple pattern matching to
+/// find them"). The text and koine levels keep the milestones a
+/// source declares (they dropped them, and took no scheme); the marks
+/// are written where the mount asks, each where its milestone stands,
+/// the mark of one that closes its block at the start of the next
+/// paragraph or line.
+#[test]
+fn milestones_are_written_into_the_prose_by_the_option() {
+    use quarb_text_koine::{Citing, with_citing};
+    // (a `\s1` heading is a paragraph of this reading: it takes the
+    // chapter's mark as any paragraph does)
+    let usfm = "\\id JHN\n\\h John\n\\c 3\n\\p\n\\v 16 For God so loved the world. \\v 17 For God sent the Son.\n\\c 4\n\\s1 The Woman of Samaria\n\\p\n\\v 1 The Lord knew.\n";
+    let web = |inline: bool| Citing {
+        scheme: Some("web".into()),
+        inline,
+    };
+    const VERSES: [&str; 5] = ["jhn.3", "jhn.3.16", "jhn.3.17", "jhn.4", "jhn.4.1"];
+    // the text level under a scheme: the milestones, the prose as it was
+    let m = with_citing(web(false), || {
+        quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap()
+    });
+    assert_eq!(values(&m, "*//web/*::value"), VERSES);
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        [
+            "jhn",
+            "John",
+            "For God so loved the world. For God sent the Son.",
+            "The Woman of Samaria",
+            "The Lord knew.",
+        ]
+    );
+    assert_eq!(
+        values(&m, "//paragraph::milestone"),
+        ["", "", "jhn.3.16", "jhn.4", "jhn.4.1"]
+    );
+    // the marks written
+    let m = with_citing(web(true), || {
+        quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap()
+    });
+    assert_eq!(values(&m, "*//web/*::value"), VERSES);
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        [
+            "jhn",
+            "John",
+            "[jhn.3] [jhn.3.16] For God so loved the world. [jhn.3.17] For God sent the Son.",
+            "[jhn.4] The Woman of Samaria",
+            "[jhn.4.1] The Lord knew.",
+        ]
+    );
+    // the option alone: a scripture's markers need no scheme named
+    // (they were milestones only under one, and the option alone
+    // wrote nothing)
+    let m = with_citing(
+        Citing {
+            scheme: None,
+            inline: true,
+        },
+        || quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap(),
+    );
+    assert_eq!(values(&m, "*//usfm/*::value"), VERSES);
+    assert_eq!(
+        values(&m, "//paragraph[3]::"),
+        ["[jhn.3] [jhn.3.16] For God so loved the world. [jhn.3.17] For God sent the Son."]
+    );
+    // with tokens the mark is prose, and its milestone stands at it
+    let mut m = with_citing(web(true), || {
+        quarb_text_koine::parse_lit_xml_as(usfm, "usfm").unwrap()
+    });
+    m.tokenize_with(None);
+    assert_eq!(
+        values(&m, r#"//token | :: @| join(" ")"#),
+        [
+            "jhn John [ jhn . 3 ] [ jhn . 3.16 ] For God so loved the world . [ jhn . 3.17 ] For \
+          God sent the Son . [ jhn . 4 ] The Woman of Samaria [ jhn . 4.1 ] The Lord knew ."
+        ]
+    );
+    assert_eq!(
+        values(
+            &m,
+            "*//web/* | %(::value; to = (->milestone::); n = (->milestone:::n))"
+        ),
+        [
+            r#"%(value = "jhn.3"; to = "["; n = 3)"#,
+            r#"%(value = "jhn.3.16"; to = "["; n = 8)"#,
+            r#"%(value = "jhn.3.17"; to = "["; n = 20)"#,
+            r#"%(value = "jhn.4"; to = "["; n = 31)"#,
+            r#"%(value = "jhn.4.1"; to = "["; n = 40)"#,
+        ]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "loved"] | %(::milestone; at = :::at)"#),
+        [r#"%(milestone = "jhn.3.16"; at = 30)"#]
+    );
+    // the scheme a caller names itself still stands alone, and what
+    // one read was asked does not reach the next
+    let m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
+    assert_eq!(values(&m, "*//web/* @| count"), ["5"]);
+    assert_eq!(values(&m, "//paragraph[5]::"), ["The Lord knew."]);
+    let m = quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap();
+    assert_eq!(values(&m, "*//web @| count"), ["0"]);
+    assert_eq!(values(&m, "*//usfm/* @| count"), ["5"]);
+    assert_eq!(
+        values(&m, "//paragraph[3]::"),
+        ["For God so loved the world. For God sent the Son."]
+    );
+    // a line of verse takes its mark, and a callout after a mark
+    // keeps its place in the prose as written
+    let mark = "\\id MRK\n\\c 1\n\\p\n\\v 1 The beginning\\f + \\fr 1:1 \\ft A note.\\f* of the Good News.\n\\p\n\\v 2 As it is written,\n\\q1 Behold, I send my messenger,\n\\q2 who will prepare your way:\n\\q1\n\\v 3 the voice of one crying,\n\\q2 Make ready the way!\n\\p\n\\v 4 John came.\n";
+    let mut m = with_citing(web(true), || {
+        quarb_text_koine::parse_lit_xml_as(mark, "usfm").unwrap()
+    });
+    m.tokenize_with(None);
+    assert_eq!(
+        values(&m, "//paragraph::"),
+        [
+            "mrk",
+            "[mrk.1] [mrk.1.1] The beginning of the Good News.",
+            "[mrk.1.2] As it is written,",
+            "[mrk.1.4] John came.",
+        ]
+    );
+    assert_eq!(
+        values(&m, "//line::"),
+        [
+            "Behold, I send my messenger,",
+            "who will prepare your way:",
+            "[mrk.1.3] the voice of one crying,",
+            "Make ready the way!",
+        ]
+    );
+    assert_eq!(
+        values(
+            &m,
+            "//token<noteref> | .w(::) | ->footnote | %($.w; at = $-::at)"
+        ),
+        [r#"%(w = "beginning"; at = 31)"#]
+    );
+}
+
+/// A callout on a speech's speaker line is the speech's, at its
+/// place in the line (the user's ruling of 2026-11-27: "Agreed with
+/// the edge leaving the speech and counting into the speaker line").
+/// The line is the speech's lemma and holds no token, so under a
+/// reading with tokens the edge leaves the speech too. It fell to the
+/// speech's first paragraph, with no place: that paragraph counted
+/// two notes where it cites one.
+#[test]
+fn a_callout_on_the_speaker_line_is_the_speechs() {
+    const EDGES: &str =
+        "//*<noteref> | .from(:name) | ->footnote | %($.from; at = $-::at; note = ::)";
+    const SPEECHES: &str = "//SPEECH | %(::lemma; notes = (->footnote @| count))";
+    const SAID: &str = "//SPEECH/paragraph | (->footnote @| count)";
+    // the speaker's name as the place reads it
+    const BEFORE: &str =
+        "//SPEECH<noteref> | .l(::lemma) | ->footnote | .at($-::at) | $.l | substr(..($.at))";
+    let tei = r#"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><div><head>ACT III</head>
+<sp><speaker>HAMLET<note place="foot">The Folio prints Ham. here.</note></speaker>
+<p>To be, or not to be, that is the question.<note place="foot">The Second Quarto reads thus.</note></p></sp>
+<sp><speaker>OPHELIA</speaker>
+<p>Good my lord, how does your honour for this many a day?</p></sp>
+</div></body></text></TEI>"#;
+    let atd = "@@@!litogramma\n\n@#() Hamlet\n\n@: HAMLET@^(n1)\nTo be, or not to be, that is the question.@^(n2)\n:@\n\n@: OPHELIA\nGood my lord, how does your honour for this many a day?\n:@\n\n@^\nThe Folio prints Ham. here.\n^@(n1)\n\n@^\nThe Second Quarto reads thus.\n^@(n2)\n\n#@\n";
+    let text = [
+        quarb_text_koine::parse_xml_as(tei, "tei").unwrap(),
+        quarb_text_koine::parse_str(atd, Path::new("")).unwrap(),
+    ];
+    for m in &text {
+        assert_eq!(
+            values(m, EDGES),
+            [
+                r#"%(from = "speech"; at = 6; note = "The Folio prints Ham. here.")"#,
+                r#"%(from = "paragraph"; at = 42; note = "The Second Quarto reads thus.")"#,
+            ]
+        );
+        assert_eq!(
+            values(m, SPEECHES),
+            [
+                r#"%(lemma = "HAMLET"; notes = 1)"#,
+                r#"%(lemma = "OPHELIA"; notes = 0)"#,
+            ]
+        );
+        assert_eq!(values(m, SAID), ["1", "0"]);
+        assert_eq!(values(m, BEFORE), ["HAMLET"]);
+    }
+    // with tokens: the line holds none, and the edge leaves the speech
+    let mut m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
+    m.tokenize_with(None);
+    assert_eq!(
+        values(&m, EDGES),
+        [
+            r#"%(from = "speech"; at = 6; note = "The Folio prints Ham. here.")"#,
+            r#"%(from = "token"; at = 42; note = "The Second Quarto reads thus.")"#,
+        ]
+    );
+    assert_eq!(values(&m, SAID), ["0", "0"]);
+    // a verse speech: the same, and a line's callout is its line's
+    let verse = "@@@!litogramma\n\n@#() Hamlet\n\n@:~ HAMLET@^(n1)\nTo be, or not to be,@^(n2)\nthat is the question.\n~:@\n\n@^\nThe Folio prints Ham. here.\n^@(n1)\n\n@^\nThe Second Quarto reads thus.\n^@(n2)\n\n#@\n";
+    let m = quarb_text_koine::parse_str(verse, Path::new("")).unwrap();
+    assert_eq!(
+        values(&m, EDGES),
+        [
+            r#"%(from = "speech"; at = 6; note = "The Folio prints Ham. here.")"#,
+            r#"%(from = "line"; at = 20; note = "The Second Quarto reads thus.")"#,
+        ]
+    );
+    assert_eq!(values(&m, SPEECHES), [r#"%(lemma = "HAMLET"; notes = 1)"#]);
+}
+
+/// An editor or a translator a TEI header names is declared
+/// (`::head:editor`) and no part of the text, as the title and the
+/// author are (the Readings: a title the document only declares "is
+/// no part of the text on this level either: it leaves no sentence
+/// and no token"). atrep's importer hoists the header's `<editor>`
+/// to the top as a line beside the title's and the author's; that
+/// line was not taken out with them, and stood as the text's first
+/// paragraph, tokens and all. (Lang's finding on the Perseus
+/// Apology: "Harold North Fowler" before the first section.)
+#[test]
+fn a_declared_editor_is_no_part_of_the_text() {
+    let tei = r#"<TEI xmlns="http://www.tei-c.org/ns/1.0"><teiHeader><fileDesc><titleStmt><title>Apology</title><author>Plato</author><editor role="translator">Harold North Fowler</editor></titleStmt><publicationStmt><p>test</p></publicationStmt><sourceDesc><p>test</p></sourceDesc></fileDesc></teiHeader>
+<text><body><div><head>Apology</head>
+<p>How you, men of Athens, have been affected.</p></div></body></text></TEI>"#;
+    for lit in [false, true] {
+        let mut m = if lit {
+            quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap()
+        } else {
+            quarb_text_koine::parse_xml_as(tei, "tei").unwrap()
+        };
+        assert_eq!(
+            values(&m, "^ | %(::title; ::author; e = ::head:editor)"),
+            [r#"%(title = "Apology"; author = "Plato"; e = "Harold North Fowler")"#],
+            "{lit}"
+        );
+        assert_eq!(values(&m, "/* | :name"), ["section"], "{lit}");
+        assert_eq!(values(&m, "//paragraph @| count"), ["1"], "{lit}");
+        m.tokenize_with(None);
+        assert_eq!(
+            values(&m, r#"//token[:: = "Fowler"] @| count"#),
+            ["0"],
+            "{lit}"
+        );
+        assert_eq!(values(&m, "//token[1]::"), ["Apology"], "{lit}");
+    }
 }
 
 /// Old spelling: under a spelling table the tokens'
@@ -885,25 +1446,50 @@ fn corpus_modernize_folds_old_spelling() {
     assert_eq!(values(&m, r#"//token[::lower = "из"] @| count"#), ["1"]);
 }
 
-/// Where no milestone governs, `::cite` is structural: the
-/// enclosing sections' names outermost-in.
+/// `::cite` is the hierarchy: the titles of the sections that enclose
+/// the node, from the outermost in, a list (the user's words of
+/// 2026-11-27: "what I was talking about was a list of hierarchical
+/// nodes"). A section's own title closes its own, and the document,
+/// which no section encloses, answers the empty list. (The titles
+/// were one text, joined by " / ", through pin 43.)
 #[test]
-fn structural_cite_names_the_sections() {
+fn cite_lists_the_sections_around_a_node() {
     let md =
         "# The Play\n\n## Act One\n\n### Scene II\n\nA word here.\n\n## Act Two\n\nAnother word.\n";
     let mut m = quarb_text_koine::parse_markdown(md).unwrap();
     m.tokenize_with(None);
     assert_eq!(
-        values(&m, r#"//token[:: = "here"]::cite"#),
-        ["The Play / Act One / Scene II"]
+        values(&m, r#"//token[:: = "here"] | %(::cite)"#),
+        [r#"%(cite = @("The Play"; "Act One"; "Scene II"))"#]
     );
     assert_eq!(
-        values(&m, r#"//token[:: = "Another"]::cite"#),
-        ["The Play / Act Two"]
+        values(&m, r#"//token[:: = "Another"] | %(::cite)"#),
+        [r#"%(cite = @("The Play"; "Act Two"))"#]
     );
     assert_eq!(
-        values(&m, r#"//section[::lemma = "Act Two"]::cite"#),
-        ["The Play / Act Two"]
+        values(&m, r#"//section[::lemma = "Act Two"] | %(::cite)"#),
+        [r#"%(cite = @("The Play"; "Act Two"))"#]
+    );
+    assert_eq!(
+        values(&m, r#"//section[::lemma = "The Play"] | %(::cite)"#),
+        [r#"%(cite = @("The Play"))"#]
+    );
+    assert_eq!(values(&m, "^ | %(::cite)"), ["%(cite = @())"]);
+    // every sentence: the headings', each under its own title, and
+    // the two paragraphs'
+    assert_eq!(
+        values(&m, "//sentence | %(::cite) @| unique"),
+        [
+            r#"%(cite = @("The Play"))"#,
+            r#"%(cite = @("The Play"; "Act One"))"#,
+            r#"%(cite = @("The Play"; "Act One"; "Scene II"))"#,
+            r#"%(cite = @("The Play"; "Act Two"))"#,
+        ]
+    );
+    // no milestone in the document: neither property answers
+    assert_eq!(
+        values(&m, r#"//token[:: = "here"] | %(::milestone; ::milestones)"#),
+        ["%(milestone = null; milestones = null)"]
     );
 }
 
@@ -911,40 +1497,241 @@ fn structural_cite_names_the_sections() {
 /// footnote: its body out of the prose under a `footnote` node,
 /// the callout at its offset in the block; the corpus reading
 /// tokenizes the body after the block that carries the callout
-/// (a note is part of the text), and the note cites as its
-/// callout does.
+/// (a note is part of the text), and the note reads the milestone
+/// its callout stands under.
 #[test]
 fn inline_notes_are_footnotes_not_prose() {
     let usfm = "\\id JHN\n\\c 3\n\\p\n\\v 16 For God so loved\\f + \\fr 3:16 \\ft The phrase is Greek.\\f* the world. \\v 17 God sent the Son.\n";
     let mut m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
     m.tokenize_with(None);
+    // (the text's sentence; the note's stands outside it, and reads
+    // the milestone its callout stands under)
     assert_eq!(
-        values(&m, r#"//sentence[::cite = "jhn.3.16"]::"#),
+        values(&m, r#"//sentence[::milestone = "jhn.3.16"]::"#),
+        ["For God so loved the world."]
+    );
+    assert_eq!(
+        values(&m, r#"*//sentence[::milestone = "jhn.3.16"]::"#),
         ["For God so loved the world.", "3:16 The phrase is Greek."]
     );
-    assert_eq!(values(&m, "//footnote<deixis> @| count"), ["1"]);
+    assert_eq!(values(&m, "//*<noteref>->footnote @| count"), ["1"]);
+    // (the edge leaves the token the callout follows, `loved`)
     assert_eq!(
-        values(&m, r#"//footnote<deixis>[::cite = "jhn.3.16"]::"#),
-        ["3:16 The phrase is Greek."]
+        values(
+            &m,
+            r#"//token<noteref>[::milestone = "jhn.3.16"] | %(w = ::; note = ->footnote::)"#
+        ),
+        [r#"%(w = "loved"; note = "3:16 The phrase is Greek.")"#]
     );
-    // The note's tokens follow the block's, numbered after
-    // "world." and citing as the callout does.
-    assert_eq!(values(&m, r#"//token[:: = "phrase"] @| count"#), ["1"]);
-    assert_eq!(values(&m, r#"//token[:: = "phrase"]::cite"#), ["jhn.3.16"]);
-    let n = |w: &str| {
-        values(&m, &format!(r#"//token[:: = "{w}"]:::n"#))[0]
-            .parse::<u32>()
-            .unwrap()
-    };
-    assert!(n("phrase") > n("Son"), "the note follows the block");
-    assert_eq!(values(&m, r#"//token[:: = "loved"]::cite"#), ["jhn.3.16"]);
+    // The note stands outside the tree (ruling 2026-11-27): its
+    // tokens are no part of the text's, they are counted from one
+    // inside the note, and they read the callout's milestone. (They
+    // followed the callout's block in the document's own count.) A
+    // note stands outside the tree and no section encloses it: its
+    // own `::cite`, and that of what it holds, is null (the user's
+    // words of 2026-11-27: "Note's own ::cite is null").
+    assert_eq!(values(&m, r#"//token[:: = "phrase"] @| count"#), ["0"]);
+    assert_eq!(values(&m, r#"*//token[:: = "phrase"] @| count"#), ["1"]);
+    assert_eq!(
+        values(&m, r#"*//token[:: = "phrase"] | %(::milestone; ::cite)"#),
+        [r#"%(milestone = "jhn.3.16"; cite = null)"#]
+    );
+    assert_eq!(
+        values(&m, "*//footnote | %(::milestone; ::cite)"),
+        [r#"%(milestone = "jhn.3.16"; cite = null)"#]
+    );
+    // (thirteen in the text: the book's name from the `\id` line,
+    // then the two verses' twelve)
+    assert_eq!(values(&m, "//token @| count"), ["13"]);
+    assert_eq!(values(&m, r#"//token[:: = "Son"]:::n"#), ["12"]);
+    assert_eq!(values(&m, "*//footnote//token[1]:::n"), ["1"]);
+    assert_eq!(
+        values(&m, r#"//token[:: = "loved"] | %(::milestone; ::cite)"#),
+        [r#"%(milestone = "jhn.3.16"; cite = @())"#]
+    );
     // The text level reads the same file through the same importer.
     let t = quarb_text_koine::parse_xml_as(usfm, "usfm").unwrap();
-    assert_eq!(values(&t, "//footnote<deixis> @| count"), ["1"]);
+    assert_eq!(values(&t, "//paragraph<noteref>->footnote @| count"), ["1"]);
     assert_eq!(
         values(&t, r#"//paragraph[:: *= "loved"]::"#),
         ["For God so loved the world. God sent the Son."]
     );
+}
+
+/// A callout keeps its place under every source this producer
+/// reads: the number of characters of its block's prose before it,
+/// the count of a token's offsets and of `substr` (the user's words
+/// of 2026-11-27: "The offset is necessary to show the exact location
+/// within the line or paragraph, just make sure it is the same offset
+/// that substr uses"). An inline-bodied note (USFM's `\f`) had it, in
+/// bytes; a declared deixis (TEI, FictionBook, an atrep document, a
+/// Markdown import) had none. In a lemma, a hypograph or a cell the
+/// callout still keeps none: that text is not its block's own.
+#[test]
+fn a_callout_keeps_its_place_in_characters() {
+    // each callout's edge: the note it leads to, its place, the
+    // node it leaves
+    const PLACES: &str = "//*<deixis> | .from(:name) | ->* | %(::onym; at = $-::at; $.from)";
+    // the prose of the block before the callout: under the text
+    // reading the edge leaves the block, under one that holds
+    // tokens the token the callout follows
+    const BEFORE: &str = "//*<deixis> | .t(::) | ->* | .at($-::at) | $.t | substr(..($.at))";
+    const BEFORE_LIT: &str =
+        "//*<deixis> | .t(/../..::) | ->* | .at($-::at) | $.t | substr(..($.at))";
+    // (white space the source doubles is folded before the count)
+    let tei = r#"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body>
+<p>Μῆνιν  ἄειδε<note place="foot">On the wrath.</note> θεὰ Πηληϊάδεω Ἀχιλῆος</p>
+<p>οὐλομένην<note place="foot">Accursed.</note>, ἣ μυρί᾽ Ἀχαιοῖς ἄλγε᾽ ἔθηκε</p>
+</body></text></TEI>"#;
+    let fb2 = r##"<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0" xmlns:l="http://www.w3.org/1999/xlink">
+<body><section><title><p>Глава первая</p></title>
+<p>Мой дядя<a l:href="#n1" type="note">[1]</a> самых честных правил</p>
+</section></body>
+<body name="notes"><section id="n1"><title><p>1</p></title><p>Примечание о дяде.</p></section></body>
+</FictionBook>"##;
+    let usfm =
+        "\\id JHN\n\\c 1\n\\p\n\\v 1 Ἐν ἀρχῇ\\f + \\fr 1:1 \\ft In the beginning.\\f* ἦν ὁ λόγος\n";
+    for (source, kind, places, before, word) in [
+        (
+            tei,
+            "tei",
+            vec![
+                r#"%(onym = "n1"; at = 11; from = "paragraph")"#,
+                r#"%(onym = "n2"; at = 9; from = "paragraph")"#,
+            ],
+            vec!["Μῆνιν ἄειδε", "οὐλομένην"],
+            vec!["ἄειδε", "οὐλομένην"],
+        ),
+        (
+            fb2,
+            "fb2",
+            vec![r#"%(onym = "n1"; at = 8; from = "paragraph")"#],
+            vec!["Мой дядя"],
+            vec!["дядя"],
+        ),
+        (
+            usfm,
+            "usfm",
+            vec![r#"%(onym = "note-1"; at = 7; from = "paragraph")"#],
+            vec!["Ἐν ἀρχῇ"],
+            vec!["ἀρχῇ"],
+        ),
+    ] {
+        let text = quarb_text_koine::parse_xml_as(source, kind).unwrap();
+        assert_eq!(values(&text, PLACES), places, "{kind}");
+        assert_eq!(values(&text, BEFORE), before, "{kind}");
+        let mut lit = quarb_text_koine::parse_lit_xml_as(source, kind).unwrap();
+        lit.tokenize_with(None);
+        let of_tokens: Vec<String> = places
+            .iter()
+            .map(|p| p.replace("\"paragraph\"", "\"token\""))
+            .collect();
+        assert_eq!(values(&lit, PLACES), of_tokens, "lit {kind}");
+        assert_eq!(values(&lit, BEFORE_LIT), before, "lit {kind}");
+        // the word each callout follows is the node its edge leaves,
+        // and ends where the callout stands
+        assert_eq!(values(&lit, "//*<deixis>::"), word, "lit {kind}");
+        assert_eq!(
+            values(&lit, "//*<deixis>:::end"),
+            values(&lit, "//*<deixis>->* | $-::at"),
+            "lit {kind}"
+        );
+    }
+    // an atrep document's own deixis, and one note cited twice
+    assert_eq!(
+        values(
+            &mount(),
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))"
+        ),
+        ["The emus advanced on the wheat districts."]
+    );
+    let twice = quarb_text_koine::parse_markdown(
+        "First[^1] and second[^1] in one paragraph.\n\n[^1]: The text of the note.\n",
+    )
+    .unwrap();
+    assert_eq!(
+        values(&twice, PLACES),
+        [
+            r#"%(onym = "1"; at = 5; from = "paragraph")"#,
+            r#"%(onym = "1"; at = 16; from = "paragraph")"#,
+        ]
+    );
+}
+
+/// A callout has a place wherever it stands but in a table's header
+/// (the user's ruling of 2026-11-27: "accept it for the table case,
+/// but I don't see why headings should be affected"): in a heading,
+/// in a block's hypograph, in a table's cell, counted in characters
+/// of the block's prose. The koine producer kept none there: a TEI
+/// or FictionBook heading's callout answered no `at`, and one in a
+/// hypograph or a cell was filed with none on whatever flow block
+/// stood before. A caption's and a header cell's are the table's,
+/// with no place, a header cell being no node.
+#[test]
+fn a_callout_keeps_its_place_in_a_heading_a_hypograph_and_a_cell() {
+    const EDGES: &str = "//*<deixis> | .from(:name) | ->* | %(::onym; at = $-::at; $.from)";
+    let parts = "@@@!litogramma\n\n\
+        @#() Catalogue@^(h) of ships\nSing, goddess@^(p), the wrath.\n\n\
+        @\"\nThey can face machine guns.\n\"@ An observer@^(q) said\n\n\
+        @+ Books@^(cap)\n@+=\n@+:\nTitle@^(hc)\n:+@\n@+:\nLines\n:+@\n=+@\n\
+        @+-\n@+:\nИлиада@^(c)\n:+@\n@+:\n15693\n:+@\n-+@\n+@\n#@(cat)\n\n\
+        @^\nNote h.\n^@(h)\n\n@^\nNote p.\n^@(p)\n\n@^\nNote q.\n^@(q)\n\n\
+        @^\nNote cap.\n^@(cap)\n\n@^\nNote hc.\n^@(hc)\n\n@^\nNote c.\n^@(c)\n";
+    let m = parse_str(parts, Path::new(".")).unwrap();
+    assert_eq!(
+        values(&m, EDGES),
+        [
+            r#"%(onym = "h"; at = 9; from = "section")"#,
+            r#"%(onym = "p"; at = 13; from = "paragraph")"#,
+            r#"%(onym = "q"; at = 39; from = "blockquote")"#,
+            r#"%(onym = "hc"; at = null; from = "ordered-list")"#,
+            r#"%(onym = "cap"; at = null; from = "ordered-list")"#,
+            r#"%(onym = "c"; at = 13; from = "unordered-item")"#,
+        ]
+    );
+    // the prose before each that has a place: the hypograph closes
+    // its block's prose, a cell reads with its column's name
+    assert_eq!(
+        values(
+            &m,
+            "//*<deixis> | .t(::) | ->* | .at($-::at) | [$.at != null] | $.t | substr(..($.at))"
+        ),
+        [
+            "Catalogue",
+            "Sing, goddess",
+            "They can face machine guns.\nAn observer",
+            "Title: Илиада",
+        ]
+    );
+    // with tokens the edge leaves the token the callout follows, in
+    // the heading and the cell too; a hypograph holds none
+    let mut lit = quarb_text_koine::parse_lit_str(parts, Path::new(".")).unwrap();
+    lit.tokenize_with(None);
+    assert_eq!(
+        values(
+            &lit,
+            "//*<deixis> | .from(:name) | .w(::) | ->* | [$-::at != null] | %(::onym; $.from; $.w)"
+        ),
+        [
+            r#"%(onym = "h"; from = "token"; w = "Catalogue")"#,
+            r#"%(onym = "p"; from = "token"; w = "goddess")"#,
+            r#"%(onym = "q"; from = "blockquote"; w = "They can face machine guns.
+An observer said")"#,
+            r#"%(onym = "c"; from = "token"; w = "Илиада")"#,
+        ]
+    );
+    // a heading under the two XML sources that had none
+    let tei = r#"<TEI xmlns="http://www.tei-c.org/ns/1.0"><text><body><div>
+<head>Catalogue<note place="foot">A note on the heading.</note> of ships</head>
+<p>Sing, goddess, the wrath.</p></div></body></text></TEI>"#;
+    let t = quarb_text_koine::parse_xml_as(tei, "tei").unwrap();
+    assert_eq!(
+        values(&t, EDGES),
+        [r#"%(onym = "n1"; at = 9; from = "section")"#]
+    );
+    let mut l = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
+    l.tokenize_with(None);
+    assert_eq!(values(&l, "//*<noteref>::"), ["Catalogue"]);
 }
 
 /// TEI's `<choice>` (at-aphanes' paradosis): the regularized
@@ -963,7 +1750,7 @@ fn lit_choice_keeps_the_original_beside_the_reading() {
         ["The old lady pulled her spectacles down."]
     );
     assert_eq!(
-        values(&m, "//choice | %(t = ::; ::paradosis)"),
+        values(&m, "*//choice | %(t = ::; ::paradosis)"),
         ["%(t = \"The old\"; paradosis = \"Ye olde\")"]
     );
     assert_eq!(values(&m, "//token[::paradosis]::"), ["The", "old"]);
@@ -995,15 +1782,15 @@ fn lit_tei_speech_keys_its_speaker() {
     let mut m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
     m.tokenize_with(None);
     assert_eq!(
-        values(&m, "//dialogue::lemma"),
+        values(&m, "//SPEECH::lemma"),
         ["BARNARDO.", "FRANCISCO.", "A VOICE."]
     );
     assert_eq!(
-        values(&m, "//dialogue[::prosopon]::prosopon"),
+        values(&m, "//SPEECH[::prosopon]::prosopon"),
         ["barnardo", "voice"]
     );
     assert_eq!(
-        values(&m, "//dialogue::"),
+        values(&m, "//SPEECH::"),
         ["Who’s there?", "Nay, answer me.", "Within."]
     );
     let dir = std::env::temp_dir().join(format!("quarb-sp-{}", std::process::id()));
@@ -1021,7 +1808,7 @@ fn lit_tei_speech_keys_its_speaker() {
     // Francisco by pattern, and the voice names a character the
     // table does not declare
     assert_eq!(
-        values(&m, "//dialogue | %(l = ::lemma; c = ->character::onym)"),
+        values(&m, "//SPEECH | %(l = ::lemma; c = ->character::onym)"),
         [
             "%(l = \"BARNARDO.\"; c = \"barnardo\")",
             "%(l = \"FRANCISCO.\"; c = \"francisco\")",
@@ -1252,4 +2039,258 @@ fn a_header_element_is_the_head_and_no_part_of_the_text() {
             assert_eq!(values(&m, "//paragraph @| count"), ["2"]);
         }
     }
+}
+
+/// A drama speech is a node that holds what the speech holds
+/// (the user's ruling of 2026-11-26: "all it takes is take
+/// litogramma's structure and map it directly onto the arbor
+/// model"): its paragraphs, a block stage direction inside it, a
+/// verse; its printed prefix is its lemma and out of its prose, its
+/// speaker's id (`who`) its own. The three shapes atrep's TEI import
+/// hands over: a direction inside a speech, a speech of bare lines
+/// (the verse speech), a verse between two paragraphs of one
+/// speech. (The speech was its first paragraph relabelled and the
+/// rest plain siblings; a verse speech was a `verse` with the
+/// speaker as its lemma and among its words, and its `who` fell on
+/// the next speech.)
+#[test]
+fn a_speech_holds_its_paragraphs_its_verse_and_its_directions() {
+    let tei = r##"<TEI xmlns="http://www.tei-c.org/ns/1.0">
+<text><body>
+<div type="scene"><head>SCENE IV. A plain in Denmark.</head>
+<sp who="#rosencrantz"><speaker>ROSENCRANTZ</speaker><p>Will’t please you go, my lord?</p></sp>
+<sp who="#hamlet"><speaker>HAMLET</speaker><p>I’ll be with you straight. Go a little before.</p><stage>Exeunt all but Hamlet.</stage><p>How all occasions do inform against me, And spur my dull revenge.</p></sp>
+<stage>Exit.</stage>
+<sp who="#hamlet"><speaker>HAMLET</speaker><l>To be, or not to be, that is the question:</l><l>Whether ’tis nobler in the mind to suffer</l></sp>
+<sp who="#ophelia"><speaker>OPHELIA</speaker><p>Pray you, let’s have no words of this.</p><lg><l>Tomorrow is Saint Valentine’s day,</l><l>All in the morning betime,</l></lg><p>Indeed la, I’ll make an end on’t.</p></sp>
+</div>
+</body></text></TEI>"##;
+    let m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
+    // four speeches, each with its prefix and its speaker
+    assert_eq!(
+        values(&m, "//SPEECH | %(::lemma; ::prosopon)"),
+        [
+            r#"%(lemma = "ROSENCRANTZ"; prosopon = "rosencrantz")"#,
+            r#"%(lemma = "HAMLET"; prosopon = "hamlet")"#,
+            r#"%(lemma = "HAMLET"; prosopon = "hamlet")"#,
+            r#"%(lemma = "OPHELIA"; prosopon = "ophelia")"#
+        ]
+    );
+    // what each holds, in order; the direction after the second
+    // speech stands in the scene
+    assert_eq!(
+        values(&m, "//SPEECH | (/* | :name @| join(\" \"))"),
+        [
+            "paragraph",
+            "paragraph paragraph paragraph",
+            "poetry",
+            "paragraph poetry paragraph"
+        ]
+    );
+    assert_eq!(
+        values(&m, "//SPEECH/paragraph<stage-direction>::"),
+        ["Exeunt all but Hamlet."]
+    );
+    assert_eq!(
+        values(&m, "/section/paragraph<stage-direction>::"),
+        ["Exit."]
+    );
+    // a speech's text is what it holds, the direction inside it
+    // too, and never its prefix
+    assert_eq!(
+        values(&m, "//SPEECH[2]::"),
+        [
+            "I’ll be with you straight. Go a little before.\nExeunt all but Hamlet.\nHow all \
+          occasions do inform against me, And spur my dull revenge."
+        ]
+    );
+    // the verse speech: a speech that holds a verse with no lemma
+    assert_eq!(
+        values(
+            &m,
+            "//SPEECH[3]/poetry | %(::lemma; lines = (//line @| count))"
+        ),
+        ["%(lemma = null; lines = 2)"]
+    );
+    assert_eq!(
+        values(&m, "//SPEECH[3]::"),
+        ["To be, or not to be, that is the question:\nWhether ’tis nobler in the mind to suffer"]
+    );
+    // the spoken words of a speech leave the directions out by the
+    // trait; a word answers the speech's speaker through its block
+    let mut m = m;
+    m.tokenize_with(None);
+    assert_eq!(values(&m, "//SPEECH[2]//token<word> @| count"), ["25"]);
+    assert_eq!(
+        values(
+            &m,
+            "//SPEECH[2]/paragraph<!stage-direction>//token<word> @| count"
+        ),
+        ["21"]
+    );
+    // the speaker's words by their own trait: a paragraph that wears
+    // no sim of its own, and a verse (the verse speech's, and one
+    // between two paragraphs); the directions wear theirs
+    assert_eq!(
+        values(&m, "//SPEECH | (/*<SPOKEN> | :name @| join(\" \"))"),
+        [
+            "paragraph",
+            "paragraph paragraph",
+            "poetry",
+            "paragraph poetry paragraph"
+        ]
+    );
+    assert_eq!(
+        values(&m, "//SPEECH[2]/*<SPOKEN>//token<word> @| count"),
+        ["21"]
+    );
+    assert_eq!(
+        values(&m, "//paragraph<stage-direction><SPOKEN> @| count"),
+        ["0"]
+    );
+    assert_eq!(
+        values(&m, r#"//token<word>[::prosopon = "hamlet"] @| count"#),
+        ["43"]
+    );
+    assert_eq!(
+        values(&m, r#"//token<word>[::prosopon = "ophelia"] @| count"#),
+        ["25"]
+    );
+    // the text level reads the same blocks, and leaves out what is
+    // unseen
+    let t = quarb_text_koine::parse_xml_as(tei, "tei").unwrap();
+    assert_eq!(
+        values(&t, "//SPEECH | (/* | :name @| join(\" \"))"),
+        [
+            "paragraph",
+            "paragraph paragraph paragraph",
+            "poetry",
+            "paragraph poetry paragraph"
+        ]
+    );
+    assert_eq!(
+        values(&t, "//SPEECH::lemma"),
+        ["ROSENCRANTZ", "HAMLET", "HAMLET", "OPHELIA"]
+    );
+    assert_eq!(values(&t, "//SPEECH[::prosopon] @| count"), ["0"]);
+    // (no trait from a sim is worn outside the literary reading)
+    assert_eq!(values(&t, "//*<SPOKEN> @| count"), ["0"]);
+    assert_eq!(values(&t, "//poetry[::lemma] @| count"), ["0"]);
+}
+
+/// A note's body is an aside in the stream: a chapter marker met
+/// after the paragraph that holds a footnote stands at the end of
+/// that paragraph, and leads on to the text of its chapter. (It was
+/// filed at the end of the note's body, and its edge led into the
+/// note: four of the 900 milestones of a gospel.)
+#[test]
+fn a_chapter_marker_after_a_footnote_leads_into_the_text() {
+    let usfm = "\\id JHN\n\\h John\n\\c 3\n\\p\n\\v 36 The wrath of God remains.\\f + \\fr 3:36 \\ft Or, disobeys.\\f*\n\\c 4\n\\p\n\\v 1 The Lord knew.\n";
+    let m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
+    assert_eq!(
+        values(&m, "*//web/* | %(::value; to = (->milestone::))"),
+        [
+            r#"%(value = "jhn.3"; to = "The wrath of God remains.")"#,
+            r#"%(value = "jhn.3.36"; to = "The wrath of God remains.")"#,
+            r#"%(value = "jhn.4"; to = "The Lord knew.")"#,
+            r#"%(value = "jhn.4.1"; to = "The Lord knew.")"#,
+        ]
+    );
+    assert_eq!(values(&m, "*//footnote//*[<-milestone] @| count"), ["0"]);
+    let mut m = quarb_text_koine::parse_lit_xml_as_with(usfm, "usfm", Some("web")).unwrap();
+    m.tokenize_with(None);
+    assert_eq!(
+        values(&m, "*//web/* | %(::value; to = (->milestone::))"),
+        [
+            r#"%(value = "jhn.3"; to = "The")"#,
+            r#"%(value = "jhn.3.36"; to = "The")"#,
+            r#"%(value = "jhn.4"; to = "The")"#,
+            r#"%(value = "jhn.4.1"; to = "The")"#,
+        ]
+    );
+    assert_eq!(
+        values(
+            &m,
+            r#"//token[:: = "The"] | (<-milestone::value @| join(" "))"#
+        ),
+        ["jhn.3 jhn.3.36", "jhn.4 jhn.4.1"]
+    );
+    // the note is still reached by its callout, and holds no milestone
+    assert_eq!(
+        values(
+            &m,
+            "//token->footnote | %(t = ::; n = (//token[<-milestone] @| count))"
+        ),
+        [r#"%(t = "3:36 Or, disobeys."; n = 0)"#]
+    );
+}
+
+/// A token of a stored tier (a CoNLL-U annotation's) is reached back
+/// by the spans that cover it, beside its dependents: the reverse of
+/// a span's `->token`, on the tier the source declares as on the one
+/// the reading computes.
+#[test]
+fn a_stored_tiers_token_is_reached_back_by_its_spans() {
+    let tei = r##"<TEI xmlns="http://www.tei-c.org/ns/1.0">
+<text><body>
+<p>She cried <said who="#polly">Tom</said> twice.</p>
+</body></text></TEI>"##;
+    let conllu = "# text = She cried Tom twice.\n\
+                  1\tShe\tshe\tPRON\t_\t_\t2\tnsubj\t_\t_\n\
+                  2\tcried\tcry\tVERB\t_\t_\t0\troot\t_\t_\n\
+                  3\tTom\tTom\tPROPN\t_\t_\t2\tobj\t_\t_\n\
+                  4\ttwice\ttwice\tADV\t_\t_\t2\tadvmod\t_\tSpaceAfter=No\n\
+                  5\t.\t.\tPUNCT\t_\t_\t2\tpunct\t_\t_\n\n";
+    let mut m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
+    m.annotate_conllu(conllu).unwrap();
+    assert_eq!(values(&m, "*//quotation->token::"), ["Tom"]);
+    assert_eq!(
+        values(&m, "*//quotation | %(s = (->start::); e = (->end::))"),
+        [r#"%(s = "Tom"; e = "twice")"#]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "Tom"]<-start | :name"#),
+        ["quotation"]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "Tom"]<-token | %(:name; ::prosopon)"#),
+        [r#"%(name = "quotation"; prosopon = "polly")"#]
+    );
+    assert_eq!(values(&m, "//token[<-token]::"), ["Tom"]);
+    // its dependents reach it as before
+    assert_eq!(
+        values(&m, r#"//token[:: = "cried"]<-head:: @| join(" ")"#),
+        ["She Tom twice ."]
+    );
+    assert_eq!(
+        values(&m, r#"//token[:: = "cried"]<-token @| count"#),
+        ["0"]
+    );
+}
+
+/// A span's end is the token that follows its last, as a milestone's
+/// place is: the first token of the next block where the span closes
+/// its own, and the span's own block where no token follows at all
+/// (a milestone nothing follows leads to its own block).
+#[test]
+fn a_spans_end_is_the_token_that_follows_it() {
+    let tei = r##"<TEI xmlns="http://www.tei-c.org/ns/1.0">
+<text><body>
+<p>He said <said who="#tom">“Aunt!”</said></p>
+<p>She came.</p>
+<p>And <said who="#tom">“Polly!”</said></p>
+</body></text></TEI>"##;
+    let mut m = quarb_text_koine::parse_lit_xml_as(tei, "tei").unwrap();
+    m.tokenize_with(None);
+    assert_eq!(
+        values(
+            &m,
+            "*//quotation | %(t = ::; s = (->start::); e = (->end | :name); to = (->end::))"
+        ),
+        [
+            r#"%(t = "“Aunt!”"; s = "“"; e = "token"; to = "She")"#,
+            r#"%(t = "“Polly!”"; s = "“"; e = "paragraph"; to = "And “Polly!”")"#,
+        ]
+    );
+    assert_eq!(values(&m, r#"//token[:: = "She"]<-end::"#), ["“Aunt!”"]);
 }

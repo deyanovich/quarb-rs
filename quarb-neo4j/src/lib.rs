@@ -84,6 +84,12 @@ fn parse_target(target: &str) -> Result<Target, Neo4jError> {
         Some((r, q)) => (r, Some(q)),
         None => (rest, None),
     };
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(query, &["key"]) {
+        return Err(Neo4jError::Target(quarb::target::Quoted::of(&why)));
+    }
     let (creds, rest) = match rest.rsplit_once('@') {
         Some((c, r)) => (Some(c), r),
         None => (None, rest),

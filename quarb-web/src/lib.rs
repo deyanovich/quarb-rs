@@ -305,6 +305,28 @@ impl<S: WebStore> WebAdapter<S> {
         self.page_node(t)
     }
 
+    /// The edges of page `k`'s link rows as the link axes walk them:
+    /// each under its role, to the node it lands on. A link to the
+    /// page's own fragment is kept by the stores so that it can land
+    /// on the section bearing the name; where no node bears it (or
+    /// the page is not mounted) it has nowhere to land but the page
+    /// itself, and a page is no link of its own: the stores keep no
+    /// other self-link, `<-link` never lists the page, and the degree
+    /// columns never count it. So it is no edge. (It was one: on a
+    /// site of 91 pages seven listed themselves under `->link`, by
+    /// an id their text level keeps on no node.) A page's own
+    /// canonical points at the page and stays.
+    fn landings(&self, k: PageKey, rows: &[LinkRow]) -> Vec<(String, NodeId)> {
+        let own = self.page_node(k);
+        rows.iter()
+            .filter_map(|l| {
+                let t = l.to?;
+                let at = self.landing(t, l.fragment.as_deref());
+                (t != k || at != own || l.role == "canonical").then(|| (l.role.clone(), at))
+            })
+            .collect()
+    }
+
     /// The properties of the edge `label` from `source` to `target`
     /// (a row, or a node inside one), as the source's link row
     /// carries them: the anchor text as `text`, then the rest.
@@ -1011,11 +1033,7 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                         let lrs = self.store.link_rows(k);
                         let ts: Vec<PageKey> = lrs.iter().filter_map(|l| l.to).collect();
                         self.hydrate(&ts);
-                        for l in &lrs {
-                            if let Some(t) = l.to {
-                                out.push((l.role.clone(), self.landing(t, l.fragment.as_deref())));
-                            }
-                        }
+                        out.extend(self.landings(k, &lrs));
                         for t in self.store.related(k, LinkKind::Category, LinkDir::Out) {
                             out.push(("category".to_string(), self.page_node(t)));
                         }
@@ -1032,11 +1050,7 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                         let lrs = self.store.link_rows(k);
                         let ts: Vec<PageKey> = lrs.iter().filter_map(|l| l.to).collect();
                         self.hydrate(&ts);
-                        for l in &lrs {
-                            if let Some(t) = l.to {
-                                out.push((l.role.clone(), self.landing(t, l.fragment.as_deref())));
-                            }
-                        }
+                        out.extend(self.landings(k, &lrs));
                         for t in self.store.related(k, LinkKind::Category, LinkDir::Out) {
                             out.push(("category".to_string(), self.page_node(t)));
                         }
@@ -1302,6 +1316,29 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
     /// landing rung without a host registration.
     fn document_by_ref(&self, id: &str) -> Option<NodeId> {
         self.page_for_url(id)
+    }
+
+    /// Two positions of one text stand in one page's document
+    /// (`text:span`).
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        let (page, graft, from) = self.graft_node(start)?;
+        let to = match end {
+            Some(end) => {
+                let (other, _, to) = self.graft_node(end)?;
+                if other != page {
+                    return None;
+                }
+                Some(to)
+            }
+            None => None,
+        };
+        graft.prose_between(from, start_at, to, end_at)
     }
 
     /// A page's subtree is its document (the text reading's sections

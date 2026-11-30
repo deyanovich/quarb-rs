@@ -283,11 +283,18 @@ pub enum Command {
     /// runs the body per partition of the regulae in the braces (the
     /// fold's selector, tuples included), pushing each partition's
     /// value on its members; `regs` is empty for the whole context.
+    /// `| .name@[span](body)` is the WINDOWED push (the user's ruling
+    /// of 2026-11-25), the third scope: for each thread the body is
+    /// fed that thread's neighbours within the span, reads that
+    /// thread's own capsa, and its answer is filed on that thread
+    /// alone ([`Window`]); with a selector the offsets are counted
+    /// inside the thread's partition.
     AggPush {
         name: Option<String>,
         body: Operand,
         regs: Vec<RegRef>,
         keep: bool,
+        window: Option<Window>,
     },
     /// `@| %(…)` / `@| %%(…)` — the aggregate record: the
     /// constructor's fields are bodies fed the context as a whole,
@@ -319,10 +326,10 @@ pub enum Command {
     /// bound, where `&name` splices a def at parse time. A register
     /// holding no quarq refuses.
     Splice(RegRef),
-    /// `| &$.x!` / `| &$.x#` — the held quarq applied with the
+    /// `| &$.x!` / `| &$.x!!` — the held quarq applied with the
     /// capsa windowed before the regula holding `x` (spec: Quarqs,
     /// the held quarq's appliers): `!` with the applying cursor,
-    /// `#` (`shot`) with the topic and position recorded at the
+    /// `!!` (`shot`) with the topic and position recorded at the
     /// push.
     SpliceAs { reg: RegRef, shot: bool },
     /// `@|{.g} count` — the fold by a regula (spec: The Pipeline,
@@ -396,14 +403,14 @@ pub enum Command {
     /// mode exactly like a branch projection. Refused under `@|`
     /// and `$|`: steps are per-thread.
     Nav(Branch),
-    /// `$| command` — the iteration pipe, the scope-dual of `@|`: where
+    /// `$| command` — the map pipe, the scope-dual of `@|`: where
     /// `@|` hands its command ALL topics at once (the context), `$|`
     /// hands it ONE element at a time, within the topic — per
     /// thread, threads unchanged. `$| f` maps, `$| [cond]` filters
     /// elements (`$_` = the element; a comprehension's WHERE),
     /// `$| [a..b]` slices. Null maps to null; a non-list topic is
     /// a singleton; an expanding inner command flattens.
-    Iterate(Box<Command>),
+    MapPipe(Box<Command>),
     /// `.v(body){N}` — a quantified push: the push
     /// applied to the context again and again, each round reading
     /// the previous round's values (the snapshot rule) and pushing
@@ -735,6 +742,50 @@ pub fn template_bare(name: &str) -> Option<&str> {
     name.strip_prefix('\u{2}')
 }
 
+/// A private binder's name as the reader keeps it (the user's ruling
+/// of 2026-11-25: a binder written with the fragment sigil after its
+/// dot, `.&t`, read `$.&t`, rounded `.=t` and `(.=t)`; a mark `.&m`
+/// read `$$.&m`, rounded `((=m))`): `\u{4}` and the written name.
+/// No argument invites it, and it takes a fresh name whatever the
+/// invocation spells: per expansion in a macro's template, per
+/// splice in a `def`'s body, per literal in any other quarq, where
+/// it is the quarq's local. The mark stays in the fresh name, so a
+/// private binder is known as one after it is named.
+pub const PRIVATE: char = '\u{4}';
+
+/// Whether a binder's name is a private one, at any stage.
+pub fn is_private_name(name: &str) -> bool {
+    name.contains(PRIVATE)
+}
+
+/// Whether a private binder still waits for its fresh name.
+pub fn awaits_fresh_name(name: &str) -> bool {
+    template_bare(name).unwrap_or(name).starts_with(PRIVATE)
+}
+
+/// A private binder's name as it was written, without its sigil,
+/// in a text that holds it at any stage (`\u{4}t`, or the fresh
+/// `\u{3}1\u{3}\u{4}t`, alone or after a recall's `$.`): the fresh
+/// number and the private mark out. What reflection gives for the
+/// name beside its `private` property.
+pub fn written_private(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\u{3}') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        match after.split_once('\u{3}') {
+            Some((number, tail)) if number.chars().all(|c| c.is_ascii_digit()) => rest = tail,
+            _ => {
+                out.push('\u{3}');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out.replace(PRIVATE, "")
+}
+
 /// A fresh name for a template-born binder nobody invited (design
 /// paper: renamed unless invited): `\u{3}`, the expansion's number,
 /// `\u{3}` and the written name. Consistent across one expansion,
@@ -742,6 +793,21 @@ pub fn template_bare(name: &str) -> Option<&str> {
 /// ordinalal recalls.
 pub fn fresh_name(name: &str, expansion: usize) -> String {
     format!("\u{3}{expansion}\u{3}{name}")
+}
+
+/// A binder's name as it was written, whatever stage it is held at:
+/// a template's mark, a fresh name's number and a private binder's
+/// mark off (`\u{3}1\u{3}\u{4}t` is `t`). What a record's field is
+/// called where a recall names it: `%($.&t)` is `%(t = …)`.
+pub fn written_name(name: &str) -> &str {
+    let mut rest = template_bare(name).unwrap_or(name);
+    if let Some(after) = rest.strip_prefix('\u{3}')
+        && let Some((number, tail)) = after.split_once('\u{3}')
+        && number.chars().all(|c| c.is_ascii_digit())
+    {
+        rest = tail;
+    }
+    rest.strip_prefix(PRIVATE).unwrap_or(rest)
 }
 
 /// Whether a name is a fresh one.
@@ -756,15 +822,108 @@ pub fn display_name(name: &str) -> String {
     if let Some(rest) = name.strip_prefix('\u{3}')
         && let Some((n, written)) = rest.split_once('\u{3}')
     {
+        let written = written.strip_prefix(PRIVATE).unwrap_or(written);
         return format!("{written}·{n}");
     }
-    template_bare(name).unwrap_or(name).to_string()
+    let bare = template_bare(name).unwrap_or(name);
+    bare.strip_prefix(PRIVATE).unwrap_or(bare).to_string()
+}
+
+/// Where a trait written on a value belongs: the pointer of the
+/// refusal of `::year<int>` standing where a value does. A trait
+/// declares a field where the field is made, and the refusal shows
+/// that spelling, `%(year<int> = ::year)`. (It said "cast a value
+/// with int(::year)": the type's word written as a command, and no
+/// command stands under a type's name. A text reads as a number
+/// through `| number`, which the numeric types are told of.)
+pub(crate) fn declare_the_field(read: &Operand, typing: &crate::Typing) -> String {
+    let Some(declared) = typing.declared() else {
+        return String::new();
+    };
+    let name = auto_field_name(read).map_or_else(|| "name".to_string(), display_name);
+    let numeric = matches!(
+        declared,
+        crate::ColumnType::Integer | crate::ColumnType::Float
+    );
+    format!(
+        "; declare it where the field is made, '%({name}{} = {})'{}",
+        typing.spelling(),
+        crate::syntax::unparse::operand(read),
+        if numeric {
+            " (a text reads as a number through '| number')"
+        } else {
+            ""
+        }
+    )
+}
+
+/// The window of a windowed push, `[span][condition]` (ruling
+/// 2026-11-25): the span of the neighbours' offsets, and the
+/// condition that keeps of them those it holds for, so that the body
+/// is fed these alone. The condition is read as a step's predicate
+/// is: a node read and `$_` in it are the neighbour's, a recall the
+/// thread's own.
+#[derive(Debug, Clone)]
+pub struct Window {
+    pub span: Span,
+    pub cond: Option<PredExpr>,
+}
+
+/// The neighbours a windowed push feeds its body, by their offsets
+/// from the thread in the context's order (ruling 2026-11-25).
+/// Offset 0 is the thread itself: a span holds the thread when it
+/// includes 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Span {
+    /// `[-1]` — the ONE thread at the offset, fed to the body as a
+    /// plain value: its topic the body's topic, its node the body's
+    /// node, null and nowhere at the edge (as `v[1]` is an item).
+    One(i64),
+    /// `[-1..1]`, `[..0]`, `[0..]`, `[..]` — the threads at the
+    /// offsets from the first to the last, an open end running to
+    /// the context's edge; what exists, at an edge. The body's topic
+    /// is the list of their topics (as `v[1..1]` is a list of one).
+    Range(Option<i64>, Option<i64>),
+}
+
+impl Span {
+    /// The span as written between its brackets.
+    pub fn spelling(&self) -> String {
+        let end = |e: &Option<i64>| e.map_or_else(String::new, |n| n.to_string());
+        match self {
+            Span::One(n) => n.to_string(),
+            Span::Range(a, b) => format!("{}..{}", end(a), end(b)),
+        }
+    }
+
+    /// The span a text spells, or what it should have been.
+    pub fn parse(text: &str) -> Result<Span, String> {
+        let wrong = || {
+            format!(
+                "'[{text}]' is no span: a windowed push takes the neighbours' offsets from the \
+                 thread, one ('[-1]') or a range with either end open ('[-1..1]', '[..0]', \
+                 '[0..]', '[..]'); 0 is the thread itself"
+            )
+        };
+        let offset = |t: &str| t.trim().parse::<i64>().map_err(|_| wrong());
+        let end = |t: &str| {
+            if t.trim().is_empty() {
+                Ok(None)
+            } else {
+                offset(t).map(Some)
+            }
+        };
+        match text.split_once("..") {
+            Some((a, b)) => Ok(Span::Range(end(a)?, end(b)?)),
+            None => offset(text).map(Span::One),
+        }
+    }
 }
 
 /// One command operand: a literal, a value expression evaluated
 /// per thread against its node (the key of a keyed aggregate like
-/// `sort_by(::age)`), or an offset range (`window(-2..0)`, either
-/// end optional).
+/// `sort_by(::age)`), or a range (`substr(2..4)`, `first(..3)`,
+/// either end optional).
 #[derive(Debug, Clone)]
 pub enum Arg {
     /// `${…}` where a record field or a call argument stands inside
@@ -813,8 +972,12 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     if let Operand::Invoking(inner) | Operand::Position(inner) | Operand::Driver(inner) = op {
         return auto_field_name(inner);
     }
+    // a recall by name names the field as the name was written: a
+    // private binder without its mark, a fresh name without its
+    // number (the key was the name as the engine holds it, control
+    // characters and all: `%($.&t)` in a quarq printed `%("1t" = …)`)
     if let Operand::Recall(RegRef::Named(n)) = op {
-        return Some(n);
+        return Some(written_name(n));
     }
     // `:title` — a record's field derives its name as a projection
     // does: `group(:title)`, `%(:title, 'n', 1)`; a projector
@@ -824,7 +987,8 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     }
     if let Operand::Typed { inner, .. }
     | Operand::InUnit { inner, .. }
-    | Operand::InOffset { inner, .. } = op
+    | Operand::InOffset { inner, .. }
+    | Operand::InType { inner, .. } = op
     {
         return auto_field_name(inner);
     }
@@ -841,7 +1005,7 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
         ..
     } = op
     {
-        return Some(n);
+        return Some(written_name(n));
     }
     // (a field is named by the word, as `$STEPS` names `STEPS`)
     if matches!(op, Operand::ThreadOrdinal) {
@@ -901,6 +1065,24 @@ pub fn node_item(op: &Operand) -> bool {
             node_item(inner)
         }
         _ => false,
+    }
+}
+
+impl Operand {
+    /// Whether the operand is a path that walks and projects: one
+    /// whose glued brackets and fields are read on each node it
+    /// reaches ([`Operand::RelRead`]). A projection read on the
+    /// thread's own node (`::tags[1]`) is one value, and its brackets
+    /// read inside it either way.
+    pub(crate) fn reads_each_node(&self) -> bool {
+        matches!(
+            self,
+            Operand::Rel {
+                steps,
+                projection: Some(_),
+                anchor,
+            } if !steps.is_empty() || !matches!(anchor, Anchor::Current)
+        )
     }
 }
 
@@ -1249,6 +1431,17 @@ pub enum IndexSpec {
 #[derive(Debug, Clone)]
 pub enum ProjShape {
     Value(Box<Operand>),
+    /// `/row::($.k)`, `/row::$.k`, `/row:::("ident")`: a key held
+    /// after two or three colons (the user's ruling of 2026-11-29:
+    /// "fill the gaps, including the computed key"). The colons give
+    /// the level as before a written key, 2 the property and 3 the
+    /// adapter's metadata, and the value, a text or a number, is the
+    /// key read there. After one colon the held value may be a
+    /// projector too, and stands under `Value`.
+    Key {
+        level: u8,
+        key: Box<Operand>,
+    },
     /// `#(:A; :B)`, `#(:A; :B; -i=:A)`: the columns, and the index
     /// option naming one of them (spec: The Table, "The index").
     Columns {
@@ -1325,6 +1518,35 @@ pub enum Operand {
     Row(Vec<RowItem>),
     /// Unary minus.
     Neg(Box<Operand>),
+    /// A negation written bare before an operator (`!::age > 18`,
+    /// `!::n + 1`): `!` binds to the atom after it (the user's
+    /// ruling of 2026-11-29: "Users will expect tight binding"), so
+    /// the operand is the truth value of the atom, negated, and the
+    /// operator stands between that boolean and its other side. The
+    /// run tells a comparison that opens so (`NEGATED_OPERAND`: "I
+    /// would not refuse it but give a warning"). A negation that
+    /// stands alone (`[!::ok]`) stays the condition's own, and one
+    /// written in parentheses, `(!::age) > 18`, a group: neither is
+    /// this operand, and neither is told. The second field is the
+    /// word the negation was written in where it was a word
+    /// (`.not.`), for the line that quotes it; canonical text
+    /// writes the sign.
+    Not(Box<Operand>, Option<String>),
+    /// A name written with its dollar inside an expansion's braces,
+    /// `${$.n}`, `${$.2}`, `${$col}`, `${$THREAD}`, in a string or in
+    /// a quarq: deprecated (the user's rulings of 2026-11-29:
+    /// "deprecate ${$.n}"; "There is no double $ form in the shell,
+    /// all those like "${$col}" should be deprecated"). It reads as
+    /// the operand it holds, and the run tells the form that
+    /// replaces it, once for each spelling
+    /// (`INTERPOLATION_DEPRECATED`): `written` is the expansion as
+    /// the query wrote it, `remedy` the rest of the line. Canonical
+    /// text writes the form that replaces it.
+    Doubled {
+        written: String,
+        remedy: String,
+        inner: Box<Operand>,
+    },
     /// A glued minus before a projector (`-::fare`): the
     /// descending marker on a sort key (spec: Keyed Aggregates) —
     /// the key descends whatever its type, and ascends under
@@ -1341,6 +1563,25 @@ pub enum Operand {
         base: Box<Operand>,
         shape: ProjShape,
     },
+    /// `PATH::cite[2]`, `PATH::head:year`, `PATH::tags[!= "x"][1]`
+    /// where the path is an operand (a record's field, a
+    /// parenthesized group, a call's argument, a predicate's
+    /// operand): the brackets and fields glued to what the path
+    /// projects are read on EACH node the path reaches, on that
+    /// node's own value, standing on that node (spec: Indexing a
+    /// Value; the user's ruling of 2026-11-27, "mend the bracket
+    /// before the release"). `rel` is the path, an
+    /// [`Operand::Rel`] with its projection; `reads` what follows
+    /// it, each as the command the same read is over a pipe (`|
+    /// $_[2]`, `| :year`), as the head of a query reads them. One
+    /// value a node, as the path operand itself answers: compared
+    /// one at a time, gathered as a list. The bracket after a
+    /// parenthesis, `(PATH::cite)[2]`, reads what the group
+    /// answers and is [`Operand::Index`].
+    RelRead {
+        rel: Box<Operand>,
+        reads: Vec<Command>,
+    },
     /// `REF::prop`, `REF::` — a property read through the node a
     /// value names (spec: reading through a reference, draft.191):
     /// the base's value is a node reference, or a list of them, and
@@ -1355,6 +1596,20 @@ pub enum Operand {
     /// by its bare key and read on the cursor (`%(:props...)` is what
     /// `| %` abbreviates).
     Spread(Box<Operand>),
+    /// `&::n` in a value's brackets, `::options[&::answer]` — the
+    /// dereferenced projection (spec: Indexing a Value; the user,
+    /// 2026-11-24: "we could make it work with an explicit syntax by
+    /// dereferencing the projector: ::tags[&::n]"): the projection is
+    /// read once, on the thread that holds the value, before any item
+    /// is looked at, and its number is the ordinal the brackets pick
+    /// by, a list of numbers an ordinal list. Written bare there,
+    /// `::options[::answer]`, the same projection is a flag asked of
+    /// each item. It stands in arithmetic and as a range's bound. In
+    /// a condition of the brackets it is refused ("Yes, withdraw the
+    /// condition case": a bare `::n` there reads the thread's node
+    /// already, `v[$_ = ::n]`), and so is the form at a step and
+    /// after a pipe ("Step's &: leave step form refused for now").
+    Deref(Box<Operand>),
     /// The first argument of a reducing callee (`sum(/*::n)`): the
     /// values it reaches, gathered into one list as the command's
     /// input would be (spec: Value Expressions, draft 164); one
@@ -1421,6 +1676,21 @@ pub enum Operand {
     /// offset, in minutes east of UTC, null on what is no instant;
     /// the field stays undeclared.
     InOffset { inner: Box<Operand>, minutes: i16 },
+    /// `a = ::x<int>` — a type on a read standing right of `=` in a
+    /// record (ruling 2026-11-29: "A type stands on a read"): the
+    /// value read under the type, null where it does not read, the
+    /// key undeclared. Its own variant because [`Operand::Typed`]
+    /// after a key is how the declared key, `a<int> = ::x`, is held;
+    /// anywhere else a typed read is the `Typed` it was parsed as.
+    InType {
+        inner: Box<Operand>,
+        ty: crate::ColumnType,
+        /// The read as it was written, where the operand's own text
+        /// is not it: the trait glued to the projection a path ends
+        /// in, `/row::age<int>`, is held as a read of the topic, and
+        /// what it tells (NOT_OF_TYPE) is told under `::age<int>`.
+        site: Option<String>,
+    },
     /// `base:key` — a value's provenance: the core-metadata rung
     /// after a register value or the topic, defined over the
     /// origins the value was read from (`source`, `instant`,
@@ -1525,7 +1795,7 @@ pub enum Operand {
     /// written in the same brackets counts them: at a step the nodes
     /// the step reached from one origin and the predicates to its
     /// left kept, on a value its items, after a pipe the threads.
-    /// Inside an iteration pipe's command it numbers the items. It
+    /// Inside a map pipe's command it numbers the items. It
     /// reads the nearest of these around it; with none the query is
     /// refused when it is parsed (`syntax::local_ordinal`).
     LocalOrdinal,
@@ -1620,10 +1890,10 @@ pub enum Operand {
         expr: Box<Operand>,
         commands: Vec<Command>,
     },
-    /// `v&$.f`, `v&$.f!`, `v&$.f#` — the sigil glued to a value
+    /// `v&$.f`, `v&$.f!`, `v&$.f!!` — the sigil glued to a value
     /// applies the held quarq to it (spec: Quarqs, the held quarq's
     /// recalls): the pipe form `v | &$.f` as one operand, the suffix
-    /// the recall's (`!` the closure, `#` the photograph).
+    /// the recall's (`!` the closure, `!!` the photograph).
     Apply {
         base: Box<Operand>,
         reg: RegRef,
@@ -1831,6 +2101,19 @@ pub enum CmpOp {
     NotWithin,
     /// `!>>=` — the negation of `>>=`.
     NotEncloses,
+    /// `!<` — the negation of `<` as one operator (the user's ruling
+    /// of 2026-11-29: "all comparison operators should have a
+    /// negative form as well"; `a !op b` is `!(a op b)`): true
+    /// wherever the ordering does not hold, a null on either side
+    /// and a pair with no order among those cases. So it is not
+    /// `>=`, which holds for neither.
+    NotLt,
+    /// `!<=` — the negation of `<=`.
+    NotLe,
+    /// `!>` — the negation of `>`.
+    NotGt,
+    /// `!>=` — the negation of `>=`.
+    NotGe,
 }
 
 impl CmpOp {
@@ -1853,6 +2136,49 @@ impl CmpOp {
             CmpOp::Encloses => ">>=",
             CmpOp::NotWithin => "!<<=",
             CmpOp::NotEncloses => "!>>=",
+            CmpOp::NotLt => "!<",
+            CmpOp::NotLe => "!<=",
+            CmpOp::NotGt => "!>",
+            CmpOp::NotGe => "!>=",
+        }
+    }
+
+    /// The operator that holds wherever this one does not, and the
+    /// other way: `!=` for `=`, `!>` for `>`, `>` for `!>`. (An
+    /// equality's negative is the inequality, which differs from the
+    /// negated equality on a side of several values alone.)
+    pub fn negative(self) -> CmpOp {
+        match self {
+            CmpOp::Eq => CmpOp::Ne,
+            CmpOp::Ne => CmpOp::Eq,
+            CmpOp::Lt => CmpOp::NotLt,
+            CmpOp::Le => CmpOp::NotLe,
+            CmpOp::Gt => CmpOp::NotGt,
+            CmpOp::Ge => CmpOp::NotGe,
+            CmpOp::NotLt => CmpOp::Lt,
+            CmpOp::NotLe => CmpOp::Le,
+            CmpOp::NotGt => CmpOp::Gt,
+            CmpOp::NotGe => CmpOp::Ge,
+            CmpOp::Match => CmpOp::NotMatch,
+            CmpOp::NotMatch => CmpOp::Match,
+            CmpOp::Contains => CmpOp::NotContains,
+            CmpOp::NotContains => CmpOp::Contains,
+            CmpOp::Within => CmpOp::NotWithin,
+            CmpOp::NotWithin => CmpOp::Within,
+            CmpOp::Encloses => CmpOp::NotEncloses,
+            CmpOp::NotEncloses => CmpOp::Encloses,
+        }
+    }
+
+    /// The ordering a negated ordering negates: `<` for `!<`, and
+    /// so on; `None` for every other operator.
+    pub fn negated_ordering(self) -> Option<CmpOp> {
+        match self {
+            CmpOp::NotLt => Some(CmpOp::Lt),
+            CmpOp::NotLe => Some(CmpOp::Le),
+            CmpOp::NotGt => Some(CmpOp::Gt),
+            CmpOp::NotGe => Some(CmpOp::Ge),
+            _ => None,
         }
     }
 
@@ -1875,6 +2201,10 @@ impl CmpOp {
             CmpOp::Encloses,
             CmpOp::NotWithin,
             CmpOp::NotEncloses,
+            CmpOp::NotLt,
+            CmpOp::NotLe,
+            CmpOp::NotGt,
+            CmpOp::NotGe,
         ]
         .into_iter()
         .find(|op| op.symbol() == spelling)
@@ -1998,6 +2328,12 @@ pub enum Axis {
     /// nodes outside the tree in the adapter's order. Written
     /// only as the head of a branch; it takes no reach.
     Universal,
+    /// `^\` — the metadata step: from the root to what stands beyond
+    /// it, an arbor's metadata, the nodes outside the tree that hang
+    /// on no other node (in a text a note, a scheme, a span), in the
+    /// adapter's order. It visits no node of the tree. Written only
+    /// as the head of a path, the root's anchor with it.
+    Metadata,
     /// `\` — the immediate parent.
     Parent,
     /// `\\`, `\\?`, `\\!` — ancestors at any distance.

@@ -233,7 +233,22 @@ impl AtrepAdapter {
     /// nested-englossis resolution): pass the document's directory,
     /// or `.` for stdin — the std dialektoi resolve regardless.
     pub fn parse_str(source: &str, dir: &Path) -> Result<Self, AtrepError> {
-        match atrep::check_source(source, &dir.join("<memory>.atd"))? {
+        Self::parse_named(source, &dir.join("<memory>.atd"), dir)
+    }
+
+    /// Mount the text of the document at `path`, read by the caller
+    /// (who decoded it): as [`parse_str`](Self::parse_str) on the
+    /// file's directory, and an error says where in THAT file it
+    /// stands (`essay.atd:3:1`), where `parse_str` has only
+    /// `<memory>.atd` to name.
+    pub fn parse_text_of(source: &str, path: &Path) -> Result<Self, AtrepError> {
+        Self::parse_named(source, path, path.parent().unwrap_or(Path::new(".")))
+    }
+
+    /// `named` is what an error's location reads; `dir` anchors the
+    /// resolution, and is `named`'s own directory.
+    fn parse_named(source: &str, named: &Path, dir: &Path) -> Result<Self, AtrepError> {
+        match atrep::check_source(source, named)? {
             Checked::Dialektos(_) => Err(AtrepError::NotADocument),
             Checked::Document(mut doc) => {
                 let dial = dialektos::resolve(dir, &doc.dialect_id)?;

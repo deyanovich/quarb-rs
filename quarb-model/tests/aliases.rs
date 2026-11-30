@@ -101,3 +101,48 @@ fn the_kind_leads_and_declared_traits_follow() {
         vec!["paragraph, block, first, short"]
     );
 }
+
+/// A source prunes a deep walk by the names it gave its own nodes
+/// (the text level: a scheme stands outside the tree, so no node of
+/// its name stands below any other). An alias reaches those nodes
+/// under another spelling, and the spelling may be a word the source
+/// prunes by: the walk is kept whole for it.
+#[test]
+fn an_alias_spelled_as_the_sources_own_word_keeps_the_walk() {
+    use quarb::AstAdapter;
+    use quarb_text::Block;
+    let text = || {
+        quarb_text::TextModel::build(vec![
+            Block::Heading {
+                level: 1,
+                lemma: "Ships".into(),
+            },
+            Block::Paragraph { text: "one".into() },
+            Block::Milestone {
+                scheme: "page".into(),
+                value: "2".into(),
+                at: 0,
+                genoses: Vec::new(),
+            },
+            Block::Paragraph { text: "two".into() },
+        ])
+    };
+    // the source alone: its scheme stands outside the tree, and no
+    // node of that name below a node of it
+    let alone = text();
+    assert_eq!(values(&alone, "*//page/*::value"), ["2"]);
+    assert_eq!(values(&alone, "//page @| count"), ["0"]);
+    assert!(!alone.may_hold_below(alone.root(), Some("page"), &[]));
+    assert!(alone.may_hold_below(alone.root(), Some("paragraph"), &[]));
+    assert!(alone.may_hold_below(alone.root(), None, &["scheme"]));
+    // under the alias the paragraphs answer to the word, below their
+    // section too
+    let a = ModelAdapter::new(text(), parse_model("alias page paragraph;").unwrap());
+    assert_eq!(values(&a, "//page::"), ["one", "two"]);
+    // (and the search of the whole arbor reaches them with the one
+    // the source names so)
+    assert_eq!(
+        values(&a, "*//page:name"),
+        ["paragraph", "paragraph", "page"]
+    );
+}

@@ -15,6 +15,8 @@ use std::collections::BTreeSet;
 
 /// Every construct the reflector can emit, at least once.
 const CORPUS: &[&str] = &[
+    // the dereferenced projection in a value's brackets (2026-11-24)
+    "/a/* | ::tags[&::n + 1]",
     // the three ordinals (2026-11-23): the thread's, the one among
     // the threads parentheses have in flight, and the one within a
     // condition in brackets
@@ -77,9 +79,10 @@ const CORPUS: &[&str] = &[
     "//user <=> //order[::uid = $$0::id && ::amt > $$_::limit] <=> //note[::oid = $$1::id]",
     // match captures
     "/row | [::name == (/^(\\w+), (\\w+)/)] | %(k = $1; j = $2)",
-    // window spans: closed, open-start, open-end; keyed; shift
-    "/row | ::fare @| window(-2..0, ::class) | mean @| shift(1)",
-    "/row | ::fare @| window(..0) | sum @| window(0..) | max",
+    // the windowed push's spans: closed, open-start, open-end, a
+    // single offset; under a selector; shift
+    "/row | ::fare | .k(::class) | .m@{.k}[-2..0](mean) | $.m @| shift(1)",
+    "/row | ::fare | .s@[..0](sum) | .x@[0..](max) | .p@[-1]($_)",
     // fragments reflect expanded
     "def &adults: /row[::age >= 18]; &adults @| count",
     // interpolated strings: text segments and holes
@@ -190,6 +193,23 @@ const CORPUS: &[&str] = &[
     "= #(--header=@(:zip<text>; :amount<float>)) | map(<int>; --to=:amount) | %(price<float> = :amount)",
     "= @(%(k = 1; v = 2)) | #(-i=:k) | .t | $.t[[1; 3]]:v | %(1 = $_; 2013-01-01 = 2)",
     "= 1 | ,a | $,a + 1 | %,",
+    // v6 (2026-11-25): the private binder, written `.&t` and read
+    // `$.&t`, in each of its pushes (a value's, a path's, a record's,
+    // a mark, the attaching one) and reads: the name as written,
+    // without the sigil, and the property `private`. The suffixed
+    // appliers of a held quarq, whose suffix is the property `as`
+    // (`!`, and `!!` where 0.74 wrote `#`): emitted since the
+    // appliers were built and never in this corpus.
+    "/row | .f(q(.&t(::a) | .&u($.&t + 1) | .&r%(x = $.&u) | .&m | $$.&m::a | .:&n(1) | :.&n)) | &$.f! | 1&$.f!!",
+    // v6 additive growth (2026-11-25): the windowed push,
+    // `.n@{sel}[span][cond](body)`: its span is a `span` child, the
+    // kind a window's range already is, and a single offset a span
+    // of the new kind `offset`; its condition a `filter` child
+    // before the body. With it the aggregate push's two properties
+    // that were emitted since they were built and never in this
+    // corpus: `group`, the selector of the partition (2026-11-04),
+    // and `private` (v6).
+    "/row | .g(::a) | .t@[..0](sum) | .p@[-1]($_ ?? 0) | .k@{.g}[-1..1][::a > $.g](count) | .f(q(.&s@(sum) | $.&s)) | &$.f",
     // The kinds the corpus had left out (code review, 2026-11-10):
     // chain and coalesce, the default and strict holes, desc, index,
     // pairs, pattern and its star, project, range, table, through.
@@ -212,7 +232,9 @@ const CORPUS: &[&str] = &[
 const VOCABULARY: &[(&str, &[&str])] = &[
     ("agg", &["form", "lib", "name"]),
     ("agg-expr", &["form"]),
-    ("agg-push", &["form", "name"]),
+    // v6 additive growth: `group` and `private` were emitted
+    // before the windowed push and are locked with it
+    ("agg-push", &["form", "group", "name", "private"]),
     ("agg-recall", &["form", "ref"]),
     ("agg-record", &["enriched", "form"]),
     // v1 additive growth: alt, group (2026-07-08, path patterns).
@@ -221,7 +243,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("arith", &["form", "op"]),
     // v3 additive growth: attach (2026-10-31, the attaching push
     // `.:name(body)`, spec: Attached Regulae).
-    ("attach", &["form", "name"]),
+    ("attach", &["form", "name", "private"]),
     // v1 additive growth: mark key (2026-07-11, the (name)
     // anchor); the mark-array anchor keys (2026-07-24, marks
     // symmetry: (N), (.), (@), (@name)).
@@ -258,6 +280,9 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("cond", &["form"]),
     ("context", &["form", "index"]),
     ("default", &["form"]),
+    // v5 additive growth: deref (2026-11-24, `v[&::n]`: the
+    // projection beneath).
+    ("deref", &["form"]),
     ("desc", &["form"]),
     // v1 additive growth: edge (2026-07-09, the $- accessor).
     ("edge", &["form"]),
@@ -265,7 +290,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("edges", &["form"]),
     ("expansion", &["form"]),
     ("expr", &["form"]),
-    ("expr-push", &["form", "name"]),
+    ("expr-push", &["form", "name", "private"]),
     // v4 additive growth: fact (2026-11-21, `$iter`, `$steps`,
     // `$total`: a fact of a quantifier around the read, by its
     // word and its level) and facts (`@total`, the list of the
@@ -351,7 +376,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // v1 additive growth: peer-reg (2026-09-07, the node read
     // `X:.r`; since 2026-10-31 the attached regula, the node operand
     // its child or absent for the current node).
-    ("peer-reg", &["form", "ref"]),
+    ("peer-reg", &["form", "private", "ref"]),
     ("piped", &["form"]),
     ("pipeline", &["form"]),
     // v2 additive growth: position (2026-10-18, the cursor `$$_`).
@@ -360,14 +385,19 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("predicate", &["form", "from", "kind", "to", "value"]),
     ("project", &["form", "shape"]),
     ("projection", &["form", "key", "kind", "type"]),
-    ("push", &["form", "name"]),
+    // v6 (2026-11-25): `private` on every kind that files or reads
+    // a regula by a name (push, expr-push, subcontext, record-push,
+    // attach; recall, peer-reg): present and true on a private
+    // binder, `.&t`, absent on any other. `as` on splice: the
+    // suffixed appliers' suffix.
+    ("push", &["form", "name", "private"]),
     // v2 additive growth: quarq (2026-10-23, draft 166: the `q(…)`
     // literal; its body's commands are its children).
     ("quarq", &["form", "source"]),
     ("query", &["every", "form", "outer", "role"]),
     ("range", &["form"]),
-    ("recall", &["form", "ref"]),
-    ("record-push", &["enriched", "form", "name"]),
+    ("recall", &["form", "private", "ref"]),
+    ("record-push", &["enriched", "form", "name", "private"]),
     // v2 additive growth: record-with as an operand (2026-10-20,
     // draft 162: the cursor record `_`, reflected as the record of
     // the topic and the position).
@@ -383,7 +413,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("span", &["form", "from", "kind", "to"]),
     // v2 additive growth: splice (2026-10-23, draft 166: `| &$.p`,
     // the held quarq spliced at the recall).
-    ("splice", &["form", "ref"]),
+    ("splice", &["as", "form", "ref"]),
     // v1 additive growth: spread (2026-07-11, | ... core syntax);
     // outer key added same day (| ...?, the OPTIONAL MATCH round).
     ("spread", &["form", "outer"]),
@@ -405,7 +435,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // thread has taken since the query began).
     ("steps", &["form"]),
     ("strict", &["form", "message"]),
-    ("subcontext", &["form", "name"]),
+    ("subcontext", &["form", "name", "private"]),
     ("table", &["form"]),
     ("through", &["form", "key"]),
     ("topic", &["form"]),
@@ -458,7 +488,7 @@ fn vocabulary_is_locked() {
     assert_eq!(
         corpus_inventory(),
         locked,
-        "the reflection vocabulary drifted from the v5 lock: \
+        "the reflection vocabulary drifted from the v6 lock: \
          extend the corpus/lock table && the spec's normative \
          table together, additively"
     );
@@ -506,6 +536,9 @@ fn spellings_are_locked() {
         set(&["name", "glob", "regex", "any", "dot"])
     );
     assert_eq!(collect("group", "reach"), set(&["?", "!"]));
+    // the suffixed appliers: the closure, and the frozen closure
+    // (`#` through vocabulary 5)
+    assert_eq!(collect("splice", "as"), set(&["!", "!!"]));
     assert_eq!(
         collect("projection", "kind"),
         set(&["property", "core", "adapter"])
@@ -514,12 +547,18 @@ fn spellings_are_locked() {
         collect("predicate", "kind"),
         set(&["expr", "index", "range"])
     );
-    assert_eq!(collect("span", "kind"), set(&["range"]));
+    // (`offset`: a windowed push's single offset, v6 growth)
+    assert_eq!(collect("span", "kind"), set(&["offset", "range"]));
     // the header option's list of names or projectors is one literal
     assert_eq!(
         collect("literal", "type"),
+        // (`duration`: the corpus writes `12h` and `5d3h5min`, glued
+        // literals since 2026-11-29 and spans; the reflector spelled
+        // a span's type so before, for `12_h`, which no query of the
+        // corpus wrote)
         set(&[
             "bool",
+            "duration",
             "float",
             "instant",
             "int",
@@ -539,7 +578,7 @@ fn root_carries_the_version() {
     let arbor = QueryArbor::parse("/x").unwrap();
     assert_eq!(
         arbor.metadata(arbor.root(), "vocabulary"),
-        Some(Value::Int(5))
+        Some(Value::Int(6))
     );
     assert_eq!(
         arbor.metadata(arbor.root(), "query"),

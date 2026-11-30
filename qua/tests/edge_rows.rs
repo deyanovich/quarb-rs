@@ -307,3 +307,44 @@ fn wildcards_skip_the_references_an_edge_consumed() {
         ["5"]
     );
 }
+
+/// The edges an operand's path arrived by are its thread's in the
+/// operand's pipe, as they are in a subcontext's body: `(->flight |
+/// $-::minutes @| sum)` in a record's field. (The thread of the pipe
+/// was given the arrival of the thread the operand is written on,
+/// and `$-` after the step read null: an all-null column in a table
+/// of a node's ties.)
+#[test]
+fn an_operands_pipe_reads_the_edge_its_path_crossed() {
+    let dir = fixture("operand");
+    let q = |query: &str| lines(&dir, "flights.model", query);
+    assert_eq!(
+        q("/airports/LHR | %(::code; minutes = (->flight | $-::minutes @| sum))"),
+        ["%(code = \"LHR\"; minutes = 1025)"]
+    );
+    // the subcontext's body, which answered so before
+    assert_eq!(
+        q("/airports/LHR | .m(->flight | $-::minutes @| sum) | %(::code; $.m)"),
+        ["%(code = \"LHR\"; m = 1025)"]
+    );
+    // one thread a row, each with its own edge; in a condition, and
+    // with the reached node beside the edge
+    assert_eq!(
+        q("/airports/*[(->flight | $-::minutes @| max) > 480]::code"),
+        ["LHR"]
+    );
+    assert_eq!(
+        q("/airports/LHR | (->flight | \"${$-::no} to ${::code}\" @| join(\", \"))"),
+        ["QB100 to JFK, QB102 to JFK, QB200 to CDG"]
+    );
+    // a path of no step stands where the thread stood and keeps the
+    // edge that thread arrived by
+    assert_eq!(
+        q("/airports/LHR->flight | %(::code; no = (:: | $-::no))"),
+        [
+            "%(code = \"JFK\"; no = \"QB100\")",
+            "%(code = \"JFK\"; no = \"QB102\")",
+            "%(code = \"CDG\"; no = \"QB200\")"
+        ]
+    );
+}

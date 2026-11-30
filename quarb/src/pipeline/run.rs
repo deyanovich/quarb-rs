@@ -204,6 +204,7 @@ impl RunOptions {
             .map(|l| l.as_ref())
             .or_else(|| (prefix == "graph").then_some(&crate::graph::library::GRAPH as _))
             .or_else(|| (prefix == "syntax").then_some(&crate::syntax::construct::SYNTAX as _))
+            .or_else(|| (prefix == "text").then_some(&crate::pipeline::textlib::TEXT as _))
     }
 }
 
@@ -224,6 +225,10 @@ pub(crate) struct RunState {
     /// such a path's predicates, where the predicate scope has no
     /// topic of its own.
     pub(crate) enclosing_topic: Vec<Value>,
+    /// The capsa of the thread a body started from, while a
+    /// reduction of that body is applied to no thread
+    /// ([`with_starting_capsa`]); innermost last.
+    pub(crate) starting_capsa: Vec<Vec<Reg>>,
     /// The captures of the threads whose paths are being navigated,
     /// innermost last (ruling 2026-11-10): what `$1`… and `%+`
     /// answer inside such a path's predicates where the predicate
@@ -311,6 +316,10 @@ pub(crate) struct RunState {
     /// No frame, no cost — navigation predicates and filters
     /// record nothing.
     pub(crate) reads: Vec<Origins>,
+    /// The evaluations whose notes are being recorded
+    /// ([`capture_noted`]): the depth of `reads` each records at, and
+    /// what its frame has taken so far.
+    pub(crate) note_logs: Vec<(usize, Vec<Noted>)>,
     /// The 1-based ordinal of the top-level pipeline command in
     /// progress (0 during navigation and at the branch level);
     /// the second coordinate of an origin.
@@ -390,9 +399,9 @@ impl Drop for FreshGroup {
 
 thread_local! {
     /// The ordinal of the thread whose items the command now running
-    /// is handed (the iteration pipe, ruling 2026-11-23: under `$|`
+    /// is handed (the map pipe, ruling 2026-11-23: under `$|`
     /// `$THREAD` stays the thread's and the item's number is `$ord`).
-    /// Set by `iterate_command` over the span of its command, read where
+    /// Set by `map_pipe_command` over the span of its command, read where
     /// a thread's scope is built, and set aside with the fold's group
     /// for a nested pipeline ([`fresh_group`]), whose threads are
     /// numbered in their own context. A cell of its own: the read
@@ -400,8 +409,8 @@ thread_local! {
     static ITEMS_OF: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// The ordinal of the thread whose items are being visited, where an
-/// iteration pipe's command is running.
+/// The ordinal of the thread whose items are being visited, where a
+/// map pipe's command is running.
 pub(crate) fn items_of() -> Option<usize> {
     ITEMS_OF.with(|c| c.get())
 }
@@ -480,7 +489,7 @@ pub(crate) fn with_run<R>(f: impl FnOnce(&mut RunState) -> R) -> R {
 pub(crate) struct RunGuard {
     _ambient: crate::value::ambient::AmbientGuard,
     /// What stood beside the enclosing run for its commands: the
-    /// holder of an iteration pipe's items, the ordinal base of the
+    /// holder of a map pipe's items, the ordinal base of the
     /// run of commands in progress, the base handed to the next. Set
     /// aside while this run lasts and put back when it ends: a run
     /// begun inside another (an adapter answering through the engine,
@@ -996,6 +1005,32 @@ pub(crate) fn with_enclosing_topic<X: Attachment, R>(
     out
 }
 
+/// Run `f`, a reduction inside a body that meets no thread, with the
+/// capsa of the thread the body started from in reach of
+/// [`shared_register`](crate::pipeline::commands::shared_register)
+/// (the user's ruling of 2026-11-26: a reduction that meets no
+/// thread inside a body keeps the capsa of the thread the body
+/// started from). The reduced thread holds what every thread
+/// shared, and with no thread there was nothing to take that from:
+/// its capsa was empty, and a read after it of a regula the body's
+/// thread held was UNBOUND_REGULA by the data, for the one row
+/// whose path reached nothing (`(/tags/*[:: = "c"] @| count | $_ *
+/// 100 div $.n)`).
+pub(crate) fn with_starting_capsa<R>(register: &[Reg], f: impl FnOnce() -> R) -> R {
+    with_run(|s| s.starting_capsa.push(register.to_vec()));
+    let out = f();
+    with_run(|s| {
+        s.starting_capsa.pop();
+    });
+    out
+}
+
+/// The capsa a reduction of no thread keeps, where it is applied
+/// inside a body ([`with_starting_capsa`]).
+pub(crate) fn starting_capsa() -> Option<Vec<Reg>> {
+    with_run(|s| s.starting_capsa.last().cloned())
+}
+
 /// Run `f`, a navigation a thread makes, with the thread's captures
 /// in reach of the predicates on its way, and with a capture map of
 /// its own. The captures a step's pattern comparison makes are kept
@@ -1011,16 +1046,22 @@ pub(crate) fn with_enclosing_captures<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let carried = !captures.is_empty() || !named.is_empty();
+    // (an empty map is left where it stands: there is nothing to
+    // set aside, and a new one was made and dropped at every read
+    // of a relative path)
     let outer_map = with_run(|s| {
         if carried {
             s.enclosing_captures
                 .push((captures.to_vec(), named.to_vec()));
         }
-        std::mem::take(&mut s.walk_captures)
+        (!s.walk_captures.is_empty()).then(|| std::mem::take(&mut s.walk_captures))
     });
     let out = f();
     with_run(|s| {
-        s.walk_captures = outer_map;
+        match outer_map {
+            Some(map) => s.walk_captures = map,
+            None => s.walk_captures.clear(),
+        }
         if carried {
             s.enclosing_captures.pop();
         }
@@ -1044,6 +1085,33 @@ pub(crate) fn capture<T>(f: impl FnOnce() -> T) -> (T, Origins) {
     (out, origins)
 }
 
+/// Run `f`, a test a navigation asks of a candidate node, with its
+/// reads kept out of the origins of the value the path yields
+/// (spec: Provenance of a Value, "the reads a predicate makes are
+/// not origins: a condition's test … decide which value is produced,
+/// not where it came from"). On the main path no frame is listening
+/// and nothing is done. In a path that stands inside a command a
+/// frame is, and the test's reads went into it: the title a nested
+/// path picked by `[::pages = $_]` answered with the nodes of every
+/// candidate the test was asked of, so "Odyssey" came from the
+/// Iliad's node too (lang's finding of 2026-11-26). The mark of a
+/// withheld property is not an origin and stays: a test over a
+/// property the source withheld decides the value by it.
+pub(crate) fn tested<T>(f: impl FnOnce() -> T) -> T {
+    let listening = with_run(|s| {
+        let listening = !s.reads.is_empty();
+        if listening {
+            s.reads.push(Origins::default());
+        }
+        listening
+    });
+    let out = f();
+    if listening && with_run(|s| s.reads.pop()).is_some_and(|read| read.omitted) {
+        note_omitted();
+    }
+    out
+}
+
 /// Run `f` under a frame that is dropped: a predicate's reads are
 /// tests, not origins of the value being computed.
 pub(crate) fn discard<T>(f: impl FnOnce() -> T) -> T {
@@ -1053,33 +1121,95 @@ pub(crate) fn discard<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// One thing a read frame takes: a coordinate read, origins that an
+/// inner frame had only counted, the mark of a withheld property.
+/// Every write to a frame is one of these ([`take`]), so that what an
+/// evaluation did to its frame can be recorded and done again to
+/// another ([`capture_noted`], [`replay`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Noted {
+    Read(Origin),
+    Uncounted(u32),
+    Omitted,
+}
+
+/// The innermost frame takes `noted`, if there is a frame; a
+/// recording at that frame's depth keeps it.
+fn take(s: &mut RunState, noted: Noted) {
+    let depth = s.reads.len();
+    let Some(top) = s.reads.last_mut() else {
+        return;
+    };
+    match noted {
+        Noted::Read(o) => top.insert(o),
+        Noted::Uncounted(n) => top.more = top.more.saturating_add(n),
+        Noted::Omitted => top.omitted = true,
+    }
+    if let Some((at, log)) = s.note_logs.last_mut()
+        && *at == depth
+    {
+        log.push(noted);
+    }
+}
+
+/// [`capture`], with what the frame took, one by one in order: the
+/// origins are what an empty frame holds after them, and [`replay`]
+/// does them to a frame that holds some already, which answers as if
+/// `f` had run there. (A set of origins is bounded, the first eight
+/// by name and the rest counted, so adding the captured set in one
+/// piece is not the same as taking the notes in turn.)
+pub(crate) fn capture_noted<T>(f: impl FnOnce() -> T) -> (T, Origins, Vec<Noted>) {
+    with_run(|s| {
+        s.reads.push(Origins::default());
+        let depth = s.reads.len();
+        s.note_logs.push((depth, Vec::new()));
+    });
+    let out = f();
+    let (origins, notes) = with_run(|s| {
+        let notes = s.note_logs.pop().map(|(_, n)| n).unwrap_or_default();
+        (s.reads.pop().unwrap_or_default(), notes)
+    });
+    (out, origins, notes)
+}
+
+/// The innermost frame takes the notes of a recorded evaluation.
+pub(crate) fn replay(notes: &[Noted]) {
+    with_run(|s| {
+        for n in notes {
+            take(s, *n);
+        }
+    });
+}
+
 /// Record a node read into the innermost frame, if any.
 pub(crate) fn note(position: Position) {
     with_run(|s| {
         let command = s.command;
-        if let Some(top) = s.reads.last_mut() {
-            top.insert(Origin {
-                position,
-                command: command,
-            });
-        }
+        take(s, Noted::Read(Origin { position, command }));
     });
 }
 
 /// A value being read came from a property the source withheld
 /// (spec: omitted data): the capture carries the mark.
 pub(crate) fn note_omitted() {
-    with_run(|s| {
-        if let Some(top) = s.reads.last_mut() {
-            top.omitted = true;
-        }
-    });
+    with_run(|s| take(s, Noted::Omitted));
 }
-/// Record a value's origins into the innermost frame, if any.
+/// Record a value's origins into the innermost frame, if any: each
+/// of its coordinates in turn, then its count of the rest and its
+/// mark (what [`Origins::union`] does).
 pub(crate) fn note_all(o: &Origins) {
     with_run(|s| {
-        if let Some(top) = s.reads.last_mut() {
-            top.union(o);
+        if s.reads.is_empty() {
+            return;
+        }
+        for k in &o.known {
+            take(s, Noted::Read(*k));
+        }
+        if o.more > 0 {
+            take(s, Noted::Uncounted(o.more));
+        }
+        if o.omitted {
+            take(s, Noted::Omitted);
         }
     });
 }
@@ -1147,7 +1277,12 @@ pub(crate) fn gate(query: &Query, run: &RunOptions) -> crate::Result<()> {
             }
             crate::pipeline::library::check(lib, name, &call, agg)
                 .map_err(crate::QuarbError::unsupported)?;
-        } else if run.environment(prefix).is_none() {
+        } else if let Some(env) = run.environment(prefix) {
+            // a mounted directory of programs has the program before
+            // anything runs, as the alias is mounted before anything
+            // runs
+            env.known(name)?;
+        } else {
             // Not a linked library either: the same refusal names
             // the mount, which is the opt-in a user can grant; a
             // library's absence is the build's.

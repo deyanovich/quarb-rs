@@ -94,15 +94,9 @@ pub struct AzlAdapter {
 /// A KQL timespan for `since=` durations: `30m` → `PT30M`,
 /// `2d` → `P2D`.
 fn kql_ago(s: &str) -> Option<String> {
-    let (num, unit) = s.split_at(s.len().checked_sub(1)?);
-    let n: u64 = num.parse().ok()?;
-    Some(match unit {
-        "s" => format!("{n}s"),
-        "m" => format!("{n}m"),
-        "h" => format!("{n}h"),
-        "d" => format!("{n}d"),
-        _ => return None,
-    })
+    // (a KQL timespan literal: a span written as digits and one of
+    // s, m, h, d goes as written, other span text in seconds)
+    quarb_logs::service_span(s)
 }
 
 struct Target {
@@ -126,6 +120,15 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>), AzlError> {
     };
     if workspace.is_empty() {
         return Err(AzlError::Target(quarb::target::Quoted::of(target)));
+    }
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(
+        query,
+        &["endpoint", "filter", "limit", "since", "table", "until"],
+    ) {
+        return Err(AzlError::Target(quarb::target::Quoted::of(&why)));
     }
     let param = |k: &str| {
         query.and_then(|q| {
@@ -153,7 +156,7 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>), AzlError> {
         && parse_iso(s).is_none()
     {
         return Err(AzlError::Target(quarb::target::Quoted::of(&format!(
-            "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
+            "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
         ))));
     }
     let until = param("until");

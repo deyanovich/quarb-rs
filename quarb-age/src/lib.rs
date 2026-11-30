@@ -43,6 +43,32 @@ fn api<E: std::fmt::Display>(e: E) -> AgeError {
     AgeError::Api(e.to_string())
 }
 
+/// A client error in the server's own words. For an error the server
+/// sent, the client displays the two words "db error" and keeps the
+/// sentence behind them: a refused statement read "age: listing
+/// label Person: age: db error", with nothing of what PostgreSQL
+/// said (lang's finding of 2026-11-29, on AGE 1.8.0).
+fn server(e: tokio_postgres::Error) -> AgeError {
+    AgeError::Api(match e.as_db_error() {
+        Some(said) => said.message().to_string(),
+        None => e.to_string(),
+    })
+}
+
+/// The order a label's vertices are listed in: by the key's first
+/// property that is there, else by the vertex's id, as a text. The
+/// id stood bare beside the properties, `coalesce(m.name, id(m))`,
+/// and AGE 1.8.0 refuses that mix ("cannot cast agtype string to
+/// type graphid"), so every query over a keyed graph was refused
+/// there.
+fn listing_order(key: &[String]) -> String {
+    if key.is_empty() {
+        return "id(m)".to_string();
+    }
+    let props: Vec<String> = key.iter().map(|k| format!("m.{}", bt(k))).collect();
+    format!("coalesce({}, toString(id(m)))", props.join(", "))
+}
+
 /// A parsed `age://` target.
 #[derive(Debug, PartialEq)]
 struct Target {
@@ -62,6 +88,12 @@ fn parse_target(target: &str) -> Result<Target, AgeError> {
         Some((r, q)) => (r, Some(q)),
         None => (rest, None),
     };
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(query, &["key"]) {
+        return Err(AgeError::Target(quarb::target::Quoted::of(&why)));
+    }
     let (creds, rest) = match rest.rsplit_once('@') {
         Some((c, r)) => (Some(c), r),
         None => (None, rest),
@@ -210,7 +242,7 @@ impl AgeAdapter {
                     .await?;
                 Ok::<_, tokio_postgres::Error>(client)
             })
-            .map_err(api)?;
+            .map_err(server)?;
         let adapter = AgeAdapter {
             edge_cache: Default::default(),
             rt,
@@ -292,7 +324,7 @@ impl AgeAdapter {
         let messages = self
             .rt
             .block_on(self.client.simple_query(sql))
-            .map_err(api)?;
+            .map_err(server)?;
         Ok(messages
             .into_iter()
             .filter_map(|m| match m {
@@ -419,12 +451,7 @@ impl AstAdapter for AgeAdapter {
             Kind::Entity { .. } => return Vec::new(),
             Kind::Label { index } => self.labels[*index].clone(),
         };
-        let order = if self.key.is_empty() {
-            "id(m)".to_string()
-        } else {
-            let props: Vec<String> = self.key.iter().map(|k| format!("m.{}", bt(k))).collect();
-            format!("coalesce({}, id(m))", props.join(", "))
-        };
+        let order = listing_order(&self.key);
         let stmt = format!("MATCH (m:{}) RETURN m ORDER BY {order}", bt(&label));
         // A failed listing is refused and left uncached.
         let rows = match self.cypher(&stmt, 1) {
@@ -567,6 +594,19 @@ impl AstAdapter for AgeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keyed_listing_orders_by_the_key_and_then_the_id_as_a_text() {
+        assert_eq!(listing_order(&[]), "id(m)");
+        assert_eq!(
+            listing_order(&["name".to_string()]),
+            "coalesce(m.`name`, toString(id(m)))"
+        );
+        assert_eq!(
+            listing_order(&["name".to_string(), "code".to_string()]),
+            "coalesce(m.`name`, m.`code`, toString(id(m)))"
+        );
+    }
 
     #[test]
     fn target_forms() {

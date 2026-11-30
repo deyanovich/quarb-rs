@@ -428,7 +428,14 @@ impl AstAdapter for CsvAdapter {
             container: "/row".to_string(),
             properties: Some(self.columns.clone()),
             labels: None,
+            ..Default::default()
         })
+    }
+
+    /// The header declares the rows' surface: the file's root is no
+    /// member, and what it lacks is no evidence.
+    fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
+        false
     }
 
     fn row_text(&self, node: NodeId, f: &mut dyn FnMut(&[&str])) -> bool {
@@ -848,7 +855,14 @@ impl AstAdapter for CsvStream {
             container: "/row".to_string(),
             properties: Some(self.columns.clone()),
             labels: None,
+            ..Default::default()
         })
+    }
+
+    /// The header declares the rows' surface: the file's root is no
+    /// member, and what it lacks is no evidence.
+    fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
+        false
     }
 
     /// The row's cells from the record as parsed, borrowed — the

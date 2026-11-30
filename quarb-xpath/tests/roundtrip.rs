@@ -173,8 +173,11 @@ fn index_predicates() {
 fn text_is_the_immediate_text_runs() {
     let tr = |x: &str| quarb_xpath::translate(x).unwrap();
     assert_eq!(tr("//p/text()").query, "//p:::texts | ...");
+    // (a union of such paths has no one walk: under `--lenient`)
     assert_eq!(
-        tr("//title/text() | //chapter/@id").query,
+        quarb_xpath::translate_lenient("//title/text() | //chapter/@id")
+            .unwrap()
+            .query,
         "//title:::texts || //chapter::id | ..."
     );
     assert_eq!(tr("count(//p/text())").query, "//p:::texts | ... @| count");

@@ -68,20 +68,56 @@ fn same(dir: &Path, q: &str) -> Vec<String> {
 #[test]
 fn two_columns_compared_answer_as_the_scan() {
     let dir = fixture("columns");
-    // over text columns the engine's comparison is no SQL comparison
+    // two TEXT columns compared are the plan's: the engine compares
+    // two texts as texts (the rule of 2026-11-29) and so does the
+    // database, where it compares them exactly. A predicate and a
+    // join's key alike. (Both columns were held to numbers, the old
+    // engine's reading of two texts, and every one of these stayed
+    // with the scan: TYPE_NOT_PUSHED.)
+    for (q, sql) in [
+        (
+            "/t/*[::a = ::b]::id",
+            "SELECT id FROM t WHERE (a = b OR (a IS NULL AND b IS NULL)) ORDER BY t.id",
+        ),
+        (
+            "/t/*[::a != ::b]::id",
+            "SELECT id FROM t WHERE (a <> b OR (a IS NULL AND b IS NOT NULL) OR (a IS NOT NULL \
+             AND b IS NULL)) ORDER BY t.id",
+        ),
+        (
+            "/t/*[::a < ::b]::id",
+            "SELECT id FROM t WHERE a < b ORDER BY t.id",
+        ),
+        (
+            "/t/*[::a > ::b]::id",
+            "SELECT id FROM t WHERE a > b ORDER BY t.id",
+        ),
+        (
+            "/t/*[::a <= ::b]::id",
+            "SELECT id FROM t WHERE a <= b ORDER BY t.id",
+        ),
+        (
+            "/t/* <=>* /u/*[::code = $$0::a] | %(t = ::id; u = $$1::id)",
+            "SELECT t.id AS t, u.id AS u FROM t JOIN u ON u.code = t.a ORDER BY t.id, u.id",
+        ),
+    ] {
+        assert_eq!(
+            same(&dir, q),
+            [format!("info PUSHED (query): pushdown: {sql}")],
+            "{q}"
+        );
+    }
+    // a text column against a numeric one stays with the scan: the
+    // engine reads the text as the number it stands beside, and the
+    // database compares the column as the text it holds. So does a
+    // text column the database does not compare exactly (NOCASE).
     for q in [
-        "/t/*[::a = ::b]::id",
-        "/t/*[::a != ::b]::id",
-        "/t/*[::a < ::b]::id",
-        "/t/*[::a > ::b]::id",
-        "/t/*[::a <= ::b]::id",
-        // a text column against a numeric one
         "/t/*[::a = ::n]::id",
         "/t/*[::a > ::n]::id",
         "/t/*[::b >= ::n]::id",
-        // a join by a text key, and by a text key against a number
-        "/t/* <=>* /u/*[::code = $$0::a] | %(t = ::id; u = $$1::id)",
         "/t/* <=>* /u/*[::code = $$0::n] | %(t = ::id; u = $$1::id)",
+        "/folded/*[::name = ::other]::id",
+        "/plain/* <=>* /folded/*[::name = $$0::name] | %(p = ::id; f = $$1::id)",
     ] {
         let lines = same(&dir, q);
         assert!(
@@ -94,12 +130,12 @@ fn two_columns_compared_answer_as_the_scan() {
     // told for the whole plan and for the partial one, which is
     // held to the same catalog
     assert_eq!(
-        same(&dir, "/t/*[::a = ::b]::id"),
+        same(&dir, "/t/*[::a = ::n]::id"),
         [
-            "info TYPE_NOT_PUSHED (query): the comparison on a, b would follow the \
+            "info TYPE_NOT_PUSHED (query): the comparison on a, n would follow the \
              column's type where the scan follows the value; scanning",
-            "info TYPE_NOT_PUSHED (prefilter): the comparison on a, b would follow the \
-             column's type where the scan follows the value; scanning"
+            "info TYPE_NOT_PUSHED (prefilter): the comparison on a, n would follow the \
+             column's type where the scan follows the value; scanning",
         ]
     );
     // two numeric columns are the plan's, as before
@@ -123,11 +159,22 @@ fn two_columns_compared_answer_as_the_scan() {
             "{q}"
         );
     }
-    // a condition the partial plan would send ahead is held to the
-    // same: two text columns are not compared in a prefilter either
+    // a condition the partial plan sends ahead is held to the same:
+    // two text columns are compared in a prefilter as in the whole
+    // plan, and a text column against a numeric one in neither
     let lines = same(&dir, "/t/*[::a < ::b] @| [2] | ::id");
     assert!(
-        !lines.iter().any(|l| l.contains("partial pushdown")),
+        lines.iter().any(|l| l
+            == "info PUSHED (prefilter): partial pushdown: WHERE a < b on t; the rest scans the \
+                filtered set"),
+        "{lines:?}"
+    );
+    let lines = same(&dir, "/t/*[::a < ::n] @| [2] | ::id");
+    assert!(
+        !lines.iter().any(|l| l.contains("partial pushdown"))
+            && lines
+                .iter()
+                .any(|l| l.starts_with("info TYPE_NOT_PUSHED (prefilter): the comparison on a, n")),
         "{lines:?}"
     );
 }

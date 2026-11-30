@@ -196,6 +196,7 @@ mod tests {
             value,
             base: "m".into(),
             written: Some((written.0, written.1.into())),
+            glued: false,
         }
     }
 

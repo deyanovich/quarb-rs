@@ -130,6 +130,25 @@ impl QueryArbor {
         props: Vec<(String, Value)>,
         parent: Option<usize>,
     ) -> usize {
+        // A private binder (ruling 2026-11-25: `.&t`, read `$.&t`)
+        // reflects under the name it was written with, without the
+        // sigil and without the fresh number it runs under, and says
+        // so in a property of its own, `private`: a push of any
+        // kind, a mark, a read.
+        let mut props = props;
+        let mut private = false;
+        for (key, value) in props.iter_mut() {
+            if (key == "name" || key == "ref")
+                && let Value::Str(text) = value
+                && crate::syntax::ast::is_private_name(text)
+            {
+                *text = crate::syntax::ast::written_private(text);
+                private = true;
+            }
+        }
+        if private {
+            props.push(("private".to_string(), Value::Bool(true)));
+        }
         let id = self.nodes.len();
         self.nodes.push(RNode {
             name: name.map(str::to_string),
@@ -770,6 +789,14 @@ impl QueryArbor {
                 let id = self.intern(Some("neg"), Vec::new(), Some(parent));
                 self.walk_operand(inner, id);
             }
+            // the bare negation before an operator: the `not` a
+            // condition's own negation reflects as, over the atom
+            Operand::Not(inner, _) => {
+                let id = self.intern(Some("not"), Vec::new(), Some(parent));
+                self.walk_operand(inner, id);
+            }
+            // a deprecated doubled form is the operand it reads
+            Operand::Doubled { inner, .. } => self.walk_operand(inner, parent),
             Operand::Desc(inner) => {
                 let id = self.intern(Some("desc"), Vec::new(), Some(parent));
                 self.walk_operand(inner, id);
@@ -803,6 +830,15 @@ impl QueryArbor {
                             .chain(index.iter().map(|b| &**b))
                             .collect(),
                     ),
+                    // a key held after two or three colons: the shape
+                    // says the level, the key stands beneath
+                    crate::syntax::ast::ProjShape::Key { level, key } => (
+                        match level {
+                            2 => "property-key",
+                            _ => "metadata-key",
+                        },
+                        vec![&**key],
+                    ),
                     crate::syntax::ast::ProjShape::Value(v) => (
                         match &**v {
                             Operand::List(_) => "list",
@@ -833,6 +869,11 @@ impl QueryArbor {
             }
             // the gathering is the callee's input reading, no node
             Operand::Gathered(inner) => self.walk_operand(inner, parent),
+            // `&::n` in a value's brackets: the projection beneath
+            Operand::Deref(inner) => {
+                let id = self.intern(Some("deref"), Vec::new(), Some(parent));
+                self.walk_operand(inner, id);
+            }
             Operand::Group(e) => {
                 let id = self.intern(Some("parens"), Vec::new(), Some(parent));
                 self.walk_pred_expr(e, id);
@@ -913,6 +954,10 @@ impl QueryArbor {
             Operand::InOffset { inner, minutes } => {
                 self.walk_typed(inner, crate::value::offset_spelling(*minutes), parent);
             }
+            // a type on a read as a value: its `type` the type's word
+            Operand::InType { inner, ty, .. } => {
+                self.walk_typed(inner, ty.word(), parent);
+            }
             Operand::ValueMeta { base, key } => {
                 // `:%provenance` / `:@origin`: the shape sigil and
                 // the key apart.
@@ -949,9 +994,22 @@ impl QueryArbor {
                     self.walk_operand(item, id);
                 }
             }
-            Operand::Index { base, .. } => {
+            Operand::Index { base, rows, cols } => {
                 let id = self.intern(Some("index"), Vec::new(), Some(parent));
                 self.walk_operand(base, id);
+                // The brackets themselves do not reflect (an ordinal,
+                // a range, a condition: the node says only that the
+                // value is indexed). An expression that holds a
+                // dereferenced projection does, beneath the index
+                // after its base: `v[&::n + 1]` is the arithmetic
+                // over the `deref`, the projection beneath that.
+                for spec in std::iter::once(rows).chain(cols.as_ref()) {
+                    if let crate::syntax::ast::IndexSpec::Expr(e) = spec
+                        && crate::pipeline::operand::holds_deref(e)
+                    {
+                        self.walk_operand(e, id);
+                    }
+                }
             }
             Operand::Coalesce { left, right } => {
                 let id = self.intern(Some("coalesce"), Vec::new(), Some(parent));
@@ -1047,6 +1105,15 @@ impl QueryArbor {
                 self.walk_operand(expr, id);
                 for st in commands {
                     self.walk_command(st, id);
+                }
+            }
+            // a path with reads glued to its projection: the path,
+            // and after it the reads, as the head of a query reflects
+            // them (its branch, then the commands on what it projects)
+            Operand::RelRead { rel, reads } => {
+                self.walk_operand(rel, parent);
+                for read in reads {
+                    self.walk_command(read, parent);
                 }
             }
             // Children in document order: condition, then, else.
@@ -1342,12 +1409,17 @@ impl QueryArbor {
                 self.walk_operand(expr, id);
             }
             Command::AggPush {
-                name, body, regs, ..
+                name,
+                body,
+                regs,
+                window,
+                ..
             } => {
                 let mut props = Vec::new();
                 if let Some(n) = name {
                     props.push(("name".to_string(), Value::Str(n.clone())));
                 }
+
                 // per partition: the selector as written, as the fold
                 // reflects its own
                 if !regs.is_empty() {
@@ -1357,6 +1429,38 @@ impl QueryArbor {
                     ));
                 }
                 let id = self.intern(Some("agg-push"), props, Some(parent));
+                // The windowed push: its span and its condition are
+                // children before the body. The span is the kind the
+                // retired `@| window(-1..1)` had for its range: `from`
+                // and `to`, an open end absent. A single offset is a
+                // span of the kind `offset`, both its ends the offset:
+                // the body is fed one neighbour as a value, not a
+                // list of one.
+                if let Some(w) = window {
+                    use crate::syntax::ast::Span;
+                    let (kind, from, to) = match w.span {
+                        Span::One(k) => ("offset", Some(k), Some(k)),
+                        Span::Range(a, b) => ("range", a, b),
+                    };
+                    let mut props = vec![
+                        (
+                            "form".to_string(),
+                            Value::Str(format!("[{}]", w.span.spelling())),
+                        ),
+                        ("kind".to_string(), Value::Str(kind.to_string())),
+                    ];
+                    if let Some(f) = from {
+                        props.push(("from".to_string(), Value::Int(f)));
+                    }
+                    if let Some(t) = to {
+                        props.push(("to".to_string(), Value::Int(t)));
+                    }
+                    self.intern(Some("span"), props, Some(id));
+                    if let Some(cond) = &w.cond {
+                        let filter = self.intern(Some("filter"), Vec::new(), Some(id));
+                        self.walk_pred_expr(cond, filter);
+                    }
+                }
                 self.walk_operand(body, id);
             }
             Command::AggRecord { call, enriched } => {
@@ -1407,8 +1511,9 @@ impl QueryArbor {
                     Some(parent),
                 );
             }
-            // `| &$.p!` / `| &$.p#` — the suffixed appliers: the
-            // splice kind with the suffix as spelled
+            // `| &$.p!` / `| &$.p!!` — the suffixed appliers: the
+            // splice kind with the suffix as spelled (`!!` was `#`
+            // through vocabulary 5)
             Command::SpliceAs { reg: r, shot } => {
                 self.intern(
                     Some("splice"),
@@ -1416,7 +1521,7 @@ impl QueryArbor {
                         ("ref".to_string(), Value::Str(reg_spelling(r))),
                         (
                             "as".to_string(),
-                            Value::Str(if *shot { "#" } else { "!" }.to_string()),
+                            Value::Str(if *shot { "!!" } else { "!" }.to_string()),
                         ),
                     ],
                     Some(parent),
@@ -1449,16 +1554,22 @@ impl QueryArbor {
                 };
                 self.intern(Some("spread"), props, Some(parent));
             }
-            Command::Iterate(inner) => {
+            Command::MapPipe(inner) => {
                 let id = self.intern(Some("map"), Vec::new(), Some(parent));
                 self.walk_command(inner, id);
             }
             // `@|{.g} count` — the fold by a regula: the command's own
             // node, with the selector as written under `group` (null,
             // absent, for the global fold)
+            // The fold is its command's node, with the selector in
+            // `group`. The node's form is the fold's own text, the
+            // selector in it (`@|{.k} count`): the command beneath
+            // is walked without its own stamp, which gave the node
+            // the text after a bare pipe, `@| count`, and the form a
+            // macro splices back lost the partition.
             Command::Fold { regs, command } => {
                 let first = self.nodes.len();
-                self.walk_command(command, parent);
+                self.walk_command_inner(command, parent);
                 if let Some(node) = self.nodes.get_mut(first) {
                     node.props.push((
                         "group".to_string(),
@@ -2180,6 +2291,15 @@ impl AstAdapter for ExpansionAdapter<'_> {
         Some(surface)
     }
 
+    fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+        // the data's own answer; the reflection's nodes declare
+        // nothing
+        match self.untag(node).filter(|_| Self::is_data(node)) {
+            Some(real) => self.data.judged_by_the_run(real, name),
+            None => true,
+        }
+    }
+
     fn resolve(&self, node: NodeId, property: &str, hint: Option<&str>) -> Option<NodeId> {
         if Self::is_data(node) {
             return self
@@ -2273,6 +2393,7 @@ fn axis_spelling(a: &Axis) -> String {
         Axis::Descendant(Reach::Proximal) => "//?".to_string(),
         Axis::Descendant(Reach::Distal) => "//!".to_string(),
         Axis::Universal => "*//".to_string(),
+        Axis::Metadata => "^\\".to_string(),
         Axis::Parent => "\\".to_string(),
         Axis::Ancestor(Reach::All) => "\\\\".to_string(),
         Axis::Ancestor(Reach::Proximal) => "\\\\?".to_string(),
@@ -2530,7 +2651,7 @@ impl AstAdapter for QueryArbor {
                 // within a version; a break would bump it). Version 5
                 // with 0.74 (ruling 2026-11-24): `leaf` left `step`
                 // when the leaf anchor was retired.
-                "vocabulary" => Some(Value::Int(5)),
+                "vocabulary" => Some(Value::Int(6)),
                 _ => None,
             };
         }
@@ -2584,6 +2705,136 @@ fn collect_usage(arbor: &QueryArbor) -> RegUsage {
         }
     }
     u
+}
+
+/// A step of the query that asks for a node by a name its kind no
+/// longer bears is told the name it bears now (KIND_RENAMED; the
+/// user's ruling of 2026-11-26: "A note for the old name. Where a
+/// text reading is asked for a node named `dialogue`, the engine
+/// says the drama speech is `speech` since 0.75"). The query of a
+/// 0.74 user, `//dialogue @| count`, answered 0 in silence where it
+/// had answered 1137.
+///
+/// Asked once, after the run: what the source's root answers under
+/// [`KINDS_RENAMED`](crate::adapter::KINDS_RENAMED), against the
+/// literal names of the query's steps, and against the traits its
+/// steps filter by, wherever they stand in it. A
+/// source that renamed nothing costs one metadata read. The answer
+/// of the run is untouched: no node bears the old name, so the step
+/// matched nothing. Several sources under one root answer nothing
+/// here (the root is none of them), and are not told.
+///
+/// A step so named that REACHED a node is not told: the name is a
+/// right one there, a folder named `verse` under `corpus:shelf`, a
+/// `verse` key of a JSON file mounted beside a scripture (`verse`
+/// became an old name with `poetry`, and the note was told on both,
+/// `--fail-on-warning` failing a query that was right). The query's
+/// own path is walked again as far as the step ([`own_steps_reached`]);
+/// a step that stands only inside a predicate or a sub-query is told
+/// from the query's words, as every step was.
+pub(crate) fn kinds_renamed(q: &Query, adapter: &impl AstAdapter, run: &crate::Run) {
+    let Some(Value::Record(renamed)) =
+        adapter.metadata(adapter.root(), crate::adapter::KINDS_RENAMED)
+    else {
+        return;
+    };
+    let mut a = scratch_arbor();
+    a.walk_query(q, 0, None);
+    for (was, now) in renamed.iter() {
+        // A key in angle brackets is a trait no node of the source
+        // wears any more (`<dangling>` in a text reading, the user's
+        // ruling of 2026-11-27): a step that filters by it, negated
+        // or not, is told as a step that names an old kind is.
+        let old_trait = was.strip_prefix('<').and_then(|w| w.strip_suffix('>'));
+        let asks = |n: &&RNode| match old_trait {
+            Some(t) => {
+                n.name.as_deref() == Some("trait")
+                    && matches!(
+                        node_prop(n, "alts"),
+                        Some(Value::List(alts)) if alts.iter().any(
+                            |v| matches!(v, Value::Str(s) if s.trim_start_matches('!') == t)
+                        )
+                    )
+            }
+            None => {
+                n.name.as_deref() == Some("step")
+                    && matches!(node_prop(n, "matcher"), Some(Value::Str(m)) if m == was)
+            }
+        };
+        let asked = a.nodes.iter().filter(asks).count();
+        // (a trait is worn or not by the nodes a step reached: there
+        // is no walk to take again for it)
+        let reached = old_trait.is_none() && own_steps_reached(q, adapter, run, was, asked);
+        if asked > 0 && !reached {
+            crate::value::ambient::record_warning(
+                crate::diagnostic::KIND_RENAMED,
+                &match old_trait {
+                    Some(_) => format!("//*{was}"),
+                    None => format!("//{was}"),
+                },
+                // (the reading's own sentence: it says of whose nodes
+                // it speaks, and another source under the same root
+                // may well have a node of that name)
+                now.to_string(),
+            );
+        }
+    }
+}
+
+/// Whether every step of `q` named `was` stands on the query's own
+/// path and reached a node there: the path walked again from where
+/// it starts as far as that step, the step by its name alone (its
+/// traits and predicates filter what the name reached). `asked` is
+/// how many steps of the query bear the name, wherever they stand:
+/// with one of them off the path the answer is no. The walk is a
+/// run of its own beside the one that ended, and what it raises is
+/// dropped.
+fn own_steps_reached(
+    q: &Query,
+    adapter: &impl AstAdapter,
+    run: &crate::Run,
+    was: &str,
+    asked: usize,
+) -> bool {
+    // (a correlated query's path reads its correlations: not a walk
+    // to take apart)
+    if asked == 0 || !q.correlations.is_empty() {
+        return false;
+    }
+    let mut own = 0;
+    for branch in &q.branches {
+        for (at, elem) in branch.steps.iter().enumerate() {
+            let PathElem::Step(step) = elem else { continue };
+            if !matches!(&step.matcher, Matcher::Name(name) if name == was) {
+                continue;
+            }
+            own += 1;
+            let mut steps = branch.steps[..=at].to_vec();
+            if let Some(PathElem::Step(last)) = steps.last_mut() {
+                last.traits.clear();
+                last.predicates.clear();
+            }
+            let mut walk = q.clone();
+            walk.pipeline.clear();
+            walk.join_at = 0;
+            walk.branches = vec![Branch {
+                steps,
+                projection: None,
+                anchor: branch.anchor.clone(),
+                fields: Vec::new(),
+            }];
+            let reached = crate::value::ambient::beside_the_finished_run(|| {
+                matches!(
+                    crate::graph::host::eval_with(&walk, adapter, Some(run.clone())),
+                    QueryResult::Nodes(nodes) if !nodes.is_empty()
+                )
+            });
+            if !reached {
+                return false;
+            }
+        }
+    }
+    own == asked
 }
 
 pub(crate) fn usage_of_query(q: &Query) -> RegUsage {
@@ -2656,7 +2907,7 @@ mod tests {
     fn the_expansion_root_carries_the_vocabulary_version() {
         // a macro body can guard on the version (ruling 2026-11-03)
         let arbor = expansion_arbor(&[]);
-        assert_eq!(arbor.metadata(NodeId(0), "vocabulary"), Some(Value::Int(5)));
+        assert_eq!(arbor.metadata(NodeId(0), "vocabulary"), Some(Value::Int(6)));
     }
 
     #[test]
@@ -2857,11 +3108,24 @@ mod tests {
 /// The parser's expander, over the dataset when the caller has one.
 pub(crate) struct Reflector<'a> {
     data: Option<&'a dyn AstAdapter>,
+    /// What the expansions told that the query's run is to tell: a
+    /// macro's body runs while the query is parsed, where no answer
+    /// stands for a line to stand beside, so a deprecated spelling
+    /// in a template expanded untold.
+    told: RefCell<Vec<crate::Diagnostic>>,
 }
 
 impl<'a> Reflector<'a> {
     pub(crate) fn new(data: Option<&'a dyn AstAdapter>) -> Reflector<'a> {
-        Reflector { data }
+        Reflector {
+            data,
+            told: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// The lines the expansions left for the run, taken.
+    pub(crate) fn take_told(&self) -> Vec<crate::Diagnostic> {
+        std::mem::take(&mut self.told.borrow_mut())
     }
 }
 
@@ -2914,6 +3178,17 @@ impl Expander for Reflector<'_> {
             gate(body, &run)?;
             eval(body, &arbor)
         };
+        // a deprecated spelling in the body is told with the query's
+        // answer (the deprecations alone: a body's other lines are of
+        // its expansion arbor, and stay with it)
+        for line in crate::value::ambient::take_diagnostics() {
+            if line.code == crate::diagnostic::INTERPOLATION_DEPRECATED {
+                let mut told = self.told.borrow_mut();
+                if !told.iter().any(|d| d.message == line.message) {
+                    told.push(line);
+                }
+            }
+        }
         // a refusal inside the body (a template that could not fill,
         // a read that failed) is the expansion's error, not an empty
         // answer

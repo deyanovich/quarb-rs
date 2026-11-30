@@ -92,7 +92,7 @@ fn two_models_over_one_base_combine_in_a_third() {
     );
     write(
         "right.model",
-        "use base.model;\nnode /titles/title: /books/*::title | unique;\n",
+        "use base.model;\nnode /titles/title: /books/*::title @| unique;\n",
     );
     write("both.model", "use left.model;\nuse right.model;\n");
     let m = parse_model_file(&dir.join("both.model")).unwrap();

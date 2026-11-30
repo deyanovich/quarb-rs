@@ -2,7 +2,7 @@
 //! threads; the machine has three moves, fork (one thread to m),
 //! terminate (to zero), and the whole-list map, and every forking
 //! and joining construct of the language is one of them, from the
-//! steps of the graph to the spread and the iteration pipe of the
+//! steps of the graph to the spread and the map pipe of the
 //! values. Both layers above reach the machine directly for forking.
 //!
 //! A thread carries a topic (the value it works on) and a register
@@ -103,6 +103,12 @@ pub(crate) trait WalkLevels {
     fn steps_at(&self, level: usize) -> usize;
     /// The walk's own fact; for the iteration, its innermost round.
     fn fact(&self, fact: crate::syntax::ast::WalkFact) -> crate::Value;
+    /// A fact of the walk at `level` of the nest (an index into the
+    /// rounds): `None` where the walk keeps no such fact for a level
+    /// around its own.
+    fn fact_at(&self, level: usize, fact: crate::syntax::ast::WalkFact) -> Option<crate::Value> {
+        (level + 1 == self.rounds().len()).then(|| self.fact(fact))
+    }
     /// Whether the two are one walk's facts (a scope and a scope
     /// derived from it may each hold a copy).
     fn same(&self, other: &Self) -> bool;
@@ -145,7 +151,7 @@ pub(crate) struct Reg {
     pub(crate) name: Option<String>,
     pub(crate) value: Value,
     pub(crate) prov: Prov,
-    /// Where the push happened: what `&$.x#` returns to (spec:
+    /// Where the push happened: what `&$.x!!` returns to (spec:
     /// Quarqs, the held quarq's appliers). The node read goes by the
     /// node a regula is attached to (spec: Attached Regulae), not by
     /// where its push stood.
@@ -164,9 +170,10 @@ pub(crate) struct Thread<X: Attachment> {
     pub(crate) topic: Option<Value>,
     /// Where the topic's value was read (per field for a record).
     pub(crate) prov: Prov,
-    /// A group's member threads (empty everywhere else). Carried by
-    /// `@| group` alongside the list topic so keyed aggregates on
-    /// `|` can work per group and `@| ungroup` can flatten back.
+    /// A group's member threads. Nothing fills it since `@| window`
+    /// was retired in 0.75 (`@| group` on 2026-11-04): it is empty
+    /// everywhere, and what reads it leaves with the cleanup queued
+    /// for 0.76.
     pub(crate) members: Vec<Thread<X>>,
     /// The groups of the last successful pattern match in a filter
     /// command (`$1` … `$9`); empty until one matches.

@@ -26,7 +26,7 @@ cell, except a cell is a path into your data.
 
 - `&N` re-runs line N; continue with a pipe (`&N | /key::`,
   `&N | [pred]`, `&N @| count`).
-- `&N!` re-runs line N *live* (re-reads the source); `&N#` replays it
+- `&N!` re-runs line N *live* (re-reads the source); `&N=` replays it
   *frozen*, as it was when it ran — over a moving source they diverge,
   and the difference is the drift.
 - `def &x: … ;` adds a named fragment; `:history`, `:reset`, `:help`,

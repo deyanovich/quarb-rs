@@ -113,17 +113,21 @@ fn the_fixture_reads_as_its_markdown_source_does() {
         );
         // Notes: the callout at its offset in the paragraph, the
         // body at the document end, resolved both ways.
-        assert_eq!(values(&m, "//footnote<deixis> @| count"), ["2"]);
+        assert_eq!(values(&m, "//*<noteref>->footnote @| count"), ["2"]);
         assert_eq!(
-            values(&m, "//footnote<note>::"),
+            values(&m, "*//footnote<note>::"),
             ["The first call.", "The second call, with emphasis."]
         );
         assert_eq!(
-            values(&m, "//footnote<deixis>[1]->footnote::"),
+            values(&m, "//*<noteref>->footnote:: @| first"),
             ["The first call."]
         );
-        // A byte offset: the curly quotes are three bytes each.
-        assert_eq!(values(&m, "//footnote<deixis>[1]:::at"), ["10"]);
+        // A character offset, as a token's: the curly quotes are
+        // three bytes each, and it answered 10.
+        assert_eq!(
+            values(&m, "//*<noteref>->footnote | $-::at @| first"),
+            ["6"]
+        );
         // The link and the heading's bookmark.
         assert_eq!(
             values(&m, "//ref::target"),
@@ -135,10 +139,14 @@ fn the_fixture_reads_as_its_markdown_source_does() {
         // properties — the package declares them, the flat file
         // (pandoc's) names them only.
         if bytes.starts_with(b"PK") {
-            assert_eq!(values(&m, "//emphasis::"), ["through", "emphasis"]);
-            assert_eq!(values(&m, "//code::"), ["code"]);
-        } else {
+            // (a span stands outside the tree; the second is a
+            // note's. With no token, an end leads to its block)
             assert_eq!(values(&m, "//emphasis @| count"), ["0"]);
+            assert_eq!(values(&m, "*//emphasis::"), ["through", "emphasis"]);
+            assert_eq!(values(&m, "*//emphasis[1]->start | :name"), ["paragraph"]);
+            assert_eq!(values(&m, "*//code::"), ["code"]);
+        } else {
+            assert_eq!(values(&m, "*//emphasis @| count"), ["0"]);
         }
         // meta.xml under the head's keys (the flat file carries no
         // meta).
@@ -222,8 +230,8 @@ fn marks_refs_and_an_endnote() {
         values(&m, "//index-mark::term"),
         ["Aunt Polly", "Tom Sawyer"]
     );
-    assert_eq!(values(&m, "//endnote<deixis> @| count"), ["1"]);
-    assert_eq!(values(&m, "//endnote<note>::"), ["An endnote."]);
+    assert_eq!(values(&m, "//*<noteref>->endnote @| count"), ["1"]);
+    assert_eq!(values(&m, "*//endnote<note>::"), ["An endnote."]);
     assert_eq!(
         values(&m, "//ref::target"),
         ["chapter-i", "chapter-i", "http://example.org/"]
@@ -231,8 +239,9 @@ fn marks_refs_and_an_endnote() {
     assert_eq!(values(&m, "//ref[1]::"), ["Chapter I"]);
     assert_eq!(values(&m, "//paragraph[2]::onym"), ["later"]);
     assert_eq!(values(&m, "//anchor::onym"), ["point"]);
-    // Three in the flow, one in the endnote's body.
-    assert_eq!(values(&m, "//paragraph @| count"), ["4"]);
+    // Three in the flow, one in the endnote's body, outside it.
+    assert_eq!(values(&m, "//paragraph @| count"), ["3"]);
+    assert_eq!(values(&m, "*//paragraph @| count"), ["4"]);
     assert_eq!(
         values(&m, "//paragraph[1]::"),
         ["See PollyTom Sawyer in Chapter I."]
@@ -314,8 +323,6 @@ fn an_openoffice_1_0_document_reads_under_its_older_names() {
         [
             "Tell me, Muse, of the man of many ways.",
             "So the tale ends.",
-            "Odysseus, son of Laertes.",
-            "Or begins again."
         ]
     );
     // the lists, each of the kind its element says
@@ -333,5 +340,24 @@ fn an_openoffice_1_0_document_reads_under_its_older_names() {
         ["Odysseus, son of Laertes."]
     );
     assert_eq!(values(&m, "//*<deixis>->endnote::"), ["Or begins again."]);
-    assert_eq!(values(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
+}
+
+/// A callout's place counts characters of the paragraph's prose as it
+/// reads, its white space folded.
+/// (the user's words of 2026-11-27 on a callout's place: "make sure it
+/// is the same offset that substr uses")
+#[test]
+fn a_callouts_place_counts_characters_after_folding() {
+    let body = r##"<text:p> Μῆνιν<text:s text:c="2"/>ἄειδε<text:note text:id="f1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>On the wrath.</text:p></text:note-body></text:note> θεὰ.</text:p>"##;
+    let m = parse(&package(&content(body), &styles(""), None)).unwrap();
+    assert_eq!(values(&m, "//paragraph[1]::"), ["Μῆνιν ἄειδε θεὰ."]);
+    assert_eq!(values(&m, "//*<noteref>->footnote | $-::at"), ["11"]);
+    assert_eq!(
+        values(
+            &m,
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))"
+        ),
+        ["Μῆνιν ἄειδε"]
+    );
 }

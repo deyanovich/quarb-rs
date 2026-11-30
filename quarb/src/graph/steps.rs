@@ -72,7 +72,7 @@ pub(crate) fn navigate_paths(
             String::new()
         };
         if recording && matches!(elem, PathElem::Step(_) | PathElem::Group(_)) {
-            step_text.push_str(&elem_text);
+            crate::syntax::unparse::glue(&mut step_text, &elem_text);
             // the literal part: the elements up to the first wildcard
             if step_lead_open && crate::graph::threads::literal_elem(&elem_text) {
                 step_lead.push_str(&elem_text);
@@ -182,6 +182,7 @@ pub(crate) fn navigate_paths(
                                 bindings: Vec::new(),
                                 arrived,
                                 unplaced: false,
+                                absent: false,
                                 walk: None,
                                 trail: crate::graph::threads::landing(
                                     &ext.trail, step_first, &step_text, &step_lead, s,
@@ -194,7 +195,7 @@ pub(crate) fn navigate_paths(
                 PathElem::Group(group) => {
                     let anchor = GPath {
                         ext: GraphExt::standing(node, ext.steps),
-                        visited: vec![node],
+                        visited: std::sync::Arc::new(vec![node]),
                         register: register.clone(),
                         last_edge: None,
                         set_walk: true,
@@ -204,13 +205,14 @@ pub(crate) fn navigate_paths(
                         starts: Vec::new(),
                         total: 0.0,
                         costs: Vec::new(),
+                        outer: Vec::new(),
                     };
                     // the steps inside read the ordinal of the thread
                     // that entered the group, the same through every
                     // repetition, and so does the group's own guard
                     // (ruling 2026-11-23)
                     let _entering = crate::pipeline::stepping_as(taking);
-                    let walks = expand_group(adapter, group, anchor, trace, outer, witness);
+                    let walks = expand_group(adapter, group, anchor, trace, outer, witness, None);
                     if walks.is_empty() {
                         crate::graph::threads::ended(&ext.trail, step_first);
                     }
@@ -351,13 +353,46 @@ pub(crate) fn navigate_from_level(
     seed_register: &[Reg],
     node_level: bool,
 ) -> Vec<NodeId> {
+    navigate_from_taking(
+        elems,
+        adapter,
+        start,
+        trace,
+        outer,
+        witness,
+        seed_register,
+        node_level,
+        |e| e.node,
+    )
+}
+
+/// What a path reaches from `start`, each node handed to `take` as
+/// the path arrived at it: the node alone for a read
+/// ([`navigate_from_level`]), the arrival whole, the edges its last
+/// step crossed (`$-`, `@-`) with the node, for the thread an
+/// operand's pipe is run on. One collection either way. (A read
+/// was the arrivals collected and then turned into their nodes, two
+/// lists where it needs one: a predicate and a push over a CSV of
+/// half a million rows read a tenth slower, lang's timings of
+/// 2026-11-26 between dev-8874ba74 and dev-a8336a9b.)
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn navigate_from_taking<T>(
+    elems: &[PathElem],
+    adapter: &impl AstAdapter,
+    start: NodeId,
+    trace: &Trace,
+    outer: Option<&Scope<'_, GraphExt>>,
+    witness: &[Option<NodeId>],
+    seed_register: &[Reg],
+    node_level: bool,
+    take: impl Fn(GraphExt) -> T,
+) -> Vec<T> {
     // the top-level fold (correlate::dedup_merge): one thread per
     // (node, arrival, capsa) — a tree axis reaching one node from
     // several contexts is that node once, as the top-level path
     // answers; a walk's facts keep every walk apart, so a walk inside
     // an operand answers one value per walk (spec: Expansion paths)
-    let mut seen = HashSet::new();
-    navigate_paths(
+    let paths = navigate_paths(
         elems,
         adapter,
         start,
@@ -369,25 +404,58 @@ pub(crate) fn navigate_from_level(
         None,
         // an operand's path numbers its own threads (`$thread`)
         StepOrdinals::Own,
-    )
-    .into_iter()
-    .filter(|(e, r)| seen.insert((adapter.intrinsic(e.node), arrival_key(e), reg_key(r))))
-    .map(|(e, _)| {
-        // the steps taken to the node, for `$STEPS` in the operand's
-        // pipe
+    );
+    // one path is one thread, with nothing to be folded with: the
+    // read of the node itself (`::status`) is the common case, and a
+    // set was made, a key built and hashed and the set dropped for
+    // it at every row (the release candidate's timings, 2026-11-30)
+    // the steps taken to the node, for `$STEPS` in the operand's pipe
+    let taken = |e: GraphExt| {
         crate::pipeline::note_operand_steps(e.node.0, e.steps);
-        e.node
-    })
-    .collect()
+        take(e)
+    };
+    if paths.len() < 2 {
+        return paths.into_iter().map(|(e, _)| taken(e)).collect();
+    }
+    let mut seen = HashSet::new();
+    paths
+        .into_iter()
+        .filter(|(e, r)| seen.insert((adapter.intrinsic(e.node), arrival_key(e), reg_key(r))))
+        .map(|(e, _)| taken(e))
+        .collect()
 }
 
 /// The refusal of a walk past the frontier bound, the exact walk's
 /// and the search by total's.
-fn frontier_exceeded(f_max: usize, round: usize, paths: usize, nodes: usize) -> String {
+///
+/// The remedy fits the quantifier: one with no ceiling is offered
+/// one; one that has a ceiling is told the ceiling is not under the
+/// round the paths multiplied at (the review of 2026-11-26, A29: it
+/// was offered "a ceiling, {;M}" under `{;6}`); one whose floor
+/// takes the walk past that round is offered no ceiling at all.
+fn frontier_exceeded(
+    f_max: usize,
+    round: usize,
+    paths: usize,
+    nodes: usize,
+    (floor, ceiling): (usize, Option<usize>),
+) -> String {
+    let remedy = match ceiling {
+        // the walk has to pass this round: no ceiling stops before it
+        _ if floor >= round => format!(
+            "the quantifier's floor ({floor}) takes the walk past that round: narrow the \
+             steps with a predicate, or raise --frontier-bound"
+        ),
+        None => "give the quantifier a ceiling, {;M}, or raise --frontier-bound".to_string(),
+        Some(c) => format!(
+            "the quantifier's ceiling ({c}) is not under that round: stop before it \
+             ('{{;{}}}'), narrow the steps with a predicate, or raise --frontier-bound",
+            round - 1
+        ),
+    };
     format!(
         "the frontier bound ({f_max}) is exceeded at round {round}: {paths} expansion paths in \
-         flight over {nodes} node{}; give the quantifier a ceiling, {{;M}}, or raise \
-         --frontier-bound",
+         flight over {nodes} node{}; {remedy}",
         if nodes == 1 { "" } else { "s" }
     )
 }
@@ -429,7 +497,11 @@ fn past_the_frontier<'a>(
 pub(crate) struct GPath {
     /// The path's node and marks, as the attachment a scope borrows.
     pub(crate) ext: GraphExt,
-    pub(crate) visited: Vec<NodeId>,
+    /// (Shared: a path is copied where it is kept, handed on and
+    /// keyed, several times a step, and its ground went with every
+    /// copy, a vector of every node walked. A step that enters a new
+    /// node makes the one new ground.)
+    pub(crate) visited: std::sync::Arc<Vec<NodeId>>,
     pub(crate) register: Vec<Reg>,
     pub(crate) last_edge: Option<EdgeCtx>,
     /// Whether the path belongs to a set walk (spec: Expansion
@@ -465,6 +537,11 @@ pub(crate) struct GPath {
     /// Under a budget, the weight summed so far, in the budget's base
     /// unit (spec: The budget quantifier).
     pub(crate) total: f64,
+    /// The costs and the total of the walks around this one, the
+    /// outermost group's first: a group nested in a budgeted group is
+    /// walked under that budget too, every leg weighed at each level
+    /// (`$total2` reads the level around). Empty in a group alone.
+    pub(crate) outer: Vec<(Vec<Option<f64>>, f64)>,
 }
 
 /// A budget quantifier resolved under the run's units: the floor
@@ -483,6 +560,89 @@ pub(crate) struct BudgetBounds {
     /// The cost function the brace named (spec: Def. Cost Function); the
     /// signed sum by default.
     pub(crate) function: CostFunction,
+    /// The brace as it was written (`{;10_kg}`), where the budget is
+    /// a walk's: the site of what the run is told of it.
+    pub(crate) brace: String,
+    /// What the legs its walk tried showed of the budget's
+    /// dimension (`NO_WEIGHT`).
+    pub(crate) met: BudgetMet,
+}
+
+/// What the legs a budget weighed showed, for the run's verdict on
+/// the budget as written (`NO_WEIGHT`; the user's ruling of
+/// 2026-11-28, of the sixth silent answer of his sitting: "Agreed,
+/// warning, NO_WEIGHT"): a budget in a dimension none of the edges
+/// its walks tried carries crosses none, and answered its start
+/// alone in silence, `{;10_kg}` for `{;10_km}`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct BudgetMet {
+    /// The legs that reached this budget's weighing.
+    tried: std::cell::Cell<usize>,
+    /// Whether one of them carried a weight of its dimension.
+    paid: std::cell::Cell<bool>,
+    /// The units of the weights the legs that lacked it do carry,
+    /// as the model writes them, in the order met.
+    carried: std::cell::RefCell<Vec<String>>,
+}
+
+impl BudgetMet {
+    /// The legs whose weights a warning draws on, and the units it
+    /// holds at most.
+    const SAMPLED: usize = 32;
+    const HELD: usize = 8;
+
+    fn paid(&self) {
+        self.tried.set(self.tried.get() + 1);
+        self.paid.set(true);
+    }
+
+    /// A leg that carries no weight of the dimension; `weights`
+    /// reads what it does carry, asked while the sample lasts.
+    fn missed(&self, weights: impl FnOnce() -> Vec<Value>) {
+        let tried = self.tried.get() + 1;
+        self.tried.set(tried);
+        if self.paid.get() || tried > Self::SAMPLED {
+            return;
+        }
+        let mut carried = self.carried.borrow_mut();
+        for w in weights() {
+            if carried.len() >= Self::HELD {
+                break;
+            }
+            let unit = match w {
+                Value::Quantity {
+                    written: Some((_, unit)),
+                    ..
+                } => unit.into_string(),
+                Value::Quantity { base, .. } => base,
+                _ => continue,
+            };
+            if !carried.contains(&unit) {
+                carried.push(unit);
+            }
+        }
+    }
+}
+
+/// The budgets of one group's walk tell the run what their legs
+/// showed when the walk ends, however it ends.
+struct BudgetsWalked<'a>(&'a [BudgetBounds]);
+
+impl Drop for BudgetsWalked<'_> {
+    fn drop(&mut self) {
+        for b in self.0 {
+            let tried = b.met.tried.get();
+            if tried > 0 {
+                crate::value::ambient::budget_walked(
+                    &b.brace,
+                    &b.unit,
+                    tried,
+                    b.met.paid.get(),
+                    &b.met.carried.borrow(),
+                );
+            }
+        }
+    }
 }
 
 impl BudgetBounds {
@@ -582,6 +742,8 @@ impl BudgetBounds {
             scale,
             written,
             function: function.unwrap_or(CostFunction::Sum),
+            brace: String::new(),
+            met: BudgetMet::default(),
         })
     }
 
@@ -591,7 +753,8 @@ impl BudgetBounds {
         Value::Quantity {
             value: cost,
             base: self.base.clone(),
-            written: Some((cost / self.scale, self.unit.clone())),
+            written: Some((cost / self.scale, self.unit.clone().into())),
+            glued: false,
         }
     }
 
@@ -637,6 +800,9 @@ pub(crate) struct WalkBraces<'a> {
     pub(crate) base: usize,
     /// The node the walk began at, for a refusal that names it.
     pub(crate) from: NodeId,
+    /// The braces of the group this one is nested in, and through it
+    /// of every group around: their budgets weigh this walk's legs.
+    pub(crate) around: Option<&'a WalkBraces<'a>>,
 }
 
 /// Set the round of the walk whose start carries `base` rounds: the
@@ -651,8 +817,134 @@ fn at_round(p: &mut GPath, base: usize, round: usize) {
 
 impl WalkBraces<'_> {
     pub(crate) fn facts(&self, path: &GPath) -> WalkFacts {
-        walk_facts(path, self.braces, self.budgets, self.primary)
+        let mut facts = walk_facts(path, self.braces, self.budgets, self.primary);
+        // the walks around this one, each by its own braces: the
+        // path keeps their costs outermost first, the shapes are
+        // linked from the nearest outward
+        let mut outer = Vec::new();
+        let mut level = self.around;
+        let mut k = path.outer.len();
+        while let Some(around) = level {
+            if k == 0 {
+                break;
+            }
+            k -= 1;
+            let (costs, total) = &path.outer[k];
+            let from = path.starts.get(k).copied().unwrap_or(0);
+            outer.push(level_facts(
+                costs,
+                *total,
+                path.steps_taken.saturating_sub(from),
+                around.braces,
+                around.budgets,
+                around.primary,
+            ));
+            level = around.around;
+        }
+        outer.resize(path.outer.len(), (None, Vec::new()));
+        outer.reverse();
+        facts.outer = outer;
+        facts
     }
+
+    /// Whether a leg is weighed: this group's braces, or those of a
+    /// group around it, hold a budget.
+    pub(crate) fn weighs(&self) -> bool {
+        !self.budgets.is_empty() || self.around.is_some_and(|a| a.weighs())
+    }
+}
+
+/// One level's budgets weigh a leg: each brace folds the edge's
+/// weight into its cost under its rule (spec: Def. Cost Function).
+/// `Ok(true)` where the leg is crossed; `Ok(false)` where it is not,
+/// the edge carrying no weight of a brace's dimension (a missing
+/// weight is no weight, never a free step) or a ceiling passed; `Err`
+/// the refusal's sentence.
+fn weigh_leg(
+    adapter: &impl AstAdapter,
+    budgets: &[BudgetBounds],
+    primary: Option<usize>,
+    costs: &mut Vec<Option<f64>>,
+    total: &mut f64,
+    edge: &EdgeCtx,
+    forward: bool,
+) -> Result<bool, String> {
+    if costs.len() < budgets.len() {
+        costs.resize(budgets.len(), None);
+    }
+    for (i, b) in budgets.iter().enumerate() {
+        let Some(w) = b.weight(adapter, edge, forward)? else {
+            b.met.missed(|| edge.weights(adapter, forward));
+            return Ok(false);
+        };
+        b.met.paid();
+        if b.function == CostFunction::Sum && w < 0.0 {
+            return Err(format!(
+                "a negative weight ({w} on '{}') under a budget: the lightest walk needs \
+                 weights of zero or more (a cost function that takes it: abs, rise, fall, \
+                 max, min)",
+                edge.label
+            ));
+        }
+        let c = b.function.fold(costs.get(i).copied().flatten(), w);
+        if let Some(slot) = costs.get_mut(i) {
+            *slot = Some(c);
+        }
+        if Some(i) == primary {
+            *total = c;
+        }
+        if b.ceiling.is_some_and(|cl| c > cl) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// One level's facts as its braces read them (spec: Def. Walk, the
+/// braces stack): the total under the last brace where it is a
+/// budget, and the costs brace by brace, a count brace's the steps
+/// of the walk at that level, a budget brace's its cost as a
+/// quantity.
+#[allow(clippy::type_complexity)]
+fn level_facts(
+    so_far: &[Option<f64>],
+    total: f64,
+    steps: usize,
+    braces: &[&Quant],
+    budgets: &[BudgetBounds],
+    primary: Option<usize>,
+) -> (Option<(f64, String, f64, String)>, Vec<Value>) {
+    let mut costs = Vec::new();
+    let mut j = 0;
+    for q in braces {
+        if q.budget.is_some() {
+            let b = &budgets[j];
+            // before the first leg a rule that sums (the signed sum,
+            // abs, rise, fall) stands at zero, and one that has no
+            // value before a leg (max, min) at nothing
+            costs.push(match so_far.get(j).copied().flatten() {
+                Some(c) => b.quantity(c),
+                None if !matches!(b.function, CostFunction::Max | CostFunction::Min) => {
+                    b.quantity(0.0)
+                }
+                None => Value::Null,
+            });
+            j += 1;
+        } else {
+            // a count brace's cost: the steps of this walk
+            costs.push(Value::Int(steps as i64));
+        }
+    }
+    let total = primary.and_then(|i| {
+        let b = &budgets[i];
+        if matches!(b.function, CostFunction::Max | CostFunction::Min)
+            && so_far.get(i).copied().flatten().is_none()
+        {
+            return None;
+        }
+        Some((total, b.base.clone(), total / b.scale, b.unit.clone()))
+    });
+    (total, costs)
 }
 
 /// The walk's facts at `path`: round and steps, the total under the
@@ -665,47 +957,22 @@ pub(crate) fn walk_facts(
     budgets: &[BudgetBounds],
     primary: Option<usize>,
 ) -> WalkFacts {
-    let mut costs = Vec::new();
-    let mut j = 0;
-    for q in braces {
-        if q.budget.is_some() {
-            let b = &budgets[j];
-            // before the first leg a rule that sums (the signed sum,
-            // abs, rise, fall) stands at zero, and one that has no
-            // value before a leg (max, min) at nothing
-            costs.push(match path.costs.get(j).copied().flatten() {
-                Some(c) => b.quantity(c),
-                None if !matches!(b.function, CostFunction::Max | CostFunction::Min) => {
-                    b.quantity(0.0)
-                }
-                None => Value::Null,
-            });
-            j += 1;
-        } else {
-            // a count brace's cost: the steps of this walk
-            let from = path.starts.last().copied().unwrap_or(0);
-            costs.push(Value::Int(path.steps_taken.saturating_sub(from) as i64));
-        }
-    }
+    let from = path.starts.last().copied().unwrap_or(0);
+    let (total, costs) = level_facts(
+        &path.costs,
+        path.total,
+        path.steps_taken.saturating_sub(from),
+        braces,
+        budgets,
+        primary,
+    );
     WalkFacts {
         rounds: path.rounds.clone(),
         starts: path.starts.clone(),
         steps_taken: path.steps_taken,
-        total: primary.and_then(|i| {
-            let b = &budgets[i];
-            if matches!(b.function, CostFunction::Max | CostFunction::Min)
-                && path.costs.get(i).copied().flatten().is_none()
-            {
-                return None;
-            }
-            Some((
-                path.total,
-                b.base.clone(),
-                path.total / b.scale,
-                b.unit.clone(),
-            ))
-        }),
+        total,
         costs,
+        outer: Vec::new(),
         trail: path.trail(),
     }
 }
@@ -717,12 +984,18 @@ impl GPath {
 
     /// The path extended by one step to `node`, along `edge`.
     fn with(&self, node: NodeId, edge: Option<EdgeCtx>) -> GPath {
-        let mut visited = self.visited.clone();
-        if !self.set_walk
-            && let Err(i) = visited.binary_search(&node)
-        {
-            visited.insert(i, node);
-        }
+        let visited = match self.visited.binary_search(&node) {
+            Err(i) if !self.set_walk => {
+                let mut ground = Vec::with_capacity(self.visited.len() + 1);
+                ground.extend_from_slice(&self.visited[..i]);
+                ground.push(node);
+                ground.extend_from_slice(&self.visited[i..]);
+                std::sync::Arc::new(ground)
+            }
+            // (a set walk keeps no ground, and a node walked before
+            // adds none)
+            _ => self.visited.clone(),
+        };
         GPath {
             ext: GraphExt {
                 node,
@@ -730,6 +1003,7 @@ impl GPath {
                 bindings: Vec::new(),
                 arrived: Vec::new(),
                 unplaced: false,
+                absent: false,
                 walk: None,
                 trail: None,
             },
@@ -743,6 +1017,7 @@ impl GPath {
             starts: self.starts.clone(),
             total: self.total,
             costs: self.costs.clone(),
+            outer: self.outer.clone(),
         }
     }
 
@@ -767,17 +1042,23 @@ impl GPath {
         &self,
     ) -> (
         NodeId,
-        Vec<NodeId>,
+        std::sync::Arc<Vec<NodeId>>,
         Vec<(Option<String>, String)>,
         Option<crate::graph::navigate::EdgeKey>,
         Vec<Option<u64>>,
+        Vec<Vec<Option<u64>>>,
     ) {
+        let bits = |costs: &[Option<f64>]| -> Vec<Option<u64>> {
+            costs.iter().map(|c| c.map(f64::to_bits)).collect()
+        };
         (
             self.ext.node,
             self.visited.clone(),
             reg_key(&self.register),
             self.last_edge.as_ref().map(|e| e.key()),
-            self.costs.iter().map(|c| c.map(f64::to_bits)).collect(),
+            bits(&self.costs),
+            // (and under the budgets of the groups around)
+            self.outer.iter().map(|(costs, _)| bits(costs)).collect(),
         )
     }
 }
@@ -812,7 +1093,7 @@ pub(crate) fn arrived_edge(
     succ: NodeId,
 ) -> Option<EdgeCtx> {
     let edge = match &step.axis {
-        Axis::Child | Axis::Descendant(_) | Axis::Universal => EdgeCtx {
+        Axis::Child | Axis::Descendant(_) | Axis::Universal | Axis::Metadata => EdgeCtx {
             source: adapter.parent(succ).unwrap_or(from),
             label: CHILD.into(),
             target: succ,
@@ -979,278 +1260,215 @@ pub(crate) fn arrived_edge(
     Some(edge)
 }
 
-/// Expand a path-pattern group from one anchor path. Repetitions run
-/// from 1 to the quantifier's ceiling (open forms: the adapter's
-/// bound `N_max`); each repetition is the union over the group's
-/// alternatives; results collect at every count `>= min`, with
-/// count 0 contributing the anchor itself when the quantifier
-/// admits zero repetitions (`*`, `{0;n}`). The group's reach then
-/// keeps all matches, or only those at the smallest (`?`) or
-/// largest (`!`) repetition count.
-///
-/// The bound is a refusal, not an ellipsis: an explicit `{m;n}`
-/// beyond `N_max` refuses up front, and an open-ended walk that
-/// still has edges to take when `N_max` rounds are spent refuses
-/// rather than passing off its first `N_max` rounds as the
-/// closure. A walk whose frontier drains before the bound — or a
-/// proximal reach that found its first tier — is complete and
-/// stays silent.
-pub(crate) fn expand_group(
-    adapter: &impl AstAdapter,
-    group: &Group,
-    anchor: GPath,
-    trace: &Trace,
-    outer: Option<&Scope<'_, GraphExt>>,
-    witness: &[Option<NodeId>],
-) -> Vec<GPath> {
-    let n_max = quantifier_bound(adapter);
-    // The braces stack (spec: Def. Walk): the count brace bounds the
-    // rounds, every budget brace its own cost; the last brace's cost
-    // is the total the reach orders by.
-    let braces: Vec<&Quant> = std::iter::once(&group.quant)
-        .chain(group.more.iter())
-        .collect();
-    let count_quant: Quant = braces
-        .iter()
-        .find(|q| q.budget.is_none())
-        .map(|q| (*q).clone())
-        .unwrap_or(Quant {
-            min: 0,
-            max: None,
-            budget: None,
-            function: None,
-        });
-    if braces.iter().filter(|q| q.budget.is_none()).count() > 1 {
-        record_refusal_coded(
-            crate::diagnostic::REFUSED,
-            "the quantifier",
-            crate::syntax::ast::two_braces_of("the step count"),
-        );
-        return Vec::new();
-    }
-    let mut budgets: Vec<BudgetBounds> = Vec::new();
-    for q in &braces {
-        if let Some(b) = &q.budget {
-            match BudgetBounds::resolve(b, q.function) {
-                Ok(bounds) => budgets.push(bounds),
-                Err(e) => {
-                    record_refusal_coded(crate::diagnostic::REFUSED, "the quantifier", e);
-                    return Vec::new();
-                }
-            }
-        }
-    }
-    // A budget weighs the legs of its own group's steps. The legs a
-    // group nested inside walks are weighed by that group's braces
-    // alone, and the nested walk begins its costs anew: the outer
-    // budget bounded nothing and `$total` read the first leg
-    // (`A((->x){1}){;15_EUR}` answered every node at 0_EUR). Until
-    // the nested legs are weighed under every budget around them,
-    // the form is refused and no wrong total is answered.
-    if !budgets.is_empty()
-        && group
-            .alts
+/// A group's braces, resolved for a walk (the review of 2026-11-23,
+/// graph R2: what [`expand_group`] did first, with no state but its
+/// refusals).
+struct Braces<'g> {
+    /// The group's braces in writing order.
+    braces: Vec<&'g Quant>,
+    /// The count brace, or the open one where the group writes none.
+    count: Quant,
+    /// The budget braces' bounds, in writing order.
+    budgets: Vec<BudgetBounds>,
+    /// The index into `budgets` of the last brace, when it is a
+    /// budget: the total the reach orders by.
+    primary: Option<usize>,
+}
+
+impl<'g> Braces<'g> {
+    /// Resolve the group's braces under the quantifier bound. What
+    /// cannot be walked is refused by name and answers `None`: two
+    /// count braces, a budget that does not resolve, two budgets of
+    /// one base, a ceiling or a floor beyond the bound.
+    fn resolve(group: &'g Group, n_max: usize) -> Option<Self> {
+        // The braces stack (spec: Def. Walk): the count brace bounds the
+        // rounds, every budget brace its own cost; the last brace's cost
+        // is the total the reach orders by.
+        let braces: Vec<&Quant> = std::iter::once(&group.quant)
+            .chain(group.more.iter())
+            .collect();
+        let count_quant: Quant = braces
             .iter()
-            .flatten()
-            .any(|e| matches!(e, PathElem::Group(_)))
-    {
-        record_refusal_coded(
-            crate::diagnostic::REFUSED,
-            "the quantifier",
-            "a cost budget on a group that holds a group does not weigh the inner group's \
-             steps yet: write the steps in one group, or put the budget on the inner group"
-                .to_string(),
-        );
-        return Vec::new();
-    }
-    let primary: Option<usize> = braces
-        .last()
-        .filter(|q| q.budget.is_some())
-        .map(|_| budgets.len() - 1);
-    for (i, a) in budgets.iter().enumerate() {
-        if let Some(b) = budgets[..i].iter().find(|b| b.base == a.base) {
+            .find(|q| q.budget.is_none())
+            .map(|q| (*q).clone())
+            .unwrap_or(Quant {
+                min: 0,
+                max: None,
+                budget: None,
+                function: None,
+            });
+        if braces.iter().filter(|q| q.budget.is_none()).count() > 1 {
             record_refusal_coded(
                 crate::diagnostic::REFUSED,
                 "the quantifier",
-                format!(
-                    "{} ('{{…{}}}' and '{{…{}}}')",
-                    crate::syntax::ast::two_braces_of(&a.base),
-                    b.written,
-                    a.written
-                ),
+                crate::syntax::ast::two_braces_of("the step count"),
             );
-            return Vec::new();
+            return None;
         }
-    }
-    let budget: Option<&BudgetBounds> = primary.map(|i| &budgets[i]);
-    // the levels this walk stands under: the rounds of the groups
-    // around it, which its own round joins
-    let base = anchor.rounds.len();
-    let shape = WalkBraces {
-        braces: &braces,
-        budgets: &budgets,
-        primary,
-        base,
-        from: anchor.ext.node,
-    };
-    if let Some(n) = count_quant.max {
-        if n > n_max {
+        let mut budgets: Vec<BudgetBounds> = Vec::new();
+        for q in &braces {
+            if let Some(b) = &q.budget {
+                match BudgetBounds::resolve(b, q.function) {
+                    Ok(bounds) => budgets.push(BudgetBounds {
+                        brace: crate::syntax::unparse::quant_text(q),
+                        ..bounds
+                    }),
+                    Err(e) => {
+                        record_refusal_coded(crate::diagnostic::REFUSED, "the quantifier", e);
+                        return None;
+                    }
+                }
+            }
+        }
+        let primary: Option<usize> = braces
+            .last()
+            .filter(|q| q.budget.is_some())
+            .map(|_| budgets.len() - 1);
+        for (i, a) in budgets.iter().enumerate() {
+            if let Some(b) = budgets[..i].iter().find(|b| b.base == a.base) {
+                record_refusal_coded(
+                    crate::diagnostic::REFUSED,
+                    "the quantifier",
+                    format!(
+                        "{} ('{{…{}}}' and '{{…{}}}')",
+                        crate::syntax::ast::two_braces_of(&a.base),
+                        b.written,
+                        a.written
+                    ),
+                );
+                return None;
+            }
+        }
+        if let Some(n) = count_quant.max {
+            if n > n_max {
+                record_refusal_coded(
+                    QUANTIFIER_BOUND,
+                    "the quantifier",
+                    format!(
+                        "the pattern's explicit ceiling ({n}) exceeds the \
+                         quantifier bound ({n_max}); raise --quantifier-bound"
+                    ),
+                );
+                return None;
+            }
+        } else if count_quant.min > n_max {
             record_refusal_coded(
                 QUANTIFIER_BOUND,
                 "the quantifier",
                 format!(
-                    "the pattern's explicit ceiling ({n}) exceeds the \
-                     quantifier bound ({n_max}); raise --quantifier-bound"
+                    "the pattern's minimum ({}) exceeds the quantifier bound \
+                     ({n_max}); raise --quantifier-bound",
+                    count_quant.min
                 ),
             );
-            return Vec::new();
+            return None;
         }
-    } else if count_quant.min > n_max {
-        record_refusal_coded(
-            QUANTIFIER_BOUND,
-            "the quantifier",
-            format!(
-                "the pattern's minimum ({}) exceeds the quantifier bound \
-                 ({n_max}); raise --quantifier-bound",
-                count_quant.min
-            ),
-        );
-        return Vec::new();
+        Some(Braces {
+            braces,
+            count: count_quant,
+            budgets,
+            primary,
+        })
     }
-    let f_max = frontier_bound(adapter);
-    // A budget (spec: The budget quantifier): the bounds resolved
-    // under the run's units; a budgeted walk is exact.
-    let mut anchor = anchor;
-    anchor.costs = vec![None; budgets.len()];
-    // this walk counts its steps from here
-    anchor.starts.truncate(base);
-    anchor.starts.push(anchor.steps_taken);
-    // The SET WALK (spec: Expansion paths): a group with no push and
-    // no mark, under an open quantifier whose floor is at most one,
-    // for all matches or the proximal reach — the forms whose answer
-    // is a node set the distance expansion gives exactly. It reaches
-    // each node once, at the fewest rounds, and runs to its fixpoint:
-    // the graph bounds its rounds, not the quantifier bound. Every
-    // other form — a ceiling, a floor above one, the distal reach —
-    // and every recording walk is an EXACT WALK: one acyclic walk
-    // per history, under the quantifier bound. An exact group inside
-    // a set walk records its own ground and hands set paths back; a
-    // group inside an exact walk is exact, however deep.
-    // Every walk is answered (spec: Expansion paths): the set walk
-    // stays an internal expansion where the answer cannot tell, the
-    // proximal reach alone — one thread per node at its first round.
-    // What consumes the walk reads nodes alone — a reach selector selects
-    // per node, a collapsing reducer or a graph table follows the
-    // branch — so a node-level expansion is exact: the plain open
-    // walk by node (every node reachable at all is reachable by an
-    // acyclic walk), the exact forms under the acyclic promise.
-    let node_level = anchor.node_level || group.reach != Reach::All;
-    // A body that reads `$thread` reads the number of each walk among
-    // those in flight in its repetition, the exact walk's, one per
-    // history (ruling 2026-11-23). Each shorter form has fewer in
-    // flight and would number those: the group is walked exactly.
-    // (Asked last and once, where a shorter form would otherwise
-    // run: the question walks the group's own syntax.)
-    let reads_thread = {
-        let asked = std::cell::OnceCell::new();
-        move || *asked.get_or_init(|| crate::syntax::local_ordinal::group_reads_thread(group))
-    };
-    // What the group reads of its walk, asked like the thread's
-    // number: last, once, where a shorter form would otherwise run.
-    let reads = {
-        let asked = std::cell::OnceCell::new();
-        move || *asked.get_or_init(|| group_reads(group))
-    };
-    let set_walk = anchor.set_walk
-        && group_is_plain(group)
-        && set_form(group)
-        && (group.reach == Reach::Proximal || (group.reach == Reach::All && node_level))
-        && budgets.is_empty()
-        // a guard that reads the walk tells two arrivals at a node
-        // apart, and the set walk keeps the first alone; so does a
-        // step's condition that reads the repetition or the count
-        // (`(->*[$iter != 2 || P])+` lost a node the counted form
-        // answers)
-        && !reads().guard_facts
-        && !reads().guard_edge
-        && !reads().body_facts
-        && !reads_thread();
-    let anchor_was_set = anchor.set_walk;
-    let anchor_ground = anchor.visited.clone();
-    // The acyclic promise (spec: Model Files, Acyclic links): every
-    // step of the group over a link promised acyclic. A set walk
-    // keeps no history, so the promise has nothing to spare it.
-    // Over link steps alone the promise is read from the edges the
-    // walk crosses, round by round: it holds while every crossed
-    // label is promised (an exact label resolves it before the
-    // first round, a wildcard after it) and lapses at the first
-    // unpromised edge, the histories kept apart from there on.
-    let links_only = !set_walk && group_walks_links(group);
-    // The acyclic promise the group walks under, when every link of
-    // every alternative carries one: a walk that returns to a node it
-    // has visited is then a refusal naming the declaration, in the
-    // set walk as in the exact one — no bound ends such a walk
-    // silently (ruling 2026-11-06). The links-only merge by position
-    // stays the exact walk's.
-    let promise: std::cell::RefCell<Option<String>> =
-        std::cell::RefCell::new(group_promise(adapter, group));
-    let alive = std::cell::Cell::new(links_only);
-    // The promise changes no answer (spec: Acyclic links): it merges
-    // the histories only where nothing read could tell them apart —
-    // a node-level reading, no budget (the totals would tell) and
-    // no read of `$thread` in the body (the merged histories are
-    // walks of their own in the next repetition's numbers);
-    // its cycle refusal fires on every form, the budgeted too.
-    // Nor where the guard or a step's condition reads a fact of the
-    // walk: two histories at one node by one edge may differ in
-    // their count of steps (a group nested inside makes them), and
-    // `((->x){1;2}){2}[$steps = 3]` answered under a plain model and
-    // not under the promise. The one arriving edge is the merge's
-    // own key and may be read.
-    let merge_ok = node_level
-        && budgets.is_empty()
-        && !reads().guard_facts
-        && !reads().body_facts
-        && !reads_thread();
-    anchor.set_walk = set_walk;
-    let hi = if set_walk {
-        usize::MAX
-    } else {
-        count_quant.max.unwrap_or(n_max)
-    };
-    // The group's predicates filter matches BEFORE reach — the
-    // walk continues from the full frontier, but only survivors
-    // are candidates. `(...)+[P]?` is therefore "the proximal
-    // satisfying P": a shortest-path search.
-    // An absent floor is no bound (ruling 2026-11-07): a negative cost
-    // under max or min over a potential passes it; the start alone,
-    // with no leg folded, stands at zero against a written floor.
-    let admits = |p: &GPath| {
-        group_admits(adapter, group, p, trace, outer, witness, &shape)
-            && budgets.iter().enumerate().all(|(i, b)| {
-                b.floor
-                    .is_none_or(|f| p.costs.get(i).copied().flatten().unwrap_or(0.0) >= f)
-            })
-    };
-    // The set walk's frontier: a position already reached — the
-    // anchor at round 0 — is not expanded again, so the frontier is
-    // a set of positions (times threads), never of histories, and the
-    // walk ends on its own when a round reaches nothing new. The
-    // exact walk keeps one path per history (`GPath::blocks`).
-    let mut seen: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
-    if set_walk {
-        seen.insert((
-            adapter.intrinsic(anchor.ext.node),
-            reg_key(&anchor.register),
-        ));
+}
+
+/// One walk of a group from one anchor: what its parts read and the
+/// state they share (the review of 2026-11-23, graph R2: the parts
+/// were closures over a dozen locals of [`expand_group`]). The parts
+/// are the guard ([`Walk::admits`]), one repetition
+/// ([`Walk::advance`]), the two ways through the rounds
+/// ([`Walk::by_round`], [`Walk::by_total`]) and the reach
+/// ([`Walk::reach`]); [`expand_group`] chooses the form and puts them
+/// together.
+struct Walk<'a, 's, A: AstAdapter> {
+    adapter: &'a A,
+    group: &'a Group,
+    trace: &'a Trace,
+    outer: Option<&'a Scope<'s, GraphExt>>,
+    witness: &'a [Option<NodeId>],
+    shape: WalkBraces<'a>,
+    /// The count brace.
+    count: &'a Quant,
+    /// The quantifier bound and the frontier bound.
+    n_max: usize,
+    f_max: usize,
+    /// The form [`walk_form`] chose: the set walk, and under the exact
+    /// walk whether the histories merge under the acyclic promise.
+    set_walk: bool,
+    merge_ok: bool,
+    /// The proximal reach under a budget: the lightest walks.
+    lightest: bool,
+    /// The acyclic promise the group walks under, when every link of
+    /// every alternative carries one: a walk that returns to a node it
+    /// has visited is then a refusal naming the declaration, in the
+    /// set walk as in the exact one — no bound ends such a walk
+    /// silently (ruling 2026-11-06). The links-only merge by position
+    /// stays the exact walk's.
+    promise: std::cell::RefCell<Option<String>>,
+    /// The promise is still read from the edges crossed: the group
+    /// walks link steps alone and every label so far is promised.
+    alive: std::cell::Cell<bool>,
+    /// The set walk's frontier: a position already reached — the
+    /// anchor at round 0 — is not expanded again, so the frontier is
+    /// a set of positions (times threads), never of histories, and the
+    /// walk ends on its own when a round reaches nothing new. The
+    /// exact walk keeps one path per history (`GPath::blocks`).
+    seen: std::cell::RefCell<HashSet<(NodeId, Vec<(Option<String>, String)>)>>,
+    /// The paths of the frontier whose repetition walked no step, by
+    /// their place in it, as the last [`Walk::advance`] found them. A
+    /// repetition in which no step is walked adds no walk, and the
+    /// walk does not go on from it (the user, 2026-11-25: "yes, first
+    /// reading"): a group nested inside may admit a walk of no steps,
+    /// and a quantifier around it then repeated the standing path to
+    /// the quantifier bound (`/a((/*)*)+` was refused there, round
+    /// 32). The empty repetition fills the quantifier's floor all the
+    /// same, the pattern read as a regular expression over the edges
+    /// ([`Walk::by_round`]).
+    stood: std::cell::RefCell<Vec<usize>>,
+}
+
+impl<A: AstAdapter> Walk<'_, '_, A> {
+    /// The group's predicates filter matches BEFORE reach — the
+    /// walk continues from the full frontier, but only survivors
+    /// are candidates. `(...)+[P]?` is therefore "the proximal
+    /// satisfying P": a shortest-path search.
+    /// An absent floor is no bound (ruling 2026-11-07): a negative cost
+    /// under max or min over a potential passes it; the start alone,
+    /// with no leg folded, stands at zero against a written floor.
+    fn admits(&self, p: &GPath) -> bool {
+        group_admits(
+            self.adapter,
+            self.group,
+            p,
+            self.trace,
+            self.outer,
+            self.witness,
+            &self.shape,
+        ) && self.shape.budgets.iter().enumerate().all(|(i, b)| {
+            b.floor
+                .is_none_or(|f| p.costs.get(i).copied().flatten().unwrap_or(0.0) >= f)
+        })
     }
-    let mut advance = |frontier: &[GPath], round: usize| -> Vec<GPath> {
+
+    /// One repetition from every path of the frontier: the paths it
+    /// reaches, each at this round. The exact walk hands them all on
+    /// (merged by position while the acyclic promise holds); the set
+    /// walk the first arrival at each new position.
+    fn advance(&self, frontier: &[GPath], round: usize) -> Vec<GPath> {
+        let (adapter, group, trace) = (self.adapter, self.group, self.trace);
+        let (outer, witness) = (self.outer, self.witness);
+        let shape = &self.shape;
+        let base = shape.base;
+        let (n_max, f_max) = (self.n_max, self.f_max);
+        let (set_walk, merge_ok) = (self.set_walk, self.merge_ok);
+        let (promise, alive, stood) = (&self.promise, &self.alive, &self.stood);
         let mut next = Vec::new();
+        stood.borrow_mut().clear();
         let current = promise.borrow().clone();
         // the walks of this repetition, numbered alternative by
         // alternative as each element takes them (`$thread`)
         let mut walks: Vec<Vec<usize>> = vec![Vec::new(); group.alts.len()];
-        for path in frontier {
+        for (at, path) in frontier.iter().enumerate() {
             // the repetition about to be walked: every path it
             // reaches carries this round. A group nested in this
             // one walks rounds of its own on the way and leaves its
@@ -1268,14 +1486,24 @@ pub(crate) fn expand_group(
                         trace,
                         outer,
                         witness,
-                        &shape,
+                        shape,
                         current.as_deref(),
                         Some(&mut walks[a]),
                     )
                     .into_iter()
-                    .map(|mut p| {
+                    .filter_map(|mut p| {
+                        // no step walked: no walk, and none goes on
+                        // from here (what the repetition pushed on
+                        // its way goes with it)
+                        if p.steps_taken == path.steps_taken {
+                            let mut stood = stood.borrow_mut();
+                            if stood.last() != Some(&at) {
+                                stood.push(at);
+                            }
+                            return None;
+                        }
                         at_round(&mut p, base, round);
-                        p
+                        Some(p)
                     }),
                 );
             }
@@ -1322,6 +1550,7 @@ pub(crate) fn expand_group(
             });
             return next;
         }
+        let mut seen = self.seen.borrow_mut();
         // The proximal reach selects one thread per node (spec:
         // Expansion paths): the first arrival of the round at a new
         // position stays, and the position is spent from then on.
@@ -1344,63 +1573,20 @@ pub(crate) fn expand_group(
             )
         });
         fresh
-    };
-    let mut matches: Vec<(GPath, usize)> = Vec::new();
-    // the start under a floor of zero: no repetition made, round
-    // zero (ruling 2026-11-21: `$iter` = 0 there). The guard is
-    // asked of the start as it stands in the walk, its round set:
-    // asked of the anchor it found no walk around its read, and
-    // `(/*){;2}[$steps = 1]` was refused where a floor of one
-    // answers (0.73.0; `[$-:steps = 1]` there answered in 0.72).
-    if count_quant.min == 0 {
-        let mut start = anchor.clone();
-        at_round(&mut start, base, 0);
-        if admits(&start) {
-            matches.push((start, 0));
-        }
     }
-    // The lightest walks under a budget (spec: The budget
-    // quantifier, the proximal reach): the survivors of LEAST total,
-    // the tie set, as the distal reach keeps those of greatest
-    // (ruling 2026-11-10: "proximal should give multiple results
-    // only in case of a tie"; every node was answered at its own
-    // least total, five towns where one is the nearest).
-    let lightest = budget.is_some() && group.reach == Reach::Proximal;
-    // The search by total, least first, each node settled at its
-    // least total, is
-    // exact where one brace bounds the walk and nothing can prefer a
-    // dearer arrival: no count brace and no second budget, no floor,
-    // a cost that never falls along a walk (every function but `min`),
-    // alternatives of one step each, a guard that reads the node
-    // alone, and a body that does not read `$thread` (the search
-    // takes its walks one at a time by cost and never makes the
-    // dearer ones, which the number counts). A group that records
-    // its way (`(->* .(::code))`) is
-    // searched too: the routes answered are those of the lightest
-    // walks, every one that ties. Weights are non-negative there (a
-    // negative one refuses on the step). Any other form runs the
-    // exact walk below and keeps its lightest survivors. (The search
-    // ran for every form: `{;15_h}{*_EUR}[P]?` answered nothing
-    // where the cheap way in ran out of hours, `{;1}{*_EUR}?`
-    // answered a walk of two steps, a floor and `min:` were not
-    // looked at.)
-    let by_total = lightest
-        && braces.len() == 1
-        && budgets.len() == 1
-        && budgets[0].floor.is_none()
-        && budgets[0].function != CostFunction::Min
-        && one_recorded_step_alternatives(group)
-        && !reads().guard_facts
-        && !reads().guard_edge
-        // a step's condition that reads the repetition or the count
-        // (`(->*[$iter <= 2]){;300_EUR}[P]?` answered nothing)
-        && !reads().body_facts
-        // the search settles a node at its least total whatever the
-        // capsa: a guard that reads what the walk recorded would
-        // never be asked of the dearer walk it holds for
-        && !(reads().guard_capsa && !group_is_plain(group))
-        && !reads_thread();
-    if by_total {
+
+    /// The search by total, least first, each node settled at its
+    /// least total ([`walk_form`] chose it where it is exact).
+    /// `matches` holds the start, where a floor of zero and the guard
+    /// admit it; the answer has left the walk ([`exit_walk`]).
+    fn by_total(&self, anchor: &GPath, mut matches: Vec<(GPath, usize)>) -> Vec<GPath> {
+        let (adapter, group, trace) = (self.adapter, self.group, self.trace);
+        let (outer, witness) = (self.outer, self.witness);
+        let shape = &self.shape;
+        let base = shape.base;
+        let (n_max, f_max) = (self.n_max, self.f_max);
+        let promise = &self.promise;
+        let admits = |p: &GPath| self.admits(p);
         // the answer's total, once a survivor is met (the start
         // itself, where the walk admits no step and the guard it)
         let mut least: Option<f64> = matches.first().map(|(p, _)| p.total);
@@ -1421,14 +1607,21 @@ pub(crate) fn expand_group(
         // covered, the capsa and the arriving edge.
         let start = adapter.intrinsic(anchor.ext.node);
         let mut settled: HashMap<NodeId, f64> = HashMap::from([(start, anchor.total)]);
-        let mut arrived = HashSet::from([anchor.key()]);
+        let mut arrived: HashSet<_, PathHash> = HashSet::default();
+        arrived.insert(anchor.key());
         // Each walk beside its place in the plain walk's order: the
         // position of every step among its round's expansions, so the
         // tied walks answer by round and then by the edges' document
         // order, as the exact walk lists them, whatever order the
         // search met them in (it answered BOM before DEL where the
         // walk lists DEL first).
-        let mut pending: Vec<(GPath, Vec<u32>)> = Vec::new();
+        // The walks that wait, the least total first and among equal
+        // totals the one reached first: a heap. (The least was found
+        // by a scan of the whole list at every turn, quadratic in the
+        // walks in flight; the review of 2026-11-23, graph R7.)
+        let mut pending: std::collections::BinaryHeap<Waiting> =
+            std::collections::BinaryHeap::new();
+        let mut reached: u64 = 0;
         let mut placed: Vec<Vec<u32>> = matches.iter().map(|_| Vec::new()).collect();
         let mut at_start: u32 = 0;
         let first = {
@@ -1444,7 +1637,7 @@ pub(crate) fn expand_group(
                 trace,
                 outer,
                 witness,
-                &shape,
+                shape,
                 promise.borrow().as_deref(),
                 // (walks taken one at a time by cost have no order to
                 // number: a body that reads `$thread` is not searched)
@@ -1452,7 +1645,13 @@ pub(crate) fn expand_group(
             ) {
                 // after a nested walk's rounds, this walk's again
                 at_round(&mut p, base, 1);
-                pending.push((p, vec![at_start]));
+                pending.push(Waiting {
+                    total: p.total,
+                    reached,
+                    path: p,
+                    place: vec![at_start],
+                });
+                reached += 1;
                 at_start += 1;
             }
         }
@@ -1476,16 +1675,7 @@ pub(crate) fn expand_group(
                 return Vec::new();
             }
             // the least total first
-            let (i, _) = pending
-                .iter()
-                .enumerate()
-                .min_by(|(_, (p, _)), (_, (q, _))| {
-                    p.total
-                        .partial_cmp(&q.total)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .expect("non-empty");
-            let (path, place) = pending.swap_remove(i);
+            let Waiting { path, place, .. } = pending.pop().expect("non-empty");
             // past the answer's total nothing ties with it
             if least.is_some_and(|l| path.total > l) {
                 break;
@@ -1528,7 +1718,7 @@ pub(crate) fn expand_group(
                         trace,
                         outer,
                         witness,
-                        &shape,
+                        shape,
                         promise.borrow().as_deref(),
                         None,
                     )
@@ -1564,28 +1754,35 @@ pub(crate) fn expand_group(
                 }
                 continue;
             }
-            pending.extend(
-                next.into_iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
-                        settled
-                            .get(&adapter.intrinsic(p.ext.node))
-                            .is_none_or(|&least| p.total <= least)
-                    })
-                    .map(|(k, p)| {
-                        let mut at = place.clone();
-                        at.push(k as u32);
-                        (p, at)
-                    }),
-            );
+            for (k, p) in next.into_iter().enumerate().filter(|(_, p)| {
+                settled
+                    .get(&adapter.intrinsic(p.ext.node))
+                    .is_none_or(|&least| p.total <= least)
+            }) {
+                let mut at = place.clone();
+                at.push(k as u32);
+                pending.push(Waiting {
+                    total: p.total,
+                    reached,
+                    path: p,
+                    place: at,
+                });
+                reached += 1;
+            }
             if pending.len() > f_max
                 && let Some(nodes) =
-                    past_the_frontier(adapter, pending.iter().map(|(p, _)| p), f_max)
+                    past_the_frontier(adapter, pending.iter().map(|w| &w.path), f_max)
             {
                 record_refusal_coded(
                     FRONTIER_BOUND,
                     format!("round {rounds}"),
-                    frontier_exceeded(f_max, rounds, pending.len(), nodes),
+                    frontier_exceeded(
+                        f_max,
+                        rounds,
+                        pending.len(),
+                        nodes,
+                        (self.count.min, self.count.max),
+                    ),
                 );
                 return Vec::new();
             }
@@ -1618,154 +1815,457 @@ pub(crate) fn expand_group(
         let mut answers: Vec<(GPath, Vec<u32>)> =
             matches.into_iter().map(|(p, _)| p).zip(placed).collect();
         answers.sort_by(|(_, a), (_, b)| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-        return exit_walk(answers.into_iter().map(|(p, _)| p).collect(), &shape);
+        return exit_walk(answers.into_iter().map(|(p, _)| p).collect(), shape);
     }
-    let mut frontier = vec![anchor];
-    let mut answered = false;
-    for count in 1..=hi {
-        frontier = advance(&frontier, count);
-        // a refusal met on a step (a cycle under the promise, a
-        // negative weight) voids the walk, whatever it matched
-        if crate::value::ambient::refusal_pending() {
-            return Vec::new();
-        }
-        if frontier.is_empty() {
-            break;
-        }
-        // The frontier bound: paths in flight after the round's
-        // merge, beyond one for each node they stand at. A set walk
-        // never nears it (at most one arrival per edge); an exact
-        // walk over data with many routes to a node does, and
-        // refuses by name.
-        if frontier.len() > f_max
-            && let Some(nodes) = past_the_frontier(adapter, frontier.iter(), f_max)
-        {
-            record_refusal_coded(
-                FRONTIER_BOUND,
-                format!("round {count}"),
-                frontier_exceeded(f_max, count, frontier.len(), nodes),
-            );
-            return Vec::new();
-        }
-        if count >= count_quant.min {
-            let before = matches.len();
-            matches.extend(
-                frontier
-                    .iter()
-                    .filter(|p| admits(p))
-                    .map(|p| (p.clone(), count)),
-            );
-            // Proximal keeps only the smallest matched count: the
-            // first tier with a survivor is the answer — stop
-            // expanding. Under a budget the answer is the least
-            // total, which a later round may hold: the walk runs on.
-            if group.reach == Reach::Proximal && !lightest && matches.len() > before {
+
+    /// The rounds of the set walk and of the exact one, from 1 to the
+    /// ceiling: the matches, each with the repetitions it walked.
+    /// `matches` holds the start, where a floor of zero and the guard
+    /// admit it. `None` where the walk is refused.
+    fn by_round(
+        &self,
+        anchor: GPath,
+        mut matches: Vec<(GPath, usize)>,
+    ) -> Option<Vec<(GPath, usize)>> {
+        let (adapter, group) = (self.adapter, self.group);
+        let base = self.shape.base;
+        let (n_max, f_max) = (self.n_max, self.f_max);
+        let (set_walk, lightest) = (self.set_walk, self.lightest);
+        let count_quant = self.count;
+        let stood = &self.stood;
+        let admits = |p: &GPath| self.admits(p);
+        let advance = |frontier: &[GPath], round: usize| self.advance(frontier, round);
+        let hi = if set_walk {
+            usize::MAX
+        } else {
+            count_quant.max.unwrap_or(n_max)
+        };
+        let mut frontier = vec![anchor];
+        let mut answered = false;
+        for count in 1..=hi {
+            let reached = advance(&frontier, count);
+            // a refusal met on a step (a cycle under the promise, a
+            // negative weight) voids the walk, whatever it matched
+            if crate::value::ambient::refusal_pending() {
+                return None;
+            }
+            // A path whose repetition walked no step stands where it
+            // stood: empty repetitions fill what the floor still asks,
+            // so it is a match with the repetitions it has walked, which
+            // an empty one is never counted among (the start, where none
+            // was walked, reads `$iter` and `$steps` zero). At or past
+            // the floor the path was a match already when it was reached.
+            let mut filled = false;
+            if count <= count_quant.min {
+                let before = matches.len();
+                for &at in stood.borrow().iter() {
+                    let mut standing = frontier[at].clone();
+                    at_round(&mut standing, base, count - 1);
+                    if admits(&standing) {
+                        matches.push((standing, count - 1));
+                    }
+                }
+                filled = matches.len() > before;
+            }
+            frontier = reached;
+            // (the proximal reach: the nearest tier with a survivor)
+            if filled && group.reach == Reach::Proximal && !lightest {
                 answered = true;
                 break;
             }
-        }
-    }
-    // An open-ended walk that spent all N_max rounds with paths
-    // still in flight: probe one more round. If anything is still
-    // walkable the closure is truncated — refuse out loud instead
-    // of returning it as if complete.
-    if !set_walk && count_quant.max.is_none() && !answered && !frontier.is_empty() {
-        if !advance(&frontier, n_max + 1).is_empty() {
-            record_refusal_coded(
-                QUANTIFIER_BOUND,
-                format!("round {n_max}"),
-                format!(
-                    "quantifier bound reached at round {n_max} with edges \
-                     still to take — the closure would be silently \
-                     incomplete; raise --quantifier-bound"
-                ),
-            );
-            return Vec::new();
-        }
-    }
-    let extreme = match group.reach {
-        Reach::All => None,
-        Reach::Proximal => matches.iter().map(|&(_, c)| c).min(),
-        Reach::Distal => matches.iter().map(|&(_, c)| c).max(),
-    };
-    // Under a budget the distal reach is the heaviest walk within it
-    // and the proximal the lightest, the count of steps aside.
-    let mut kept: Vec<(GPath, usize)> = if budget.is_some() && group.reach != Reach::All {
-        let totals = matches.iter().map(|(p, _)| p.total);
-        let extreme = if group.reach == Reach::Distal {
-            totals.fold(f64::NEG_INFINITY, f64::max)
-        } else {
-            totals.fold(f64::INFINITY, f64::min)
-        };
-        matches
-            .into_iter()
-            .filter(|(p, _)| p.total == extreme)
-            .collect()
-    } else {
-        matches
-            .into_iter()
-            .filter(|&(_, c)| extreme.is_none_or(|e| c == e))
-            .collect()
-    };
-    // A reach selector per brace (ruling 2026-11-10: "last brace first,
-    // first brace tie-breaker"): the last brace's has selected; each
-    // earlier brace that carries one then selects among the walks
-    // still tied, from right to left, the least of its own cost under
-    // `?` and the greatest under `!` (a count brace by its rounds). A
-    // brace without a selector orders nothing.
-    for (k, selector) in group.selectors.iter().enumerate().rev() {
-        if *selector == Reach::All || kept.len() < 2 {
-            continue;
-        }
-        let Some(brace) = braces.get(k) else {
-            continue;
-        };
-        // the brace's place among the budgets, where it is one
-        let slot = brace
-            .budget
-            .is_some()
-            .then(|| braces[..k].iter().filter(|q| q.budget.is_some()).count());
-        let cost = |p: &GPath, rounds: usize| -> f64 {
-            match slot {
-                Some(i) => p.costs.get(i).copied().flatten().unwrap_or(0.0),
-                None => rounds as f64,
+            if frontier.is_empty() {
+                break;
             }
-        };
-        let costs = kept.iter().map(|(p, c)| cost(p, *c));
-        let extreme = if *selector == Reach::Distal {
-            costs.fold(f64::NEG_INFINITY, f64::max)
-        } else {
-            costs.fold(f64::INFINITY, f64::min)
-        };
-        kept.retain(|(p, c)| cost(p, *c) == extreme);
+            // The frontier bound: paths in flight after the round's
+            // merge, beyond one for each node they stand at. A set walk
+            // never nears it (at most one arrival per edge); an exact
+            // walk over data with many routes to a node does, and
+            // refuses by name.
+            if frontier.len() > f_max
+                && let Some(nodes) = past_the_frontier(adapter, frontier.iter(), f_max)
+            {
+                record_refusal_coded(
+                    FRONTIER_BOUND,
+                    format!("round {count}"),
+                    frontier_exceeded(
+                        f_max,
+                        count,
+                        frontier.len(),
+                        nodes,
+                        (count_quant.min, count_quant.max),
+                    ),
+                );
+                return None;
+            }
+            if count >= count_quant.min {
+                let before = matches.len();
+                matches.extend(
+                    frontier
+                        .iter()
+                        .filter(|p| admits(p))
+                        .map(|p| (p.clone(), count)),
+                );
+                // Proximal keeps only the smallest matched count: the
+                // first tier with a survivor is the answer — stop
+                // expanding. Under a budget the answer is the least
+                // total, which a later round may hold: the walk runs on.
+                if group.reach == Reach::Proximal && !lightest && matches.len() > before {
+                    answered = true;
+                    break;
+                }
+            }
+        }
+        // An open-ended walk that spent all N_max rounds with paths
+        // still in flight: probe one more round. If anything is still
+        // walkable the closure is truncated — refuse out loud instead
+        // of returning it as if complete.
+        if !set_walk && count_quant.max.is_none() && !answered && !frontier.is_empty() {
+            if !advance(&frontier, n_max + 1).is_empty() {
+                record_refusal_coded(
+                    QUANTIFIER_BOUND,
+                    format!("round {n_max}"),
+                    format!(
+                        "quantifier bound reached at round {n_max} with edges \
+                         still to take — the closure would be silently \
+                         incomplete; raise --quantifier-bound"
+                    ),
+                );
+                return None;
+            }
+        }
+        Some(matches)
     }
-    let out: Vec<GPath> = kept.into_iter().map(|(p, _)| p).collect();
-    // The reach selectors keep the equidistant set (ruling 2026-11-07): the
-    // proximal reach every survivor of the first round that has one,
-    // the distal every survivor of the last, per starting thread;
-    // under a budget the nodes at the least total and at the greatest
-    // within the bound. Each node once, its first walk at the tier
-    // (spec: Expansion paths); no document-order tie-break beyond
-    // that — one node is `@| [1]` after the reach. Every other form
-    // answers every walk.
-    //
-    // Under a walk that carries a cost the reach never merges (the
-    // user, 2026-11-10): it selects among the threads the plain walk
-    // answers, which are one where the walk's own key has them one
-    // (the node, the ground covered, the capsa, the arriving edge),
-    // so two tied walks over two edges are two answers, alike or
-    // not, and `$-` reads each walk's own edge. The reach by step
-    // count alone stays the node set it is, one thread per node and
-    // capsa.
-    let out: Vec<GPath> = if group.reach == Reach::All || !budgets.is_empty() {
+
+    /// The reach: of the matches, each with the repetitions it
+    /// walked, those the group's reach keeps and then its braces'
+    /// selectors.
+    fn reach(&self, matches: Vec<(GPath, usize)>) -> Vec<GPath> {
+        let (adapter, group) = (self.adapter, self.group);
+        let (braces, budgets) = (self.shape.braces, self.shape.budgets);
+        let budgeted = self.shape.primary.is_some();
+        let extreme = match group.reach {
+            Reach::All => None,
+            Reach::Proximal => matches.iter().map(|&(_, c)| c).min(),
+            Reach::Distal => matches.iter().map(|&(_, c)| c).max(),
+        };
+        // Under a budget the distal reach is the heaviest walk within it
+        // and the proximal the lightest, the count of steps aside.
+        let mut kept: Vec<(GPath, usize)> = if budgeted && group.reach != Reach::All {
+            let totals = matches.iter().map(|(p, _)| p.total);
+            let extreme = if group.reach == Reach::Distal {
+                totals.fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                totals.fold(f64::INFINITY, f64::min)
+            };
+            matches
+                .into_iter()
+                .filter(|(p, _)| p.total == extreme)
+                .collect()
+        } else {
+            matches
+                .into_iter()
+                .filter(|&(_, c)| extreme.is_none_or(|e| c == e))
+                .collect()
+        };
+        // A reach selector per brace (ruling 2026-11-10: "last brace first,
+        // first brace tie-breaker"): the last brace's has selected; each
+        // earlier brace that carries one then selects among the walks
+        // still tied, from right to left, the least of its own cost under
+        // `?` and the greatest under `!` (a count brace by its rounds). A
+        // brace without a selector orders nothing.
+        for (k, selector) in group.selectors.iter().enumerate().rev() {
+            if *selector == Reach::All || kept.len() < 2 {
+                continue;
+            }
+            let Some(brace) = braces.get(k) else {
+                continue;
+            };
+            // the brace's place among the budgets, where it is one
+            let slot = brace
+                .budget
+                .is_some()
+                .then(|| braces[..k].iter().filter(|q| q.budget.is_some()).count());
+            let cost = |p: &GPath, rounds: usize| -> f64 {
+                match slot {
+                    Some(i) => p.costs.get(i).copied().flatten().unwrap_or(0.0),
+                    None => rounds as f64,
+                }
+            };
+            let costs = kept.iter().map(|(p, c)| cost(p, *c));
+            let extreme = if *selector == Reach::Distal {
+                costs.fold(f64::NEG_INFINITY, f64::max)
+            } else {
+                costs.fold(f64::INFINITY, f64::min)
+            };
+            kept.retain(|(p, c)| cost(p, *c) == extreme);
+        }
+        let out: Vec<GPath> = kept.into_iter().map(|(p, _)| p).collect();
+        // The reach selectors keep the equidistant set (ruling 2026-11-07): the
+        // proximal reach every survivor of the first round that has one,
+        // the distal every survivor of the last, per starting thread;
+        // under a budget the nodes at the least total and at the greatest
+        // within the bound. Each node once, its first walk at the tier
+        // (spec: Expansion paths); no document-order tie-break beyond
+        // that — one node is `@| [1]` after the reach. Every other form
+        // answers every walk.
+        //
+        // Under a walk that carries a cost the reach never merges (the
+        // user, 2026-11-10): it selects among the threads the plain walk
+        // answers, which are one where the walk's own key has them one
+        // (the node, the ground covered, the capsa, the arriving edge),
+        // so two tied walks over two edges are two answers, alike or
+        // not, and `$-` reads each walk's own edge. The reach by step
+        // count alone stays the node set it is, one thread per node and
+        // capsa.
+        let out: Vec<GPath> = if group.reach == Reach::All || !budgets.is_empty() {
+            out
+        } else {
+            let mut once: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
+            out.into_iter()
+                .filter(|p| once.insert((adapter.intrinsic(p.ext.node), reg_key(&p.register))))
+                .collect()
+        };
         out
-    } else {
-        let mut once: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
-        out.into_iter()
-            .filter(|p| once.insert((adapter.intrinsic(p.ext.node), reg_key(&p.register))))
-            .collect()
+    }
+}
+
+/// A walk that waits in the search by total ([`Walk::by_total`]): the
+/// least total first and among equal totals the one reached first.
+struct Waiting {
+    total: f64,
+    reached: u64,
+    path: GPath,
+    place: Vec<u32>,
+}
+impl Ord for Waiting {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // (reversed: the heap hands out its greatest)
+        other
+            .total
+            .total_cmp(&self.total)
+            .then_with(|| other.reached.cmp(&self.reached))
+    }
+}
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for Waiting {}
+
+/// Expand a path-pattern group from one anchor path. Repetitions run
+/// from 1 to the quantifier's ceiling (open forms: the adapter's
+/// bound `N_max`); each repetition is the union over the group's
+/// alternatives; results collect at every count `>= min`, with
+/// count 0 contributing the anchor itself when the quantifier
+/// admits zero repetitions (`*`, `{0;n}`). The group's reach then
+/// keeps all matches, or only those at the smallest (`?`) or
+/// largest (`!`) repetition count.
+///
+/// The bound is a refusal, not an ellipsis: an explicit `{m;n}`
+/// beyond `N_max` refuses up front, and an open-ended walk that
+/// still has edges to take when `N_max` rounds are spent refuses
+/// rather than passing off its first `N_max` rounds as the
+/// closure. A walk whose frontier drains before the bound — or a
+/// proximal reach that found its first tier — is complete and
+/// stays silent.
+pub(crate) fn expand_group(
+    adapter: &impl AstAdapter,
+    group: &Group,
+    anchor: GPath,
+    trace: &Trace,
+    outer: Option<&Scope<'_, GraphExt>>,
+    witness: &[Option<NodeId>],
+    // the braces of the group this one is nested in, whose budgets
+    // weigh its legs too; `None` for a group that stands in no other
+    around: Option<&WalkBraces<'_>>,
+) -> Vec<GPath> {
+    let n_max = quantifier_bound(adapter);
+    let Some(Braces {
+        braces,
+        count: count_quant,
+        budgets,
+        primary,
+    }) = Braces::resolve(group, n_max)
+    else {
+        return Vec::new();
     };
-    let mut out = exit_walk(out, &shape);
+    // (what the budgets' legs showed is told when the walk ends)
+    let _walked = BudgetsWalked(&budgets);
+    // the levels this walk stands under: the rounds of the groups
+    // around it, which its own round joins
+    let base = anchor.rounds.len();
+    let shape = WalkBraces {
+        braces: &braces,
+        budgets: &budgets,
+        primary,
+        base,
+        from: anchor.ext.node,
+        around,
+    };
+    // a budget of a group around this one weighs this walk's legs: a
+    // form that keeps one arrival of several, or never makes the
+    // dearer walks, would choose among walks that cost differently
+    // there
+    let weighed_around = around.is_some_and(|a| a.weighs());
+    let f_max = frontier_bound(adapter);
+    // A budget (spec: The budget quantifier): the bounds resolved
+    // under the run's units; a budgeted walk is exact.
+    let mut anchor = anchor;
+    // A budget weighs every leg walked under it, those of a group
+    // nested inside among them: the nested walk begins costs of its
+    // own and the path keeps the costs of the walks around it beside
+    // (`GPath::outer`). (Until 0.75 the nested walk began the only
+    // costs anew, so the outer budget bounded nothing and `$total`
+    // read the first leg: `A((->x){1}){;15_EUR}` answered every node
+    // at 0_EUR, and 0.74 refused the form.)
+    // So this walk's costs begin here; those of the walk around it
+    // are kept beside, the next level out.
+    if around.is_some() {
+        anchor.outer.truncate(base.saturating_sub(1));
+        let total = anchor.total;
+        anchor
+            .outer
+            .push((std::mem::take(&mut anchor.costs), total));
+    } else {
+        anchor.outer.clear();
+    }
+    anchor.costs = vec![None; budgets.len()];
+    anchor.total = 0.0;
+    // this walk counts its steps from here
+    anchor.starts.truncate(base);
+    anchor.starts.push(anchor.steps_taken);
+    // The SET WALK (spec: Expansion paths): a group with no push and
+    // no mark, under an open quantifier whose floor is at most one,
+    // for all matches or the proximal reach — the forms whose answer
+    // is a node set the distance expansion gives exactly. It reaches
+    // each node once, at the fewest rounds, and runs to its fixpoint:
+    // the graph bounds its rounds, not the quantifier bound. Every
+    // other form — a ceiling, a floor above one, the distal reach —
+    // and every recording walk is an EXACT WALK: one acyclic walk
+    // per history, under the quantifier bound. An exact group inside
+    // a set walk records its own ground and hands set paths back; a
+    // group inside an exact walk is exact, however deep.
+    // Every walk is answered (spec: Expansion paths): the set walk
+    // stays an internal expansion where the answer cannot tell, the
+    // proximal reach alone — one thread per node at its first round.
+    // What consumes the walk reads nodes alone — a reach selector selects
+    // per node, a collapsing reducer or a graph table follows the
+    // branch — so a node-level expansion is exact: the plain open
+    // walk by node (every node reachable at all is reachable by an
+    // acyclic walk), the exact forms under the acyclic promise.
+    let node_level = anchor.node_level || group.reach != Reach::All;
+    // A body that reads `$thread` reads the number of each walk among
+    // those in flight in its repetition, the exact walk's, one per
+    // history (ruling 2026-11-23). Each shorter form has fewer in
+    // flight and would number those: the group is walked exactly.
+    // (Asked last and once, where a shorter form would otherwise
+    // run: the question walks the group's own syntax.)
+    let reads_thread = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(|| crate::syntax::local_ordinal::group_reads_thread(group))
+    };
+    // What the group reads of its walk, asked like the thread's
+    // number: last, once, where a shorter form would otherwise run.
+    let reads = {
+        let asked = std::cell::OnceCell::new();
+        move || *asked.get_or_init(|| group_reads(group))
+    };
+    // The lightest walks under a budget (spec: The budget
+    // quantifier, the proximal reach): the survivors of LEAST total,
+    // the tie set, as the distal reach keeps those of greatest
+    // (ruling 2026-11-10: "proximal should give multiple results
+    // only in case of a tie"; every node was answered at its own
+    // least total, five towns where one is the nearest).
+    let lightest = primary.is_some() && group.reach == Reach::Proximal;
+    // How the group is walked: exactly, or in a form with fewer walks
+    // in flight where nothing the group reads could tell. One choice,
+    // made here ([`walk_form`]).
+    let form = walk_form(
+        group,
+        &Standing {
+            in_set_walk: anchor.set_walk,
+            node_level,
+            lightest,
+            braces: braces.len(),
+            budgets: &budgets,
+            weighed_around,
+        },
+        &reads,
+        &reads_thread,
+    );
+    let set_walk = form == WalkForm::Set;
+    let anchor_was_set = anchor.set_walk;
+    let anchor_ground = anchor.visited.clone();
+    // The acyclic promise (spec: Model Files, Acyclic links): every
+    // step of the group over a link promised acyclic. A set walk
+    // keeps no history, so the promise has nothing to spare it.
+    // Over link steps alone the promise is read from the edges the
+    // walk crosses, round by round: it holds while every crossed
+    // label is promised (an exact label resolves it before the
+    // first round, a wildcard after it) and lapses at the first
+    // unpromised edge, the histories kept apart from there on.
+    let links_only = !set_walk && group_walks_links(group);
+    // (the promise's cycle refusal fires on every form; its merge of
+    // the histories is the exact walk's alone, where [`walk_form`]
+    // found nothing that could tell them apart)
+    let merge_ok = matches!(form, WalkForm::Exact { merge: true });
+    // the set walk's frontier starts at the anchor, a position
+    // reached at round 0 (`Walk::seen`)
+    let mut seen: HashSet<(NodeId, Vec<(Option<String>, String)>)> = HashSet::new();
+    if set_walk {
+        seen.insert((
+            adapter.intrinsic(anchor.ext.node),
+            reg_key(&anchor.register),
+        ));
+    }
+    let walk = Walk {
+        adapter,
+        group,
+        trace,
+        outer,
+        witness,
+        shape,
+        count: &count_quant,
+        n_max,
+        f_max,
+        set_walk,
+        merge_ok,
+        lightest,
+        promise: std::cell::RefCell::new(group_promise(adapter, group)),
+        alive: std::cell::Cell::new(links_only),
+        seen: std::cell::RefCell::new(seen),
+        stood: std::cell::RefCell::new(Vec::new()),
+    };
+    anchor.set_walk = set_walk;
+    let mut matches: Vec<(GPath, usize)> = Vec::new();
+    // the start under a floor of zero: no repetition made, round
+    // zero (ruling 2026-11-21: `$iter` = 0 there). The guard is
+    // asked of the start as it stands in the walk, its round set:
+    // asked of the anchor it found no walk around its read, and
+    // `(/*){;2}[$steps = 1]` was refused where a floor of one
+    // answers (0.73.0; `[$-:steps = 1]` there answered in 0.72).
+    if count_quant.min == 0 {
+        let mut start = anchor.clone();
+        at_round(&mut start, base, 0);
+        if walk.admits(&start) {
+            matches.push((start, 0));
+        }
+    }
+    // (the search by total, least first, each node settled at its
+    // least total: [`walk_form`] chose it where it is exact)
+    if form == WalkForm::ByTotal {
+        return walk.by_total(&anchor, matches);
+    }
+    let Some(matches) = walk.by_round(anchor, matches) else {
+        return Vec::new();
+    };
+    let mut out = exit_walk(walk.reach(matches), &walk.shape);
     // An exact group inside a set walk: its results rejoin the set
     // walk with the anchor's ground, as set paths.
     if anchor_was_set && !set_walk {
@@ -1788,8 +2288,162 @@ fn exit_walk(mut out: Vec<GPath>, shape: &WalkBraces) -> Vec<GPath> {
         // around it alone
         p.rounds.truncate(shape.base);
         p.starts.truncate(shape.base);
+        // and under the costs of the walk around it, the legs walked
+        // here folded into them
+        if shape.around.is_some()
+            && let Some((costs, total)) = p.outer.pop()
+        {
+            p.costs = costs;
+            p.total = total;
+        }
     }
     out
+}
+
+/// How a quantified group is walked (spec: Expansion paths). The
+/// exact walk makes one acyclic walk per history and is right for
+/// every group; each of the other forms keeps fewer walks in flight
+/// and is taken only where nothing the group reads can tell the
+/// difference. The choice was made in three places, each asking its
+/// own part of what the group reads, and four wrong answers came of
+/// it (the review of 2026-11-23): it is made here, once.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WalkForm {
+    /// The set walk: one arrival per node, at the fewest rounds,
+    /// run to its fixpoint.
+    Set,
+    /// One walk per history. Under an acyclic promise the histories
+    /// that arrive at one node by one edge are merged where `merge`
+    /// says nothing read could tell them apart.
+    Exact { merge: bool },
+    /// The search by total under a cost budget: least first, each
+    /// node settled at its least total.
+    ByTotal,
+}
+
+/// Where a group stands when its form is chosen: what the entering
+/// path and the braces say, beside the group's own syntax.
+struct Standing<'a> {
+    /// The entering path belongs to a set walk: a group inside an
+    /// exact walk is exact, however deep.
+    in_set_walk: bool,
+    /// What consumes the walk reads nodes alone.
+    node_level: bool,
+    /// The proximal reach under a budget: the lightest survivors.
+    lightest: bool,
+    /// The number of the group's braces.
+    braces: usize,
+    /// The group's budget braces.
+    budgets: &'a [BudgetBounds],
+    /// A budget of a group around this one weighs its legs: a form
+    /// that keeps one arrival of several, or never makes the dearer
+    /// walks, would choose among walks that cost differently there.
+    weighed_around: bool,
+}
+
+/// The form a group is walked in. What the group reads of its walk
+/// (`reads`) and whether its body reads `$thread` (`reads_thread`)
+/// are asked last and once, where a shorter form would otherwise
+/// run: each question walks the group's own syntax.
+fn walk_form(
+    group: &Group,
+    at: &Standing<'_>,
+    reads: &dyn Fn() -> GroupReads,
+    reads_thread: &dyn Fn() -> bool,
+) -> WalkForm {
+    let no_budget = at.budgets.is_empty() && !at.weighed_around;
+    // THE SET WALK: a plain group in a form that asks for a node set
+    // (`set_form`), for the proximal reach or a node-level reading
+    // of all matches, under no budget.
+    if at.in_set_walk
+        && group_is_plain(group)
+        && set_form(group)
+        && (group.reach == Reach::Proximal || (group.reach == Reach::All && at.node_level))
+        && no_budget
+        // a guard that reads the walk tells two arrivals at a node
+        // apart, and the set walk keeps the first alone; so does a
+        // step's condition that reads the repetition or the count
+        // (`(->*[$iter != 2 || P])+` lost a node the counted form
+        // answers)
+        && !reads().guard_facts
+        && !reads().guard_edge
+        && !reads().body_facts
+        && !reads_thread()
+    {
+        return WalkForm::Set;
+    }
+    // THE SEARCH BY TOTAL is exact where one brace bounds the walk
+    // and nothing can prefer a dearer arrival: no count brace and no
+    // second budget, no floor, a cost that grows with every dearer
+    // way in (the sums; not `min`, which can fall, nor `max`, which
+    // can tie), alternatives of one step each, a
+    // guard that reads the node alone, and a body that does not read
+    // `$thread` (the search takes its walks one at a time by cost
+    // and never makes the dearer ones, which the number counts). A
+    // group that records its way (`(->* .(::code))`) is searched
+    // too: the routes answered are those of the lightest walks,
+    // every one that ties. Weights are non-negative there (a
+    // negative one refuses on the step). Any other form runs the
+    // exact walk and keeps its lightest survivors. (The search ran
+    // for every form: `{;15_h}{*_EUR}[P]?` answered nothing where
+    // the cheap way in ran out of hours, `{;1}{*_EUR}?` answered a
+    // walk of two steps, a floor and `min:` were not looked at.)
+    if at.lightest
+        && at.braces == 1
+        && at.budgets.len() == 1
+        && at.budgets[0].floor.is_none()
+        // (`max:` never falls along a walk, and still the search is
+        // not exact under it: the search settles a node at its
+        // least total and never makes a dearer arrival, which is
+        // right where a dearer way in gives a dearer walk, a sum.
+        // Under the extreme leg a walk dearer on the way may TIE at
+        // the end, its long leg come early where another's comes
+        // late, and "walks that tie are answers alike" (spec: A
+        // budget; ruling 2026-11-10). Two roads to Susa, of 7 and
+        // of 23 stages, both with a longest stage of 137 parasangs:
+        // the plain walk and the distal reach answered both, the
+        // proximal one. Lang's finding of 2026-11-29, from the
+        // manual's review.)
+        && !matches!(
+            at.budgets[0].function,
+            CostFunction::Min | CostFunction::Max
+        )
+        && one_recorded_step_alternatives(group)
+        && !reads().guard_facts
+        && !reads().guard_edge
+        // a step's condition that reads the repetition or the count
+        // (`(->*[$iter <= 2]){;300_EUR}[P]?` answered nothing)
+        && !reads().body_facts
+        // the search settles a node at its least total whatever the
+        // capsa: a guard that reads what the walk recorded would
+        // never be asked of the dearer walk it holds for
+        && !(reads().guard_capsa && !group_is_plain(group))
+        && !reads_thread()
+        // (a budget around this group may end the lightest walk
+        // here where a dearer one goes on)
+        && !at.weighed_around
+    {
+        return WalkForm::ByTotal;
+    }
+    // THE EXACT WALK, and its merge under an acyclic promise. The
+    // promise changes no answer (spec: Acyclic links): it merges the
+    // histories only where nothing read could tell them apart, a
+    // node-level reading, no budget (the totals would tell) and no
+    // read of `$thread` in the body (the merged histories are walks
+    // of their own in the next repetition's numbers). Nor where the
+    // guard or a step's condition reads a fact of the walk: two
+    // histories at one node by one edge may differ in their count of
+    // steps (a group nested inside makes them), and
+    // `((->x){1;2}){2}[$steps = 3]` answered under a plain model and
+    // not under the promise. The one arriving edge is the merge's
+    // own key and may be read.
+    WalkForm::Exact {
+        merge: at.node_level
+            && no_budget
+            && !reads().guard_facts
+            && !reads().body_facts
+            && !reads_thread(),
+    }
 }
 
 /// Whether a quantifier's form asks for a node set alone: an open
@@ -1982,16 +2636,19 @@ pub(crate) fn group_is_plain(group: &Group) -> bool {
 /// `::name` on a node: the document's property, or — when the
 /// adapter declares the key an alias and the node
 /// has no such property — its metadata. Data always wins.
-pub(crate) fn property_or_alias(adapter: &impl AstAdapter, node: NodeId, name: &str) -> Value {
+///
+/// With whether the node has the property: one that is there and
+/// null reads as one that is absent.
+fn property_read(adapter: &impl AstAdapter, node: NodeId, name: &str) -> (Value, bool) {
     if let Some(v) = adapter.property(node, name) {
-        return v;
+        return (v, true);
     }
     if adapter.aliased_metadata(node).contains(&name)
         && let Some(v) = adapter.metadata(node, name)
     {
-        return v;
+        return (v, true);
     }
-    Value::Null
+    (Value::Null, false)
 }
 
 /// Whether a path's endpoint passes the group's predicates, with
@@ -2150,8 +2807,8 @@ pub(crate) fn surface_names(have: &[String], asked: &str) -> String {
 /// the source of `node` declares every property its members have (a
 /// table's columns, a CSV's header) and `name` is none of them, a
 /// warning names the container and what it has. Such a source is
-/// asked once per container and name; one that declares nothing
-/// says nothing and costs a lookup; no answer changes.
+/// asked once per container and name; one that declares nothing is
+/// judged by the run (below); no answer changes.
 /// (`/employees/* | ::nosuch` answered null per row in silence, and
 /// `[::nosuch = 1]` nothing.) A flag predicate, `[::name]` or
 /// `[!::name]`, is itself the question (ruling 2026-11-11): its
@@ -2159,13 +2816,22 @@ pub(crate) fn surface_names(have: &[String], asked: &str) -> String {
 /// the test asked has the name. `//*[::name]` over a database tells
 /// the tables that have the column from those that lack it;
 /// `/employees/*[::manger_id]` is still told of.
-pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &str) {
+///
+/// A source that declares nothing has no surface to ask (ruling
+/// 2026-11-25): the run itself is the evidence. A node there that
+/// lacks the name is tallied, and the warning falls when the run
+/// ends if no node read under the name has it
+/// ([`undeclared_miss`]). `there` says the node has the property
+/// though it read null (`{"title": null}`), or withholds it: no
+/// miss.
+pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &str, there: bool) {
     if crate::value::ambient::in_presence() {
         let container = adapter.parent(node).unwrap_or(node);
         if crate::value::ambient::presence_asked(container.0, name) {
             return;
         }
         let Some(surface) = adapter.surface(node) else {
+            undeclared_miss(adapter, node, name, there);
             return;
         };
         let lacking = surface.properties.as_ref().and_then(|properties| {
@@ -2185,6 +2851,8 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
         // name nor lacks it
         if lacking.is_some() || surface.properties.is_some() {
             crate::value::ambient::presence_ask(container.0, name, lacking);
+        } else {
+            undeclared_miss(adapter, node, name, there);
         }
         return;
     }
@@ -2195,12 +2863,14 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
     // a source that declares nothing answers at once and is not
     // remembered: its containers are as many as its nodes
     let Some(surface) = adapter.surface(node) else {
+        undeclared_miss(adapter, node, name, there);
+        return;
+    };
+    let Some(properties) = &surface.properties else {
+        undeclared_miss(adapter, node, name, there);
         return;
     };
     crate::value::ambient::surface_ask(container.0, name, false);
-    let Some(properties) = &surface.properties else {
-        return;
-    };
     if properties.iter().any(|p| p == name) {
         return;
     }
@@ -2215,36 +2885,205 @@ pub(crate) fn unknown_property(adapter: &impl AstAdapter, node: NodeId, name: &s
     );
 }
 
+/// A node of a source that declares no properties read `name`
+/// absent: the run's evidence ([`unknown_property`]). A child under
+/// the name is the property there, as a node's property names have
+/// it (an object's key that holds an object or an array reads null
+/// as a property and is walked as a step): found, and no miss. The
+/// node is looked at only while nothing read under the name has it.
+/// A read the query gives a default for is no evidence
+/// ([`with_default`](crate::value::ambient::with_default)).
+fn undeclared_miss(adapter: &impl AstAdapter, node: NodeId, name: &str, there: bool) {
+    if there
+        || crate::value::ambient::under_default()
+        || !crate::value::ambient::property_undecided(name)
+    {
+        return;
+    }
+    // a node that is no member of a source that declares its
+    // members (a table, a cell), a name a model declares: no evidence
+    if !adapter.judged_by_the_run(node, name) {
+        return;
+    }
+    if !adapter.children_named(node, name).is_empty() {
+        crate::value::ambient::property_found(name);
+        return;
+    }
+    if crate::value::ambient::property_missed(name, node.0) {
+        crate::value::ambient::property_sample(name, adapter.property_names(node));
+    }
+}
+
 /// A label a declared surface lacks: where the source of `node`
 /// declares every label that leaves or reaches its members (a
 /// table's keys and those that point at it) and `label` is none of
 /// them, a warning names the container and the labels there.
 /// (`/employees/*[1](->manager_id)+` answered nothing in silence,
 /// the label being `manager`.)
-pub(crate) fn unknown_label(adapter: &impl AstAdapter, node: NodeId, label: &str) {
+///
+/// A label the surface has, borne only by edges that go the other
+/// way than the step asks (`outgoing`, `incoming`: `->`, `<-`, both
+/// for `--`), is told too (the user's ruling of 2026-11-29, relayed
+/// by lang): `/departments/*->department` answered nothing in
+/// silence, the label reaching the table and leaving none of its
+/// rows.
+pub(crate) fn unknown_label(
+    adapter: &impl AstAdapter,
+    node: NodeId,
+    label: &str,
+    outgoing: bool,
+    incoming: bool,
+    step: usize,
+) {
     let container = adapter.parent(node).unwrap_or(node);
-    if crate::value::ambient::surface_asked(container.0, label, true) {
+    let first = !crate::value::ambient::surface_asked(container.0, label, true);
+    // the way is asked of a container once by each step that goes
+    // one way: what a container answers one step is no answer to
+    // the step after it (`->department->department`)
+    let way = u8::from(outgoing) | (u8::from(incoming) << 1);
+    let one_way = outgoing != incoming;
+    let way_asked = !one_way || crate::value::ambient::label_way_asked(container.0, step, way);
+    if !first && way_asked {
         return;
     }
     let Some(surface) = adapter.surface(node) else {
         return;
     };
-    crate::value::ambient::surface_ask(container.0, label, true);
-    let Some(labels) = &surface.labels else {
-        return;
-    };
-    if labels.iter().any(|l| l == label) {
-        return;
+    if first {
+        crate::value::ambient::surface_ask(container.0, label, true);
     }
-    crate::value::ambient::record_warning_once(
-        crate::diagnostic::UNKNOWN_LABEL,
-        &surface.container,
-        format!(
-            "no edge is labelled '{label}' from {}; the labels there: {}",
-            surface.container,
-            surface_names(labels, label)
+    if !way_asked {
+        crate::value::ambient::label_way_ask(container.0, step, way);
+    }
+    match label_miss(&surface, label, outgoing, incoming) {
+        Some(LabelMiss::Absent(why)) if first => crate::value::ambient::record_warning_once(
+            crate::diagnostic::UNKNOWN_LABEL,
+            &surface.container,
+            why,
         ),
-    );
+        // told at the run's end, unless this step walks an edge from
+        // another node: a union of two tables answers from the one
+        // the label leaves, and a repetition's last round finds
+        // nothing by design
+        Some(LabelMiss::OtherWay(why)) if !way_asked => crate::value::ambient::label_other_way(
+            step,
+            way,
+            crate::diagnostic::Diagnostic::warning(
+                crate::diagnostic::UNKNOWN_LABEL,
+                &surface.container,
+                why,
+            ),
+        ),
+        _ => {}
+    }
+}
+
+/// How a declared surface fails a label asked of it, with the line
+/// that says so.
+enum LabelMiss {
+    /// No edge of the container bears the label.
+    Absent(String),
+    /// Edges bear it, the other way than was asked.
+    OtherWay(String),
+}
+
+/// Whether `surface` lacks `label` as it is asked (`None`: it has
+/// it, or its list of labels is open), and the message. The labels
+/// are listed each under its arrow, where the source says which way
+/// it goes: the list was bare names, and a reader could not tell
+/// `->album` from `<-track` (the labels of a table are its own keys
+/// and the keys that point at it).
+fn label_miss(
+    surface: &crate::graph::adapter::Surface,
+    label: &str,
+    outgoing: bool,
+    incoming: bool,
+) -> Option<LabelMiss> {
+    let labels = surface.labels.as_ref()?;
+    let arrowed: Vec<String> = labels
+        .iter()
+        .flat_map(|l| {
+            let mut ways = Vec::new();
+            if surface.leaving.contains(l) {
+                ways.push(format!("->{l}"));
+            }
+            if surface.reaching.contains(l) {
+                ways.push(format!("<-{l}"));
+            }
+            if ways.is_empty() {
+                ways.push(l.clone());
+            }
+            ways
+        })
+        .collect();
+    if !labels.iter().any(|l| l == label) {
+        return Some(LabelMiss::Absent(format!(
+            "no edge of {} is labelled '{label}'; the labels there: {}",
+            surface.container,
+            surface_names(&arrowed, label)
+        )));
+    }
+    let leaves = surface.leaving.iter().any(|l| l == label);
+    let reaches = surface.reaching.iter().any(|l| l == label);
+    let (asked, has, arrow) = match (outgoing, incoming) {
+        (true, false) if !leaves && reaches => ("leaves", "reaches", "<-"),
+        (false, true) if !reaches && leaves => ("reaches", "leaves", "->"),
+        _ => return None,
+    };
+    Some(LabelMiss::OtherWay(format!(
+        "no edge labelled '{label}' {asked} {0}: the label {has} it, '{arrow}{label}'; the \
+         labels there: {1}",
+        surface.container,
+        arrowed.join(", ")
+    )))
+}
+
+/// A label `@| edges` was given that no container of its context
+/// bears the way it was asked (the user's ruling of 2026-11-29,
+/// relayed by lang: the command is told as a step is): the table
+/// came back empty in silence. The context is one question, since
+/// the edges among its nodes leave some and reach others: a
+/// container that bears the label the way asked answers for all,
+/// and one whose labels are open leaves nothing to say. Asked only
+/// where the step collected nothing.
+pub(crate) fn unknown_label_among(
+    adapter: &impl AstAdapter,
+    nodes: &[NodeId],
+    label: &str,
+    outgoing: bool,
+    incoming: bool,
+) {
+    let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    let mut absent: Option<(String, String)> = None;
+    let mut other_way: Option<(String, String)> = None;
+    for &n in nodes {
+        if !seen.insert(adapter.parent(n).unwrap_or(n)) {
+            continue;
+        }
+        let Some(surface) = adapter.surface(n) else {
+            return;
+        };
+        if surface.labels.is_none() {
+            return;
+        }
+        match label_miss(&surface, label, outgoing, incoming) {
+            None => return,
+            Some(LabelMiss::Absent(why)) => {
+                absent.get_or_insert((surface.container, why));
+            }
+            Some(LabelMiss::OtherWay(why)) => {
+                other_way.get_or_insert((surface.container, why));
+            }
+        }
+    }
+    // the label that goes the other way is the nearer miss
+    if let Some((container, why)) = other_way.or(absent) {
+        crate::value::ambient::record_warning_once(
+            crate::diagnostic::UNKNOWN_LABEL,
+            &container,
+            why,
+        );
+    }
 }
 
 /// A node named for a message by its path from the root
@@ -2296,9 +3135,9 @@ fn merge_by_position(paths: Vec<GPath>) -> Vec<GPath> {
                 for (a, b) in k.register.iter_mut().zip(&p.register) {
                     a.prov.origins.union(&b.prov.origins);
                 }
-                for n in p.visited {
+                for &n in p.visited.iter() {
                     if let Err(j) = k.visited.binary_search(&n) {
-                        k.visited.insert(j, n);
+                        std::sync::Arc::make_mut(&mut k.visited).insert(j, n);
                     }
                 }
             }
@@ -2451,62 +3290,53 @@ pub(crate) fn expand_elems(
                         // Under a budget an edge is crossed with its
                         // weight, or not at all: a missing weight is no
                         // weight, never a free step; past the ceiling the
-                        // path ends here.
-                        // Every budget brace weighs the leg under its rule
-                        // (spec: Def. Cost Function); a leg without the weight is
-                        // not crossed, past a ceiling the path ends here.
-                        if !shape.budgets.is_empty() {
+                        // path ends here. Every budget brace weighs the leg
+                        // under its rule (spec: Def. Cost Function), this
+                        // group's and then those of every group around it,
+                        // the nearest first.
+                        if shape.weighs() {
                             let Some(edge) = &p.last_edge else { continue };
                             let forward = edge.target == p.ext.node;
-                            let mut dropped = false;
-                            if p.costs.len() < shape.budgets.len() {
-                                p.costs.resize(shape.budgets.len(), None);
-                            }
-                            for (i, b) in shape.budgets.iter().enumerate() {
-                                match b.weight(adapter, edge, forward) {
-                                    Ok(Some(w)) => {
-                                        if b.function == CostFunction::Sum && w < 0.0 {
-                                            record_refusal_coded(
-                                                crate::diagnostic::REFUSED,
-                                                "the quantifier",
-                                                format!(
-                                                    "a negative weight ({w} on '{}') under a budget: \
-                                                     the lightest walk needs weights of zero or more \
-                                                     (a cost function that takes it: abs, rise, fall, max, min)",
-                                                    edge.label
-                                                ),
-                                            );
-                                            return Vec::new();
-                                        }
-                                        let c =
-                                            b.function.fold(p.costs.get(i).copied().flatten(), w);
-                                        if let Some(slot) = p.costs.get_mut(i) {
-                                            *slot = Some(c);
-                                        }
-                                        if Some(i) == shape.primary {
-                                            p.total = c;
-                                        }
-                                        if b.ceiling.is_some_and(|cl| c > cl) {
-                                            dropped = true;
-                                            break;
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        dropped = true;
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        record_refusal_coded(
-                                            crate::diagnostic::REFUSED,
-                                            "the quantifier",
-                                            e,
-                                        );
-                                        return Vec::new();
-                                    }
+                            let mut crossed = weigh_leg(
+                                adapter,
+                                shape.budgets,
+                                shape.primary,
+                                &mut p.costs,
+                                &mut p.total,
+                                edge,
+                                forward,
+                            );
+                            let mut level = shape.around;
+                            let mut k = p.outer.len();
+                            while matches!(crossed, Ok(true)) {
+                                let Some(around) = level else { break };
+                                if k == 0 {
+                                    break;
                                 }
+                                k -= 1;
+                                let (costs, total) = &mut p.outer[k];
+                                crossed = weigh_leg(
+                                    adapter,
+                                    around.budgets,
+                                    around.primary,
+                                    costs,
+                                    total,
+                                    edge,
+                                    forward,
+                                );
+                                level = around.around;
                             }
-                            if dropped {
-                                continue;
+                            match crossed {
+                                Ok(true) => {}
+                                Ok(false) => continue,
+                                Err(why) => {
+                                    record_refusal_coded(
+                                        crate::diagnostic::REFUSED,
+                                        "the quantifier",
+                                        why,
+                                    );
+                                    return Vec::new();
+                                }
                             }
                         }
                         next.push(p);
@@ -2523,6 +3353,7 @@ pub(crate) fn expand_elems(
                         trace,
                         outer,
                         witness,
+                        Some(shape),
                     ));
                 }
                 PathElem::Mark(_) => unreachable!("handled above"),
@@ -2593,9 +3424,58 @@ pub(crate) fn expand_elems(
 }
 
 /// Deduplicate in-flight paths while preserving first-seen order.
+/// The hasher of the walk's own tables, keyed by a path's key: the
+/// ground it covers is hashed for every path at every element, a
+/// vector of every node walked, and the default hasher, which is
+/// built to withstand chosen keys, took most of a long walk's time
+/// (the review of 2026-11-23, graph R7: sampled on a search across a
+/// grid of ten thousand nodes, more stacks stood in it than in the
+/// walk). The keys here are the engine's own node numbers. Multiply
+/// and rotate, a word at a time.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct PathHasher(u64);
+
+impl PathHasher {
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+impl std::hash::Hasher for PathHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u8(&mut self, n: u8) {
+        self.add(n as u64);
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.add(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.add(n);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.add(n as u64);
+    }
+}
+
+/// The builder of [`PathHasher`], for a table keyed by a path's key.
+pub(crate) type PathHash = std::hash::BuildHasherDefault<PathHasher>;
+
 pub(crate) fn dedup_paths(paths: Vec<GPath>) -> Vec<GPath> {
+    // (one path has nothing to be folded with)
+    if paths.len() < 2 {
+        return paths;
+    }
     let mut kept: Vec<GPath> = Vec::new();
-    let mut index: HashMap<_, usize> = HashMap::new();
+    let mut index: HashMap<_, usize, PathHash> = HashMap::default();
     for p in paths {
         let key = p.key();
         match index.get(&key) {
@@ -2617,16 +3497,24 @@ pub(crate) fn dedup_paths(paths: Vec<GPath>) -> Vec<GPath> {
 pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection) -> Value {
     match proj {
         Projection::Property(Some(name)) => {
-            let v = property_or_alias(adapter, node, name);
+            let (v, has) = property_read(adapter, node, name);
             // a property the source withholds reads absent, and the
             // run knows (spec: omitted data)
-            if matches!(v, Value::Null) && adapter.property_withheld(node, name) {
+            let withheld = matches!(v, Value::Null) && adapter.property_withheld(node, name);
+            if withheld {
                 crate::value::ambient::record_omitted();
                 crate::pipeline::note_omitted();
             }
-            // a name the source's declared surface lacks is told
+            // something read under the name has it: the evidence
+            // that the name is no mistake, where no surface says
+            if has {
+                crate::value::ambient::property_found(name);
+            }
+            // a name the source's declared surface lacks is told,
+            // and one a source that declares nothing lacks is kept
+            // for the run's verdict
             if matches!(v, Value::Null) {
-                unknown_property(adapter, node, name);
+                unknown_property(adapter, node, name, has || withheld);
             }
             v
         }
@@ -2634,13 +3522,49 @@ pub(crate) fn project(adapter: &impl AstAdapter, node: NodeId, proj: &Projection
         // An unknown core field is refused naming the core fields
         // (draft 164), as an unknown unit is; `:fields` lists them.
         Projection::CoreMeta(key) => core_meta(adapter, node, key).unwrap_or_else(|| {
-            crate::value::ambient::record_refusal(format!(
-                "':{key}' is no core field; the core fields are {} (':fields' lists them); a property is '::{key}', adapter metadata ':::{key}'",
-                crate::graph::navigate::CORE_FIELDS.join(", ")
-            ));
+            no_core_field(key);
             Value::Null
         }),
         Projection::AdapterMeta(key) => adapter.metadata(node, key).unwrap_or(Value::Null),
+    }
+}
+
+/// `:key` names no core field: the refusal of the run.
+fn no_core_field(key: &str) {
+    crate::value::ambient::record_refusal(format!(
+        "':{key}' is no core field; the core fields are {} (':fields' lists them); a property is '::{key}', adapter metadata ':::{key}'; a field of the record in hand is read from the topic, '$_:{key}'",
+        crate::graph::navigate::CORE_FIELDS.join(", ")
+    ));
+}
+
+/// What a read of `proj` on `node` tells of the projection's NAME,
+/// with no value made: for a walk that counts its nodes and reads
+/// none of them (`/books/*::titel @| count`, counted as the walk
+/// goes). A core field the engine does not have is refused, a
+/// property the source's declared surface lacks is told of, and one
+/// a node of a source that declares nothing lacks is kept for the
+/// run's verdict, each as the read itself has it ([`project`]):
+/// what a name is told of does not depend on whether the value was
+/// wanted. What a read notes of a VALUE (a withheld property's
+/// omission) is not noted: the count does not depend on it.
+pub(crate) fn tell_of_name(adapter: &impl AstAdapter, node: NodeId, proj: &Projection) {
+    match proj {
+        Projection::Property(Some(name)) => {
+            let (v, has) = property_read(adapter, node, name);
+            if has {
+                crate::value::ambient::property_found(name);
+            }
+            if matches!(v, Value::Null) {
+                let withheld = adapter.property_withheld(node, name);
+                unknown_property(adapter, node, name, has || withheld);
+            }
+        }
+        Projection::CoreMeta(key) => {
+            if core_meta(adapter, node, key).is_none() {
+                no_core_field(key);
+            }
+        }
+        Projection::Property(None) | Projection::AdapterMeta(_) => {}
     }
 }
 
@@ -2703,19 +3627,28 @@ pub(crate) fn apply_step(
                 consumed_first = sel.applied.first().copied().unwrap_or(false);
                 sel.nodes
             });
-            let matched: Vec<NodeId> = match (&step.matcher, selected) {
+            // (whether a child of the step's name stands there at
+            // all, whatever the step's tests make of it)
+            let mut named_child = false;
+            let mut matched: Vec<NodeId> = match (&step.matcher, selected) {
                 // A child plan's answer is the adapter's name test;
                 // the nameless tests still run.
-                (Matcher::Name(_), Some(nodes)) => nodes
-                    .into_iter()
-                    .map(|(c, _)| c)
-                    .filter(|&c| tests_ok(adapter, c, step))
-                    .collect(),
-                (Matcher::Name(n), None) => adapter
-                    .children_named(host, n)
-                    .into_iter()
-                    .filter(|&c| tests_ok(adapter, c, step))
-                    .collect(),
+                (Matcher::Name(_), Some(nodes)) => {
+                    named_child = !nodes.is_empty();
+                    nodes
+                        .into_iter()
+                        .map(|(c, _)| c)
+                        .filter(|&c| tests_ok(adapter, c, step))
+                        .collect()
+                }
+                (Matcher::Name(n), None) => {
+                    let named = adapter.children_named(host, n);
+                    named_child = !named.is_empty();
+                    named
+                        .into_iter()
+                        .filter(|&c| tests_ok(adapter, c, step))
+                        .collect()
+                }
                 (_, Some(nodes)) => nodes
                     .into_iter()
                     .map(|(c, _)| c)
@@ -2727,6 +3660,22 @@ pub(crate) fn apply_step(
                     .filter(|&c| matches_step(adapter, c, step))
                     .collect(),
             };
+            // A step that names what holds the text under a notation
+            // reaches a text the node holds as a property where no
+            // child of the name stands: a cell of a row, named by
+            // its column, `/row/payload<json>/k` (spec: Grafting).
+            // The parsed document's root is the node reached. (A
+            // CSV's cell is a property, and the step matched nothing
+            // in silence.)
+            if !named_child && let Some((name, notation)) = asserted_notation(step) {
+                match adapter.graft_property(host, name, notation) {
+                    Some(Ok(root)) => matched.push(root),
+                    Some(Err(crate::GraftRefusal::NotWritten { text, .. })) => {
+                        not_in_notation(step, notation, host, &text)
+                    }
+                    Some(Err(crate::GraftRefusal::Refused(_))) | None => {}
+                }
+            }
             let rest;
             let step = if consumed_first {
                 rest = Step {
@@ -2763,8 +3712,11 @@ pub(crate) fn apply_step(
         Axis::Universal => {
             // The whole arbor: the root (the anchor node) and its
             // descendants in document order, then the nodes outside
-            // the tree in the adapter's order; one step, so the
-            // tests run on each.
+            // the tree in the adapter's order, each with what stands
+            // beneath it; one step, so the tests run on each. (A
+            // non-tree node was tested and not descended from: what
+            // it held was a node of the arbor the search "of the
+            // whole arbor" did not reach. No adapter had one.)
             let mut found: Vec<(NodeId, usize)> = Vec::new();
             if matches_step(adapter, node, step) {
                 found.push((node, 0));
@@ -2774,6 +3726,7 @@ pub(crate) fn apply_step(
                 if matches_step(adapter, n, step) {
                     found.push((n, 0));
                 }
+                descendants(adapter, n, 1, step, &mut found);
             }
             let found = apply_predicates(
                 adapter,
@@ -2795,6 +3748,43 @@ pub(crate) fn apply_step(
                 },
             );
             out.extend(found.into_iter().map(|(n, _)| n));
+        }
+        Axis::Metadata => {
+            // Out of the root, to what stands outside the tree: the
+            // adapter's own list of the nodes that hang on no other
+            // (a note, a scheme, a span), in its order, tested one by
+            // one. No node of the tree is visited, whatever the step
+            // names, and what stands beneath a node reached is the
+            // next step's (the user's rulings of 2026-11-27: a
+            // second root "with all non-tree nodes under it", spelled
+            // `^\`, "beyond the root", and named the metadata step).
+            // The list is the
+            // adapter's whole: one document's alone, in a folder, is
+            // the second half of the ruling.
+            let found: Vec<NodeId> = adapter
+                .non_tree_nodes()
+                .into_iter()
+                .filter(|&n| matches_step(adapter, n, step))
+                .collect();
+            out.extend(apply_predicates(
+                adapter,
+                found,
+                step,
+                trace,
+                outer,
+                witness,
+                state,
+                register,
+                |&n| n,
+                |&n| {
+                    Some(EdgeCtx {
+                        source: node,
+                        label: CHILD.into(),
+                        target: n,
+                        row: None,
+                    })
+                },
+            ));
         }
         Axis::Parent => {
             let matched: Vec<NodeId> = adapter
@@ -3381,11 +4371,15 @@ pub(crate) fn link_edges(
             .map(|(label, source, row)| (label, source, false, row)),
         );
     }
-    // a label the source's declared surface lacks is told
-    if matched.is_empty()
-        && let Some(label) = named_label(step)
-    {
-        unknown_label(adapter, node, label);
+    // a label the source's declared surface lacks is told, and one
+    // that goes the other way where this step walks no edge at all
+    if let Some(label) = named_label(step) {
+        let place = step as *const _ as usize;
+        if matched.is_empty() {
+            unknown_label(adapter, node, label, outgoing, incoming, place);
+        } else if outgoing != incoming {
+            crate::value::ambient::label_hit(place, u8::from(outgoing) | (u8::from(incoming) << 1));
+        }
     }
     matched.retain(|(_, other, _, _)| tests_ok(adapter, *other, step));
     let edge_of = |label: &String, other: NodeId, out: bool, row: Option<NodeId>| {
@@ -4774,7 +5768,67 @@ pub(crate) fn select_links(
 
 /// Whether `node` satisfies all of `step`'s `<...>` trait clauses.
 pub(crate) fn traits_ok(adapter: &impl AstAdapter, node: NodeId, step: &Step) -> bool {
-    trait_clauses_ok(adapter, node, &step.traits)
+    let ok = trait_clauses_ok(adapter, node, &step.traits);
+    if !ok {
+        notation_asserted(adapter, node, step);
+    }
+    ok
+}
+
+/// A step that names its node and carries one notation trait alone,
+/// `/books/*/meta<json>`, asserts the notation (spec: Grafting): a
+/// text there that is not written in it grafts nothing, the step
+/// matches nothing, and the run says so, once for the step as
+/// written, with the count of such texts and the first. A wildcard
+/// step, a negation and an expression of the trait algebra select,
+/// and nothing is told of the leaves they leave out. (The step
+/// matched nothing in silence, and the query answered as if the
+/// data had none.)
+fn notation_asserted(adapter: &impl AstAdapter, node: NodeId, step: &Step) {
+    let Some((_, notation)) = asserted_notation(step) else {
+        return;
+    };
+    if let Some(text) = adapter.not_in_notation(node, notation) {
+        not_in_notation(step, notation, node, &text);
+    }
+}
+
+/// The name and the one trait of a step that names its node and
+/// carries a single positive trait alone, which asserts a notation
+/// where the trait names one.
+fn asserted_notation(step: &Step) -> Option<(&str, &str)> {
+    let Matcher::Name(name) = &step.matcher else {
+        return None;
+    };
+    if !step.labels.is_empty() {
+        return None;
+    }
+    let [clause] = step.traits.as_slice() else {
+        return None;
+    };
+    let [notation] = clause.alts.as_slice() else {
+        return None;
+    };
+    if notation.starts_with('!') || crate::syntax::ast::trait_has_wildcard(notation) {
+        return None;
+    }
+    Some((name, notation))
+}
+
+/// One text the step's notation does not read, counted under the
+/// step as written, without the brackets that pick among what it
+/// matched.
+fn not_in_notation(step: &Step, notation: &str, at: NodeId, text: &str) {
+    let written = Step {
+        predicates: Vec::new(),
+        ..step.clone()
+    };
+    crate::value::ambient::record_not_in_notation(
+        &crate::syntax::unparse::step(&written),
+        notation,
+        Some(at.0),
+        text,
+    );
 }
 
 /// Every `<...>` clause holds on `node` (a step's, or a quantified

@@ -96,5 +96,5 @@ fn context_pipes_refuse_steps() {
     let e = refuse("/a @| /kids/*");
     assert!(e.contains("per-thread"), "unexpected message: {e}");
     let e = refuse("/a | ... $| /kids/*");
-    assert!(e.contains("iteration pipe"), "unexpected message: {e}");
+    assert!(e.contains("map pipe"), "unexpected message: {e}");
 }

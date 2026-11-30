@@ -169,19 +169,24 @@ fn pieces_paragraphs_and_a_footnote() {
     );
     assert!(is_ole2(&bytes));
     let m = parse(&bytes).unwrap();
+    // (the text; the note's paragraph stands outside it)
     assert_eq!(
         values(&m, "//paragraph::"),
         [
             "Мёртвые души.",
             "Поэма в трёх томах.",
             "Chapter one.The field's result and a line break.",
-            "Так назвал её автор."
         ]
     );
-    assert_eq!(values(&m, "//footnote<deixis> @| count"), ["1"]);
-    assert_eq!(values(&m, "//footnote<deixis>:::at"), ["10"]);
     assert_eq!(
-        values(&m, "//footnote<deixis>->footnote::"),
+        values(&m, "*//footnote/paragraph::"),
+        ["Так назвал её автор."]
+    );
+    assert_eq!(values(&m, "//*<noteref>->footnote @| count"), ["1"]);
+    // (in characters: after `Поэма`, ten bytes)
+    assert_eq!(values(&m, "//*<noteref>->footnote | $-::at"), ["5"]);
+    assert_eq!(
+        values(&m, "//*<noteref>->footnote::"),
         ["Так назвал её автор."]
     );
     assert_eq!(values(&m, "^::title"), ["Мёртвые души"]);
@@ -208,4 +213,28 @@ fn not_word_is_refused() {
         Ok(_) => panic!("a workbook read as Word"),
     };
     assert!(e.contains("WordDocument"), "{e}");
+}
+
+/// A callout's place counts characters of the paragraph's prose as it
+/// reads, its white space folded.
+/// (the user's words of 2026-11-27 on a callout's place: "make sure it
+/// is the same offset that substr uses")
+#[test]
+fn a_callouts_place_counts_characters_after_folding() {
+    let bytes = doc(
+        " Мёртвые  души\u{2} поэма.\r",
+        "Tail.\r",
+        "Так назвал её автор.\r",
+        None,
+    );
+    let m = parse(&bytes).unwrap();
+    assert_eq!(values(&m, "//paragraph[1]::"), ["Мёртвые души поэма."]);
+    assert_eq!(values(&m, "//*<noteref>->footnote | $-::at"), ["12"]);
+    assert_eq!(
+        values(
+            &m,
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))"
+        ),
+        ["Мёртвые души"]
+    );
 }

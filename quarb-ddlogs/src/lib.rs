@@ -122,6 +122,15 @@ fn parse_target(target: &str) -> Result<Target, DdlError> {
         .ok_or_else(|| DdlError::Target(quarb::target::Quoted::of(target)))?;
     let rest = rest.trim_start_matches("//").trim_start_matches('?');
     let query_string = rest;
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(
+        Some(query_string),
+        &["endpoint", "limit", "query", "since", "site", "until"],
+    ) {
+        return Err(DdlError::Target(quarb::target::Quoted::of(&why)));
+    }
     let param = |k: &str| {
         query_string
             .split('&')
@@ -133,7 +142,7 @@ fn parse_target(target: &str) -> Result<Target, DdlError> {
         && parse_iso(s).is_none()
     {
         return Err(DdlError::Target(quarb::target::Quoted::of(&format!(
-            "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
+            "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
         ))));
     }
     let until = param("until");
@@ -279,7 +288,12 @@ impl DdlAdapter {
             }
             None => {
                 let from = match &t.since {
-                    Some(s) if is_duration(s) => format!("now-{s}"),
+                    // (the service's relative time: a span written as
+                    // digits and one of s, m, h, d goes as written,
+                    // other span text in seconds)
+                    Some(s) if is_duration(s) => {
+                        format!("now-{}", quarb_logs::service_span(s).unwrap_or_default())
+                    }
                     Some(s) => s.clone(),
                     None => "now-15m".into(),
                 };

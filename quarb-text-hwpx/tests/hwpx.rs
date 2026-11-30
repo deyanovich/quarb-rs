@@ -169,7 +169,7 @@ fn tables_notes_links_and_the_accepted_view() {
     // The body (`<note>`) at the document end; the callout
     // (`<deixis>`) under the paragraph answers the same text.
     assert_eq!(
-        values("//footnote<note>::", &m),
+        values("*//footnote<note>::", &m),
         ["A large and populous village."]
     );
     assert_eq!(
@@ -178,7 +178,7 @@ fn tables_notes_links_and_the_accepted_view() {
     );
     assert_eq!(
         values(
-            "/section/paragraph[:: *= \"village\"]/*<deixis> @| count",
+            "/section/paragraph[:: *= \"village\"]->footnote @| count",
             &m
         ),
         ["1"]
@@ -209,4 +209,26 @@ fn the_package_file_is_the_identity() {
         Ok(_) => panic!("a zip with no package file parsed"),
     };
     assert!(err.contains("OWPML package file"), "{err}");
+}
+
+/// A callout's place counts characters of the paragraph's prose as it
+/// reads, its white space folded.
+/// (the user's words of 2026-11-27 on a callout's place: "make sure it
+/// is the same offset that substr uses")
+#[test]
+fn a_callouts_place_counts_characters_after_folding() {
+    let note = format!(
+        r#"<hp:run charPrIDRef="0"><hp:t> Μῆνιν  ἄειδε</hp:t><hp:footNote number="1">{}</hp:footNote><hp:t> θεὰ.</hp:t></hp:run>"#,
+        p(0, &t("On the wrath."))
+    );
+    let m = quarb_text_hwpx::parse(&package(&p(0, &note))).unwrap();
+    assert_eq!(values("//paragraph[1]::", &m), ["Μῆνιν ἄειδε θεὰ."]);
+    assert_eq!(values("//*<noteref>->footnote | $-::at", &m), ["11"]);
+    assert_eq!(
+        values(
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))",
+            &m
+        ),
+        ["Μῆνιν ἄειδε"]
+    );
 }

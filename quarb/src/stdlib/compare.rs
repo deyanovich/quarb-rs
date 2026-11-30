@@ -4,48 +4,9 @@
 
 use crate::stdlib::UnitScale;
 use crate::stdlib::text::regex_test;
-use crate::syntax::ast::{CmpOp, Operand, PatSeg};
+use crate::syntax::ast::{CmpOp, PatSeg};
 use crate::value::Value;
 use std::cmp::Ordering;
-
-/// A shaped literal in arithmetic position types itself (ruling
-/// #12): instant text becomes an Instant, span text a Duration
-/// (builtin units first, then the mounted unit table), unit text a
-/// Quantity. Only an `Operand::Lit` retypes — a data read (`Rel`)
-/// keeps its text, and comparisons never call this, so criteria
-/// keep coercing at the use site. A bare number stays a number:
-/// the no-guess and scaling-factor rules in `arith` still apply.
-pub(crate) fn retype_shaped_lit(op: &Operand, v: Value, scale: UnitScale) -> Value {
-    if !matches!(op, Operand::Lit(_)) {
-        return v;
-    }
-    let Value::Str(s) = &v else {
-        return v;
-    };
-    if let Some((secs, nanos, offset_min)) = crate::temporal::parse_iso(s) {
-        return Value::Instant {
-            secs,
-            nanos,
-            offset_min,
-            calendar: Default::default(),
-        };
-    }
-    // unit text first, so a one-component span (`2h`) keeps its
-    // written unit; then ISO-8601 and multi-component span text
-    if let Some((value, base, wv, wu)) = crate::value::quantity::parse_unit_text_with(s, scale) {
-        return Value::Quantity {
-            value,
-            base,
-            written: Some((wv, wu)),
-        };
-    }
-    if let Some((secs, nanos)) =
-        crate::temporal::parse_span(s).or_else(|| crate::temporal::span_from_units(s, scale))
-    {
-        return Value::seconds(secs, nanos);
-    }
-    v
-}
 
 /// The set behind a large list of strings used as a membership
 /// operand: built once per list and kept while the list lives
@@ -92,26 +53,258 @@ pub(crate) fn set_probe(ys: &std::sync::Arc<Vec<Value>>, needle: &str) -> Option
 /// pattern and substring operators whether any element satisfies
 /// them; two lists are equal when they match element by element.
 pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
+    compare_noting(a, op, b, scale, None)
+}
+
+/// The pairs a comparison met that the rule of dimensions decided
+/// whatever the magnitudes (`UNLIKE_DIMENSIONS`; the user's ruling
+/// of 2026-11-28, relayed by lang, to keep the answer and end its
+/// silence: "Agreed, proceed as recommended"): a quantity against a
+/// quantity of another dimension, or against a bare number. One a
+/// comparison as written; the site that holds the spelling tells the
+/// run of them ([`Unlike::told`]).
+#[derive(Default)]
+pub(crate) struct Unlike {
+    count: std::cell::Cell<usize>,
+    /// The first pair: its two values as they print, and what each
+    /// is of.
+    first: std::cell::RefCell<Option<[String; 4]>>,
+    /// The pairs of TEXTS the comparison judged as texts where both
+    /// write a number, a quantity or a span (NUMBERS_AS_TEXT; the
+    /// user's ruling of 2026-11-29): under an order, every such pair;
+    /// under `=` and `!=`, two writings of one value.
+    texts: std::cell::RefCell<Option<TextsMet>>,
+    /// The comparison this listens for, by the address of its left
+    /// side in the query: what the run keeps its count of fruitless
+    /// looks under ([`Unlike::at`]). Zero where none was given.
+    site: usize,
+}
+
+/// The pairs of texts a comparison may read to no purpose before it
+/// stops looking: an order between two columns of identifiers, or of
+/// a numeral beside a unit text, is no trap and will not become one.
+const FRUITLESS: u32 = 1000;
+
+/// What [`Unlike`] keeps of the pairs of texts.
+struct TextsMet {
+    count: usize,
+    first: (String, String),
+    wrote: crate::value::Wrote,
+    ordered: bool,
+}
+
+thread_local! {
+    /// Set while a join's condition is read a second time (a look
+    /// for a second witness, the ordinary reading of a null key):
+    /// the pairs were judged once, and are told once.
+    static UNTOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, a second reading of what was judged already, with the
+/// unlike pairs it meets left untold.
+pub(crate) fn untold<T>(f: impl FnOnce() -> T) -> T {
+    let was = UNTOLD.replace(true);
+    let out = f();
+    UNTOLD.set(was);
+    out
+}
+
+impl Unlike {
+    /// A listener for the comparison whose left side stands at
+    /// `site` in the query.
+    pub(crate) fn at<T>(site: &T) -> Unlike {
+        Unlike {
+            site: site as *const T as usize,
+            ..Unlike::default()
+        }
+    }
+
+    fn note(&self, a: &Value, b: &Value, of_a: String, of_b: String) {
+        self.count.set(self.count.get() + 1);
+        // the first pair is printed for the line alone: a comparison
+        // that has its line counts the rest
+        if crate::value::ambient::unlike_told_at(self.site) {
+            return;
+        }
+        let mut first = self.first.borrow_mut();
+        if first.is_none() {
+            *first = Some([a.to_quarb(), b.to_quarb(), of_a, of_b]);
+        }
+    }
+
+    /// Two texts were judged as texts: note the pair where both
+    /// write a value of one kind, and, under equality, the same one.
+    ///
+    /// The look is cheap where there is nothing to find. A text's
+    /// shape is judged from its bytes before any reader is called,
+    /// so names, dates, times and versions cost one pass; the second
+    /// text is read only as the kind the first one wrote; and a
+    /// comparison that has read [`FRUITLESS`] pairs and met no trap
+    /// stops reading for the rest of the run. (Every pair was read
+    /// twice over, whatever it held: an order between a column of
+    /// identifiers and another took four times as long, pin 52.)
+    fn note_texts(&self, x: &str, y: &str, ordered: bool) {
+        use crate::value::ambient::written_remembered as written_as;
+        use crate::value::{Shape, Written, shape};
+        let (sx, sy) = (shape(x), shape(y));
+        // a number meets a number, and a unit or a span meets one
+        let meet = match (sx, sy) {
+            (Shape::No, _) | (_, Shape::No) => false,
+            (Shape::Number, Shape::Number) => true,
+            (Shape::Number, _) | (_, Shape::Number) => false,
+            _ => true,
+        };
+        if !meet {
+            return;
+        }
+        // (a comparison that has met its trap reads every pair and
+        // keeps no count of the rest)
+        let looks = match self.site {
+            0 => None,
+            site => crate::value::ambient::fruitless_looks(site),
+        };
+        if looks.is_some_and(|n| n >= FRUITLESS) {
+            return;
+        }
+        let found = (|| {
+            let (vx, kx) = written_as(x, sx)?;
+            let (vy, ky) = written_as(y, sy)?;
+            // two kinds, or two dimensions, are not one trap: a typed
+            // read of them would find the pair unlike
+            (kx == ky && (ordered || vx == vy)).then_some(kx)
+        })();
+        let Some(kind): Option<Written> = found else {
+            if looks.is_some() {
+                crate::value::ambient::looked_fruitlessly(self.site);
+            }
+            return;
+        };
+        if looks.is_some() {
+            crate::value::ambient::looked_fruitfully(self.site);
+        }
+        let mut texts = self.texts.borrow_mut();
+        match texts.as_mut() {
+            Some(met) => {
+                met.count += 1;
+                met.wrote = met.wrote.with(&kind);
+            }
+            None => {
+                *texts = Some(TextsMet {
+                    count: 1,
+                    first: (
+                        Value::Str(x.to_string()).to_quarb(),
+                        Value::Str(y.to_string()).to_quarb(),
+                    ),
+                    wrote: crate::value::Wrote::default().with(&kind),
+                    ordered,
+                })
+            }
+        }
+    }
+
+    /// Tell the run of the pairs met, under the comparison as it was
+    /// written: one line for a spelling when the run ends, counting
+    /// them and showing the first. `read` is the comparison's left
+    /// side as written where it reads data, for the pointer of the
+    /// texts' warning to show the type on.
+    pub(crate) fn told(self, written: impl Fn() -> String, read: impl FnOnce() -> Option<String>) {
+        if UNTOLD.get() {
+            return;
+        }
+        let count = self.count.get();
+        if count > 0 {
+            crate::value::ambient::record_unlike_at(
+                self.site,
+                &written,
+                count,
+                self.first.into_inner(),
+            );
+        }
+        if let Some(met) = self.texts.into_inner() {
+            crate::value::ambient::record_texts_compared(
+                self.site,
+                written,
+                met.ordered,
+                met.count,
+                met.first,
+                met.wrote,
+                read,
+            );
+        }
+    }
+}
+
+thread_local! {
+    /// The rule's own word on the pair in hand, for the comparison
+    /// that is listening: `None` where none listens, `Some(None)`
+    /// where one does and the rule has said nothing, the two sides'
+    /// names where it met unlike dimensions.
+    static UNLIKE_MET: std::cell::RefCell<Option<Option<(String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A bare number beside a quantity, as a line names it.
+pub(crate) const BARE: &str = "a bare number";
+
+/// The rule of dimensions found a pair it decides whatever the
+/// magnitudes (spec: Relations: a quantity is equal, and ordered,
+/// only to a quantity of its own dimension): the two bases where
+/// they differ, a base and [`BARE`] where a number stands beside a
+/// quantity that has a dimension, or beside a ratio under `=` and
+/// `!=` (never equal; the two do order). Said by the rule itself,
+/// where it pairs the two sides (`quantital_pair_with`) and where
+/// equality meets a bare number (`value_eq`), so that the note and
+/// the rule cannot disagree and nothing is read twice. (The note
+/// classified the pair on its own, and parsed a side that is unit
+/// text a second time on every comparison: `[::q > 30_km]` over a
+/// column of unit text took half as long again.) The names are made
+/// only for a comparison that listens: a sort, an index and a
+/// search pay nothing.
+pub(crate) fn unlike_met(of_a: impl FnOnce() -> String, of_b: impl FnOnce() -> String) {
+    UNLIKE_MET.with(|slot| {
+        if let Some(met @ None) = slot.borrow_mut().as_mut() {
+            *met = Some((of_a(), of_b()));
+        }
+    });
+}
+
+/// [`compare`], noting in `unlike` the pairs the rule of dimensions
+/// decided: what a comparison a reader wrote is told of.
+pub(crate) fn compare_noting(
+    a: &Value,
+    op: CmpOp,
+    b: &Value,
+    scale: UnitScale,
+    unlike: Option<&Unlike>,
+) -> bool {
     // `!*=` is the negation of the whole substring test (ruling
     // 2026-11-23): true wherever `*=` is false, a null side among
     // those cases.
     if op == CmpOp::NotContains {
         return !compare(a, CmpOp::Contains, b, scale);
     }
+    // A negated ordering is the negation of the whole ordering (the
+    // user's ruling of 2026-11-29: `a !op b` is `!(a op b)`): true
+    // wherever the ordering does not hold, a null side and a pair
+    // with no order among those cases. The ordering is noted as it
+    // is anywhere (texts compared as texts, unlike dimensions).
+    if let Some(ordering) = op.negated_ordering() {
+        return !compare_noting(a, ordering, b, scale, unlike);
+    }
     // A projector compares as its bare key's text (spec:
     // Projection Value, draft 164).
     if let Value::Projection { key, .. } = a {
-        return compare(&Value::Str(key.clone()), op, b, scale);
+        return compare_noting(&Value::Str(key.clone()), op, b, scale, unlike);
     }
     if let Value::Projection { key, .. } = b {
-        return compare(a, op, &Value::Str(key.clone()), scale);
+        return compare_noting(a, op, &Value::Str(key.clone()), scale, unlike);
     }
     // A quarq compares as its source text (spec: Quarqs).
     if let Value::Quarq(q) = a {
-        return compare(&Value::Str(q.source.clone()), op, b, scale);
+        return compare_noting(&Value::Str(q.source.clone()), op, b, scale, unlike);
     }
     if let Value::Quarq(q) = b {
-        return compare(a, op, &Value::Str(q.source.clone()), scale);
+        return compare_noting(a, op, &Value::Str(q.source.clone()), scale, unlike);
     }
     match op {
         CmpOp::Within => return within(a, b, scale),
@@ -148,15 +341,50 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
         (Value::List(xs), _) => {
             return xs
                 .iter()
-                .any(|x| !matches!(x, Value::Null) && compare(x, op, b, scale));
+                .any(|x| !matches!(x, Value::Null) && compare_noting(x, op, b, scale, unlike));
         }
         (_, Value::List(ys)) => {
             return ys
                 .iter()
-                .any(|y| !matches!(y, Value::Null) && compare(a, op, y, scale));
+                .any(|y| !matches!(y, Value::Null) && compare_noting(a, op, y, scale, unlike));
         }
         _ => {}
     }
+    // Two texts under an order, or two different texts under `=`
+    // and `!=`, are judged as the texts they are (spec: Relations).
+    // Where both write a value the pair is noted for whoever wrote
+    // the comparison (NUMBERS_AS_TEXT).
+    if let (Some(unlike), Value::Str(x), Value::Str(y)) = (unlike, a, b) {
+        // (one text against itself is judged alike either way)
+        let ordered = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge);
+        if x != y && (ordered || matches!(op, CmpOp::Eq | CmpOp::Ne)) {
+            unlike.note_texts(x, y, ordered);
+        }
+    }
+    // Equality and order beside a quantity: where the dimensions
+    // decide, the rule says so as it decides, and the pair is noted
+    // for whoever wrote the comparison.
+    let listening = unlike.filter(|_| {
+        matches!(
+            op,
+            CmpOp::Eq | CmpOp::Ne | CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge
+        ) && (matches!(a, Value::Quantity { .. }) || matches!(b, Value::Quantity { .. }))
+    });
+    if listening.is_some() {
+        UNLIKE_MET.with(|slot| *slot.borrow_mut() = Some(None));
+    }
+    let held = scalar(a, op, b, scale);
+    if let Some(unlike) = listening
+        && let Some(Some((of_a, of_b))) = UNLIKE_MET.with(|slot| slot.borrow_mut().take())
+    {
+        unlike.note(a, b, of_a, of_b);
+    }
+    held
+}
+
+/// One operator over two values that are no list, projector or
+/// quarq: the scalar rules.
+fn scalar(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
     match op {
         CmpOp::Eq => value_eq(a, b, scale),
         CmpOp::Ne => !value_eq(a, b, scale),
@@ -185,7 +413,11 @@ pub(crate) fn compare(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool
         | CmpOp::Encloses
         | CmpOp::NotWithin
         | CmpOp::NotEncloses
-        | CmpOp::NotContains => {
+        | CmpOp::NotContains
+        | CmpOp::NotLt
+        | CmpOp::NotLe
+        | CmpOp::NotGt
+        | CmpOp::NotGe => {
             unreachable!("handled above")
         }
     }
@@ -205,11 +437,31 @@ pub(crate) fn compare_value(
     op: CmpOp,
     b: &Value,
     scale: UnitScale,
+    unlike: Option<&Unlike>,
 ) -> Result<Value, String> {
+    // A negated ordering distributes as its ordering does, each
+    // answer negated: `@(22; null; 38) !> 35` is the list of
+    // `!(item > 35)`, so the null item answers true where `<=`
+    // answers false for it.
+    if let Some(ordering) = op.negated_ordering() {
+        return Ok(match compare_value(a, ordering, b, scale, unlike)? {
+            Value::Bool(held) => Value::Bool(!held),
+            Value::List(items) => Value::list(
+                items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Bool(held) => Value::Bool(!held),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            ),
+            other => other,
+        });
+    }
     let each = |x: &Value, y: &Value| -> Value {
         match (x, y) {
             (Value::Null, _) | (_, Value::Null) => Value::Bool(false),
-            _ => Value::Bool(compare(x, op, y, scale)),
+            _ => Value::Bool(compare_noting(x, op, y, scale, unlike)),
         }
     };
     // containment and the substring test take the list whole: the
@@ -251,7 +503,7 @@ pub(crate) fn compare_value(
             }
             Value::list(ys.iter().map(|y| each(a, y)).collect())
         }
-        _ => Value::Bool(compare(a, op, b, scale)),
+        _ => Value::Bool(compare_noting(a, op, b, scale, unlike)),
     })
 }
 
@@ -280,6 +532,10 @@ pub(crate) fn within(a: &Value, b: &Value, scale: UnitScale) -> bool {
             }
             ys.iter().any(|y| value_eq(a, y, scale))
         }
+        // (two texts: a text holds itself alone, as any scalar,
+        // and is read as a period only beside a typed instant or
+        // period; spec: Containment)
+        Value::Str(_) if matches!(a, Value::Str(_)) => value_eq(a, b, scale),
         Value::Period { .. } | Value::Instant { .. } | Value::Str(_) => {
             let container = b.calendar_reading();
             // On a scalar the containment is equality (spec:
@@ -387,6 +643,18 @@ pub(crate) fn value_eq(a: &Value, b: &Value, scale: UnitScale) -> bool {
     if let Some(same) = foreign_in(a, b) {
         return same;
     }
+    // Two texts are equal when they are the same text, whatever
+    // they write (spec: Relations; the user's ruling of 2026-11-29,
+    // relayed by lang: "any interpretation of strings by default
+    // will cause more harm than good ... compare as they are"). The
+    // coercions below relate a text to a TYPED value and never one
+    // text to another: `"5" = 5` and `"5.0" = 5` hold, `"5" = "5.0"`
+    // does not. (Two texts met as the numbers, the quantities or
+    // the spans they wrote: `"007" = "7"`, `"1.10" = "1.1"`,
+    // `"5 km" = "5000 m"`.)
+    if let (Value::Str(x), Value::Str(y)) = (a, b) {
+        return x == y;
+    }
     // A period beside anything reads through its temporal coercion,
     // its first instant (spec: Temporal Kinds): a month equals its
     // first day. Containment is the containment comparison.
@@ -425,6 +693,16 @@ pub(crate) fn value_eq(a: &Value, b: &Value, scale: UnitScale) -> bool {
             _ => false,
         };
         if bare(a) || bare(b) {
+            // (said to a comparison that listens: UNLIKE_DIMENSIONS)
+            match (a, b) {
+                (Value::Quantity { base, .. }, _) => {
+                    unlike_met(|| base.clone(), || BARE.to_string())
+                }
+                (_, Value::Quantity { base, .. }) => {
+                    unlike_met(|| BARE.to_string(), || base.clone())
+                }
+                _ => {}
+            }
             return false;
         }
         return match crate::value::quantital_pair_with(a, b, scale) {
@@ -432,13 +710,9 @@ pub(crate) fn value_eq(a: &Value, b: &Value, scale: UnitScale) -> bool {
             None => false,
         };
     }
-    // Two texts that both coerce to quantities of one dimension
-    // compare by magnitude (spec: Physical Quantities).
-    if let Some((x, y)) = text_quantities(a, b, scale) {
-        return x == y;
-    }
     // Two integer readings compare exactly (a 64-bit id is not a
-    // double); any other numeric pair by magnitude.
+    // double); any other numeric pair by magnitude. (A number
+    // beside a text that writes one; two texts were decided above.)
     match (a.numeric_reading(), b.numeric_reading()) {
         (Some(Value::Int(x)), Some(Value::Int(y))) => return x == y,
         (Some(x), Some(y)) => return x.numeric() == y.numeric(),
@@ -558,6 +832,12 @@ fn eq_keys(v: &Value, scale: UnitScale) -> Option<Vec<EqKey>> {
     Some(keys)
 }
 
+/// What an index's labels read as ([`EqIndex::kinds`]).
+pub(crate) struct LabelKinds {
+    pub(crate) numbers: bool,
+    pub(crate) bases: Vec<String>,
+}
+
 /// Values gathered so that the ones `=` holds with are found
 /// without testing every pair (spec: Relations): the labels a join
 /// key is matched against. A probe looks under each of its keys,
@@ -596,6 +876,81 @@ impl<'s> EqIndex<'s> {
         at
     }
 
+    /// What the labels read as, asked once after they are gathered:
+    /// whether numbers are among them, and the bases of those that
+    /// are quantities. Each label is filed under keys that name its
+    /// reading, so this is the keys' own word, numeric text among
+    /// the numbers and unit text among the quantities, as `=` reads
+    /// them.
+    pub(crate) fn kinds(&self) -> LabelKinds {
+        let mut kinds = LabelKinds {
+            numbers: false,
+            bases: Vec::new(),
+        };
+        for k in self.keyed.keys() {
+            match k {
+                EqKey::Number(_) => kinds.numbers = true,
+                EqKey::Quantity(base, _) if !kinds.bases.contains(base) => {
+                    kinds.bases.push(base.clone())
+                }
+                _ => {}
+            }
+        }
+        // (a map's order is not the labels')
+        kinds.bases.sort();
+        kinds
+    }
+
+    /// What `key` and the labels are of, where a key that matched
+    /// nothing could match none of them whatever its magnitude
+    /// (`UNLIKE_DIMENSIONS`, the `correlate` command's keys; the
+    /// user's ruling of 2026-11-28: "agreed"): a quantity where no
+    /// label is of its base and the labels are of another or bare
+    /// numbers; a bare number where the labels hold quantities and no
+    /// number. `None` where a label of the key's own dimension stands
+    /// there (the key is then unmatched by the data), and for a key
+    /// that reads as neither.
+    pub(crate) fn unlike_of(&self, kinds: &LabelKinds, key: &Value) -> Option<(String, String)> {
+        // (no label reads as a number or a quantity, keys that are
+        // names: no key is unlike them, and none is read again)
+        if !kinds.numbers && kinds.bases.is_empty() {
+            return None;
+        }
+        let keys = eq_keys(key, self.scale)?;
+        let base = keys.iter().find_map(|k| match k {
+            EqKey::Quantity(base, _) => Some(base.clone()),
+            _ => None,
+        });
+        let number = keys.iter().any(|k| matches!(k, EqKey::Number(_)));
+        match base {
+            Some(base) if !kinds.bases.contains(&base) => match kinds.bases.first() {
+                Some(other) => Some((base, other.clone())),
+                None if kinds.numbers => Some((base, BARE.to_string())),
+                None => None,
+            },
+            Some(_) => None,
+            None if number && !kinds.numbers => kinds
+                .bases
+                .first()
+                .map(|other| (BARE.to_string(), other.clone())),
+            None => None,
+        }
+    }
+
+    /// The first label that reads as `of`, a base or [`BARE`]: the
+    /// one a warning shows beside the key.
+    pub(crate) fn first_of(&self, of: &str) -> Option<&Value> {
+        self.values.iter().find(|v| {
+            eq_keys(v, self.scale).is_some_and(|keys| {
+                keys.iter().any(|k| match k {
+                    EqKey::Quantity(base, _) => base == of,
+                    EqKey::Number(_) => of == BARE,
+                    _ => false,
+                })
+            })
+        })
+    }
+
     /// The entries `=` holds with, in order.
     pub(crate) fn matching(&self, v: &Value) -> Vec<usize> {
         let mut candidates: Vec<usize> = match eq_keys(v, self.scale) {
@@ -618,21 +973,14 @@ impl<'s> EqIndex<'s> {
     }
 }
 
-/// Two texts that both read as quantities of one dimension, as their
-/// base magnitudes; `None` for any other pair (a bare number is not
-/// unit text, so numeric texts keep the numeric coercion).
-fn text_quantities(a: &Value, b: &Value, scale: UnitScale) -> Option<(f64, f64)> {
-    let (Value::Str(x), Value::Str(y)) = (a, b) else {
-        return None;
-    };
-    let (xv, xb, ..) = crate::value::quantity::parse_unit_text_with(x, scale)?;
-    let (yv, yb, ..) = crate::value::quantity::parse_unit_text_with(y, scale)?;
-    (xb == yb).then_some((xv, yv))
-}
-
 pub(crate) fn value_cmp(a: &Value, b: &Value, scale: UnitScale) -> Option<Ordering> {
     if let Some(same) = foreign_in(a, b) {
         return same.then_some(Ordering::Equal);
+    }
+    // Two texts order as texts, whatever they write: `"10" < "9"`
+    // (spec: Relations; [`value_eq`]).
+    if let (Value::Str(x), Value::Str(y)) = (a, b) {
+        return Some(x.cmp(y));
     }
     // A period sorts with its first instant (spec: Temporal Kinds).
     if matches!(a, Value::Period { .. }) || matches!(b, Value::Period { .. }) {
@@ -650,16 +998,9 @@ pub(crate) fn value_cmp(a: &Value, b: &Value, scale: UnitScale) -> Option<Orderi
     if matches!(a, Value::Quantity { .. }) || matches!(b, Value::Quantity { .. }) {
         return crate::value::quantital_pair_with(a, b, scale).and_then(|(x, y)| x.partial_cmp(&y));
     }
-    if let Some((x, y)) = text_quantities(a, b, scale) {
-        return x.partial_cmp(&y);
-    }
     match (a.numeric_reading(), b.numeric_reading()) {
-        (Some(Value::Int(x)), Some(Value::Int(y))) => return Some(x.cmp(&y)),
-        (Some(x), Some(y)) => return x.numeric()?.partial_cmp(&y.numeric()?),
-        _ => {}
-    }
-    match (a, b) {
-        (Value::Str(x), Value::Str(y)) => Some(x.cmp(y)),
+        (Some(Value::Int(x)), Some(Value::Int(y))) => Some(x.cmp(&y)),
+        (Some(x), Some(y)) => x.numeric()?.partial_cmp(&y.numeric()?),
         _ => None,
     }
 }

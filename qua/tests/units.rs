@@ -386,9 +386,20 @@ fn a_quantity_compares_only_within_its_dimension() {
     assert_eq!(one("= (60_s = 'PT1M')"), "true");
     assert_eq!(one("= (30_GBP = 30)"), "false");
     // The keys of unique, sort and group carry the dimension too:
-    // 30_s and PT30S are one value, the rest four apart.
+    // 30_s and the span written bare are one value, the rest four
+    // apart. A QUOTED span is a text, and a text is a text to a
+    // command that tells apart (the rule of 2026-11-29): a fifth
+    // value, unless the command is asked to read its texts.
+    assert_eq!(
+        one("= @(30; 30_GBP; 30_km; 30_s; 30s) | unique | count"),
+        "4"
+    );
     assert_eq!(
         one("= @(30; 30_GBP; 30_km; 30_s; 'PT30S') | unique | count"),
+        "5"
+    );
+    assert_eq!(
+        one("= @(30; 30_GBP; 30_km; 30_s; 'PT30S') | unique(--as=auto) | count"),
         "4"
     );
 }
@@ -724,16 +735,23 @@ fn dfmt_writes_a_locales_designations() {
     assert_eq!(one("= '1 giorno' | duration | hours"), "24");
 }
 
+/// Two texts compare as texts, whatever they write (the user's rule
+/// of 2026-11-29); a typed side reads the text beside it as its
+/// kind. Two unit texts compared by magnitude before, and two
+/// numerals as numbers.
 #[test]
-fn two_texts_that_coerce_compare_by_magnitude() {
-    assert_eq!(one("= (\"800 g\" > \"1 kg\")"), "false");
+fn two_unit_texts_compare_as_texts_and_a_typed_side_reads_the_other() {
+    assert_eq!(one("= (\"800 g\" > \"1 kg\")"), "true");
     assert_eq!(one("= (\"2.5 kg\" > \"1 kg\")"), "true");
-    assert_eq!(one("= (\"800 g\" = \"0.8 kg\")"), "true");
-    assert_eq!(one("= (\"900 г\" > \"1 кг\")"), "false");
-    // a different dimension, or no unit at all, compares as text
+    assert_eq!(one("= (\"800 g\" = \"0.8 kg\")"), "false");
+    assert_eq!(one("= (\"900 г\" > \"1 кг\")"), "true");
     assert_eq!(one("= (\"800 g\" > \"1 m\")"), "true");
     assert_eq!(one("= (\"abc\" > \"abd\")"), "false");
-    assert_eq!(one("= (\"10\" > \"9\")"), "true");
+    assert_eq!(one("= (\"10\" > \"9\")"), "false");
+    // the query's own literal on a side: by magnitude
+    assert_eq!(one("= (\"800 g\" > 1_kg)"), "false");
+    assert_eq!(one("= (\"800 g\" = 0.8_kg)"), "true");
+    assert_eq!(one("= (\"900 г\" > 1_kg)"), "false");
 }
 
 /// A kaiv document's own units (`.!units` imports from a `.faiv`

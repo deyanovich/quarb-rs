@@ -1119,32 +1119,10 @@ pub fn synopsis(name: &str) -> Option<String> {
 /// registry holds no table of them), so that column tells whether
 /// the binary was built from the inventory it is compared with.
 pub fn registry_tsv() -> String {
-    use crate::syntax::registry::{Agg, Layer, OnNull, SPECS};
+    use crate::syntax::registry::{Layer, OnNull, SPECS};
     let mut s = String::from("name\taliases\tkind\tpipes\tlayer\tonnull\tdoc\n");
     for spec in SPECS {
-        let kind = match (spec.scalar, spec.agg) {
-            (true, None) => "scalar",
-            (true, Some(Agg::Reducing)) => "both",
-            // `number` is both: the numeric cast under a locale on
-            // `|`, the outline command on `@|` (the inventory's word).
-            (true, Some(Agg::Context)) if spec.name == "number" => "both",
-            // `shift` is a context command with a value form (`| shift(1)`
-            // on a list), not a renderer like csv or pretty
-            (true, Some(Agg::Context)) if spec.name == "shift" => "context",
-            // `tree` draws the context on `@|` and each thread's node
-            // on `|` (ruling 2026-11-11): a context command still
-            (true, Some(Agg::Context)) if spec.name == "tree" => "context",
-            (true, Some(Agg::Context)) => "rendering",
-            (false, Some(Agg::Reducing)) => "reducing",
-            // `collapse` and the selections by key are the
-            // inventory's thread commands (threads in, threads out),
-            // its kind word for the family (lang c1e56732)
-            (false, Some(Agg::Context)) if spec.name == "collapse" => "thread",
-            (false, Some(Agg::Context)) => "context",
-            (_, Some(Agg::Keyed)) => "thread",
-            (_, Some(Agg::Association { .. })) => "assoc",
-            (false, None) => "none",
-        };
+        let kind = spec.kind.word();
         let mut pipes = Vec::new();
         if spec.scalar {
             pipes.push("|");
@@ -1179,7 +1157,7 @@ pub fn registry_tsv() -> String {
             spec.name,
             aliases_of(spec.name).join(" "),
             pipes.join(" "),
-            spec.doc
+            crate::syntax::registry::doc(spec.name).unwrap_or("")
         ));
     }
     s
@@ -1329,6 +1307,14 @@ mod tests {
                     use crate::pipeline::library::CommandLibrary as _;
                     assert!(
                         crate::syntax::construct::SYNTAX.synopsis(&e.name).is_some(),
+                        "inventory row without a library command: {}",
+                        e.written()
+                    );
+                }
+                if e.library == "text" {
+                    use crate::pipeline::library::CommandLibrary as _;
+                    assert!(
+                        crate::pipeline::textlib::TEXT.synopsis(&e.name).is_some(),
                         "inventory row without a library command: {}",
                         e.written()
                     );
@@ -1570,7 +1556,10 @@ mod tests {
             ("$-:hops", "$-:hops — walk steps"),
             // the forms that were right stay
             ("$-:label", "$-:⟨fact⟩ — edge fact"),
-            ("::p<_km>", "⟨::p⟩<_⟨km⟩> — typed weight"),
+            // (a unit glued to a projection is first the unit on a
+            // read, the index's row since 2026-11-29; the weights
+            // clause's typed weight is the same spelling in a model)
+            ("::p<_km>", "::⟨name⟩<_⟨unit⟩> — unit on a read"),
             ("$THREAD", "$THREAD — thread ordinal"),
             ("$.total", "$.⟨name⟩ — named reg"),
             ("1..5", "⟨a⟩..⟨b⟩ — range"),

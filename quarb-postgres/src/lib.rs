@@ -29,12 +29,22 @@ use tokio_postgres::{Client, NoTls, Row};
 /// An error connecting to or loading a database.
 #[derive(Debug, thiserror::Error)]
 pub enum PostgresError {
-    #[error("postgres: {0}")]
+    #[error("postgres: {}", server_sentence(.0))]
     Postgres(#[from] tokio_postgres::Error),
     #[error("{0}")]
     Plan(String),
     #[error("postgres runtime: {0}")]
     Runtime(#[from] std::io::Error),
+}
+
+/// A client error in the server's own words: for an error the server
+/// sent, the client displays the two words "db error" and keeps the
+/// sentence behind them (as the AGE adapter found, 2026-11-29).
+fn server_sentence(e: &tokio_postgres::Error) -> String {
+    match e.as_db_error() {
+        Some(said) => said.message().to_string(),
+        None => e.to_string(),
+    }
 }
 
 /// A PostgreSQL database, materialized as an arbor.
@@ -262,10 +272,12 @@ impl PostgresAdapter {
             // `conkey`/`confkey` are parallel column-number arrays, so
             // unnesting them together (`WITH ORDINALITY` keeps them in
             // lockstep) pairs each referencing column with its own
-            // referenced column — a composite key stays paired instead
-            // of cross-producting. Keying on `conrelid` (the owning
+            // referenced column. Keying on `conrelid` (the owning
             // table) also avoids the information_schema hazard that
-            // constraint names collide across tables.
+            // constraint names collide across tables. A key of
+            // several columns declares no reference
+            // (`quarb_relational::one_column_keys`, said here in the
+            // query: `conkey` of length one).
             let fk_rows = client
                 .query(
                     "SELECT a.attname, cf.relname, af.attname \
@@ -281,6 +293,7 @@ impl PostgresAdapter {
                        ON af.attrelid = con.confrelid AND af.attnum = k.confkey \
                      WHERE con.contype = 'f' AND n.nspname = 'public' \
                        AND c.relname = $1 \
+                       AND array_length(con.conkey, 1) = 1 \
                      ORDER BY con.oid, k.ord",
                     &[&name],
                 )
@@ -397,41 +410,42 @@ pub fn column_catalog(
     config: &str,
     tables: &[&str],
 ) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
-        tokio::spawn(connection);
-        let mut catalog = Vec::new();
-        for table in tables {
-            let cols = client
-                .query(
-                    "SELECT column_name, data_type, udt_name FROM information_schema.columns \
+    PlanDoor::connect(config)?.column_catalog(tables)
+}
+
+/// [`column_catalog`], over a connection that is open.
+async fn column_catalog_on(
+    client: &Client,
+    tables: &[&str],
+) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
+    let mut catalog = Vec::new();
+    for table in tables {
+        let cols = client
+            .query(
+                "SELECT column_name, data_type, udt_name FROM information_schema.columns \
                      WHERE table_schema = 'public' AND table_name = $1 \
                      ORDER BY ordinal_position",
-                    &[table],
-                )
-                .await?;
-            for r in &cols {
-                let name: String = r.get(0);
-                let data_type: String = r.get(1);
-                let numeric = matches!(
-                    data_type.as_str(),
-                    "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision"
-                );
-                let json = matches!(data_type.as_str(), "json" | "jsonb");
-                // A `char(n)` answers its padding and compares
-                // without it ('Mars    ' = 'Mars'); a `citext`
-                // compares without its case. Neither compares as the
-                // engine reads it.
-                let udt: String = r.get(2);
-                let exact = data_type != "character" && udt != "citext";
-                catalog.push((name, numeric, json, exact));
-            }
+                &[table],
+            )
+            .await?;
+        for r in &cols {
+            let name: String = r.get(0);
+            let data_type: String = r.get(1);
+            let numeric = matches!(
+                data_type.as_str(),
+                "smallint" | "integer" | "bigint" | "numeric" | "real" | "double precision"
+            );
+            let json = matches!(data_type.as_str(), "json" | "jsonb");
+            // A `char(n)` answers its padding and compares
+            // without it ('Mars    ' = 'Mars'); a `citext`
+            // compares without its case. Neither compares as the
+            // engine reads it.
+            let udt: String = r.get(2);
+            let exact = data_type != "character" && udt != "citext";
+            catalog.push((name, numeric, json, exact));
         }
-        Ok(catalog)
-    })
+    }
+    Ok(catalog)
 }
 
 /// A plan's float sums in the form that adds in key order (0.71).
@@ -448,47 +462,49 @@ pub fn float_sum_forms(
     config: &str,
     sums: &[quarb_relational::FloatSum<'_>],
 ) -> Result<Vec<Option<String>>, PostgresError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
-        tokio::spawn(connection);
-        let (specs, _) = PostgresAdapter::introspect(&client).await?;
-        let mut forms = Vec::new();
-        for s in sums {
-            let row = client
-                .query_opt(
-                    "SELECT data_type FROM information_schema.columns \
+    PlanDoor::connect(config)?.float_sum_forms(sums)
+}
+
+/// [`float_sum_forms`], over a connection that is open and the
+/// tables' specs as its door read them.
+async fn float_sum_forms_on(
+    client: &Client,
+    specs: &[TableSpec],
+    sums: &[quarb_relational::FloatSum<'_>],
+) -> Result<Vec<Option<String>>, PostgresError> {
+    let mut forms = Vec::new();
+    for s in sums {
+        let row = client
+            .query_opt(
+                "SELECT data_type FROM information_schema.columns \
                      WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
-                    &[&s.table, &s.column],
-                )
-                .await?;
-            let data_type: Option<String> = row.map(|r| r.get(0));
-            let value = match data_type.as_deref() {
-                Some("double precision") => s.column_sql.to_string(),
-                Some("real") => format!("({})::float8", s.column_sql),
-                _ => {
-                    forms.push(None);
-                    continue;
-                }
-            };
-            let key_of = |table: &str| {
-                specs
-                    .iter()
-                    .find(|t| t.name == table)
-                    .and_then(|t| t.pk.map(|i| t.columns[i].clone()))
-            };
-            let keys = s.keys(&key_of, &|t, k| format!("\"{t}\".\"{k}\""));
-            let f = if s.mean { "avg" } else { "sum" };
-            forms.push(match keys {
-                Some(keys) => Some(format!("{f}({value} ORDER BY {keys})")),
-                None if value != s.column_sql => Some(format!("{f}({value})")),
-                None => None,
-            });
-        }
-        Ok(forms)
-    })
+                &[&s.table, &s.column],
+            )
+            .await?;
+        let data_type: Option<String> = row.map(|r| r.get(0));
+        let value = match data_type.as_deref() {
+            Some("double precision") => s.column_sql.to_string(),
+            Some("real") => format!("({})::float8", s.column_sql),
+            _ => {
+                forms.push(None);
+                continue;
+            }
+        };
+        let key_of = |table: &str| {
+            specs
+                .iter()
+                .find(|t| t.name == table)
+                .and_then(|t| t.pk.map(|i| t.columns[i].clone()))
+        };
+        let keys = s.keys(&key_of, &|t, k| format!("\"{t}\".\"{k}\""));
+        let f = if s.mean { "avg" } else { "sum" };
+        forms.push(match keys {
+            Some(keys) => Some(format!("{f}({value} ORDER BY {keys})")),
+            None if value != s.column_sql => Some(format!("{f}({value})")),
+            None => None,
+        });
+    }
+    Ok(forms)
 }
 
 pub fn raw_query(
@@ -497,21 +513,24 @@ pub fn raw_query(
     order: &quarb_relational::PlanOrder<'_>,
     join_left: Option<(&str, &[String])>,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), PostgresError> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    rt.block_on(async {
-        let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
-        tokio::spawn(connection);
-        // A first-witness JOIN is the engine's only where the ON
-        // binds the joined table by a unique key (0.72: the catalog
-        // is asked; every such plan was declined before). The keys:
-        // the valid unique indexes over plain columns, none partial,
-        // their key columns alone (an INCLUDE column is no key).
-        if let Some((table, cols)) = join_left {
-            let rows = client
-                .query(
-                    "SELECT i.indexrelid::bigint, a.attname::text \
+    PlanDoor::connect(config)?.raw_query(sql, order, join_left)
+}
+
+/// The first part of [`raw_query`], over a connection that is open:
+/// the joined table bound by a unique key.
+async fn joined_by_a_unique_key(
+    client: &Client,
+    join_left: Option<(&str, &[String])>,
+) -> Result<(), PostgresError> {
+    // A first-witness JOIN is the engine's only where the ON
+    // binds the joined table by a unique key (0.72: the catalog
+    // is asked; every such plan was declined before). The keys:
+    // the valid unique indexes over plain columns, none partial,
+    // their key columns alone (an INCLUDE column is no key).
+    if let Some((table, cols)) = join_left {
+        let rows = client
+            .query(
+                "SELECT i.indexrelid::bigint, a.attname::text \
                      FROM pg_index i \
                      JOIN pg_class c ON c.oid = i.indrelid \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -522,64 +541,156 @@ pub fn raw_query(
                        AND i.indpred IS NULL AND i.indexprs IS NULL \
                        AND k.ord <= i.indnkeyatts \
                      ORDER BY 1, k.ord",
-                    &[&table],
-                )
-                .await?;
-            let mut keys: Vec<(i64, Vec<String>)> = Vec::new();
-            for r in &rows {
-                let (index, column): (i64, String) = (r.get(0), r.get(1));
-                match keys.last_mut() {
-                    Some((last, columns)) if *last == index => columns.push(column),
-                    _ => keys.push((index, vec![column])),
-                }
-            }
-            let keys: Vec<Vec<String>> = keys.into_iter().map(|(_, c)| c).collect();
-            if !quarb_relational::binds_unique_key(&keys, cols) {
-                return Err(PostgresError::Plan(
-                    quarb_relational::not_bound_by_a_unique_key(table),
-                ));
+                &[&table],
+            )
+            .await?;
+        let mut keys: Vec<(i64, Vec<String>)> = Vec::new();
+        for r in &rows {
+            let (index, column): (i64, String) = (r.get(0), r.get(1));
+            match keys.last_mut() {
+                Some((last, columns)) if *last == index => columns.push(column),
+                _ => keys.push((index, vec![column])),
             }
         }
-        // The plan's order: its own sort where it has one, then
-        // the primary keys the whole reads are ordered by. A plan
-        // that needs a key a table lacks could not keep the scan's
-        // order, and declines.
-        let sql = match order.table {
-            Some(_) => {
-                let (specs, _) = PostgresAdapter::introspect(&client).await?;
-                let key_of = |name: &str| {
-                    specs
-                        .iter()
-                        .find(|s| s.name == name)
-                        .and_then(|s| s.pk.map(|i| s.columns[i].clone()))
-                };
-                let clause = quarb_relational::order_clause(order, &key_of, &|t, k| {
-                    format!("\"{t}\".\"{k}\"")
-                })
-                .map_err(PostgresError::Plan)?;
-                format!("{sql}{clause}")
-            }
-            None => sql.to_string(),
+        let keys: Vec<Vec<String>> = keys.into_iter().map(|(_, c)| c).collect();
+        if !quarb_relational::binds_unique_key(&keys, cols) {
+            return Err(PostgresError::Plan(
+                quarb_relational::not_bound_by_a_unique_key(table),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The rest of [`raw_query`], over a connection that is open: the
+/// statement with the plan's order, run. `specs` are the tables'
+/// specs, read by the door where the order asks for a key.
+async fn ordered_statement_on(
+    client: &Client,
+    specs: Option<&[TableSpec]>,
+    sql: &str,
+    order: &quarb_relational::PlanOrder<'_>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), PostgresError> {
+    // The plan's order: its own sort where it has one, then
+    // the primary keys the whole reads are ordered by. A plan
+    // that needs a key a table lacks could not keep the scan's
+    // order, and declines.
+    let sql = match specs {
+        Some(specs) => {
+            let key_of = |name: &str| {
+                specs
+                    .iter()
+                    .find(|s| s.name == name)
+                    .and_then(|s| s.pk.map(|i| s.columns[i].clone()))
+            };
+            let clause =
+                quarb_relational::order_clause(order, &key_of, &|t, k| format!("\"{t}\".\"{k}\""))
+                    .map_err(PostgresError::Plan)?;
+            format!("{sql}{clause}")
+        }
+        None => sql.to_string(),
+    };
+    // --explain prints what ran: the ORDER BY key is a
+    // catalog lookup made here, so the final statement
+    // exists nowhere earlier.
+    quarb_relational::record_executed(&sql);
+    let rows = client.query(&sql, &[]).await?;
+    let cols: Vec<String> = rows
+        .first()
+        .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
+        .unwrap_or_default();
+    let out = rows
+        .iter()
+        .map(|r| {
+            (0..r.columns().len())
+                .map(|i| cell(r, i))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((cols, out))
+}
+
+/// One connection for the length of a plan (the review of
+/// 2026-11-23, adapters R4): the catalog its column types are held
+/// against, the forms of its float sums and the statement itself are
+/// asked over it, and the tables' specs are read once. (Each
+/// question connected again, and a plan with a sum read the whole
+/// catalog twice: three connections and two catalogs for one pushed
+/// sum. [`column_catalog`], [`float_sum_forms`] and [`raw_query`]
+/// are this door opened for one question.)
+pub struct PlanDoor {
+    rt: tokio::runtime::Runtime,
+    client: Client,
+    specs: std::cell::OnceCell<Vec<TableSpec>>,
+}
+
+impl PlanDoor {
+    /// Connect. `config` is as [`PostgresAdapter::connect`] takes it.
+    pub fn connect(config: &str) -> Result<Self, PostgresError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        // (the connection's driver is a task of this runtime: it
+        // runs while a question is asked, as the adapter's does)
+        let client = rt.block_on(async {
+            let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
+            tokio::spawn(connection);
+            Ok::<_, tokio_postgres::Error>(client)
+        })?;
+        Ok(PlanDoor {
+            rt,
+            client,
+            specs: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The tables' specs, read at the first question that needs a
+    /// key and kept.
+    fn specs(&self) -> Result<&[TableSpec], PostgresError> {
+        if self.specs.get().is_none() {
+            let (read, _) = self
+                .rt
+                .block_on(PostgresAdapter::introspect(&self.client))?;
+            let _ = self.specs.set(read);
+        }
+        Ok(self.specs.get().expect("the specs were just read"))
+    }
+
+    /// The catalog for a plan's column types: see [`column_catalog`].
+    pub fn column_catalog(
+        &self,
+        tables: &[&str],
+    ) -> Result<Vec<(String, bool, bool, bool)>, PostgresError> {
+        self.rt.block_on(column_catalog_on(&self.client, tables))
+    }
+
+    /// A plan's float sums in the form that adds in key order: see
+    /// [`float_sum_forms`].
+    pub fn float_sum_forms(
+        &self,
+        sums: &[quarb_relational::FloatSum<'_>],
+    ) -> Result<Vec<Option<String>>, PostgresError> {
+        let specs = self.specs()?;
+        self.rt
+            .block_on(float_sum_forms_on(&self.client, specs, sums))
+    }
+
+    /// Run a plan's statement: see [`raw_query`].
+    pub fn raw_query(
+        &self,
+        sql: &str,
+        order: &quarb_relational::PlanOrder<'_>,
+        join_left: Option<(&str, &[String])>,
+    ) -> Result<(Vec<String>, Vec<Vec<Value>>), PostgresError> {
+        self.rt
+            .block_on(joined_by_a_unique_key(&self.client, join_left))?;
+        let specs = match order.table {
+            Some(_) => Some(self.specs()?),
+            None => None,
         };
-        // --explain prints what ran: the ORDER BY key is a
-        // catalog lookup made here, so the final statement
-        // exists nowhere earlier.
-        quarb_relational::record_executed(&sql);
-        let rows = client.query(&sql, &[]).await?;
-        let cols: Vec<String> = rows
-            .first()
-            .map(|r| r.columns().iter().map(|c| c.name().to_string()).collect())
-            .unwrap_or_default();
-        let out = rows
-            .iter()
-            .map(|r| {
-                (0..r.columns().len())
-                    .map(|i| cell(r, i))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((cols, out))
-    })
+        self.rt
+            .block_on(ordered_statement_on(&self.client, specs, sql, order))
+    }
 }
 
 impl AstAdapter for PostgresAdapter {

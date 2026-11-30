@@ -231,14 +231,16 @@ fn footnotes_are_the_apparatus() {
     let m = parse(&cursor.into_inner()).unwrap();
     // the flow stays clean; the apparatus is complete
     assert_eq!(values(&m, "/paragraph::"), ["Emus advanced."]);
-    assert_eq!(values(&m, "//footnote @| count"), ["2"]);
+    // (a note is one node, its body; its callout is the edge that
+    // leads to it from the paragraph)
+    assert_eq!(values(&m, "*//footnote @| count"), ["1"]);
     assert_eq!(
         values(&m, "//*<deixis>->footnote::"),
         ["Twenty thousand of them."]
     );
-    assert_eq!(values(&m, "//*<note>::onym"), ["2"]);
-    assert_eq!(values(&m, r"//*<note><-footnote\*::"), ["Emus advanced."]);
-    assert_eq!(values(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "*//*<note>::onym"), ["2"]);
+    assert_eq!(values(&m, r"*//*<note><-footnote::"), ["Emus advanced."]);
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 #[test]
@@ -301,15 +303,18 @@ fn endnotes_are_their_own_family() {
     let m = parse(&cursor.into_inner()).unwrap();
     // its own family, its own edge label; the flow stays clean
     assert_eq!(values(&m, "/paragraph::"), ["The plan."]);
-    assert_eq!(values(&m, "//endnote @| count"), ["2"]);
-    assert_eq!(values(&m, "//footnote @| count"), ["0"]);
+    assert_eq!(values(&m, "*//endnote @| count"), ["1"]);
+    assert_eq!(values(&m, "*//footnote @| count"), ["0"]);
     assert_eq!(
         values(&m, "//*<deixis>->endnote::"),
         ["Filed with the ministry."]
     );
-    // <note> marks the body; the callout answers <deixis>
-    assert_eq!(values(&m, "//*<note> @| count"), ["1"]);
+    // <note> marks the body; the paragraph that cites it wears
+    // <noteref>, and <deixis> and <ref> over it
+    assert_eq!(values(&m, "*//*<note> @| count"), ["1"]);
+    assert_eq!(values(&m, "//*<noteref> | :name"), ["paragraph"]);
     assert_eq!(values(&m, "//*<deixis> @| count"), ["1"]);
+    assert_eq!(values(&m, "//*<ref> @| count"), ["1"]);
 }
 
 #[test]
@@ -425,7 +430,7 @@ fn citation_fields_and_the_sources_part() {
         values(&m, "//cit[::target = \"Gib76\"]->*::titulus"),
         ["La divina commedia"]
     );
-    assert_eq!(values(&m, "//cit<dangling>::target"), ["Twa83"]);
+    assert_eq!(values(&m, "//cit<undef-siglum>::target"), ["Twa83"]);
     assert_eq!(values(&m, "//bib[!<-cit]::onym"), ["Hom"]);
     // The BIBLIOGRAPHY listing is dropped; the heading and the
     // paragraph after the field stay.
@@ -742,10 +747,105 @@ fn callouts_in_cells_and_marks_in_notes_are_kept() {
         values(&m, "//*<deixis>->footnote::"),
         ["Measured at Piraeus."]
     );
-    assert_eq!(values(&m, "//*<dangling> @| count"), ["0"]);
-    assert_eq!(values(&m, "//*<note>[!<-footnote] @| count"), ["0"]);
-    // the index mark in the note
-    assert_eq!(values(&m, "//index-mark::term"), ["Piraeus"]);
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
+    assert_eq!(values(&m, "*//*<note>[!<-footnote] @| count"), ["0"]);
+    // the index mark in the note: outside the text with its note,
+    // and found by the search of the whole arbor
+    assert_eq!(values(&m, "//index-mark @| count"), ["0"]);
+    assert_eq!(values(&m, "*//index-mark::term"), ["Piraeus"]);
+}
+
+/// A callout is filed on the block it stands in, at its place: the
+/// number of characters of the block's prose before it, as a token's
+/// offsets and `substr` count (the user's words of 2026-11-27: "The
+/// offset is necessary to show the exact location within the line or
+/// paragraph, just make sure it is the same offset that substr
+/// uses"). The docx reader kept no place, and filed a cell's callout
+/// on the flow block before the table. A cell's callout is the
+/// cell's; a header cell is no node, and its callout is the table's.
+#[test]
+fn a_callout_is_filed_on_its_own_block_at_its_place() {
+    let note = |id: u32, text: &str| {
+        format!("<w:footnote w:id=\"{id}\"><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:footnote>")
+    };
+    let footnotes = format!(
+        "<?xml version=\"1.0\"?>\
+         <w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+         {}{}{}{}{}</w:footnotes>",
+        note(2, "On the wrath."),
+        note(3, "Accursed."),
+        note(4, "A header's."),
+        note(5, "The Iliad."),
+        note(6, "A dream."),
+    );
+    let mark = |id: u32| format!("<w:r><w:footnoteReference w:id=\"{id}\"/></w:r>");
+    let run = |text: &str| format!("<w:r><w:t xml:space=\"preserve\">{text}</w:t></w:r>");
+    let body = [
+        // (white space doubled in the source folds before the count)
+        format!(
+            "<w:p>{}{}{}</w:p>",
+            run("Μῆνιν  ἄειδε"),
+            mark(2),
+            run(" θεὰ Πηληϊάδεω.")
+        ),
+        format!(
+            "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr></w:pPr>\
+             {}{}{}</w:p>",
+            run("οὐλομένην"),
+            mark(3),
+            run(", ἣ μυρί᾽ Ἀχαιοῖς")
+        ),
+        format!(
+            "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr>\
+             <w:tc><w:p>{}{}</w:p></w:tc><w:tc><w:p>{}</w:p></w:tc></w:tr>\
+             <w:tr><w:tc><w:p>{}{}</w:p></w:tc><w:tc><w:p>{}</w:p></w:tc></w:tr></w:tbl>",
+            run("work"),
+            mark(4),
+            run("lines"),
+            run("Илиада"),
+            mark(5),
+            run("15693"),
+        ),
+        format!(
+            "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/></w:pPr>{}{}{}</w:p>",
+            run("Сон"),
+            mark(6),
+            run(" в руку")
+        ),
+        p("After."),
+    ]
+    .concat();
+    let m = parse(&docx_with(
+        &body,
+        &[
+            ("word/styles.xml", STYLES),
+            ("word/numbering.xml", NUMBERING),
+            ("word/footnotes.xml", &footnotes),
+        ],
+    ))
+    .unwrap();
+    assert_eq!(
+        values(
+            &m,
+            "//*<deixis> | .from(:name) | ->* | %(::onym; at = $-::at; $.from)"
+        ),
+        [
+            r#"%(onym = "2"; at = 11; from = "paragraph")"#,
+            r#"%(onym = "3"; at = 9; from = "unordered-item")"#,
+            // (the table stands before its cells)
+            r#"%(onym = "4"; at = null; from = "ordered-list")"#,
+            r#"%(onym = "5"; at = 12; from = "unordered-item")"#,
+            r#"%(onym = "6"; at = 3; from = "section")"#,
+        ]
+    );
+    assert_eq!(
+        values(
+            &m,
+            "//*<deixis> | .t(::) | ->* | .at($-::at) | [$.at != null] | $.t | substr(..($.at))"
+        ),
+        ["Μῆνιν ἄειδε", "οὐλομένην", "work: Илиада", "Сон"]
+    );
+    assert_eq!(values(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 /// The BIBLIOGRAPHY field's listing is dropped; the text of the

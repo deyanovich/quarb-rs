@@ -41,6 +41,21 @@ fn head_stands_alone() {
 }
 
 #[test]
+fn a_connective_word_stands_where_its_symbol_does() {
+    // (the head's look-ahead knew the symbols alone: `= true .and.
+    // false` was "unexpected trailing input at '.and.'")
+    assert_eq!(canon("= true .and. false"), "= (true && false)");
+    assert_eq!(canon("= true .et. false"), "= (true && false)");
+    assert_eq!(canon("= true .and. .not. false"), "= (true && !false)");
+    assert_eq!(canon("= 1 < 2 .and. 2 < 3"), "= (1 < 2 && 2 < 3)");
+    assert_eq!(canon("/x | true .and. false"), "/x | (true && false)");
+    assert_eq!(canon("/x | true .or. false"), canon("/x | true || false"));
+    // at the head a disjunction's word is the union its symbol is
+    assert!(refuse("= false .or. true").contains("expression head stands alone"));
+    assert!(refuse("= false || true").contains("expression head stands alone"));
+}
+
+#[test]
 fn parens_keep_their_navigational_meanings() {
     // Group alternation, quantified walks, mark anchors — all as
     // before the head existed; a leading paren is never a head.

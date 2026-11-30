@@ -115,7 +115,7 @@ const r = JSON.parse(session.run(
 ```
 
 `session.run(line)` is the REPL dispatch (queries, `def`s,
-`&N`/`&N#` recalls, `= expr` scalars); `session.run_cell(text)`
+`&N`/`&N=` recalls, `= expr` scalars); `session.run_cell(text)`
 runs a notebook cell as a unit; `state()`/`restore()` carry
 the macro table across remounts.
 

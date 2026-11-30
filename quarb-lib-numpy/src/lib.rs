@@ -40,6 +40,10 @@ impl CommandLibrary for Numpy {
         quarb_pyvalue::importable(&["numpy"], "numpy")
     }
 
+    fn wraps(&self) -> Option<&str> {
+        Some("numpy")
+    }
+
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {
         REFLECT.resolve(name)
     }

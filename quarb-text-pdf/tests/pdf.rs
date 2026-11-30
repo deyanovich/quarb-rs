@@ -206,3 +206,31 @@ fn the_information_dictionary_is_the_head() {
     assert_eq!(values(&bare, "::head"), [""]);
     assert_eq!(values(&bare, "::title"), [""]);
 }
+
+/// A section's level answers at `::` as it does in every text
+/// reading (the Readings call `::level` the alias of the text
+/// model), and a node lists its own properties: a section its
+/// heading, the document what its information dictionary says. (The
+/// level answered at `:::` alone, and the default listed a node's
+/// children as its properties: a section's record was `%(line =
+/// null; section = null)`. The articles' review of 2026-11-26, A13.)
+#[test]
+fn a_sections_level_answers_at_the_double_colon() {
+    let m = parse(&outlined()).unwrap();
+    assert_eq!(
+        values(&m, "//section | %(::lemma; ::level; l3 = :::level)"),
+        [
+            r#"%(lemma = "The war"; level = 1; l3 = 1)"#,
+            r#"%(lemma = "First attempt"; level = 2; l3 = 2)"#
+        ]
+    );
+    assert_eq!(
+        values(&m, "//section | %"),
+        [r#"%(lemma = "The war")"#, r#"%(lemma = "First attempt")"#]
+    );
+    assert_eq!(values(&m, "//section[1] | :props"), ["lemma"]);
+    // a line has none of its own, and a file with no information
+    // dictionary declares nothing
+    assert_eq!(values(&m, "/line | %"), ["%()"]);
+    assert_eq!(values(&m, "^ | %"), ["%()"]);
+}

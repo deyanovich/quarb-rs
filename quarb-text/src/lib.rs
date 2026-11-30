@@ -18,12 +18,15 @@
 //! - Node names are the structural kinds: `section`, `paragraph`,
 //!   `blockquote`, `unordered-list`, `ordered-list`,
 //!   `unordered-item`, `ordered-item`, `verbatim` — plus the
-//!   apparatus: `footnote` and `endnote` (callout and body share
-//!   the family name), `aside` (litogramma's fourth
+//!   apparatus: `footnote` and `endnote` (a note is one node, its
+//!   body, and stands outside the tree: its callout is the edge
+//!   that leads to it, under the family's name, and the universal
+//!   search reaches it), `aside` (litogramma's fourth
 //!   deixis-attached family — anchored content, not apparatus),
 //!   `index-mark`, and the verse vocabulary
-//!  : `verse` holding `strophe`s holding `stichos`
-//!   lines, the stichos `::taxis` the citation coordinate.
+//!  : `verse` holding `stanza`s holding `line`s, the line's
+//!   `::taxis` the citation coordinate (`strophe` and
+//!   `stichos` through 0.74).
 //! - `::lemma`, `::hypograph`, and `::taxis` are properties; bare
 //!   `::` (and `::text`) is the flattened prose of the subtree,
 //!   lemma first, hypograph last.
@@ -66,24 +69,12 @@ pub enum Block {
     Heading { level: u8, lemma: String },
     /// A plain paragraph — the implicit, lemma-less block.
     Paragraph { text: String },
-    /// A speech: a paragraph whose lemma names the speaker (TEI's
-    /// `<said who>` / `<sp><speaker>`, litogramma's dialogue sim).
-    /// The reader sees a paragraph; `::lemma` answers the speaker
-    /// and the text stays the words spoken.
-    Dialogue {
-        lemma: String,
-        text: String,
-        /// The literary reading names the block `dialogue`
-        /// (litogramma's sim); the text level reads it as a
-        /// paragraph with a lemma.
-        lit: bool,
-    },
     /// The literary reading (`lit:`): a prose block that is a
     /// speech — litogramma's `dialogue-line` (at-drama `@:-`),
     /// TEI's whole-paragraph `<said>` — with the unseen metadata
     /// its aphanes monosims carry (`prosopon`, the speaker) as
     /// fields and its genoses as traits.
-    Speech {
+    DialogueLine {
         text: String,
         genoses: Vec<String>,
         fields: Vec<(String, String)>,
@@ -115,11 +106,14 @@ pub enum Block {
     },
     /// The literary reading: a milestone (`@("page:12")`) at an
     /// offset into the preceding flow block — `::scheme`,
-    /// `::value`.
+    /// `::value`. Its `genoses` are what the source says of it
+    /// beside its scheme: its unit, where a TEI milestone names both
+    /// (`unit="page" resp="Stephanus"`), which it wears as a trait.
     Milestone {
         scheme: String,
         value: String,
         at: u32,
+        genoses: Vec<String>,
     },
     /// The literary reading: unseen metadata on the preceding
     /// block itself (a paragraph's `eidos`).
@@ -173,8 +167,11 @@ pub enum Block {
     Verbatim { lang: Option<String>, text: String },
     /// An in-text note callout (the deixis): `onym`
     /// names the body it cites within its family. Emitted after
-    /// the flow block it sits in; it becomes that block's child,
-    /// in order, and the block's own text stays clean of markers.
+    /// the flow block it sits in, whose own text stays clean of
+    /// markers. It becomes the edge to its note (`->footnote`,
+    /// `->endnote`, `->aside`), from the token it follows under a
+    /// reading that holds tokens and from that block otherwise;
+    /// one whose body is missing stays a node, the block's child.
     /// `family: None` means the source declares none (an HTML
     /// noteref): the callout takes its resolved body's family,
     /// and a dangling one defaults to footnote.
@@ -186,9 +183,17 @@ pub enum Block {
         /// "margin"` on both ends — the family stays footnote,
         /// placement is presentation.
         margin: bool,
-        /// The callout's byte offset in the flow block's text,
-        /// when the producer knows it (the literary reading's
-        /// inline notes): the citation in force at the note.
+        /// The callout's place: its byte offset in the text the
+        /// producer handed over for the flow block it stands in
+        /// (the paragraph's, the heading's, the `Text` chunk's, the
+        /// verse line's or the cell's), AS HANDED. The lowering
+        /// folds white space in that text and moves the offset
+        /// with it ([`normalized_offset`]), so a producer reports
+        /// the length of its buffer where it met the callout and
+        /// nothing more. `None` where it cannot know. It is the
+        /// citation in force at the note, and the node answers it
+        /// as `:::at`, in characters of the block's prose
+        /// ([`TextModel::chars_at`]).
         at: Option<u32>,
     },
     /// An index mark: an invisible anchor declaring
@@ -241,16 +246,46 @@ pub enum Block {
     /// to a sectioning command — the promotion rule). With no
     /// open section it degrades to a point [`Block::Anchor`].
     Label { onym: String },
-    /// A verse block (litogramma's stichoi model):
-    /// strophes of lines, denormalized like [`Block::Table`].
-    /// Lines arrive flattened by the adapter and are kept as
-    /// authored; the stichos `::taxis` numbers lines 1-based,
-    /// CONTINUOUSLY across strophes — the citation coordinate.
+    /// A verse block (litogramma's stichoi model): strophes of
+    /// lines, denormalized like [`Block::Table`]; a strophe
+    /// lowers to a `stanza` node, a line to a `line`. Lines
+    /// arrive flattened by the adapter and are kept as authored;
+    /// the line's `::taxis` numbers lines 1-based, CONTINUOUSLY
+    /// across stanzas — the citation coordinate.
     Verse {
         lemma: Option<String>,
         strophes: Vec<Vec<String>>,
         hypograph: Option<String>,
     },
+    /// The marks that follow stand in line `line` of the verse block
+    /// before them (1-based, the lines that are kept, as the line's
+    /// `::taxis` numbers them): their offsets are that line's. Until
+    /// the next flow block, a mark is filed on the line.
+    AtLine { line: usize },
+    /// The marks that follow stand in a cell of the table before
+    /// them: row `row` of its body rows and cell `cell` of that row
+    /// as handed over, both 1-based. Until the next flow block a mark
+    /// is filed on the cell, its offset the cell's. A cell that is
+    /// empty has no node, and the marks stay where they were. Row 0
+    /// is the table itself: a mark met in its header or its caption,
+    /// which are no nodes, is the table's and has no place.
+    AtCell { row: usize, cell: usize },
+    /// Where the node just made stands in the source: the block the
+    /// event before this one made, or the callout just handed over,
+    /// starts at byte `offset` of the text the producer read
+    /// (`:::offset` on a node, `$-::offset` on a callout's edge; the
+    /// user's words of 2026-11-27: "We should have adapters provide
+    /// ::offset where possible, if not, ::offset is null", "both have
+    /// their place, $-::offset and //node:::offset"). A producer that
+    /// does not know says nothing, and the node answers null.
+    Source { offset: u32 },
+    /// The marks that follow stand in the lemma of the block just
+    /// opened, or in the hypograph of the container just closed (a
+    /// verse block is both), each at its place in that text as
+    /// handed over: until the next block, a mark is filed on that
+    /// block. (A mark met in a container's lemma was filed on
+    /// whatever flow block stood before the container.)
+    AtPart { part: Part },
     /// A table, denormalized here into nested lists (rows =
     /// ordered items with the `<row>` trait, cells = unordered
     /// items with the `<cell>` trait and the column name as
@@ -289,6 +324,64 @@ impl From<String> for Cell {
     }
 }
 
+/// The name of a drama speech's node, in every reading (the user's
+/// ruling of 2026-11-26: "speech and <spoken> it is"; a speech may
+/// be a monologue, so the block is no `dialogue`). Litogramma's sim
+/// was `dialogue`, and both names are read.
+pub const SPEECH: &str = "speech";
+/// The name the drama speech bore through 0.74. No node of a text
+/// reading is named so any more: a step that asks for it matches
+/// nothing, and is told the name the kind bears now (KIND_RENAMED,
+/// the user's ruling of 2026-11-26: "The note stays through 0.76
+/// and then goes"). To be removed in 0.77, with the root's
+/// `kinds-renamed` metadata that reads it.
+pub const SPEECH_UNTIL_075: &str = "dialogue";
+/// The block of verse and its parts: a `poetry` holds `stanza`s and
+/// a stanza its `line`s (the user's rulings of 2026-11-27: "stanza
+/// and line in 0.75", and of the block, which was `verse`, "Agreed
+/// with poetry > stanza > line.").
+pub const POETRY: &str = "poetry";
+/// See [`POETRY`].
+pub const STANZA: &str = "stanza";
+/// See [`STANZA`].
+pub const LINE: &str = "line";
+/// The name the block bore through 0.74: told as
+/// [`SPEECH_UNTIL_075`] is, and to be removed with it in 0.77.
+pub const POETRY_UNTIL_075: &str = "verse";
+
+/// What a milestone is, the name of its edge under every scheme, and
+/// the scheme of a source that names none.
+pub const MILESTONE: &str = "milestone";
+/// The edges of a span's two ends (the user's words of 2026-11-27:
+/// "the span as a pair of milestones (start, end)"): each a position,
+/// told by the token that follows it, so `start` leads to the span's
+/// first token and `end` to the token after its last.
+pub const START: &str = "start";
+/// See [`START`].
+pub const END: &str = "end";
+/// The names the two bore through 0.74, litogramma's words: told
+/// as [`SPEECH_UNTIL_075`] is, and to be removed with it in 0.77.
+/// An atrep document mounted with no reading keeps them (the
+/// `quarb-atrep` adapter): there they are the format's own.
+pub const STANZA_UNTIL_075: &str = "strophe";
+/// What stands before a trait of reference on a reference that
+/// resolves to nothing (`<undef-ref>`, `<undef-noteref>`,
+/// `<undef-siglum>`; the user's ruling of 2026-11-27).
+pub const UNDEF: &str = "undef-";
+/// The trait such a reference wore through 0.74: told as a kind's
+/// old name is, and to be removed with those in 0.77. A bare atrep
+/// document keeps it (the `quarb-atrep` adapter): there it is
+/// litogramma's own.
+pub const UNDEF_UNTIL_075: &str = "dangling";
+/// See [`STANZA_UNTIL_075`].
+pub const LINE_UNTIL_075: &str = "stichos";
+
+/// The trait of a block that is the speaker's words, under the
+/// literary reading: a paragraph of a speech that wears no sim of
+/// its own, its verse, a prose dialogue line; not a stage direction
+/// that stands inside the speech.
+pub const SPOKEN: &str = "spoken";
+
 /// The nesting containers an adapter opens and closes explicitly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Container {
@@ -321,6 +414,16 @@ pub enum Container {
     Sense {
         taxis: Option<i64>,
     },
+    /// A drama speech (litogramma's `@: Speaker … :@` and its verse
+    /// variant; TEI's `<sp>`): a node named [`SPEECH`]
+    /// that holds its paragraphs, its verse and the block stage
+    /// directions inside it, the open's lemma its speech prefix
+    /// (`::lemma`, never prose). The user's ruling of 2026-11-26:
+    /// litogramma's structure mapped as it is, "the current mapping
+    /// is clearly wrong". (The speech was its first paragraph
+    /// relabelled, and what followed in the same speech were plain
+    /// siblings that knew no speaker: 53 paragraphs of Hamlet.)
+    Speech,
 }
 
 /// The deixis-attached families litogramma's canon names
@@ -329,6 +432,14 @@ pub enum Container {
 /// koine's `aside` sim, an anchored body whose insertion point
 /// is a deixis — but is content, not apparatus: its bodies do
 /// not carry `<note>`.
+/// A part of a block that is not its own text: the lemma it opens
+/// with, the hypograph it closes with ([`Block::AtPart`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Part {
+    Lemma,
+    Hypograph,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NoteFamily {
     Footnote,
@@ -480,9 +591,8 @@ enum Kind {
     UnorderedItem,
     OrderedItem,
     Verbatim,
-    /// Callout and body both — they share the name by
-    /// construction (litogramma F5): `//footnote` gathers the
-    /// whole apparatus, `<deixis>`/`<note>` tell them apart.
+    /// A note, its body. (The callout's record shares the kind by
+    /// construction, litogramma F5: it names the edge.)
     Footnote,
     /// The second note family, same construction.
     Endnote,
@@ -490,6 +600,11 @@ enum Kind {
     /// (litogramma's aside): body + insertion-point deixis. Content, not
     /// apparatus — no `<note>` on its bodies.
     Aside,
+    /// The notes of a family mounted in the tree (`?notes=mounted`):
+    /// a node at the root that holds them.
+    Footnotes,
+    /// See [`Kind::Footnotes`].
+    Endnotes,
     /// An index mark: `::term`, in flow position.
     IndexMark,
     /// A reference mark: `::target`, `-->` resolves it.
@@ -504,10 +619,11 @@ enum Kind {
     Anchor,
     /// The verse vocabulary: the stichoi container…
     Verse,
-    /// …its strophes…
-    Strophe,
-    /// …and its lines, `::taxis` the citation coordinate.
-    Stichos,
+    /// …its stanzas (the model's strophes)…
+    Stanza,
+    /// …and their lines (its stichos), `::taxis` the citation
+    /// coordinate.
+    Line,
     /// The corpus reading: one token of a prose
     /// block — a UAX #29 word segment — with `::` its form,
     /// `::lower` the case-folded form, `<word>` / `<number>` /
@@ -524,17 +640,25 @@ enum Kind {
     /// are its children. Over prose, a sidecar's sentence stays an
     /// annotation on the token.
     Sentence,
-    /// The literary reading's speech block: litogramma's
-    /// `dialogue-line`.
+    /// The literary reading's prose block that is one line of
+    /// dialogue: litogramma's `dialogue-line`.
+    DialogueLine,
+    /// A drama speech (`@: Speaker`, its verse variant `@:~`, TEI's
+    /// `<sp>`), in every reading: a block that holds its paragraphs,
+    /// its verse and the block stage directions inside it; the lemma
+    /// is the printed speech prefix, never prose. Its node's name is
+    /// [`SPEECH`].
     Speech,
-    /// The literary reading's drama speech (`@: Speaker`): the
-    /// lemma is the printed speech prefix.
-    Dialogue,
     /// The literary reading's inline span, named by its sim
     /// (`quotation`, `annotation`, `emphasis`, …).
     Span,
     /// The literary reading's milestone, a point in the prose.
     Milestone,
+    /// A scheme a document's milestones count in: a node outside
+    /// the tree, named as the scheme, whose children are that
+    /// scheme's milestones in the order of the text
+    /// (`*//stephanus/30e`).
+    Scheme,
     /// The dictionary vocabulary: a record named by its headword.
     Entry,
     /// A sense under an entry, nested as the dictionary subdivides.
@@ -551,27 +675,30 @@ impl Kind {
             Kind::Footnote => "footnote",
             Kind::Endnote => "endnote",
             Kind::Aside => "aside",
+            Kind::Footnotes => "footnotes",
+            Kind::Endnotes => "endnotes",
             Kind::IndexMark => "index-mark",
             Kind::Ref => "ref",
             Kind::Cit => "cit",
             Kind::Bib => "bib",
             Kind::Anchor => "anchor",
-            Kind::Verse => "verse",
-            Kind::Strophe => "strophe",
-            Kind::Stichos => "stichos",
+            Kind::Verse => POETRY,
+            Kind::Stanza => STANZA,
+            Kind::Line => LINE,
             Kind::UnorderedList => "unordered-list",
             Kind::OrderedList => "ordered-list",
             Kind::UnorderedItem => "unordered-item",
             Kind::OrderedItem => "ordered-item",
             Kind::Verbatim => "verbatim",
             Kind::Sentence => "sentence",
-            Kind::Speech => "dialogue-line",
+            Kind::DialogueLine => "dialogue-line",
             Kind::Character => "character",
             Kind::Place => "place",
-            Kind::Dialogue => "dialogue",
+            Kind::Speech => SPEECH,
             // The adapter answers the sim name kept on the node.
             Kind::Span => "span",
-            Kind::Milestone => "milestone",
+            Kind::Milestone => MILESTONE,
+            Kind::Scheme => "scheme",
             Kind::Entry => "entry",
             Kind::Sense => "sense",
         })
@@ -603,7 +730,8 @@ struct Node {
     /// The apparatus: the note name as written —
     /// and, on an index mark, the term.
     onym: Option<String>,
-    /// A footnote callout (`<deixis>`) rather than a body.
+    /// A callout's record rather than a body: the row of the edge
+    /// to its note, and a node of the tree only where it dangles.
     deixis: bool,
     /// A callout whose body is missing (`<dangling>`).
     dangling: bool,
@@ -642,7 +770,24 @@ struct Node {
     genoses: Vec<String>,
     span_kind: Option<String>,
     at: Option<(u32, u32)>,
+    /// The range was measured in the host's lemma, not its text:
+    /// a span met in an entry's headword line.
+    at_in_lemma: bool,
+    /// …or in its hypograph ([`Block::AtPart`]).
+    at_in_hypograph: bool,
+    /// A callout that is a block by itself and closes the block it
+    /// is filed on: it stands after that block's last word.
+    closes: bool,
+    /// Where the node starts in the text its producer read, in
+    /// bytes, where the producer said ([`Block::Source`]).
+    source: Option<u32>,
     span_tokens: Vec<NodeId>,
+    /// On a milestone, the scheme node that holds it
+    /// ([`gather_schemes`]): its parent, as the adapter answers.
+    holder: Option<NodeId>,
+    /// A span that stands outside the tree ([`mark_outside_spans`]):
+    /// every span but the dictionary vocabulary's inline apparatus.
+    outside: bool,
     /// The character a mention resolves to (`->character`), and on
     /// a character the mentions that resolve to it (`<-character`).
     character: Option<NodeId>,
@@ -1115,7 +1260,13 @@ impl Node {
             genoses: Vec::new(),
             span_kind: None,
             at: None,
+            at_in_lemma: false,
+            at_in_hypograph: false,
+            closes: false,
+            source: None,
             span_tokens: Vec::new(),
+            holder: None,
+            outside: false,
             character: None,
             place: None,
             mentions: Vec::new(),
@@ -1123,6 +1274,28 @@ impl Node {
             declared_sentences: Vec::new(),
         }
     }
+}
+
+/// The reverse of the spans' edges ([`TextModel::span_backlinks`]).
+#[derive(Default)]
+struct SpanBack {
+    /// The spans that cover each token.
+    covering: std::collections::HashMap<NodeId, Vec<NodeId>>,
+    /// The spans that begin or end at a node, a token or a block,
+    /// with which end it is.
+    ends: std::collections::HashMap<NodeId, Vec<(&'static str, NodeId)>>,
+    /// Where each span's two ends lead.
+    of: std::collections::HashMap<NodeId, (NodeId, NodeId)>,
+}
+
+/// Where the lowering stood in the text's flow when a note's body
+/// opened: put back when the note closes.
+struct Resumed {
+    last_flow: Option<NodeId>,
+    flow_raw: Option<(usize, String)>,
+    stray: Option<NodeId>,
+    whole: Option<NodeId>,
+    last_block: Option<NodeId>,
 }
 
 /// Where an inline node met while flattening lands: the last flow
@@ -1205,6 +1378,39 @@ fn resolve_refs(nodes: &mut [Node]) -> std::collections::HashMap<String, NodeId>
 /// is the exception: it is kept as authored.
 pub fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Where a place in a text stands once the text is normalized
+/// ([`normalize_ws`]): the byte offset in `normalize_ws(handed)` of
+/// the place the byte offset `at` names in `handed`. White space
+/// before the place folds as it does in the whole: a run that
+/// stands between two words is one space and the place is after it,
+/// a run that leads or trails the text is nothing. An offset past
+/// the text, or inside a character, names the place before it.
+///
+/// A producer that normalizes its text before it hands it over
+/// moves a callout's place with this; one that hands the text as it
+/// read it leaves the move to the lowering ([`Block::NoteRef`]).
+pub fn normalized_offset(handed: &str, at: usize) -> usize {
+    let mut at = at.min(handed.len());
+    while !handed.is_char_boundary(at) {
+        at -= 1;
+    }
+    let (before, after) = handed.split_at(at);
+    let words: usize = before.split_whitespace().map(str::len).sum::<usize>()
+        + before.split_whitespace().count().saturating_sub(1);
+    let spaced = words > 0
+        && before.ends_with(char::is_whitespace)
+        && after.chars().any(|c| !c.is_whitespace());
+    words + usize::from(spaced)
+}
+
+/// A place taken in `text`, as a place in `text.trim()`: what a
+/// producer that trims its paragraph before it hands it over owes a
+/// callout it placed in the paragraph as read.
+pub fn trimmed_offset(text: &str, at: usize) -> usize {
+    let lead = text.len() - text.trim_start().len();
+    at.saturating_sub(lead).min(text.trim().len())
 }
 
 /// What a document declares about itself, in a standard
@@ -1460,13 +1666,51 @@ impl HeadMeta {
     }
 }
 
+/// Where the callouts' edges leave (the user's rulings of
+/// 2026-11-27: "Agreed, one rule for verse and prose", "token under
+/// lit: and corpus:, block otherwise", and of a callout that opens
+/// its block, "Agreed, option 1", its first token). A callout is no
+/// node of the tree: it is the edge from this source to its note,
+/// and the record kept of it is the edge's row.
+#[derive(Default)]
+struct CalloutSources {
+    /// A resolved callout's source: a token, or its block.
+    of: std::collections::HashMap<NodeId, NodeId>,
+    /// A source's callouts, in the order they stand.
+    from: std::collections::HashMap<NodeId, Vec<NodeId>>,
+    /// The callouts that reach no body, by the place each stands
+    /// at, found as a source is.
+    undefined: std::collections::HashMap<NodeId, Vec<NodeId>>,
+}
+
+/// One scheme's milestones in document order: (flow block, offset,
+/// milestone).
+type MilestoneTable = Vec<(NodeId, u32, NodeId)>;
+
+/// Where the milestones' edges lead (the user's ruling of
+/// 2026-11-27: a milestone is "living outside of the tree ... and
+/// pointing to the text"; "next block's first token"): each
+/// milestone to the token at whose start it stands.
+#[derive(Default)]
+struct MilestoneEdges {
+    /// A milestone's target: a token, or a block.
+    to: std::collections::HashMap<NodeId, NodeId>,
+    /// A target's milestones, in the order they stand.
+    from: std::collections::HashMap<NodeId, Vec<NodeId>>,
+}
+
 /// What the model derives from its nodes once and keeps while
-/// they do not change: the citation table, the set of prose
+/// they do not change: the milestone tables, the set of prose
 /// blocks and each note body's callout. Every mutating method
 /// drops it (see `mutated`).
 #[derive(Default)]
 struct Caches {
-    cite_table: Vec<(NodeId, u32, NodeId)>,
+    /// Every scheme's milestones, the schemes in the order they are
+    /// first met ([`TextModel::milestone_tables`]).
+    milestone_tables: Vec<(String, MilestoneTable)>,
+    /// Which of them `::milestone` reads: the scheme the mount's
+    /// `?scheme=` names, else the first met.
+    read: Option<usize>,
     prose_set: std::collections::HashSet<NodeId>,
     callout_of_body: std::collections::HashMap<NodeId, NodeId>,
 }
@@ -1496,9 +1740,15 @@ pub struct TextModel {
     /// milestone's.
     cite_scheme: Option<String>,
     /// The corpus reading leaves the note bodies untokenized
-    /// (`?notes=omit`): the author's words alone, for work over an
+    /// (`?notes=hidden`): the author's words alone, for work over an
     /// annotated edition. By default a note is part of the text.
     notes_omitted: bool,
+    /// Where the text the producer read starts in the source FILE,
+    /// in bytes: 0 as a rule, 3 past a byte-order mark the reader
+    /// was not shown. `None` where the text handed over is not the
+    /// file's bytes (decoded from another encoding): no node knows
+    /// its place in the file then, and `:::offset` is null.
+    source_base: Option<u32>,
     /// The spelling table the corpus reading folds through
     /// (`?modernize=`): `::lower` and `::modern` read
     /// the modern spelling of a historical edition's tokens; `::`
@@ -1525,6 +1775,22 @@ pub struct TextModel {
     /// ([`tier`]): no block declared its tokens, so sentences and
     /// tokens are computed per block on first reach.
     tiered: bool,
+    /// Where each callout's edge leaves, built on first use
+    /// ([`TextModel::callout_sources`]).
+    callout_sources: std::cell::OnceCell<CalloutSources>,
+    /// Where each milestone's edge leads, built on the first read of
+    /// an edge ([`TextModel::milestone_edges`]).
+    milestone_edges: std::cell::OnceCell<MilestoneEdges>,
+    /// The spans that cover each token and the spans that begin or
+    /// end at a node, the reverse of a span's edges, built on the
+    /// first read of one ([`TextModel::span_backlinks`]).
+    span_backlinks: std::cell::OnceCell<SpanBack>,
+    /// The names only the roots outside the tree bear
+    /// ([`TextModel::rootless_names`]).
+    rootless_names: std::cell::OnceCell<std::collections::HashSet<String>>,
+    /// The notes nothing connects to the text
+    /// ([`TextModel::dropped_notes`]).
+    dropped_notes: std::cell::OnceCell<std::collections::HashSet<NodeId>>,
     /// The sentence bonds the virtual tier segments with.
     bonds: Option<syndesmos::Syndesmos>,
     /// The blocks' tier tables, built on first reach.
@@ -1566,23 +1832,154 @@ impl TextModel {
         // The block a NoteRef callout attaches to: the last flow
         // node created or appended to.
         let mut last_flow: Option<NodeId> = None;
+        // The text the last flow block was handed as, before its
+        // white space was folded, and where that text starts in the
+        // block's own: a callout's place is given in it. `None`
+        // where the text is kept as handed (a verse line).
+        let mut flow_raw: Option<(usize, String)> = None;
+        // the lines of the verse block last lowered ([`Block::AtLine`])
+        let mut verse_lines: Vec<NodeId> = Vec::new();
+        // the cells of the table last lowered, by row ([`Block::AtCell`])
+        let mut table_cells: Vec<Vec<Option<(NodeId, String)>>> = Vec::new();
+        let mut table_node: Option<NodeId> = None;
+        // the part of the block the marks now met stand in, where it
+        // is not the block's own text ([`Block::AtPart`]): dropped at
+        // the next block that is no mark
+        let mut flow_part: Option<Part> = None;
+        // the container last closed, whose hypograph a mark may
+        // stand in ([`Block::AtPart`])
+        let mut last_closed: Option<NodeId> = None;
+        // the marks now met followed a paragraph that holds nothing
+        // but them, which is not made: they are filed on the block
+        // before and have no place in it
+        let mut blockless = false;
+        // The block last made, where it holds no flow text of its
+        // own for a mark to stand in: a code block, a table, a cast
+        // entry, a bibliography entry, a container just opened. A
+        // callout met next is that block's, with no place (the
+        // user's word of 2026-11-27, "Perhaps that should be a
+        // general rule", written by lang as: "the edge leaves the
+        // node the callout stands in, or a token of it, and never a
+        // neighbouring block"). It was filed on the flow block
+        // before: a note on a bibliography entry left the paragraph
+        // before the bibliography.
+        let mut stray: Option<NodeId> = None;
+        // The last block made that is whole in itself and holds no
+        // flow text (a code block, a table, a cast entry, a
+        // bibliography entry), until a flow block follows it: the
+        // block a callout alone after it closes.
+        let mut whole: Option<NodeId> = None;
+        // for [`Block::Source`]: where the nodes of the block event
+        // now read begin, and the callout last made
+        let mut first_new = 0usize;
+        let mut last_callout: Option<NodeId> = None;
         // The block a Label names: the most recently opened block
         // of any kind — a heading's section, a paragraph, a
         // container, a verbatim — the html-id / attached-\label
         // parity rule.
         let mut last_block: Option<NodeId> = None;
+        // A note's body is an aside in the stream: where the text's
+        // flow stood when the note opened, it stands again when the
+        // note closes (the open notes, each with the flow before it).
+        // It was not put back: what followed a note's body was filed
+        // in the note. A chapter marker between two paragraphs, a
+        // block of its own that stands at the end of the block before
+        // it, stood at the end of the footnote of the paragraph
+        // before, and its edge led into the note (four of the 900
+        // milestones of a gospel).
+        let mut asides: Vec<(NodeId, Resumed)> = Vec::new();
+        // The milestones met before any block of the text (a
+        // dialogue's first page and its first section, written before
+        // its first paragraph): each stands at the start of the first
+        // block that follows, by the rule of a position ("the
+        // milestone points to the token following the position it
+        // designates"). They were dropped, having no block to be
+        // filed on: lang's finding of 2026-11-27 on the Crito, 69
+        // milestones where the file holds 71, once the header's
+        // editor paragraph no longer stood before them (362c6225).
+        let mut early: Vec<(String, String, Vec<String>)> = Vec::new();
 
         for block in blocks {
+            // (filed the moment that block is made, before anything
+            // met after it, so that its scheme lists them first)
+            if !early.is_empty()
+                && let Some(flow) = last_flow
+                && bears_prose(&nodes[flow.0 as usize])
+            {
+                for (scheme, value, genoses) in early.drain(..) {
+                    file_milestone(&mut nodes, flow, 0, scheme, value, genoses);
+                }
+            }
+            let resumed = matches!(
+                &block,
+                Block::Open {
+                    kind: Container::Note { .. },
+                    ..
+                }
+            )
+            .then(|| Resumed {
+                last_flow,
+                flow_raw: flow_raw.clone(),
+                stray,
+                whole,
+                last_block,
+            });
+            if !matches!(
+                block,
+                Block::NoteRef { .. }
+                    | Block::AtPart { .. }
+                    | Block::Ref { .. }
+                    | Block::Cite { .. }
+                    | Block::IndexMark { .. }
+                    | Block::Anchor { .. }
+                    | Block::Label { .. }
+                    | Block::Annotate { .. }
+                    | Block::Wear { .. }
+                    | Block::Source { .. }
+            ) {
+                flow_part = None;
+                blockless = false;
+                first_new = nodes.len();
+                last_callout = None;
+                // (a paragraph that holds nothing is not made, and
+                // changes nothing of where the stream stands: the
+                // container just opened is still the one a callout
+                // alone in it is filed on, the block just made still
+                // the one a callout alone after it closes; and a
+                // table's cells are parts of it)
+                let nothing = match &block {
+                    Block::Paragraph { text } | Block::Text { text } => text.trim().is_empty(),
+                    _ => false,
+                };
+                if !nothing {
+                    stray = None;
+                    if !matches!(block, Block::AtCell { .. } | Block::AtLine { .. }) {
+                        whole = None;
+                    }
+                }
+            }
             match block {
                 Block::Heading { level, lemma } => {
-                    let lemma = normalize_ws(&lemma);
+                    let handed = lemma;
+                    let lemma = normalize_ws(&handed);
                     if !containers.is_empty() {
                         // Decorative heading inside a container:
-                        // not sectioning — lower to a paragraph.
-                        if !lemma.is_empty() {
+                        // not sectioning — lower to a paragraph. It
+                        // is the block its marks stand in, as any
+                        // paragraph is (it was not: a callout in a
+                        // heading inside a quotation was filed on the
+                        // block before the quotation, its place read
+                        // there, and the heading's label named a
+                        // block before it).
+                        if lemma.is_empty() {
+                            blockless = true;
+                        } else {
                             let parent = *containers.last().unwrap();
                             let id = push(&mut nodes, Kind::Paragraph, parent);
                             nodes[id.0 as usize].text = lemma;
+                            last_flow = Some(id);
+                            flow_raw = Some((0, handed));
+                            last_block = Some(id);
                         }
                         continue;
                     }
@@ -1600,51 +1997,40 @@ impl TextModel {
                     n.level = Some(level);
                     sections.push(id);
                     last_flow = Some(id);
+                    flow_raw = Some((0, handed));
                     last_block = Some(id);
                 }
-                Block::Paragraph { text } => {
-                    let text = normalize_ws(&text);
+                Block::Paragraph { text: handed } => {
+                    let text = normalize_ws(&handed);
                     if text.is_empty() {
+                        blockless = true;
                         continue;
                     }
                     let parent = cursor(&sections, &containers, root);
                     let id = push(&mut nodes, Kind::Paragraph, parent);
                     nodes[id.0 as usize].text = text;
                     last_flow = Some(id);
-                    last_block = Some(id);
-                }
-                // A speech is a paragraph that knows its speaker.
-                Block::Dialogue { lemma, text, lit } => {
-                    let text = normalize_ws(&text);
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let parent = cursor(&sections, &containers, root);
-                    let kind = if lit { Kind::Dialogue } else { Kind::Paragraph };
-                    let id = push(&mut nodes, kind, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.text = text;
-                    n.lemma = Some(normalize_ws(&lemma)).filter(|l| !l.is_empty());
-                    last_flow = Some(id);
+                    flow_raw = Some((0, handed));
                     last_block = Some(id);
                 }
                 // The literary reading's speech block.
-                Block::Speech {
-                    text,
+                Block::DialogueLine {
+                    text: handed,
                     genoses,
                     fields,
                 } => {
-                    let text = normalize_ws(&text);
+                    let text = normalize_ws(&handed);
                     if text.is_empty() {
                         continue;
                     }
                     let parent = cursor(&sections, &containers, root);
-                    let id = push(&mut nodes, Kind::Speech, parent);
+                    let id = push(&mut nodes, Kind::DialogueLine, parent);
                     let n = &mut nodes[id.0 as usize];
                     n.text = text;
                     n.genoses = genoses;
                     n.fields = fields;
                     last_flow = Some(id);
+                    flow_raw = Some((0, handed));
                     last_block = Some(id);
                 }
                 // An inline span of the last flow block, nested
@@ -1679,6 +2065,7 @@ impl TextModel {
                     let n = &mut nodes[id.0 as usize];
                     n.span_kind = Some(kind);
                     n.at = Some((lo, hi));
+                    n.at_in_lemma = in_lemma;
                     n.text = text;
                     n.genoses = genoses;
                     n.fields = fields;
@@ -1705,6 +2092,7 @@ impl TextModel {
                     let n = &mut nodes[id.0 as usize];
                     n.span_kind = Some(kind);
                     n.at = Some((end, end));
+                    n.at_in_lemma = in_lemma;
                     n.text = normalize_ws(&text);
                     n.genoses = genoses;
                     n.fields = fields;
@@ -1723,6 +2111,8 @@ impl TextModel {
                     n.text = normalize_ws(&text);
                     n.genoses = genoses;
                     last_block = Some(id);
+                    stray = Some(id);
+                    whole = Some(id);
                 }
                 Block::Parsed {
                     lo,
@@ -1742,21 +2132,36 @@ impl TextModel {
                     let Some(flow) = last_flow else { continue };
                     nodes[flow.0 as usize].declared_sentences.push((lo, hi, id));
                 }
-                Block::Milestone { scheme, value, at } => {
-                    let Some(flow) = last_flow else { continue };
+                Block::Milestone {
+                    scheme,
+                    value,
+                    at,
+                    genoses,
+                } => {
+                    let Some(flow) = last_flow else {
+                        early.push((scheme, value, genoses));
+                        continue;
+                    };
                     // `u32::MAX`: the milestone stood in a block with
                     // no prose of its own — the end of the flow
-                    // block before it.
+                    // block before it. A section's own text is its
+                    // heading: a milestone right after a heading
+                    // stands at the heading's END (it stood at 0
+                    // there, the heading's start: its edge led to the
+                    // heading's own first word, which read the
+                    // milestone as its own, where it leads to the
+                    // first word after the heading).
                     let at = if at == u32::MAX {
-                        nodes[flow.0 as usize].text.len() as u32
+                        let before = &nodes[flow.0 as usize];
+                        let own = match before.kind {
+                            Kind::Section => before.lemma.as_deref().unwrap_or(""),
+                            _ => before.text.as_str(),
+                        };
+                        own.len() as u32
                     } else {
                         at
                     };
-                    let parent = enclosing_span(&nodes, flow, at, at).unwrap_or(flow);
-                    let id = push(&mut nodes, Kind::Milestone, parent);
-                    let n = &mut nodes[id.0 as usize];
-                    n.at = Some((at, at));
-                    n.fields = vec![("scheme".to_string(), scheme), ("value".to_string(), value)];
+                    file_milestone(&mut nodes, flow, at, scheme, value, genoses);
                 }
                 Block::Annotate { fields } => {
                     if let Some(b) = last_block {
@@ -1773,9 +2178,10 @@ impl TextModel {
                         }
                     }
                 }
-                Block::Text { text } => {
-                    let text = normalize_ws(&text);
+                Block::Text { text: handed } => {
+                    let text = normalize_ws(&handed);
                     if text.is_empty() {
+                        blockless = true;
                         continue;
                     }
                     match containers.last() {
@@ -1784,6 +2190,8 @@ impl TextModel {
                             if !own.is_empty() {
                                 own.push(' ');
                             }
+                            // (the chunk starts here in the block's text)
+                            flow_raw = Some((own.len(), handed));
                             own.push_str(&text);
                             last_flow = Some(open);
                         }
@@ -1792,6 +2200,7 @@ impl TextModel {
                             let id = push(&mut nodes, Kind::Paragraph, parent);
                             nodes[id.0 as usize].text = text;
                             last_flow = Some(id);
+                            flow_raw = Some((0, handed));
                         }
                     }
                 }
@@ -1810,7 +2219,11 @@ impl TextModel {
                             n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
                             n.margin = margin;
                             containers.push(id);
+                            if let Some(before) = resumed {
+                                asides.push((id, before));
+                            }
                             last_flow = Some(id);
+                            flow_raw = None;
                             continue;
                         }
                         other => other,
@@ -1823,6 +2236,7 @@ impl TextModel {
                     };
                     let (nkind, start) = match kind {
                         Container::Blockquote => (Kind::Blockquote, None),
+                        Container::Speech => (Kind::Speech, None),
                         Container::UnorderedList => (Kind::UnorderedList, None),
                         Container::OrderedList { start } => (Kind::OrderedList, Some(start)),
                         Container::Entry { .. } => (Kind::Entry, None),
@@ -1838,6 +2252,7 @@ impl TextModel {
                     };
                     let id = push(&mut nodes, nkind, parent);
                     last_block = Some(id);
+                    stray = Some(id);
                     nodes[id.0 as usize].lemma =
                         lemma.map(|l| normalize_ws(&l)).filter(|l| !l.is_empty());
                     if let Some(start) = start {
@@ -1874,18 +2289,49 @@ impl TextModel {
                         nodes[open.0 as usize].hypograph = hypograph
                             .map(|h| normalize_ws(&h))
                             .filter(|h| !h.is_empty());
+                        last_closed = Some(open);
+                        if asides.last().is_some_and(|(note, _)| *note == open) {
+                            let (_, before) = asides.pop().unwrap();
+                            last_flow = before.last_flow;
+                            flow_raw = before.flow_raw;
+                            stray = before.stray;
+                            whole = before.whole;
+                            last_block = before.last_block;
+                        }
                     }
                 }
-                // The callout: a `footnote` child of the flow
-                // block it sits in, `<deixis>`-traited; the edge
-                // to its body resolves after the stream.
+                // The callout: recorded under the flow block it sits
+                // in; the edge to its body resolves after the stream,
+                // and takes it out of the tree.
                 Block::NoteRef {
                     onym,
                     family,
                     margin,
                     at,
                 } => {
-                    let parent = last_flow.unwrap_or(root);
+                    // A callout that is a block by itself, a
+                    // paragraph that holds nothing else, stands in
+                    // none (the user's ruling of 2026-11-27, the
+                    // Readings: "it is read as closing the block
+                    // before it, so its edge leaves that block's last
+                    // token, or the block where the reading holds no
+                    // tokens, and its at is the length of the block's
+                    // prose. Where no block precedes it, the edge
+                    // leaves the document."). Alone in a container
+                    // just opened it is the container's, with no
+                    // place: nothing of the container stands before
+                    // it. (The place it was handed is one in the
+                    // paragraph that is not made.)
+                    let just_opened = stray.filter(|s| Some(*s) != whole);
+                    let (parent, at, closes) = match (blockless, just_opened, stray) {
+                        (true, Some(container), _) => (container, None, false),
+                        (true, None, _) => match whole.or(last_flow) {
+                            Some(before) => (before, None, true),
+                            None => (root, None, false),
+                        },
+                        (false, _, Some(block)) => (block, None, false),
+                        (false, _, None) => (last_flow.unwrap_or(root), at, false),
+                    };
                     // A declared family names the callout now; an
                     // undeclared one is settled at resolution from
                     // the body it reaches (footnote when dangling).
@@ -1893,10 +2339,31 @@ impl TextModel {
                     let id = push(&mut nodes, kind, parent);
                     let n = &mut nodes[id.0 as usize];
                     n.deixis = true;
+                    n.closes = closes;
                     n.family_open = family.is_none();
                     n.margin = margin;
+                    // (the place in the text as handed, moved to the
+                    // text as folded)
+                    let at = at.map(|a| match &flow_raw {
+                        Some((base, handed)) => {
+                            (*base + normalized_offset(handed, a as usize)) as u32
+                        }
+                        None => a,
+                    });
                     n.at = at.map(|a| (a, a));
+                    n.at_in_lemma = flow_part == Some(Part::Lemma);
+                    n.at_in_hypograph = flow_part == Some(Part::Hypograph);
                     n.onym = Some(onym.trim().to_string()).filter(|o| !o.is_empty());
+                    last_callout = Some(id);
+                }
+                // The callout just made, else the block the event
+                // before made (its first node: the section, the
+                // paragraph, the container, the table), stands there.
+                Block::Source { offset } => {
+                    let made = (nodes.len() > first_new).then_some(NodeId(first_new as u64));
+                    if let Some(n) = last_callout.take().or(made) {
+                        nodes[n.0 as usize].source = Some(offset);
+                    }
                 }
                 Block::Ref {
                     target,
@@ -1929,6 +2396,8 @@ impl TextModel {
                     let parent = cursor(&sections, &containers, root);
                     let id = push(&mut nodes, Kind::Bib, parent);
                     last_block = Some(id);
+                    stray = Some(id);
+                    whole = Some(id);
                     let n = &mut nodes[id.0 as usize];
                     n.onym = Some(key.trim().to_string()).filter(|k| !k.is_empty());
                     n.text = normalize_ws(&text);
@@ -1980,6 +2449,8 @@ impl TextModel {
                     let parent = cursor(&sections, &containers, root);
                     let id = push(&mut nodes, Kind::Verbatim, parent);
                     last_block = Some(id);
+                    stray = Some(id);
+                    whole = Some(id);
                     let n = &mut nodes[id.0 as usize];
                     n.lang = lang.filter(|l| !l.is_empty());
                     n.text = text;
@@ -1990,7 +2461,11 @@ impl TextModel {
                     rows,
                 } => {
                     let parent = cursor(&sections, &containers, root);
-                    lower_table(&mut nodes, parent, lemma, headers, rows);
+                    let (table, cells) = lower_table(&mut nodes, parent, lemma, headers, rows);
+                    table_node = Some(table);
+                    table_cells = cells;
+                    stray = Some(table);
+                    whole = Some(table);
                 }
                 Block::Verse {
                     lemma,
@@ -1998,14 +2473,82 @@ impl TextModel {
                     hypograph,
                 } => {
                     let parent = cursor(&sections, &containers, root);
-                    let id = lower_verse(&mut nodes, parent, lemma, strophes, hypograph);
+                    let (id, lines) = lower_verse(&mut nodes, parent, lemma, strophes, hypograph);
+                    verse_lines = lines;
                     last_flow = Some(id);
+                    flow_raw = None;
                     last_block = Some(id);
+                    // (a verse block opens and closes at once)
+                    last_closed = Some(id);
+                }
+                // A mark inside a line of the verse is the line's: a
+                // milestone there governs from that line on. (The
+                // marks of every line were filed on the verse block,
+                // each with the offset it had in its own line: a
+                // verse marker at the head of the third line stood
+                // at offset 0 of the block, and all five lines of
+                // Mark 1:2 to 3 were cited `mrk.1.3`. The articles'
+                // review of 2026-11-26, D6.)
+                Block::AtLine { line } => {
+                    if let Some(&id) = line.checked_sub(1).and_then(|at| verse_lines.get(at)) {
+                        last_flow = Some(id);
+                        flow_raw = None;
+                    }
+                }
+                // A mark inside a cell of the table is the cell's. (A
+                // callout met in a cell was filed on whatever flow
+                // block stood before the table, or after it.)
+                // A mark in a block's lemma or hypograph is the
+                // block's, at its place in that part.
+                Block::AtPart { part } => {
+                    // (the lemma is the block's just opened, the
+                    // hypograph the container's just closed)
+                    let of = match part {
+                        Part::Lemma => last_block,
+                        Part::Hypograph => last_closed,
+                    };
+                    if let Some(b) = of {
+                        last_flow = Some(b);
+                        flow_raw = None;
+                        flow_part = Some(part);
+                        // (the producer says where the marks stand)
+                        stray = None;
+                    }
+                }
+                Block::AtCell { row: 0, .. } => {
+                    if let Some(table) = table_node {
+                        last_flow = Some(table);
+                        flow_raw = None;
+                    }
+                }
+                Block::AtCell { row, cell } => {
+                    let found = row
+                        .checked_sub(1)
+                        .and_then(|r| table_cells.get(r))
+                        .and_then(|r| cell.checked_sub(1).and_then(|c| r.get(c)))
+                        .and_then(|c| c.clone());
+                    if let Some((id, handed)) = found {
+                        last_flow = Some(id);
+                        flow_raw = Some((0, handed));
+                    }
                 }
             }
         }
 
+        // (the first block of the text was the last thing handed)
+        if !early.is_empty()
+            && let Some(flow) = last_flow
+            && bears_prose(&nodes[flow.0 as usize])
+        {
+            for (scheme, value, genoses) in early.drain(..) {
+                file_milestone(&mut nodes, flow, 0, scheme, value, genoses);
+            }
+        }
         resolve_notes(&mut nodes);
+        detach_notes(&mut nodes, root);
+        detach_milestones(&mut nodes);
+        gather_schemes(&mut nodes);
+        mark_outside_spans(&mut nodes);
         let onyms = resolve_refs(&mut nodes);
         flatten_prose(&mut nodes);
         let mut model = TextModel {
@@ -2018,12 +2561,18 @@ impl TextModel {
             document_path: None,
             cite_scheme: None,
             notes_omitted: false,
+            source_base: Some(0),
             orthography: None,
             bib_aliases: Default::default(),
             head: HeadMeta::default(),
             token_index: Default::default(),
             mentions: Vec::new(),
             tiered: false,
+            callout_sources: Default::default(),
+            milestone_edges: Default::default(),
+            span_backlinks: Default::default(),
+            rootless_names: Default::default(),
+            dropped_notes: Default::default(),
             bonds: None,
             tiers: Default::default(),
             given: Default::default(),
@@ -2074,11 +2623,77 @@ impl TextModel {
 
     /// The scheme `::cite` reads: the mount's
     /// `?scheme=`.
+    /// The text the producer read starts at byte `base` of the file
+    /// (a byte-order mark stands before it): the offsets count from
+    /// the file's first byte.
+    pub fn set_source_base(&mut self, base: u32) {
+        self.source_base = Some(base);
+    }
+
+    /// The text the producer read is not the file's bytes (it was
+    /// decoded from another encoding, or its lines were rewritten):
+    /// no node knows its place in the file, and `:::offset` answers
+    /// null rather than a number that points elsewhere.
+    pub fn forget_source_offsets(&mut self) {
+        self.source_base = None;
+    }
+
+    /// `:::offset` on a node and `$-::offset` on a callout's edge:
+    /// the byte of the source file it starts at, where its producer
+    /// said and the file's bytes are what was read.
+    fn source_offset(&self, node: NodeId) -> Option<Value> {
+        let base = self.source_base?;
+        let at = self.nodes[node.0 as usize].source?;
+        Some(Value::Int(base as i64 + at as i64))
+    }
+
     /// Leave the note bodies out of the corpus reading's tier
-    /// (`?notes=omit`); set before tokenizing.
+    /// (`?notes=hidden`); set before tokenizing.
     pub fn omit_notes(&mut self, omit: bool) {
         self.mutated();
         self.notes_omitted = omit;
+    }
+
+    /// Mount the notes in the tree (`?notes=mounted`; the user's
+    /// words of 2026-11-27: "That would mount them at /footnotes,
+    /// /endnotes etc."): each family's notes under a node of their
+    /// own at the root, `footnotes`, `endnotes`, where `//footnote`
+    /// and `//token` reach them, their tokens counted after the
+    /// flow's. A family with no note gets no node. Set before
+    /// tokenizing.
+    pub fn mount_notes(&mut self) {
+        self.mutated();
+        for (family, holder) in [
+            (Kind::Footnote, Kind::Footnotes),
+            (Kind::Endnote, Kind::Endnotes),
+        ] {
+            let notes: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| {
+                    n.kind == family
+                        && !n.deixis
+                        && n.parent.is_none()
+                        && *i != self.root.0 as usize
+                })
+                .map(|(i, _)| NodeId(i as u64))
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
+            let id = NodeId(self.nodes.len() as u64);
+            self.nodes.push(Node::new(holder, Some(self.root)));
+            self.nodes[self.root.0 as usize].children.push(id);
+            for &n in &notes {
+                self.nodes[n.0 as usize].parent = Some(id);
+            }
+            self.nodes[id.0 as usize].children = notes;
+            flatten_node(&mut self.nodes, id.0 as usize);
+        }
+        // (the document's prose holds its notes' again, after the
+        // text's)
+        flatten_node(&mut self.nodes, self.root.0 as usize);
     }
 
     /// Lower the reference list a document carries as prose
@@ -2270,46 +2885,59 @@ impl TextModel {
         self.modern(form).to_lowercase()
     }
 
-    /// The document's milestones under the citation scheme, in
-    /// document order: (flow block, offset, milestone).
-    fn cite_table(&self) -> Vec<(NodeId, u32, NodeId)> {
-        let mut scheme = self.cite_scheme.clone();
-        let mut out = Vec::new();
+    /// The document's milestones by scheme, the schemes in the order
+    /// they are first met, each scheme's in document order. A
+    /// milestone whose source names no scheme stands under
+    /// `milestone` ([`TextModel::scheme_of`]).
+    fn milestone_tables(&self) -> Vec<(String, MilestoneTable)> {
+        let mut out: Vec<(String, MilestoneTable)> = Vec::new();
         for i in 0..self.nodes.len() {
             let n = &self.nodes[i];
             if n.kind != Kind::Milestone {
                 continue;
             }
-            let this = n
-                .fields
-                .iter()
-                .find(|(k, _)| k == "scheme")
-                .map(|(_, v)| v.clone());
-            let Some(this) = this else { continue };
-            match &scheme {
-                None => scheme = Some(this),
-                Some(s) if *s != this => continue,
-                _ => {}
-            }
             let at = n.at.map(|(a, _)| a).unwrap_or(0);
-            let mut block = NodeId(i as u64);
-            while self.nodes[block.0 as usize].kind == Kind::Span
-                || self.nodes[block.0 as usize].kind == Kind::Milestone
-            {
-                match self.nodes[block.0 as usize].parent {
-                    Some(p) => block = p,
-                    None => break,
-                }
+            let id = NodeId(i as u64);
+            if self.is_dropped(id) {
+                continue;
             }
-            out.push((block, at, NodeId(i as u64)));
+            let this = self.scheme_of(id).to_string();
+            let entry = (self.milestone_block(id), at, id);
+            match out.iter_mut().find(|(scheme, _)| *scheme == this) {
+                Some((_, table)) => table.push(entry),
+                None => out.push((this, vec![entry])),
+            }
         }
-        out.sort_by_key(|(b, at, _)| (b.0, *at));
+        for (_, table) in &mut out {
+            table.sort_by_key(|(b, at, _)| (b.0, *at));
+        }
         out
+    }
+
+    /// The flow block a milestone marks a place in: the block it was
+    /// met in, past the spans around it.
+    fn milestone_block(&self, milestone: NodeId) -> NodeId {
+        let mut block = milestone;
+        while matches!(
+            self.nodes[block.0 as usize].kind,
+            Kind::Span | Kind::Milestone
+        ) {
+            match self.nodes[block.0 as usize].parent {
+                Some(p) => block = p,
+                None => break,
+            }
+        }
+        block
     }
 
     /// The nodes changed: whatever was derived from them is stale.
     fn mutated(&mut self) {
         self.caches = Default::default();
+        self.callout_sources = Default::default();
+        self.milestone_edges = Default::default();
+        self.span_backlinks = Default::default();
+        self.rootless_names = Default::default();
+        self.dropped_notes = Default::default();
         self.ords = Default::default();
         self.ann_deps = Default::default();
         self.ann_edeps = Default::default();
@@ -2326,35 +2954,81 @@ impl TextModel {
                     callout_of_body.entry(body).or_insert(NodeId(i as u64));
                 }
             }
+            let milestone_tables = self.milestone_tables();
+            let read = match &self.cite_scheme {
+                Some(scheme) => milestone_tables.iter().position(|(s, _)| s == scheme),
+                None => (!milestone_tables.is_empty()).then_some(0),
+            };
             Caches {
-                cite_table: self.cite_table(),
+                milestone_tables,
+                read,
                 prose_set: self.prose_blocks().into_iter().collect(),
                 callout_of_body,
             }
         })
     }
 
-    /// The citation in force at a node: the value of
-    /// the last milestone under the citation scheme at or before
-    /// the node's point in the document — a token's or a span's
-    /// offset in its block, a sentence's first token, a flow
-    /// block's start; a container (a section, the document) cites
-    /// as the first milestone inside it. Null where no milestone
-    /// governs.
-    fn cite(&self, node: NodeId) -> Option<String> {
+    /// The table `::milestone` reads: the first scheme met, unless
+    /// the mount's `?scheme=` names another.
+    fn table_read(&self) -> &[(NodeId, u32, NodeId)] {
         let caches = self.caches();
-        let table = &caches.cite_table;
-        if table.is_empty() {
-            return self.structural_cite(node);
+        match caches.read {
+            Some(k) => &caches.milestone_tables[k].1,
+            None => &[],
         }
-        let n = &self.nodes[node.0 as usize];
-        let value = |m: NodeId| {
-            self.nodes[m.0 as usize]
-                .fields
+    }
+
+    /// `::milestone` (the user's ruling of 2026-11-27: "We could
+    /// provide the milestone as a convenience using ::milestone"):
+    /// the value of the last milestone of the scheme it reads at or
+    /// before the node's point in the document, one identifier,
+    /// never taken apart. Null where no milestone governs. It is
+    /// what `::cite` answered under a scheme through pin 43.
+    fn milestone(&self, node: NodeId) -> Option<String> {
+        self.milestone_under(self.table_read(), node)
+    }
+
+    /// `::milestones` ("a record ::milestones for several"): every
+    /// scheme of the document with its milestone in force at the
+    /// node, null under a scheme none of whose milestones governs
+    /// yet. Null in a document that holds no milestone.
+    fn milestones(
+        &self,
+        read: impl Fn(&[(NodeId, u32, NodeId)]) -> Option<String>,
+    ) -> Option<Value> {
+        let tables = &self.caches().milestone_tables;
+        if tables.is_empty() {
+            return None;
+        }
+        Some(Value::record(
+            tables
                 .iter()
-                .find(|(k, _)| k == "value")
-                .map(|(_, v)| v.clone())
-        };
+                .map(|(scheme, table)| {
+                    (
+                        scheme.clone(),
+                        read(table).map(Value::Str).unwrap_or(Value::Null),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
+    /// The milestone of one scheme's table in force at a node: a
+    /// token's or a span's offset in its block, a sentence's first
+    /// token, a flow block's start; a container (a section, the
+    /// document) reads the first milestone inside it; a note body,
+    /// and everything in it, reads as the first place the note is
+    /// cited from.
+    fn milestone_under(&self, table: &[(NodeId, u32, NodeId)], node: NodeId) -> Option<String> {
+        if table.is_empty() {
+            return None;
+        }
+        let caches = self.caches();
+        let n = &self.nodes[node.0 as usize];
+        // (a scheme is no place in the text)
+        if n.kind == Kind::Scheme {
+            return None;
+        }
         // Containers: the first milestone beneath.
         let container = matches!(n.kind, Kind::Document | Kind::Section)
             || (n.kind != Kind::Span
@@ -2378,9 +3052,9 @@ impl TextModel {
             return table
                 .iter()
                 .find(|(b, _, _)| inside(*b))
-                .and_then(|(_, _, m)| value(*m));
+                .and_then(|(_, _, m)| self.milestone_value(*m));
         }
-        // A note body, and everything in it, cites as its callout.
+        // A note body, and everything in it, reads as its callout.
         let body = if matches!(n.kind, Kind::Footnote | Kind::Endnote | Kind::Aside) && !n.deixis {
             Some(node)
         } else {
@@ -2388,23 +3062,27 @@ impl TextModel {
         };
         if let Some(body) = body {
             let callout = caches.callout_of_body.get(&body).copied();
-            return callout.and_then(|c| self.cite(c));
+            return callout.and_then(|c| self.milestone_under(table, c));
         }
         // Everything else: its point in the document.
         let (block, at) = match n.kind {
             _ if n.deixis && n.at.is_some() => {
                 (n.parent.unwrap_or(node), n.at.map(|(a, _)| a).unwrap_or(0))
             }
-            Kind::Milestone | Kind::Span => {
-                let mut b = node;
-                while matches!(self.nodes[b.0 as usize].kind, Kind::Span | Kind::Milestone) {
-                    match self.nodes[b.0 as usize].parent {
-                        Some(p) => b = p,
-                        None => break,
-                    }
-                }
-                (b, n.at.map(|(a, _)| a).unwrap_or(0))
-            }
+            // (a span's place is its first token's, its own start
+            // where it covers none)
+            Kind::Span => (
+                self.milestone_block(node),
+                n.span_tokens
+                    .first()
+                    .and_then(|&t| self.token_at(t))
+                    .or(n.at.map(|(a, _)| a))
+                    .unwrap_or(0),
+            ),
+            Kind::Milestone => (
+                self.milestone_block(node),
+                n.at.map(|(a, _)| a).unwrap_or(0),
+            ),
             Kind::Sentence if n.derived => {
                 let at = self
                     .ann_of
@@ -2414,38 +3092,89 @@ impl TextModel {
                     .unwrap_or(0);
                 (n.parent.unwrap_or(node), at)
             }
-            _ => (node, 0),
+            // (a block that holds blocks starts where its first
+            // block does: a speech reads as its first paragraph and
+            // its first word do. It read its own place among the
+            // nodes, before that paragraph: null where a text's first
+            // milestones stand at the start of its first block, and
+            // the section before where a speech opens on a new one.)
+            _ => (self.first_block_under(node, &caches.prose_set), 0),
         };
-        let _ = value;
-        self.cite_at(block, at, node)
+        self.milestone_at(table, block, at)
     }
 
-    /// The citation in force at byte `at` of `block`: the last
-    /// milestone at or before it, else the structural citation of
-    /// `fallback`.
-    fn cite_at(&self, block: NodeId, at: u32, fallback: NodeId) -> Option<String> {
-        let caches = self.caches();
-        let value = |m: NodeId| {
-            self.nodes[m.0 as usize]
-                .fields
+    /// The first prose block at or beneath `node`, in the order of
+    /// the text: where a block that holds blocks begins. The node
+    /// itself where it is a prose block, or holds none.
+    fn first_block_under(&self, node: NodeId, prose: &std::collections::HashSet<NodeId>) -> NodeId {
+        let mut cur = node;
+        while !prose.contains(&cur) {
+            let next = self.nodes[cur.0 as usize]
+                .children
                 .iter()
-                .find(|(k, _)| k == "value")
-                .map(|(_, v)| v.clone())
-        };
-        caches
-            .cite_table
-            .iter()
-            .rev()
-            .find(|(b, a, _)| (b.0, *a) <= (block.0, at))
-            .and_then(|(_, _, m)| value(*m))
-            .or_else(|| self.structural_cite(fallback))
+                .copied()
+                .find(|c| {
+                    let c = &self.nodes[c.0 as usize];
+                    !c.deixis
+                        && !matches!(
+                            c.kind,
+                            Kind::Ref
+                                | Kind::Cit
+                                | Kind::Anchor
+                                | Kind::Span
+                                | Kind::Milestone
+                                | Kind::IndexMark
+                        )
+                });
+            match next {
+                Some(c) => cur = c,
+                None => return node,
+            }
+        }
+        cur
     }
 
-    /// The citation a text without milestones still has: the
-    /// enclosing sections' names from the outermost in, joined by
-    /// " / " — a chapter, an act and its scene. Null at the root.
-    fn structural_cite(&self, node: NodeId) -> Option<String> {
-        let mut names: Vec<String> = Vec::new();
+    /// A milestone's `::value`.
+    fn milestone_value(&self, milestone: NodeId) -> Option<String> {
+        self.nodes[milestone.0 as usize]
+            .fields
+            .iter()
+            .find(|(k, _)| k == "value")
+            .map(|(_, v)| v.clone())
+    }
+
+    /// The milestone of `table` in force at byte `at` of `block`:
+    /// the last at or before it. The table is in document order, and
+    /// the place is found by bisection (it was walked backward from
+    /// its end, a read near the start of a long text passing nearly
+    /// every milestone).
+    fn milestone_at(
+        &self,
+        table: &[(NodeId, u32, NodeId)],
+        block: NodeId,
+        at: u32,
+    ) -> Option<String> {
+        let after = table.partition_point(|(b, a, _)| (b.0, *a) <= (block.0, at));
+        let (_, _, milestone) = table.get(after.checked_sub(1)?)?;
+        self.milestone_value(*milestone)
+    }
+
+    /// `::cite`: the hierarchy alone (the user's rulings of
+    /// 2026-11-27: "I don't think ::cite should include the
+    /// milestone, only the hierarchy"; "what I was talking about was
+    /// a list of hierarchical nodes"): the titles of the sections
+    /// that enclose the node, from the outermost in, a list; a
+    /// section's own title closes its own. A section with no title
+    /// adds no item. The empty list where no section encloses the
+    /// node, and null outside the tree ("Note's own ::cite is null",
+    /// and that of what it holds): a note no section encloses, a
+    /// milestone. Through pin 43 it was the milestone in force under
+    /// a scheme, and the titles joined by " / " without one.
+    fn cite(&self, node: NodeId) -> Option<Value> {
+        if self.nodes[node.0 as usize].kind == Kind::Milestone || self.outside_top(node).is_some() {
+            return None;
+        }
+        let mut names: Vec<Value> = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
             let node = &self.nodes[n.0 as usize];
@@ -2453,15 +3182,12 @@ impl TextModel {
                 && let Some(l) = &node.lemma
                 && !l.is_empty()
             {
-                names.push(l.clone());
+                names.push(Value::Str(l.clone()));
             }
             cur = node.parent;
         }
-        if names.is_empty() {
-            return None;
-        }
         names.reverse();
-        Some(names.join(" / "))
+        Some(Value::list(names))
     }
 
     /// The base `::href` links against: the document's URL, else
@@ -2651,7 +3377,13 @@ impl TextModel {
         let mut cur = Some(node);
         while let Some(id) = cur {
             let n = &self.nodes[id.0 as usize];
-            if let Some(name) = n.kind.name() {
+            // (a span by its own name, as its kind is told: a
+            // dictionary's part printed `span`)
+            let name = match (n.kind, n.span_kind.as_deref()) {
+                (Kind::Span, Some(own)) => Some(own),
+                _ => n.kind.name(),
+            };
+            if let Some(name) = name {
                 segments.push(self.segment(id, name));
             }
             cur = n.parent;
@@ -2668,7 +3400,10 @@ impl TextModel {
         let same_name: Vec<NodeId> = siblings
             .iter()
             .copied()
-            .filter(|&s| self.nodes[s.0 as usize].kind == self.nodes[node.0 as usize].kind)
+            .filter(|&s| {
+                let (a, b) = (&self.nodes[s.0 as usize], &self.nodes[node.0 as usize]);
+                a.kind == b.kind && (a.kind != Kind::Span || a.span_kind == b.span_kind)
+            })
             .collect();
         if same_name.len() > 1 {
             let n = same_name.iter().position(|&s| s == node).unwrap() + 1;
@@ -2683,9 +3418,9 @@ impl TextModel {
 /// the innermost open section, else the root.
 /// Ruling #35: wire each callout to its body by (family, onym) —
 /// first body wins on a duplicate — build the reverse index, and
-/// mark the dangling: a callout with no body keeps its node,
-/// carries `<dangling>` and `:::resolved = false`, and emits no
-/// edge.
+/// mark the undefined. A callout that reaches its body is the
+/// edge to it; one that reaches none is no edge; neither is a
+/// node of the tree (rulings 2026-11-27).
 fn resolve_notes(nodes: &mut [Node]) {
     let mut bodies: std::collections::HashMap<(Kind, String), NodeId> = Default::default();
     for (i, n) in nodes.iter().enumerate() {
@@ -2704,8 +3439,19 @@ fn resolve_notes(nodes: &mut [Node]) {
         {
             continue;
         }
-        let Some(onym) = nodes[i].onym.clone() else {
+        // A callout that reaches no body is no node either (ruling
+        // 2026-11-27: "I don't see the point in representing a ref
+        // with no edge"): its record stays, and its place wears the
+        // `undef-` traits ([`TextModel::source_traits`]).
+        let undefined = |nodes: &mut [Node]| {
             nodes[i].dangling = true;
+            let callout = NodeId(i as u64);
+            if let Some(host) = nodes[i].parent {
+                nodes[host.0 as usize].children.retain(|c| *c != callout);
+            }
+        };
+        let Some(onym) = nodes[i].onym.clone() else {
+            undefined(nodes);
             continue;
         };
         let hit = if nodes[i].family_open {
@@ -2725,9 +3471,121 @@ fn resolve_notes(nodes: &mut [Node]) {
                 nodes[i].note_edge = Some(body);
                 let callout = NodeId(i as u64);
                 nodes[body.0 as usize].cites.push(callout);
+                // It is the edge to its note now, and no child of
+                // the block: the record stays, the edge's row,
+                // and knows its block as its parent.
+                if let Some(host) = nodes[i].parent {
+                    nodes[host.0 as usize].children.retain(|c| *c != callout);
+                }
             }
-            None => nodes[i].dangling = true,
+            None => undefined(nodes),
         }
+    }
+}
+
+/// A note stands outside the tree (the user's ruling of 2026-11-27:
+/// "the fact that //* does not reach notes is the whole point - //*
+/// is the actual text, and notes sit outside of it. They are
+/// reachable via the *// operator or ... //*<noteref>-><note>"): a
+/// footnote's and an endnote's body is no child of the document and
+/// has no parent; its edge reaches it, and the universal search. It
+/// keeps what it holds. (An aside's body stays where it was until
+/// he says.)
+fn detach_notes(nodes: &mut [Node], root: NodeId) {
+    let mut out = Vec::new();
+    for (i, n) in nodes.iter_mut().enumerate() {
+        if matches!(n.kind, Kind::Footnote | Kind::Endnote) && !n.deixis && n.parent == Some(root) {
+            n.parent = None;
+            out.push(NodeId(i as u64));
+        }
+    }
+    nodes[root.0 as usize].children.retain(|c| !out.contains(c));
+}
+
+/// A milestone stands outside the tree (the user's ruling of
+/// 2026-11-27: "milestones are not wrappers, they are single
+/// positions ... So milestones as nodes in a tree - no!"; "ideally,
+/// milestones would be living outside of the tree ... and pointing to
+/// the text"): no child of the block it was met in. The block stays
+/// on the node, for the place it marks (the milestone tables and
+/// [`TextModel::milestone_edges`] read it); the adapter answers it
+/// no parent.
+fn detach_milestones(nodes: &mut [Node]) {
+    let milestone: Vec<bool> = nodes.iter().map(|n| n.kind == Kind::Milestone).collect();
+    if !milestone.contains(&true) {
+        return;
+    }
+    for n in nodes.iter_mut() {
+        n.children.retain(|c| !milestone[c.0 as usize]);
+    }
+}
+
+/// The spans stand outside the tree (the user's ruling of 2026-11-27,
+/// relayed by lang: "it should either be a node within the content
+/// tree, which would break sentence structure, or it should sit
+/// outside of it, like milestones do"; "Better use <span> as a trait
+/// ... So <span>s have all the properties we are talking about, not
+/// just quotation"): every node that wears `<span>` is a root outside
+/// the tree, no child of its block and none of another span, joined
+/// to the text by its two ends ([`START`], [`END`]). A block's
+/// children are then its sentences, and the tree holds each word
+/// once. Left as it was, by the scope he took: the dictionary
+/// vocabulary's inline apparatus, the spans under an entry or a
+/// sense. The lowering's own structure stays (a span under its block,
+/// or under the span whose range holds its own): the tokens a span
+/// covers, a token's inherited fields and a milestone's block are
+/// read from it; what the adapter answers is what changes.
+fn mark_outside_spans(nodes: &mut [Node]) {
+    for i in 0..nodes.len() {
+        if nodes[i].kind != Kind::Span {
+            continue;
+        }
+        let mut dictionary = false;
+        let mut at = nodes[i].parent;
+        while let Some(p) = at {
+            if matches!(nodes[p.0 as usize].kind, Kind::Entry | Kind::Sense) {
+                dictionary = true;
+                break;
+            }
+            at = nodes[p.0 as usize].parent;
+        }
+        nodes[i].outside = !dictionary;
+    }
+}
+
+/// The schemes: one node a scheme the document's milestones count
+/// in, outside the tree, named as the scheme, holding that scheme's
+/// milestones in the order of the text (the user's ruling of
+/// 2026-11-27, to lang's "`*//stephanus/30e`: a scheme as a container
+/// outside the tree, each milestone named by its value": "Agreed with
+/// all three recommendations"). The schemes stand in the order they
+/// are first met.
+fn gather_schemes(nodes: &mut Vec<Node>) {
+    let mut made: Vec<(String, NodeId)> = Vec::new();
+    for i in 0..nodes.len() {
+        if nodes[i].kind != Kind::Milestone {
+            continue;
+        }
+        let scheme = nodes[i]
+            .fields
+            .iter()
+            .find(|(k, _)| k == "scheme")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_else(|| MILESTONE.to_string());
+        let holder = match made.iter().find(|(s, _)| *s == scheme) {
+            Some((_, id)) => *id,
+            None => {
+                let id = NodeId(nodes.len() as u64);
+                let mut n = Node::new(Kind::Scheme, None);
+                // (its name, kept where a span keeps its own)
+                n.span_kind = Some(scheme.clone());
+                nodes.push(n);
+                made.push((scheme, id));
+                id
+            }
+        };
+        nodes[holder.0 as usize].children.push(NodeId(i as u64));
+        nodes[i].holder = Some(holder);
     }
 }
 
@@ -2832,7 +3690,7 @@ impl TextModel {
         if !patterns.is_empty() {
             for i in 0..self.nodes.len() {
                 let n = &self.nodes[i];
-                if n.kind != Kind::Dialogue || n.fields.iter().any(|(k, _)| k == "prosopon") {
+                if n.kind != Kind::Speech || n.fields.iter().any(|(k, _)| k == "prosopon") {
                     continue;
                 }
                 let Some(label) = n.lemma.clone() else {
@@ -3040,39 +3898,75 @@ impl TextModel {
                 c.kind == Kind::Sentence && !c.derived
             }),
             Kind::Sentence => !node.derived,
-            Kind::UnorderedItem | Kind::OrderedItem | Kind::Stichos => true,
-            Kind::Speech | Kind::Dialogue => true,
-            // A body is a block of its own only when it holds its
-            // text directly — a body of paragraphs carries their
-            // text too, and the paragraphs are the blocks.
+            Kind::Line => true,
+            // (a dialogue line; a speech, the `dialogue`, holds its
+            // paragraphs and its verse, and those are the blocks)
+            Kind::DialogueLine => true,
+            // A list item and a note body are blocks for the text
+            // they hold directly ([`TextModel::own_prose`]): an item
+            // of paragraphs or of a nested list, a table's row, a
+            // body of paragraphs carry their blocks' text too, and
+            // those are the blocks.
+            // …and a quotation whose text stands in it directly (a
+            // quote paragraph of a word processor): it held no
+            // token at all, being no block of any kind.
+            Kind::UnorderedItem | Kind::OrderedItem | Kind::Blockquote => {
+                !self.own_prose(id).is_empty()
+            }
             Kind::Footnote | Kind::Endnote | Kind::Aside => {
-                !node.deixis && !self.holds_prose_block(id)
+                !node.deixis && !self.own_prose(id).is_empty()
             }
             _ => false,
         };
         prose_block && !node.prose.is_empty()
     }
 
-    /// Whether a prose block stands anywhere beneath `id`.
-    fn holds_prose_block(&self, id: usize) -> bool {
-        self.nodes[id].children.iter().any(|c| {
-            let c = c.0 as usize;
-            self.is_prose_block(c) || self.holds_prose_block(c)
-        })
+    /// The prose a block's tier is built from. A list item's and a
+    /// note body's is their OWN: the lemma an item leads with and the
+    /// text they hold directly, and never what the blocks beneath
+    /// them read, which is those blocks' to tokenize. It is the head
+    /// of the flattened prose by construction ([`flatten_prose`]), so
+    /// an offset in it is an offset in the block's `::`.
+    ///
+    /// (An item's tier was built from its whole flattened prose, and
+    /// the items and cells beneath it were blocks too: under the
+    /// corpus reading the words of a nested list were tokens twice,
+    /// `- alpha` over `- beta`, `- gamma` gave five tokens for three
+    /// words, and a table's words once under the cells and once more
+    /// under the row. A note body that held text and paragraphs was
+    /// no block, and its own text had no tokens.)
+    fn own_prose(&self, id: usize) -> &str {
+        let n = &self.nodes[id];
+        let item = matches!(n.kind, Kind::UnorderedItem | Kind::OrderedItem);
+        if !item
+            && !matches!(
+                n.kind,
+                Kind::Footnote | Kind::Endnote | Kind::Aside | Kind::Blockquote
+            )
+        {
+            return &n.prose;
+        }
+        let len = if !n.text.is_empty() {
+            own_text_start(n) + n.text.len()
+        } else if item {
+            // (the lemma alone: it leads the item's prose)
+            n.lemma.as_deref().map_or(0, str::len)
+        } else {
+            0
+        };
+        n.prose.get(..len).unwrap_or(&n.prose)
     }
 
-    /// The prose blocks the corpus reading tokenizes, in reading
-    /// order — the order the text is printed in. A note is part of
-    /// the text (spec: the corpus reading; the user's ruling of
-    /// 2026-10-07): a footnote's or an aside's body follows the
-    /// block that holds its callout, as at the foot of that page;
-    /// an endnote's body, and a body no callout reaches, follow
-    /// the flow, as at the end. The tree is untouched — bodies
-    /// stay under their note node, reached by `->footnote` — only
-    /// `:::n` and the sentence tier follow the printed order, so
-    /// a window or a dispersion does not run out of the prose into
-    /// a commentary. With `?notes=omit` the bodies are left
-    /// untokenized.
+    /// The prose blocks the corpus reading tokenizes: the flow in
+    /// reading order, an aside's body after the block that holds
+    /// its anchor, then each note's blocks. A note stands outside
+    /// the tree (the user's ruling of 2026-11-27, which takes back
+    /// the order of 2026-10-07 that set a footnote after its
+    /// callout's block): "the note is outside of the tree, so its
+    /// tokens live outside of the ordering". The flow's `:::n` and
+    /// `:::sentence` run without the notes, and each note's count
+    /// from one inside it ([`TextModel::outside_top`]). With
+    /// `?notes=hidden` the bodies are left untokenized.
     fn prose_blocks(&self) -> Vec<NodeId> {
         let mut flow = Vec::new();
         let mut by_body: std::collections::BTreeMap<NodeId, Vec<NodeId>> = Default::default();
@@ -3081,6 +3975,10 @@ impl TextModel {
                 continue;
             }
             let block = NodeId(id as u64);
+            // (a note nothing connects to the text is no part of it)
+            if self.is_dropped(block) {
+                continue;
+            }
             match self.in_body(block) {
                 Some(body) => by_body.entry(body).or_default().push(block),
                 None => flow.push(block),
@@ -3096,7 +3994,10 @@ impl TextModel {
         let mut trailing = Vec::new();
         for &body in by_body.keys() {
             let n = &self.nodes[body.0 as usize];
-            let anchor = (n.kind != Kind::Endnote)
+            // (a note stands outside the tree and outside this
+            // order: its blocks follow the flow, counted from one
+            // inside it. An aside's body is anchored still.)
+            let anchor = (n.kind == Kind::Aside)
                 .then(|| n.cites.first().and_then(|&c| self.block_of(c)))
                 .flatten();
             match anchor {
@@ -3104,6 +4005,9 @@ impl TextModel {
                 None => trailing.push(body),
             }
         }
+        // (mounted, `?notes=mounted`, the notes are read as the tree
+        // holds them: each family's under its node)
+        trailing.sort_by_key(|&body| (self.notes_holder(body), body));
         let mut out = Vec::with_capacity(self.nodes.len());
         let mut seen: std::collections::HashSet<NodeId> = Default::default();
         fn emit(
@@ -3138,6 +4042,103 @@ impl TextModel {
             }
         }
         out
+    }
+
+    /// The node that holds the mounted notes `node` stands among
+    /// (`footnotes`, `endnotes`; [`TextModel::mount_notes`]), if any.
+    pub(crate) fn notes_holder(&self, node: NodeId) -> Option<NodeId> {
+        let mut cur = self.nodes[node.0 as usize].parent;
+        while let Some(p) = cur {
+            let n = &self.nodes[p.0 as usize];
+            if matches!(n.kind, Kind::Footnotes | Kind::Endnotes) {
+                return Some(p);
+            }
+            cur = n.parent;
+        }
+        None
+    }
+
+    /// The notes that nothing connects to the text, which are no
+    /// part of the arbor (the user's ruling of 2026-11-27: "no need
+    /// to keep it, drop unconnected notes unless mounted"; through
+    /// pin 43 such a note was listed among the non-tree nodes and
+    /// joined by no edge). A note outside the tree is kept where a
+    /// callout that cites it stands in the text or in a kept note,
+    /// or where a reference from such a place lands on it or inside
+    /// it: it is connected then, by that edge. A note cited only
+    /// from a dropped note goes with it. Mounted (`?notes=mounted`,
+    /// `?notes=hidden`) every note stands in the tree, and none is
+    /// dropped.
+    fn dropped_notes(&self) -> &std::collections::HashSet<NodeId> {
+        self.dropped_notes.get_or_init(|| {
+            let root = self.root;
+            let notes: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| {
+                    matches!(n.kind, Kind::Footnote | Kind::Endnote)
+                        && !n.deixis
+                        && n.parent.is_none()
+                        && *i != root.0 as usize
+                })
+                .map(|(i, _)| NodeId(i as u64))
+                .collect();
+            let top = |mut n: NodeId| {
+                while let Some(p) = self.nodes[n.0 as usize].parent {
+                    n = p;
+                }
+                n
+            };
+            // what points at each note: its callouts, and the
+            // references that land on it or inside it
+            let pointing: Vec<Vec<NodeId>> = notes
+                .iter()
+                .map(|&note| {
+                    let mut from = self.nodes[note.0 as usize].cites.clone();
+                    let mut within = vec![note];
+                    while let Some(n) = within.pop() {
+                        let node = &self.nodes[n.0 as usize];
+                        from.extend(&node.ref_cites);
+                        within.extend(&node.children);
+                    }
+                    from.into_iter().map(top).collect()
+                })
+                .collect();
+            let mut kept: std::collections::HashSet<NodeId> = Default::default();
+            loop {
+                let before = kept.len();
+                for (note, from) in notes.iter().zip(&pointing) {
+                    if from.iter().any(|t| *t == root || kept.contains(t)) {
+                        kept.insert(*note);
+                    }
+                }
+                if kept.len() == before {
+                    break;
+                }
+            }
+            notes.into_iter().filter(|n| !kept.contains(n)).collect()
+        })
+    }
+
+    /// Whether a stored node is a dropped note or stands in one
+    /// ([`TextModel::dropped_notes`]).
+    fn is_dropped(&self, node: NodeId) -> bool {
+        let dropped = self.dropped_notes();
+        !dropped.is_empty()
+            && self
+                .outside_top(node)
+                .is_some_and(|top| dropped.contains(&top))
+    }
+
+    /// The node outside the tree that `node` is or stands beneath: a
+    /// note. Its tokens and sentences are counted inside it.
+    pub(crate) fn outside_top(&self, node: NodeId) -> Option<NodeId> {
+        let mut top = node;
+        while let Some(p) = self.nodes[top.0 as usize].parent {
+            top = p;
+        }
+        (top != self.root).then_some(top)
     }
 
     /// The note body `node` stands in, if any — the body itself
@@ -3183,7 +4184,7 @@ impl TextModel {
     pub fn corpus_text(&self) -> String {
         self.prose_blocks()
             .iter()
-            .map(|&b| self.nodes[b.0 as usize].prose.as_str())
+            .map(|&b| self.own_prose(b.0 as usize))
             .collect::<Vec<_>>()
             .join("\n\n")
     }
@@ -3216,13 +4217,26 @@ impl TextModel {
         }
         let mut n: u32 = 0;
         let mut sentence: u32 = 0;
+        // (the flow's count runs without the notes, and each note's
+        // from one inside it: the count in force is the flow's, or
+        // the note's being read, the flow's kept meanwhile)
+        let mut flow_kept = (0u32, 0u32);
+        let mut counted_in: Option<NodeId> = None;
         for id in self.tier_blocks() {
+            let top = self.outside_top(NodeId(id as u64));
+            if top != counted_in {
+                if counted_in.is_none() {
+                    flow_kept = (n, sentence);
+                }
+                (n, sentence) = if top.is_some() { (0, 0) } else { flow_kept };
+                counted_in = top;
+            }
             if self.heading_text(id).is_some() {
                 self.push_heading_sentence(id, &mut n, &mut sentence);
                 continue;
             }
             let block = NodeId(id as u64);
-            let prose = self.nodes[id].prose.clone();
+            let prose = self.own_prose(id).to_string();
             // The sentence tier: one derived sentence
             // node per span, under the block; a block the
             // segmenter leaves whole is one sentence.
@@ -3373,6 +4387,7 @@ impl TextModel {
                 .collect();
             self.nodes[span.0 as usize].span_tokens = covered;
         }
+        self.span_backlinks = Default::default();
     }
 
     /// A heading's sentence on a stored tier (a CoNLL-U sidecar's, a
@@ -3448,7 +4463,7 @@ impl TextModel {
                 doc.push_str("\n\n");
             }
             let lo = doc.len();
-            doc.push_str(&self.nodes[b.0 as usize].prose);
+            doc.push_str(self.own_prose(b.0 as usize));
             ranges.push((lo, doc.len(), b));
         }
         if ranges.is_empty() {
@@ -3466,7 +4481,11 @@ impl TextModel {
         headings.reverse();
         let mut sentence_no: u32 = 0;
         let mut entered: Option<usize> = None;
-        for sent in parsed.sentences.iter() {
+        // (as where the tokens are computed: the flow's count runs
+        // without the notes, and each note's from one inside it)
+        let mut flow_kept = (0u32, 0u32);
+        let mut counted_in: Option<NodeId> = None;
+        for (sent_at, sent) in parsed.sentences.iter().enumerate() {
             // The sentence's ordinal, taken when its first token is
             // placed — after the headings it comes after.
             let mut ordinal: u32 = 0;
@@ -3502,7 +4521,7 @@ impl TextModel {
                         let seen: String = doc[cursor..].chars().take(24).collect();
                         return Err(format!(
                             "CoNLL-U sentence {}, token {}: {:?} does not align with the text at offset {cursor} ({seen:?})",
-                            sentence_no + 1,
+                            sent_at + 1,
                             tok.id,
                             tok.form
                         ));
@@ -3522,12 +4541,27 @@ impl TextModel {
                 }
                 let (blo, _, block) = ranges[block_at];
                 if entered != Some(block_at) {
-                    // Entering a block: the headings before it first.
+                    // Entering a block: the headings before it first,
+                    // in the flow's count.
+                    if counted_in.is_some()
+                        && headings.last().is_some_and(|&h| h < block.0 as usize)
+                    {
+                        (n, sentence_no) = flow_kept;
+                        counted_in = None;
+                    }
                     while let Some(&h) = headings.last()
                         && h < block.0 as usize
                     {
                         self.push_heading_sentence(h, &mut n, &mut sentence_no);
                         headings.pop();
+                    }
+                    let top = self.outside_top(block);
+                    if top != counted_in {
+                        if counted_in.is_none() {
+                            flow_kept = (n, sentence_no);
+                        }
+                        (n, sentence_no) = if top.is_some() { (0, 0) } else { flow_kept };
+                        counted_in = top;
                     }
                     entered = Some(block_at);
                 }
@@ -3581,6 +4615,10 @@ impl TextModel {
             }
             self.link_sentence(&made);
         }
+        // (the headings left are the flow's)
+        if counted_in.is_some() {
+            (n, sentence_no) = flow_kept;
+        }
         while let Some(h) = headings.pop() {
             self.push_heading_sentence(h, &mut n, &mut sentence_no);
         }
@@ -3590,6 +4628,10 @@ impl TextModel {
             .find(|(k, _)| k == "Entity")
             .map(|(_, v)| v.as_str());
         self.decode_mentions(header);
+        // The literary reading's spans take the tokens they cover on
+        // this tier as on the computed one (they took none: under a
+        // CoNLL-U annotation `//quotation->token` reached nothing).
+        self.attribute_spans();
         Ok(())
     }
 
@@ -3695,12 +4737,18 @@ impl TextModel {
             document_path: None,
             cite_scheme: None,
             notes_omitted: false,
+            source_base: Some(0),
             orthography: None,
             bib_aliases: Default::default(),
             head: HeadMeta::default(),
             token_index: Default::default(),
             mentions: Vec::new(),
             tiered: false,
+            callout_sources: Default::default(),
+            milestone_edges: Default::default(),
+            span_backlinks: Default::default(),
+            rootless_names: Default::default(),
+            dropped_notes: Default::default(),
             bonds: None,
             tiers: Default::default(),
             given: Default::default(),
@@ -3828,6 +4876,44 @@ fn field_values(fields: &[(String, String)], name: &str) -> Option<Value> {
     }
 }
 
+/// Whether a flow block holds prose a milestone can stand in: text of
+/// its own, a heading, or lines of verse.
+fn bears_prose(n: &Node) -> bool {
+    !n.text.is_empty() || matches!(n.kind, Kind::Section | Kind::Verse)
+}
+
+/// File a milestone at byte `at` of the flow block's own text, under
+/// the span that holds that place where one does.
+fn file_milestone(
+    nodes: &mut Vec<Node>,
+    flow: NodeId,
+    at: u32,
+    scheme: String,
+    value: String,
+    genoses: Vec<String>,
+) {
+    let parent = enclosing_span(nodes, flow, at, at).unwrap_or(flow);
+    let id = push(nodes, Kind::Milestone, parent);
+    let n = &mut nodes[id.0 as usize];
+    n.at = Some((at, at));
+    // (a source that names no scheme counts in the scheme
+    // `milestone`, the user's word: "use scheme's own name, or just
+    // "milestone" if not provided"; in every place alike, the node
+    // that holds it, `::scheme` and `::milestones`)
+    let scheme = if scheme.trim().is_empty() {
+        MILESTONE.to_string()
+    } else {
+        scheme
+    };
+    n.fields.push(("scheme".to_string(), scheme));
+    n.fields.push(("value".to_string(), value));
+    // Its unit, a trait after its kind and its scheme (the user's
+    // ruling of 2026-11-27: "Agreed, use the trait"):
+    // `*//stephanus/*<page>` is the pages, and the scheme stays one
+    // flat list.
+    n.genoses = genoses;
+}
+
 fn push(nodes: &mut Vec<Node>, kind: Kind, parent: NodeId) -> NodeId {
     let id = NodeId(nodes.len() as u64);
     nodes.push(Node::new(kind, Some(parent)));
@@ -3846,7 +4932,10 @@ fn lower_table(
     lemma: Option<String>,
     headers: Option<Vec<String>>,
     rows: Vec<Vec<Cell>>,
-) {
+) -> (NodeId, Vec<Vec<Option<(NodeId, String)>>>) {
+    // each cell's node and its text as handed, by row and place in
+    // the row; none for a cell that is empty ([`Block::AtCell`])
+    let mut placed = Vec::with_capacity(rows.len());
     let list = push(nodes, Kind::OrderedList, parent);
     {
         let n = &mut nodes[list.0 as usize];
@@ -3858,9 +4947,11 @@ fn lower_table(
         nodes[item.0 as usize].taxis = Some(i as i64 + 1);
         nodes[item.0 as usize].row = true;
         let cells = push(nodes, Kind::UnorderedList, item);
+        let mut placed_row = Vec::with_capacity(row.len());
         for (j, cell) in row.into_iter().enumerate() {
             let value = normalize_ws(&cell.text);
             if value.is_empty() {
+                placed_row.push(None);
                 continue;
             }
             let label = cell
@@ -3874,22 +4965,25 @@ fn lower_table(
             n.cell = true;
             n.lemma = label;
             n.text = value;
+            placed_row.push(Some((cell_item, cell.text)));
         }
+        placed.push(placed_row);
     }
+    (list, placed)
 }
 
-/// Lower a verse block: `verse` → `strophe`s →
-/// `stichos` lines. The stichos taxis numbers lines 1-based,
-/// continuously across strophes — Iliad 1.34 is a taxis; the
-/// strophe taxis is its ordinal. Empty lines are dropped (the
-/// strophe boundary carries the separation).
+/// Lower a verse block: `verse` → `stanza`s → `line`s. The
+/// line's taxis numbers lines 1-based, continuously across
+/// stanzas — Iliad 1.34 is a taxis; the stanza's taxis is its
+/// ordinal. Empty lines are dropped (the stanza boundary carries
+/// the separation).
 fn lower_verse(
     nodes: &mut Vec<Node>,
     parent: NodeId,
     lemma: Option<String>,
     strophes: Vec<Vec<String>>,
     hypograph: Option<String>,
-) -> NodeId {
+) -> (NodeId, Vec<NodeId>) {
     let verse = push(nodes, Kind::Verse, parent);
     {
         let n = &mut nodes[verse.0 as usize];
@@ -3899,8 +4993,9 @@ fn lower_verse(
             .filter(|h| !h.is_empty());
     }
     let mut line_no = 0i64;
+    let mut lines = Vec::new();
     for (i, strophe) in strophes.into_iter().enumerate() {
-        let sid = push(nodes, Kind::Strophe, verse);
+        let sid = push(nodes, Kind::Stanza, verse);
         nodes[sid.0 as usize].taxis = Some(i as i64 + 1);
         for line in strophe {
             let line = line.trim_end().to_string();
@@ -3908,13 +5003,14 @@ fn lower_verse(
                 continue;
             }
             line_no += 1;
-            let lid = push(nodes, Kind::Stichos, sid);
+            let lid = push(nodes, Kind::Line, sid);
             let n = &mut nodes[lid.0 as usize];
             n.taxis = Some(line_no);
             n.text = line;
+            lines.push(lid);
         }
     }
-    verse
+    (verse, lines)
 }
 
 /// Compute every node's flattened prose: lemma first, then the
@@ -3928,80 +5024,142 @@ fn lower_verse(
 /// reverse index scan suffices — no recursion.
 fn flatten_prose(nodes: &mut [Node]) {
     for i in (0..nodes.len()).rev() {
-        let inline_lemma = matches!(nodes[i].kind, Kind::UnorderedItem | Kind::OrderedItem);
-        let mut lemma_part: Option<String> = None;
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(lemma) = &nodes[i].lemma
-            && !lemma.is_empty()
-        {
-            if inline_lemma {
-                lemma_part = Some(lemma.clone());
-            } else if matches!(nodes[i].kind, Kind::Paragraph | Kind::Dialogue) {
-                // A speech's lemma is its speaker — who said it,
-                // not what was said: `::lemma`, never prose, so
-                // the words alone are read, tokenized, counted.
-            } else {
-                parts.push(lemma.clone());
-            }
-        }
-        if !nodes[i].text.is_empty() {
-            parts.push(nodes[i].text.clone());
-        }
-        let mut child_parts: Vec<String> = Vec::new();
-        for &child in nodes[i].children.clone().iter() {
-            // A ref's recorded link text is already part of the
-            // flow it was met in; an anchor is invisible. Neither
-            // adds prose (the deixis/index-mark rule).
-            if matches!(
-                nodes[child.0 as usize].kind,
-                Kind::Ref | Kind::Cit | Kind::Anchor | Kind::Span | Kind::Milestone
-            ) {
-                continue;
-            }
-            let prose = &nodes[child.0 as usize].prose;
-            if !prose.is_empty() {
-                child_parts.push(prose.clone());
-            }
-        }
-        // Ruling #37: a verse block separates its strophes by a
-        // blank line (lemma and hypograph still join normally) —
-        // byte-compatible with the old verbatim lowering.
-        if nodes[i].kind == Kind::Verse {
-            let joined = child_parts.join("\n\n");
-            if !joined.is_empty() {
-                parts.push(joined);
-            }
-        } else if nodes[i].kind == Kind::Paragraph
-            && !child_parts.is_empty()
-            && nodes[i]
-                .children
-                .iter()
-                .all(|c| nodes[c.0 as usize].kind == Kind::Sentence)
-        {
-            // Ruling #63: a treebank paragraph is its sentences
-            // run together, as the prose would read.
-            parts.push(child_parts.join(" "));
+        flatten_node(nodes, i);
+    }
+}
+
+/// One node's flattened prose, from its own parts and its children's
+/// prose as it stands ([`flatten_prose`]).
+fn flatten_node(nodes: &mut [Node], i: usize) {
+    let inline_lemma = matches!(nodes[i].kind, Kind::UnorderedItem | Kind::OrderedItem);
+    let mut lemma_part: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(lemma) = &nodes[i].lemma
+        && !lemma.is_empty()
+    {
+        if inline_lemma {
+            lemma_part = Some(lemma.clone());
+        } else if matches!(nodes[i].kind, Kind::Paragraph | Kind::Speech) {
+            // A speech's lemma is its speaker — who said it,
+            // not what was said: `::lemma`, never prose, so
+            // the words alone are read, tokenized, counted.
         } else {
-            parts.extend(child_parts);
+            parts.push(lemma.clone());
         }
-        if let Some(hypograph) = &nodes[i].hypograph
-            && !hypograph.is_empty()
-        {
-            parts.push(hypograph.clone());
+    }
+    if !nodes[i].text.is_empty() {
+        parts.push(nodes[i].text.clone());
+    }
+    let mut child_parts: Vec<String> = Vec::new();
+    for &child in nodes[i].children.clone().iter() {
+        // A ref's recorded link text is already part of the
+        // flow it was met in; an anchor is invisible. Neither
+        // adds prose (the deixis/index-mark rule).
+        if matches!(
+            nodes[child.0 as usize].kind,
+            Kind::Ref | Kind::Cit | Kind::Anchor | Kind::Span | Kind::Milestone
+        ) {
+            continue;
         }
-        let mut prose = parts.join("\n");
-        if let Some(lemma) = lemma_part {
-            prose = if prose.is_empty() {
-                lemma
-            } else {
-                format!("{lemma}: {prose}")
-            };
+        let prose = &nodes[child.0 as usize].prose;
+        if !prose.is_empty() {
+            child_parts.push(prose.clone());
         }
-        nodes[i].prose = prose;
+    }
+    // Ruling #37: a verse block separates its stanzas by a
+    // blank line (lemma and hypograph still join normally) —
+    // byte-compatible with the old verbatim lowering.
+    if nodes[i].kind == Kind::Verse {
+        let joined = child_parts.join("\n\n");
+        if !joined.is_empty() {
+            parts.push(joined);
+        }
+    } else if nodes[i].kind == Kind::Paragraph
+        && !child_parts.is_empty()
+        && nodes[i]
+            .children
+            .iter()
+            .all(|c| nodes[c.0 as usize].kind == Kind::Sentence)
+    {
+        // Ruling #63: a treebank paragraph is its sentences
+        // run together, as the prose would read.
+        parts.push(child_parts.join(" "));
+    } else {
+        parts.extend(child_parts);
+    }
+    if let Some(hypograph) = &nodes[i].hypograph
+        && !hypograph.is_empty()
+    {
+        parts.push(hypograph.clone());
+    }
+    let mut prose = parts.join("\n");
+    if let Some(lemma) = lemma_part {
+        prose = if prose.is_empty() {
+            lemma
+        } else {
+            format!("{lemma}: {prose}")
+        };
+    }
+    nodes[i].prose = prose;
+}
+
+/// Where a node's own text starts in its flattened prose, in bytes
+/// ([`flatten_prose`]): at the start, or after the lemma an item
+/// leads with (`lemma: text`) or a block opens with on a line of
+/// its own. (A paragraph's lemma and a speech's are no prose.)
+fn own_text_start(n: &Node) -> usize {
+    let Some(lemma) = n.lemma.as_deref().filter(|l| !l.is_empty()) else {
+        return 0;
+    };
+    match n.kind {
+        Kind::Paragraph | Kind::Speech => 0,
+        Kind::UnorderedItem | Kind::OrderedItem => lemma.len() + ": ".len(),
+        _ => lemma.len() + "\n".len(),
     }
 }
 
 impl TextModel {
+    /// The character offset a stored point or span answers as
+    /// `:::at`: its byte offset, kept in the text it was measured
+    /// in (the block's own text; a heading's on a section; the
+    /// headword where it stood in an entry's lemma), counted in
+    /// characters of the block's prose, as a token's `:::at` is and
+    /// as `substr` counts (the user's word of 2026-11-27 on a
+    /// callout's offset: "make sure it is the same offset that
+    /// substr uses"). It answered the bytes: 10 for a callout after
+    /// `“Behold,`, eight characters, where the comma's token ends
+    /// at 8, so the word before the callout could not be found by
+    /// its end.
+    fn chars_at(&self, node: NodeId, byte: u32) -> i64 {
+        let n = &self.nodes[node.0 as usize];
+        // the block it stands in, past the spans that enclose it
+        let mut host = n.parent.unwrap_or(node);
+        while self.nodes[host.0 as usize].kind == Kind::Span
+            && let Some(p) = self.nodes[host.0 as usize].parent
+        {
+            host = p;
+        }
+        let h = &self.nodes[host.0 as usize];
+        let (lead, measured) = if n.at_in_lemma || h.kind == Kind::Section {
+            (0, h.lemma.as_deref().unwrap_or(""))
+        } else if n.at_in_hypograph {
+            // (the hypograph closes the block's prose)
+            let hypograph = h.hypograph.as_deref().unwrap_or("");
+            (
+                h.prose.chars().count() - hypograph.chars().count(),
+                hypograph,
+            )
+        } else {
+            let lead = h
+                .prose
+                .get(..own_text_start(h))
+                .map_or(0, |s| s.chars().count());
+            (lead, h.text.as_str())
+        };
+        let within = measured.get(..byte as usize).unwrap_or(measured);
+        (lead + within.chars().count()) as i64
+    }
+
     /// The body prose: everything between the lemma and the
     /// hypograph — the simmere anatomy's third member, derived
     /// from the flattened prose by construction (the lemma joins
@@ -4054,6 +5212,882 @@ impl TextModel {
     }
 }
 
+/// The property names the text level answers whatever the document:
+/// the anatomy and its aliases, the document's declared identity,
+/// the links, the corpus reading's token and sentence properties,
+/// an annotation's columns, and the annotations that answer at `::`
+/// ([`aliased_metadata`](AstAdapter::aliased_metadata)). What the
+/// reads match on by name, and the keys the readings file a node's
+/// fields under themselves, written once: `tests/vocabulary.rs`
+/// holds the list to the reads' own arms and to those keys (the
+/// koine route's are held in its own tests). A key the DOCUMENT
+/// writes (a sim passed through under its name, a treebank's
+/// comment, a token's feature) is not here. A node that lacks one of these
+/// is data, never a mistyped name
+/// ([`judged_by_the_run`](AstAdapter::judged_by_the_run)).
+/// The properties a node of the text level may hold as its own, in
+/// the order its record lists them
+/// ([`property_names`](AstAdapter::property_names)): the anatomy
+/// under its canonical names, what a kind adds (an index mark's
+/// term, a reference's target, a citation's locator), a document's
+/// declared identity. Each is of [`VOCABULARY`].
+pub const OWN_PROPERTIES: &[&str] = &[
+    "lemma",
+    "onym",
+    "hypograph",
+    "taxis",
+    "term",
+    "target",
+    "locator",
+    "lang",
+    "description",
+    "author",
+    "category",
+    "tags",
+    "published",
+    "modified",
+];
+
+pub const VOCABULARY: &[&str] = &[
+    // the anatomy and its aliases
+    "lemma",
+    "title",
+    "grammata",
+    "body",
+    "hypograph",
+    "attribution",
+    "taxis",
+    "ord",
+    "text",
+    "onym",
+    // the citation in force, the links, the marks
+    "cite",
+    "milestone",
+    "milestones",
+    // (a callout's edge: its place in its block, `$-::at`)
+    "at",
+    "offset",
+    "href",
+    "anchor",
+    "link",
+    "term",
+    "target",
+    "locator",
+    // the document's declared identity
+    "lang",
+    "description",
+    "author",
+    "category",
+    "tags",
+    "published",
+    "modified",
+    "head",
+    // the corpus reading
+    "id",
+    "lower",
+    "modern",
+    "class",
+    "sentence",
+    "mention",
+    "entity",
+    // an annotation's columns
+    "upos",
+    "xpos",
+    "feats",
+    "deprel",
+    "deps",
+    "misc",
+    "mwt",
+    // the annotations that answer at `::`
+    "level",
+    "form",
+    "n",
+    // the names the level's readings file a node's fields under by
+    // their own choosing, answered by the arm that reads a field
+    // whatever its key: the dictionary vocabulary's `kind` (the
+    // koine route; its `lang` is above), a milestone's scheme and
+    // value, a speech's `prosopon` from the cast table, a treebank
+    // sentence's `sent_id`, a cast row's `sem` and `alt`
+    "kind",
+    "scheme",
+    "value",
+    "prosopon",
+    "sent_id",
+    "sem",
+    "alt",
+];
+
+impl TextModel {
+    /// Whether `name` is a campus of a reference entry or an alias
+    /// of one, as the entry's read meets them (the census's keys
+    /// lowercased, the canon as written).
+    fn names_a_campus(&self, name: &str) -> bool {
+        self.bib_aliases.contains_key(&name.to_lowercase())
+            || self.bib_aliases.values().any(|canon| canon == name)
+    }
+}
+
+impl TextModel {
+    /// Where each callout's edge leaves, and what leaves each
+    /// source: under a reading that holds tokens the token the
+    /// callout follows, the block's first token where the callout
+    /// opens its block, the block where it holds no token; under any
+    /// other reading the flow block the callout stands in. A callout
+    /// that has no place in its block's own text (one met in a
+    /// lemma, a table's header) leaves the block.
+    fn callout_sources(&self) -> &CalloutSources {
+        self.callout_sources.get_or_init(|| {
+            let mut sources = CalloutSources::default();
+            // the annotation rows of each block, where the tokens
+            // are rows
+            let mut rows_of: std::collections::HashMap<usize, Vec<u32>> = Default::default();
+            for (i, r) in self.ann.iter().enumerate() {
+                if !r.empty {
+                    rows_of.entry(r.block as usize).or_default().push(i as u32);
+                }
+            }
+            for (i, n) in self.nodes.iter().enumerate() {
+                if !n.deixis {
+                    continue;
+                }
+                let callout = NodeId(i as u64);
+                // (a callout that stands in a dropped note is no edge)
+                if self.is_dropped(callout) {
+                    continue;
+                }
+                let host = n.parent.unwrap_or(self.root);
+                let source = self.token_before(callout, &rows_of).unwrap_or(host);
+                if n.note_edge.is_some() {
+                    sources.of.insert(callout, source);
+                    sources.from.entry(source).or_default().push(callout);
+                } else {
+                    sources.undefined.entry(source).or_default().push(callout);
+                }
+            }
+            sources
+        })
+    }
+
+    /// The token of its block a callout follows: the last that ends
+    /// at or before the callout's place, the first where none does.
+    /// `None` where the callout has no place, or stands where the
+    /// block holds no token.
+    fn token_before(
+        &self,
+        callout: NodeId,
+        rows_of: &std::collections::HashMap<usize, Vec<u32>>,
+    ) -> Option<NodeId> {
+        let c = &self.nodes[callout.0 as usize];
+        if c.closes {
+            return self.last_token_of(c.parent?, rows_of);
+        }
+        let (at, _) = c.at?;
+        let block = c.parent?.0 as usize;
+        let h = &self.nodes[block];
+        // (the place in the text the tier is built from: the
+        // heading's own on a section; else the block's own prose,
+        // which the lemma leads and its own text follows. A
+        // hypograph is no part of it, and a lemma only where the
+        // block's own prose holds it.)
+        let at = if c.at_in_hypograph {
+            return None;
+        } else if self.heading_text(block).is_some() {
+            at
+        } else if c.at_in_lemma && matches!(h.kind, Kind::Paragraph | Kind::Speech) {
+            // (a speech's speaker line is no prose and holds no
+            // token: the place is the line's, never one in the
+            // speech's own text)
+            return None;
+        } else if c.at_in_lemma {
+            if at as usize > self.own_prose(block).len() {
+                return None;
+            }
+            at
+        } else {
+            own_text_start(h) as u32 + at
+        };
+        if self.virtual_block(block) {
+            let tier = self.tier(block);
+            if tier.toks.is_empty() {
+                return None;
+            }
+            let k = tier.toks.iter().rposition(|t| t.end <= at).unwrap_or(0);
+            return Some(tier::token_id(block, k as u32));
+        }
+        let rows = rows_of.get(&block)?;
+        let end = |row: u32| {
+            let r = &self.ann[row as usize];
+            r.at + self.ann_names.get(r.form).len() as u32
+        };
+        let k = rows.iter().rposition(|&row| end(row) <= at).unwrap_or(0);
+        rows.get(k).map(|&row| ann::ann_id(row))
+    }
+
+    /// Where each milestone's edge leads (the user's ruling of
+    /// 2026-11-27, and of where one that closes its block leads,
+    /// "Yes, next block's first token"): under a reading that holds
+    /// tokens, the token at whose start the milestone stands, the
+    /// next block's first token where none of its own block follows
+    /// it; under any other reading the block it stands in, and the
+    /// next block where it closes its own. A milestone nothing
+    /// follows leads to its own block. Built on the first read of an
+    /// edge, and only the tiers of the blocks that hold a milestone
+    /// with it.
+    fn milestone_edges(&self) -> &MilestoneEdges {
+        self.milestone_edges.get_or_init(|| {
+            let mut edges = MilestoneEdges::default();
+            let milestones: Vec<NodeId> = (0..self.nodes.len())
+                .filter(|&i| self.nodes[i].kind == Kind::Milestone)
+                .map(|i| NodeId(i as u64))
+                .filter(|&m| !self.is_dropped(m))
+                .collect();
+            if milestones.is_empty() {
+                return edges;
+            }
+            let mut rows_of: std::collections::HashMap<usize, Vec<u32>> = Default::default();
+            for (i, r) in self.ann.iter().enumerate() {
+                if !r.empty {
+                    rows_of.entry(r.block as usize).or_default().push(i as u32);
+                }
+            }
+            // the blocks in reading order, for the one that follows
+            let order = self.tier_blocks();
+            let place: std::collections::HashMap<usize, usize> =
+                order.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+            let tokens = self.is_tokenized();
+            for m in milestones {
+                let block = self.milestone_block(m);
+                let b = block.0 as usize;
+                let at = self.nodes[m.0 as usize].at.map(|(a, _)| a).unwrap_or(0);
+                // (the place in the text the tier is built from, as
+                // a callout's is found)
+                let at = match self.heading_text(b) {
+                    Some(_) => at,
+                    None => own_text_start(&self.nodes[b]) as u32 + at,
+                };
+                // the blocks after this one, in the text or in the
+                // same note
+                let following = || {
+                    let top = self.outside_top(block);
+                    place
+                        .get(&b)
+                        .into_iter()
+                        .flat_map(|&k| order[k + 1..].iter().copied())
+                        .take_while(move |&next| self.outside_top(NodeId(next as u64)) == top)
+                };
+                let target = if tokens {
+                    self.token_from(b, at, &rows_of)
+                        .or_else(|| following().find_map(|next| self.token_from(next, 0, &rows_of)))
+                        .unwrap_or(block)
+                } else {
+                    let closes = at as usize >= self.tier_text(b).trim_end().len();
+                    closes
+                        .then(|| following().next().map(|next| NodeId(next as u64)))
+                        .flatten()
+                        .unwrap_or(block)
+                };
+                edges.to.insert(m, target);
+                edges.from.entry(target).or_default().push(m);
+            }
+            edges
+        })
+    }
+
+    /// The first token of `block` that starts at or after byte `at`
+    /// of the text its tier is built from.
+    fn token_from(
+        &self,
+        block: usize,
+        at: u32,
+        rows_of: &std::collections::HashMap<usize, Vec<u32>>,
+    ) -> Option<NodeId> {
+        if self.virtual_block(block) {
+            let tier = self.tier(block);
+            let k = tier.toks.iter().position(|t| t.at >= at)?;
+            return Some(tier::token_id(block, k as u32));
+        }
+        rows_of
+            .get(&block)?
+            .iter()
+            .find(|&&row| self.ann[row as usize].at >= at)
+            .map(|&row| ann::ann_id(row))
+    }
+
+    /// The scheme a milestone counts in.
+    fn scheme_of(&self, milestone: NodeId) -> &str {
+        self.nodes[milestone.0 as usize]
+            .fields
+            .iter()
+            .find(|(k, _)| k == "scheme")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or(MILESTONE)
+    }
+
+    /// A milestone's edge, from it to where it stands. Its name is
+    /// `milestone` under every scheme (the user's ruling of
+    /// 2026-11-27, to lang's "The edge always named `milestone`, the
+    /// scheme as the trait: `token<-milestone<stephanus>`"; his
+    /// words before it: "using the scheme as the edge label feels
+    /// awkward"). It bore the scheme's name.
+    fn milestone_links(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        if tier::virt(node).is_some() || self.nodes[node.0 as usize].kind != Kind::Milestone {
+            return Vec::new();
+        }
+        self.milestone_edges()
+            .to
+            .get(&node)
+            .map(|&target| (MILESTONE.to_string(), target))
+            .into_iter()
+            .collect()
+    }
+
+    /// The milestones that stand at a node (`<-milestone` on a
+    /// token; one scheme's by its trait, `<-milestone<web>`).
+    fn milestone_backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        self.milestone_edges()
+            .from
+            .get(&node)
+            .into_iter()
+            .flatten()
+            .map(|&m| (MILESTONE.to_string(), m))
+            .collect()
+    }
+
+    /// The last token of a block: of its heading where it is a
+    /// section (a callout alone after a heading closes the heading),
+    /// else of the last text it holds, in reading order.
+    fn last_token_of(
+        &self,
+        block: NodeId,
+        rows_of: &std::collections::HashMap<usize, Vec<u32>>,
+    ) -> Option<NodeId> {
+        let last_in = |b: usize| -> Option<NodeId> {
+            if self.virtual_block(b) {
+                let tier = self.tier(b);
+                let k = tier.toks.len().checked_sub(1)?;
+                return Some(tier::token_id(b, k as u32));
+            }
+            rows_of.get(&b)?.last().map(|&row| ann::ann_id(row))
+        };
+        if self.nodes[block.0 as usize].kind == Kind::Section {
+            return last_in(block.0 as usize);
+        }
+        let within = |mut b: NodeId| {
+            loop {
+                if b == block {
+                    return true;
+                }
+                match self.nodes[b.0 as usize].parent {
+                    Some(p) => b = p,
+                    None => return false,
+                }
+            }
+        };
+        self.tier_blocks()
+            .into_iter()
+            .rev()
+            .filter(|&b| within(NodeId(b as u64)))
+            .find_map(last_in)
+    }
+
+    /// Where a callout that closes its block stands: after the
+    /// block's prose, counted in characters; after its heading where
+    /// the block is a section.
+    fn closing_place(&self, callout: NodeId) -> i64 {
+        let host = self.nodes[callout.0 as usize].parent.unwrap_or(self.root);
+        let h = &self.nodes[host.0 as usize];
+        let prose = match h.kind {
+            Kind::Section => h.lemma.as_deref().unwrap_or(""),
+            _ => h.prose.as_str(),
+        };
+        prose.chars().count() as i64
+    }
+
+    /// The callouts' edges that leave `node`, each to its note under
+    /// the family's name (`->footnote`, `->endnote`, `->aside`), the
+    /// callout's record its row.
+    fn callout_links(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        let Some(callouts) = self.callout_sources().from.get(&node) else {
+            return Vec::new();
+        };
+        callouts
+            .iter()
+            .filter_map(|&c| {
+                let n = &self.nodes[c.0 as usize];
+                Some((
+                    n.kind.name().unwrap_or("footnote").to_string(),
+                    n.note_edge?,
+                    Some(c),
+                ))
+            })
+            .collect()
+    }
+
+    /// The callouts' edges that reach a note, each from its source.
+    fn callout_backlinks(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        if tier::virt(node).is_some() {
+            return Vec::new();
+        }
+        let n = &self.nodes[node.0 as usize];
+        if n.cites.is_empty() {
+            return Vec::new();
+        }
+        let label = n.kind.name().unwrap_or("footnote");
+        let sources = self.callout_sources();
+        n.cites
+            .iter()
+            .filter_map(|c| Some((label.to_string(), *sources.of.get(c)?, Some(*c))))
+            .collect()
+    }
+
+    /// The traits of a node a callout's edge leaves (ruling
+    /// 2026-11-27): `<noteref>` where it cites a note, `<asideref>`
+    /// where an aside is set from it, `<deixis>` over both, and
+    /// `<ref>`, worn by everything in the text that points away.
+    ///
+    /// A callout that reaches no body gives its place the same
+    /// traits with `undef-` before each, and none of the plain ones
+    /// ("simply prefix with undef-"; "confirmed, <undef-siglum> it
+    /// is"): a place with one good callout and one broken wears both
+    /// sets, each for its own callout.
+    fn source_traits(&self, node: NodeId, out: &mut Vec<String>) {
+        let sources = self.callout_sources();
+        let aside = |c: &NodeId| self.nodes[c.0 as usize].kind == Kind::Aside;
+        for (callouts, prefix) in [
+            (sources.from.get(&node), ""),
+            (sources.undefined.get(&node), UNDEF),
+        ] {
+            let Some(callouts) = callouts else {
+                continue;
+            };
+            let mut wear = |t: &str| {
+                let t = format!("{prefix}{t}");
+                if !out.contains(&t) {
+                    out.push(t);
+                }
+            };
+            if callouts.iter().any(|c| !aside(c)) {
+                wear("noteref");
+            }
+            if callouts.iter().any(aside) {
+                wear("asideref");
+            }
+            wear("deixis");
+            wear("ref");
+        }
+    }
+
+    /// The links a node has of its own, apart from the callouts'
+    /// edges that leave it ([`TextModel::callout_links`]).
+    fn own_links(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        if let Some(v) = tier::virt(node) {
+            return self.v_links(v);
+        }
+        let n = &self.nodes[node.0 as usize];
+        // The dictionary vocabulary: a usage label resolves against
+        // the abbreviations list by its text.
+        if n.kind == Kind::Span
+            && n.span_kind.as_deref() == Some("label")
+            && let Some(item) = self.abbreviation(&n.text)
+        {
+            return vec![("abbreviation".to_string(), item)];
+        }
+        // The literary reading: a mention reaches its character.
+        let character: Vec<(String, NodeId)> = n
+            .character
+            .map(|c| ("character".to_string(), c))
+            .into_iter()
+            .chain(n.place.map(|p| ("place".to_string(), p)))
+            .collect();
+        // A token's dependency head (`->head`) and its enhanced
+        // heads (`->ehead`, the relation at `$-::rel`), under a
+        // CoNLL-U annotation.
+        if !character.is_empty() && n.kind != Kind::Span {
+            return character;
+        }
+        if let Some(t) = n.ref_edge {
+            // The atrep rule: a resolved mention emits its typed
+            // crosslink — `->ref`, or `->cit` for a citation.
+            let label = if n.kind == Kind::Cit { "cit" } else { "ref" };
+            return vec![(label.to_string(), t)];
+        }
+        // The literary reading: a span reaches the tokens it
+        // covers (`//quotation<said>->token<word>`).
+        // Its two ends first where it stands outside the tree
+        // (`*//quotation->start`, `->end`).
+        if n.kind == Kind::Span {
+            let mut out: Vec<(String, NodeId)> = Vec::new();
+            if n.outside {
+                let (start, end) = self.span_ends(node);
+                out.push((START.to_string(), start));
+                out.push((END.to_string(), end));
+            }
+            out.extend(n.span_tokens.iter().map(|&t| ("token".to_string(), t)));
+            out.extend(character);
+            return out;
+        }
+        // (a callout is no source: its edge leaves its block or
+        // the token it follows)
+        Vec::new()
+    }
+
+    /// The position a node marks: a block and a byte of the text its
+    /// tier is built from ([`TextModel::tier_text`]), the place just
+    /// before a token. A token is its own start. A milestone is the
+    /// token it points at; where it points at a block (a reading with
+    /// no tokens, a milestone nothing follows) its own place in its
+    /// block, or the start of the block after the one it closes. A
+    /// block is the place its edge carried, in characters (a span's
+    /// end under a reading with no tokens), else its own start. A
+    /// span, a scheme and the document mark none.
+    fn position(&self, node: NodeId, at: Option<i64>) -> Option<(usize, usize)> {
+        if let Some(row) = ann::ann_row(node) {
+            let r = self.ann.get(row as usize)?;
+            return Some((r.block as usize, r.at as usize));
+        }
+        if let Some(v) = tier::virt(node) {
+            return match v {
+                tier::Virt::Token { block, k } => self
+                    .tier(block)
+                    .toks
+                    .get(k as usize)
+                    .map(|t| (block, t.at as usize)),
+                _ => None,
+            };
+        }
+        let n = &self.nodes[node.0 as usize];
+        match n.kind {
+            Kind::Milestone => {
+                let target = self.milestone_edges().to.get(&node).copied()?;
+                if ann::ann_row(target).is_some() || tier::virt(target).is_some() {
+                    return self.position(target, None);
+                }
+                let block = self.milestone_block(node);
+                if target != block {
+                    return Some((target.0 as usize, 0));
+                }
+                let b = block.0 as usize;
+                let own = n.at.map(|(a, _)| a).unwrap_or(0) as usize;
+                let at = match self.heading_text(b) {
+                    Some(_) => own,
+                    None => own_text_start(&self.nodes[b]) + own,
+                };
+                Some((b, at.min(self.tier_text(b).len())))
+            }
+            Kind::Span | Kind::Scheme | Kind::Document => None,
+            _ => {
+                let b = node.0 as usize;
+                let text = self.tier_text(b);
+                let byte = match at {
+                    Some(chars) if chars >= 0 => text
+                        .char_indices()
+                        .nth(chars as usize)
+                        .map_or(text.len(), |(i, _)| i),
+                    _ => 0,
+                };
+                Some((b, byte))
+            }
+        }
+    }
+
+    /// The milestone after `milestone` in its scheme OF THE SAME
+    /// UNIT: its next sibling that wears what it wears beside the
+    /// scheme (a page runs to the next page, a section to the next
+    /// section, the user's words: "43 would run until 44, and 43a
+    /// would run until 43b"). One with no unit runs to the next that
+    /// has none either, which in a scheme with no units is the next
+    /// sibling. Those of a dropped note are passed over.
+    fn next_of_scheme(&self, milestone: NodeId) -> Option<NodeId> {
+        let own = &self.nodes[milestone.0 as usize];
+        let holder = own.holder?;
+        let mut after = self.nodes[holder.0 as usize]
+            .children
+            .iter()
+            .copied()
+            .skip_while(|&m| m != milestone)
+            .skip(1);
+        after.find(|&m| !self.is_dropped(m) && self.nodes[m.0 as usize].genoses == own.genoses)
+    }
+
+    /// The prose from one position up to another, or to the end of
+    /// the text: within one block the slice between, the spacing as
+    /// the block has it; across blocks the rest of the first, the
+    /// blocks between whole, and the head of the last, joined by a
+    /// line break as a container's own text joins its blocks. `None`
+    /// where the second stands before the first, or in another part
+    /// (the text, or one note) than the first. (The reading order is
+    /// found anew at each call that crosses a block: to be kept, if
+    /// a query cuts many stretches.)
+    fn cut(&self, from: (usize, usize), to: Option<(usize, usize)>) -> Option<String> {
+        if let Some((b, hi)) = to
+            && b == from.0
+        {
+            return self
+                .tier_text(b)
+                .get(from.1..hi)
+                .map(|within| within.trim().to_string());
+        }
+        let order = self.tier_blocks();
+        let first = order.iter().position(|&b| b == from.0)?;
+        let last = match to {
+            Some((b, _)) => Some(order.iter().position(|&x| x == b)?),
+            None => None,
+        };
+        if last.is_some_and(|last| last < first) {
+            return None;
+        }
+        let top = self.outside_top(NodeId(from.0 as u64));
+        if let Some((b, _)) = to
+            && self.outside_top(NodeId(b as u64)) != top
+        {
+            return None;
+        }
+        let mut parts: Vec<&str> = vec![self.tier_text(from.0).get(from.1..)?];
+        for &b in &order[first + 1..last.unwrap_or(order.len())] {
+            if self.outside_top(NodeId(b as u64)) == top {
+                parts.push(self.tier_text(b));
+            }
+        }
+        if let Some((b, hi)) = to {
+            parts.push(self.tier_text(b).get(..hi)?);
+        }
+        Some(
+            parts
+                .iter()
+                .map(|part| part.trim())
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+
+    /// The names borne by the roots outside the tree and by no node
+    /// that is some node's child: no node of that name stands below
+    /// any other ([`AstAdapter::may_hold_below`]). The children are
+    /// the arena's own lists, which is what `children` answers
+    /// besides the sentences and tokens of a tier; those two names
+    /// are never among them.
+    fn rootless_names(&self) -> &std::collections::HashSet<String> {
+        self.rootless_names.get_or_init(|| {
+            let mut names: std::collections::HashSet<String> = self
+                .non_tree_nodes()
+                .into_iter()
+                .filter_map(|root| self.name(root))
+                .collect();
+            if names.is_empty() {
+                return names;
+            }
+            names.remove("sentence");
+            names.remove("token");
+            for n in &self.nodes {
+                for &child in &n.children {
+                    if names.is_empty() {
+                        return names;
+                    }
+                    // (a span is no node's child, as the adapter
+                    // answers)
+                    if self.nodes[child.0 as usize].outside {
+                        continue;
+                    }
+                    if let Some(name) = self.name(child) {
+                        names.remove(&name);
+                    }
+                }
+            }
+            names
+        })
+    }
+
+    /// The spans that cover each token, in the order of the text:
+    /// the reverse of the edges a span reaches its tokens by.
+    ///
+    /// A span's two ends are POSITIONS, and a position is told by the
+    /// token that follows it, as a milestone's is (the user's words of
+    /// 2026-11-27: "note that the end token is not included as the
+    /// convention is that the milestone points to the token following
+    /// the position it designates"). So `start` leads to the span's
+    /// first token and `end` to the token AFTER its last: the next of
+    /// its block, the first of the next block where the span closes
+    /// its own, and the span's block where no token follows at all
+    /// (a milestone nothing follows leads to its own block). Where the
+    /// reading holds no tokens both lead to the span's block, the
+    /// place on the edge (`$-::at`).
+    fn span_backlinks(&self) -> &SpanBack {
+        self.span_backlinks.get_or_init(|| {
+            let mut back = SpanBack::default();
+            let spans: Vec<NodeId> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.kind == Kind::Span && (n.outside || !n.span_tokens.is_empty()))
+                .map(|(i, _)| NodeId(i as u64))
+                .filter(|&span| !self.is_dropped(span))
+                .collect();
+            if spans.is_empty() {
+                return back;
+            }
+            // what follows a place in the reading order, as a
+            // milestone's edge finds it ([`TextModel::milestone_edges`])
+            let tokens = self.is_tokenized();
+            let mut rows_of: std::collections::HashMap<usize, Vec<u32>> = Default::default();
+            let mut order: Vec<usize> = Vec::new();
+            if tokens {
+                for (i, r) in self.ann.iter().enumerate() {
+                    if !r.empty {
+                        rows_of.entry(r.block as usize).or_default().push(i as u32);
+                    }
+                }
+                order = self.tier_blocks();
+            }
+            let place: std::collections::HashMap<usize, usize> =
+                order.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+            // the first token of the blocks after `block`, in the text
+            // or in the same note
+            let beyond = |block: usize| -> Option<NodeId> {
+                let top = self.outside_top(NodeId(block as u64));
+                place
+                    .get(&block)
+                    .into_iter()
+                    .flat_map(|&k| order[k + 1..].iter().copied())
+                    .take_while(|&next| self.outside_top(NodeId(next as u64)) == top)
+                    .find_map(|next| self.token_from(next, 0, &rows_of))
+            };
+            // the token after `token`
+            let after = |token: NodeId| -> Option<NodeId> {
+                if let Some(row) = ann::ann_row(token) {
+                    let block = self.ann.get(row as usize)?.block as usize;
+                    let rows = rows_of.get(&block)?;
+                    let i = rows.iter().position(|&r| r == row)?;
+                    return rows
+                        .get(i + 1)
+                        .map(|&r| ann::ann_id(r))
+                        .or_else(|| beyond(block));
+                }
+                match tier::virt(token)? {
+                    tier::Virt::Token { block, k } => (self.tier(block).toks.len()
+                        > k as usize + 1)
+                        .then(|| tier::token_id(block, k + 1))
+                        .or_else(|| beyond(block)),
+                    _ => None,
+                }
+            };
+            for span in spans {
+                let n = &self.nodes[span.0 as usize];
+                for &token in &n.span_tokens {
+                    back.covering.entry(token).or_default().push(span);
+                }
+                if !n.outside {
+                    continue;
+                }
+                let block = self.milestone_block(span);
+                let ends = match (n.span_tokens.first(), n.span_tokens.last()) {
+                    (Some(&first), Some(&last)) => (first, after(last).unwrap_or(block)),
+                    // a span that covers no token, under a reading
+                    // that has them: one position, the token after it
+                    _ if tokens => {
+                        let b = block.0 as usize;
+                        let at = n.at.map(|(lo, _)| lo).unwrap_or(0);
+                        let at = match self.heading_text(b) {
+                            Some(_) => at,
+                            None => own_text_start(&self.nodes[b]) as u32 + at,
+                        };
+                        let here = self
+                            .token_from(b, at, &rows_of)
+                            .or_else(|| beyond(b))
+                            .unwrap_or(block);
+                        (here, here)
+                    }
+                    _ => (block, block),
+                };
+                back.ends.entry(ends.0).or_default().push((START, span));
+                back.ends.entry(ends.1).or_default().push((END, span));
+                back.of.insert(span, ends);
+            }
+            back
+        })
+    }
+
+    /// Where a span's two ends lead ([`TextModel::span_backlinks`]).
+    fn span_ends(&self, span: NodeId) -> (NodeId, NodeId) {
+        self.span_backlinks()
+            .of
+            .get(&span)
+            .copied()
+            .unwrap_or_else(|| {
+                let block = self.milestone_block(span);
+                (block, block)
+            })
+    }
+
+    /// Where a token starts in its block's text, in bytes.
+    fn token_at(&self, token: NodeId) -> Option<u32> {
+        if let Some(row) = ann::ann_row(token) {
+            return self.ann.get(row as usize).map(|r| r.at);
+        }
+        match tier::virt(token)? {
+            tier::Virt::Token { block, k } => self.tier(block).toks.get(k as usize).map(|t| t.at),
+            _ => None,
+        }
+    }
+
+    /// What points at a node, apart from the callouts' edges that
+    /// reach it ([`TextModel::callout_backlinks`]).
+    fn own_backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
+        // A token is reached by the spans that cover it
+        // (`//token<-token`, the reverse of `//quotation->token`:
+        // a span's edge had no way back, lang's finding of
+        // 2026-11-27; "`<-label` always there").
+        // And by the spans that begin or end at it (`<-start`,
+        // `<-end`): a token, or the block where the reading holds no
+        // tokens.
+        let back = self.span_backlinks();
+        let covering = || {
+            back.ends
+                .get(&node)
+                .into_iter()
+                .flatten()
+                .map(|&(end, span)| (end.to_string(), span))
+                .chain(
+                    back.covering
+                        .get(&node)
+                        .into_iter()
+                        .flatten()
+                        .map(|&span| ("token".to_string(), span)),
+                )
+        };
+        if let Some(row) = ann::ann_row(node) {
+            let mut out = self.a_backlinks(row);
+            out.extend(covering());
+            return out;
+        }
+        if tier::virt(node).is_some() {
+            return covering().collect();
+        }
+        let n = &self.nodes[node.0 as usize];
+        let mut out: Vec<(String, NodeId)> = covering().collect();
+        out.extend(
+            n.ref_cites
+                .iter()
+                .filter(|&&c| !self.is_dropped(c))
+                .map(|&c| {
+                    let label = if self.nodes[c.0 as usize].kind == Kind::Cit {
+                        "cit"
+                    } else {
+                        "ref"
+                    };
+                    (label.to_string(), c)
+                }),
+        );
+        let mention_label = if n.kind == Kind::Place {
+            "place"
+        } else {
+            "character"
+        };
+        out.extend(n.mentions.iter().map(|&m| (mention_label.to_string(), m)));
+        out
+    }
+}
+
 impl AstAdapter for TextModel {
     /// The shelf knows how many documents, sections and tokens a
     /// step reaches; nothing is read again.
@@ -4067,6 +6101,86 @@ impl AstAdapter for TextModel {
 
     /// In memory: an unscoped reverse resolution or value match may
     /// walk the arbor.
+    /// The notes: a footnote's and an endnote's body stands outside
+    /// the tree, joined to it by its callouts' edges (one that
+    /// nothing connects to the text is dropped:
+    /// [`TextModel::dropped_notes`]). And the schemes, each holding
+    /// its milestones, which are joined to the tree by their edges
+    /// (it listed every milestone: 32103 roots for a Bible, where
+    /// it lists one). And the spans, each a root of its own. In the
+    /// order of their ids, which for the notes and the spans is the
+    /// order of the text.
+    fn non_tree_nodes(&self) -> Vec<NodeId> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                n.kind == Kind::Scheme
+                    || n.outside
+                    || (matches!(n.kind, Kind::Footnote | Kind::Endnote)
+                        && !n.deixis
+                        && n.parent.is_none()
+                        && *i != self.root.0 as usize)
+            })
+            .map(|(i, _)| NodeId(i as u64))
+            .filter(|&n| !self.is_dropped(n))
+            // (a scheme whose every milestone stood in a dropped note)
+            .filter(|&n| {
+                self.nodes[n.0 as usize].kind != Kind::Scheme || !self.children(n).is_empty()
+            })
+            .collect()
+    }
+
+    /// A name only the roots outside the tree bear (a scheme's, and
+    /// a note family where no node of the tree bears its name)
+    /// stands below no node: a deep walk for it need not descend
+    /// anywhere, and the universal search `*//stephanus` goes
+    /// straight to the roots outside the tree where it walked every
+    /// token first. A cost hint; the answer is the same. It answers
+    /// for the model's own words alone: any other name keeps the
+    /// whole walk (a model file's alias reaches these nodes under a
+    /// spelling this model has never heard of), and so does a step
+    /// that names only traits (`*//*<milestone>`).
+    fn may_hold_below(&self, _node: NodeId, name: Option<&str>, _traits: &[&str]) -> bool {
+        name.is_none_or(|sought| !self.rootless_names().contains(sought))
+    }
+
+    /// `text:span(START; END)` and `text:milestone-span`: the prose
+    /// from one position up to another (the user's rulings of
+    /// 2026-11-27: "text:span(start; end) is the same as
+    /// *//<span>::, where one form is based on milestones, and the
+    /// other on the span node"; "the end token is not included as the
+    /// convention is that the milestone points to the token following
+    /// the position it designates"). With no end, from a milestone up
+    /// to the next of its scheme ("milestone-span takes a node outside
+    /// the tree, so it can take the sibling"), to the end of the text
+    /// from the last of a scheme.
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        let from = self.position(start, start_at)?;
+        let to = match end {
+            Some(end) => Some(self.position(end, end_at)?),
+            None => {
+                if tier::virt(start).is_some()
+                    || ann::ann_row(start).is_some()
+                    || self.nodes[start.0 as usize].kind != Kind::Milestone
+                {
+                    return None;
+                }
+                match self.next_of_scheme(start) {
+                    Some(next) => Some(self.position(next, None)?),
+                    None => None,
+                }
+            }
+        };
+        self.cut(from, to)
+    }
+
     fn walks_for_references(&self) -> bool {
         true
     }
@@ -4075,11 +6189,50 @@ impl AstAdapter for TextModel {
         if let Some(v) = tier::virt(node) {
             return self.v_children(v);
         }
+        // A scheme holds its milestones, but for those of a note
+        // nothing connects to the text.
+        if self.nodes[node.0 as usize].kind == Kind::Scheme {
+            return self.nodes[node.0 as usize]
+                .children
+                .iter()
+                .copied()
+                .filter(|&m| !self.is_dropped(m))
+                .collect();
+        }
         let mut c = self.nodes[node.0 as usize].children.clone();
+        // (a span is no child of its block, nor of the span that
+        // holds it: it stands outside the tree)
+        c.retain(|child| !self.nodes[child.0 as usize].outside);
         if self.virtual_block(node.0 as usize) {
             let sentences = self.tier_sentences(node.0 as usize);
-            if self.heading_text(node.0 as usize).is_some() {
-                // A heading's sentence stands before the content.
+            // A heading's sentence stands before the content, and
+            // so do the sentences of an item's or a note body's
+            // own text before the blocks it holds, as the text
+            // reads: `- alpha` over a nested list is `alpha`, then
+            // the list.
+            let n = &self.nodes[node.0 as usize];
+            let holds_blocks = matches!(
+                n.kind,
+                Kind::UnorderedItem
+                    | Kind::OrderedItem
+                    | Kind::Footnote
+                    | Kind::Endnote
+                    | Kind::Aside
+                    | Kind::Blockquote
+            ) && n.children.iter().any(|c| {
+                let c = &self.nodes[c.0 as usize];
+                !c.deixis
+                    && !matches!(
+                        c.kind,
+                        Kind::Ref
+                            | Kind::Cit
+                            | Kind::Anchor
+                            | Kind::Span
+                            | Kind::Milestone
+                            | Kind::IndexMark
+                    )
+            });
+            if self.heading_text(node.0 as usize).is_some() || holds_blocks {
                 c.splice(0..0, sentences);
             } else {
                 c.extend(sentences);
@@ -4096,8 +6249,15 @@ impl AstAdapter for TextModel {
             return Self::v_name(v);
         }
         let n = &self.nodes[node.0 as usize];
-        if n.kind == Kind::Span {
+        // (a scheme is named as itself)
+        if matches!(n.kind, Kind::Span | Kind::Scheme) {
             return n.span_kind.clone();
+        }
+        // A milestone is named by its value, the name its scheme
+        // reaches it by (`*//stephanus/30e`); what it is stays its
+        // kind, the first of its traits.
+        if n.kind == Kind::Milestone {
+            return self.milestone_value(node).filter(|v| !v.is_empty());
         }
         n.kind.name().map(str::to_string)
     }
@@ -4106,7 +6266,19 @@ impl AstAdapter for TextModel {
         if let Some(v) = tier::virt(node) {
             return self.v_parent(v);
         }
-        self.nodes[node.0 as usize].parent
+        let n = &self.nodes[node.0 as usize];
+        // (a milestone stands outside the tree: the block kept on it
+        // is the place it marks, and no parent of it; its scheme
+        // holds it)
+        if n.kind == Kind::Milestone {
+            return n.holder;
+        }
+        // (and a span, a root of its own: its block and the span
+        // around it are read from its two ends)
+        if n.outside {
+            return None;
+        }
+        n.parent
     }
 
     /// The positional index: `//token[::lower
@@ -4172,10 +6344,37 @@ impl AstAdapter for TextModel {
     /// table.
     fn traits(&self, node: NodeId) -> Vec<String> {
         if let Some(v) = tier::virt(node) {
-            return self.v_traits(v);
+            let mut out = self.v_traits(v);
+            self.source_traits(node, &mut out);
+            return out;
         }
         let n = &self.nodes[node.0 as usize];
-        let mut out = vec![n.kind.name().unwrap_or("document").to_string()];
+        // A part of a dictionary's entry (a variant, a pronunciation,
+        // a citation) stays in the tree, and is of the kind its own
+        // name says (the user's ruling of 2026-11-27, to lang's
+        // recommendation: "Agreed with all three recommendations").
+        // It wore `span`, the one exception to "every node that wears
+        // span stands outside the tree".
+        let kind = match (n.kind, n.span_kind.as_deref()) {
+            (Kind::Span, Some(own)) if !n.outside => own,
+            _ => n.kind.name().unwrap_or("document"),
+        };
+        let mut out = vec![kind.to_string()];
+        // A milestone wears its scheme after its kind (the user's
+        // word of 2026-11-27: "please make sure each *//milestone
+        // carries its scheme as a trait"): `<-milestone<web>` is one
+        // scheme's at a token, `*//*<milestone>` every scheme's. One
+        // whose source names no scheme counts in `milestone`, and
+        // wears the one word once.
+        if n.kind == Kind::Milestone
+            && let Some((_, scheme)) = n
+                .fields
+                .iter()
+                .find(|(k, v)| k == "scheme" && !v.is_empty())
+            && !out.contains(scheme)
+        {
+            out.push(scheme.clone());
+        }
         // The document wears its declared classification: one
         // trait per tag and one for the category — the LDAP rule,
         // where a multi-valued classifying attribute is the node's
@@ -4202,9 +6401,10 @@ impl AstAdapter for TextModel {
             }
         }
         // A callout is inline apparatus, not a block;
-        // so is an index mark. Strophes and stichos
-        // lines are sub-block structure (litogramma's
-        // own family rule) — the verse block carries the trait.
+        // so is an index mark, and a scheme is no part of the text.
+        // Stanzas and their lines are
+        // sub-block structure (litogramma's own family rule) —
+        // the verse block carries the trait.
         if n.kind != Kind::Document
             && !n.deixis
             && !n.derived
@@ -4214,10 +6414,11 @@ impl AstAdapter for TextModel {
                     | Kind::Ref
                     | Kind::Cit
                     | Kind::Anchor
-                    | Kind::Strophe
-                    | Kind::Stichos
+                    | Kind::Stanza
+                    | Kind::Line
                     | Kind::Span
                     | Kind::Milestone
+                    | Kind::Scheme
                     | Kind::Character
                     | Kind::Place
             )
@@ -4237,14 +6438,12 @@ impl AstAdapter for TextModel {
         if n.derived {
             out.push("derived".to_string());
         }
-        // The reference vocabulary (atrep's semantic traits): a
-        // dangling mention keeps its node and the linter finds it;
+        // The reference vocabulary (atrep's semantic traits):
         // `<target>` marks what bears a referable name — anchors
         // and labeled blocks, never the apparatus families (their
         // onyms pair within the family, not in this namespace).
-        if matches!(n.kind, Kind::Ref | Kind::Cit) && n.dangling {
-            out.push("dangling".to_string());
-        }
+        // A mention that resolves to nothing keeps its node and
+        // wears `<undef-ref>` (below), where it wore `<dangling>`.
         // A structured entry's genus (liber, commentarius, …)
         // surfaces as its trait, the genos rule.
         if n.kind == Kind::Bib
@@ -4273,20 +6472,36 @@ impl AstAdapter for TextModel {
         if n.kind == Kind::Cit && n.locator.is_some() {
             out.push("locator".to_string());
         }
+        // The reference traits (ruling 2026-11-27, traits only: a
+        // `cit` and a `ref` keep their nodes): a citation mark is a
+        // `<siglum>`, and wears `<ref>` as everything does that
+        // points away from the text (a `ref` node by its name).
+        // One that resolves to nothing wears those traits with
+        // `undef-` before each and none of the plain ones: a `cit`
+        // with no entry `<undef-siglum>` and `<undef-ref>`, a `ref`
+        // with no target `<undef-ref>` (it is a `ref` by its name
+        // still).
+        match (n.kind, n.dangling) {
+            (Kind::Cit, false) => {
+                out.push("siglum".to_string());
+                out.push("ref".to_string());
+            }
+            (Kind::Cit, true) => {
+                out.push(format!("{UNDEF}siglum"));
+                out.push(format!("{UNDEF}ref"));
+            }
+            (Kind::Ref, true) => out.push(format!("{UNDEF}ref")),
+            _ => {}
+        }
+        // …and the place a note or an aside is cited from.
+        self.source_traits(node, &mut out);
         if matches!(n.kind, Kind::Footnote | Kind::Endnote | Kind::Aside) {
             // The body IS the note — `<note>` marks it, whichever
-            // note family; the callout carries `<deixis>` alone.
-            // An aside body is content, not apparatus: no
-            // `<note>`. No both-ends trait: `//footnote` already
-            // gathers a family whole, `//*<deixis>` the callouts
-            // across families, `//*<note>` the note bodies.
-            if n.deixis {
-                out.push("deixis".to_string());
-            } else if n.kind != Kind::Aside {
+            // note family. An aside body is content, not apparatus:
+            // no `<note>`. (`<deixis>` marks the place a note or an
+            // aside is cited from: [`TextModel::source_traits`].)
+            if !n.deixis && n.kind != Kind::Aside {
                 out.push("note".to_string());
-            }
-            if n.dangling {
-                out.push("dangling".to_string());
             }
         }
         if n.table {
@@ -4316,9 +6531,28 @@ impl AstAdapter for TextModel {
             return self.v_property(v, name);
         }
         let n = &self.nodes[node.0 as usize];
-        // The citation in force at any node.
-        if name == "cite" {
-            return self.cite(node).map(Value::Str);
+        // A callout's edge carries its place (`$-::at`): the number
+        // of characters of the block's prose before it.
+        if n.deixis && name == "at" {
+            // (a callout that closes its block stands after the
+            // block's prose: its place is the prose's length)
+            if n.closes {
+                return Some(Value::Int(self.closing_place(node)));
+            }
+            return n.at.map(|(at, _)| Value::Int(self.chars_at(node, at)));
+        }
+        // …and where the callout stands in the source file
+        // (`$-::offset`), in bytes.
+        if n.deixis && name == "offset" {
+            return self.source_offset(node);
+        }
+        // Where any node stands: the sections around it, and the
+        // milestone in force at it.
+        match name {
+            "cite" => return self.cite(node),
+            "milestone" => return self.milestone(node).map(Value::Str),
+            "milestones" => return self.milestones(|table| self.milestone_under(table, node)),
+            _ => {}
         }
         // The document node answers its declared identity: the
         // curated core of what the head says.
@@ -4448,8 +6682,8 @@ impl AstAdapter for TextModel {
             _ if matches!(
                 n.kind,
                 Kind::Span
+                    | Kind::DialogueLine
                     | Kind::Speech
-                    | Kind::Dialogue
                     | Kind::Paragraph
                     | Kind::Milestone
                     | Kind::Character
@@ -4462,6 +6696,61 @@ impl AstAdapter for TextModel {
             }
             _ => None,
         }
+    }
+
+    /// The names of the properties a node answers: what its record
+    /// lists (`| %`, a node as a record's item), `tree(props)` and
+    /// the any-property match (the user's word of 2026-11-26:
+    /// "properties like ::lemma should be included in %"). The level
+    /// listed nothing of its own, so the adapters' default answered
+    /// for it, a node's children by their names: `//dialogue[1] | %`
+    /// was `%(sentence = null)` where `::lemma` on the node is the
+    /// speaker.
+    ///
+    /// A node lists its OWN fields, each where the node answers it:
+    /// the anatomy under its canonical names ([`OWN_PROPERTIES`];
+    /// `title`, `attribution` and `ord` are spellings of three of
+    /// them, not fields beside them), what its kind adds, a document
+    /// node's declared identity, then every field the document or
+    /// the reading filed on the node, under its key. Not listed: the
+    /// node's text (`text`, `grammata`: that is `::`), what is read
+    /// from where the node stands (`cite`, `href`, `anchor`, `link`,
+    /// the document's `head`), and the adapter's facts that also
+    /// answer at `::` (`level`, `form`, `n`). A token of the corpus
+    /// reading lists its own and not what it inherits from the spans
+    /// and blocks around it.
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        if let Some(v) = tier::virt(node) {
+            return self.v_property_names(v);
+        }
+        let answered = |name: &str| {
+            self.property(node, name)
+                .is_some_and(|v| !matches!(v, Value::Null))
+        };
+        // An entry answers a campus under its aliases too (`author`
+        // is its `auctor`): the campus is listed once, under its
+        // key, below.
+        let n = &self.nodes[node.0 as usize];
+        let a_campus_alias = |name: &str| {
+            n.kind == Kind::Bib
+                && self.bib_aliases.get(name).is_some_and(|canon| {
+                    canon != name && n.fields.iter().any(|(key, _)| key == canon)
+                })
+        };
+        let mut names: Vec<String> = OWN_PROPERTIES
+            .iter()
+            .filter(|name| !a_campus_alias(name) && answered(name))
+            .map(|name| name.to_string())
+            .collect();
+        for (key, _) in &n.fields {
+            if !names.contains(key) && answered(key) {
+                names.push(key.clone());
+            }
+        }
+        if n.deixis && n.at.is_some() {
+            names.push("at".to_string());
+        }
+        names
     }
 
     /// The default projection is the flattened prose of the
@@ -4530,51 +6819,42 @@ impl AstAdapter for TextModel {
     /// `->footnote` / `->endnote` — the node's own kind, since
     /// resolution re-kinds an open-family callout to its body.
     fn links(&self, node: NodeId) -> Vec<(String, NodeId)> {
-        if let Some(v) = tier::virt(node) {
-            return self.v_links(v);
-        }
-        let n = &self.nodes[node.0 as usize];
-        // The dictionary vocabulary: a usage label resolves against
-        // the abbreviations list by its text.
-        if n.kind == Kind::Span
-            && n.span_kind.as_deref() == Some("label")
-            && let Some(item) = self.abbreviation(&n.text)
-        {
-            return vec![("abbreviation".to_string(), item)];
-        }
-        // The literary reading: a mention reaches its character.
-        let character: Vec<(String, NodeId)> = n
-            .character
-            .map(|c| ("character".to_string(), c))
+        let mut out = self.own_links(node);
+        out.extend(self.callout_links(node).into_iter().map(|(l, t, _)| (l, t)));
+        out.extend(self.milestone_links(node));
+        out
+    }
+
+    /// A callout's edge is its own: two callouts of one note from
+    /// one place are two edges, each with its `at` (`$-::at`).
+    fn link_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        let mut out: Vec<(String, NodeId, Option<NodeId>)> = self
+            .own_links(node)
             .into_iter()
-            .chain(n.place.map(|p| ("place".to_string(), p)))
+            .map(|(l, t)| (l, t, None))
             .collect();
-        // A token's dependency head (`->head`) and its enhanced
-        // heads (`->ehead`, the relation at `$-::rel`), under a
-        // CoNLL-U annotation.
-        if !character.is_empty() && n.kind != Kind::Span {
-            return character;
-        }
-        if let Some(t) = n.ref_edge {
-            // The atrep rule: a resolved mention emits its typed
-            // crosslink — `->ref`, or `->cit` for a citation.
-            let label = if n.kind == Kind::Cit { "cit" } else { "ref" };
-            return vec![(label.to_string(), t)];
-        }
-        // The literary reading: a span reaches the tokens it
-        // covers (`//quotation<said>->token<word>`).
-        if n.kind == Kind::Span && !(n.span_tokens.is_empty() && character.is_empty()) {
-            return n
-                .span_tokens
-                .iter()
-                .map(|&t| ("token".to_string(), t))
-                .chain(character)
-                .collect();
-        }
-        match n.note_edge {
-            Some(body) => vec![(n.kind.name().unwrap_or("footnote").to_string(), body)],
-            None => Vec::new(),
-        }
+        out.extend(self.callout_links(node));
+        out.extend(
+            self.milestone_links(node)
+                .into_iter()
+                .map(|(l, t)| (l, t, None)),
+        );
+        out
+    }
+
+    fn backlink_rows(&self, node: NodeId) -> Vec<(String, NodeId, Option<NodeId>)> {
+        let mut out: Vec<(String, NodeId, Option<NodeId>)> = self
+            .own_backlinks(node)
+            .into_iter()
+            .map(|(l, s)| (l, s, None))
+            .collect();
+        out.extend(self.callout_backlinks(node));
+        out.extend(
+            self.milestone_backlinks(node)
+                .into_iter()
+                .map(|(l, s)| (l, s, None)),
+        );
+        out
     }
 
     /// `$-::rel` on a dependency edge: the relation — `->head`'s
@@ -4587,6 +6867,23 @@ impl AstAdapter for TextModel {
         target: NodeId,
         name: &str,
     ) -> Option<Value> {
+        // A span's end carries its place in the span's block, in
+        // characters (`->start | $-::at`), as a callout's edge does:
+        // what says where the end stands where the reading holds no
+        // token for it to lead to.
+        if name == "at"
+            && (label == START || label == END)
+            && ann::ann_row(source).is_none()
+            && tier::virt(source).is_none()
+        {
+            let n = &self.nodes[source.0 as usize];
+            if n.outside
+                && let Some((lo, hi)) = n.at
+            {
+                let byte = if label == START { lo } else { hi };
+                return Some(Value::Int(self.chars_at(source, byte)));
+            }
+        }
         if name != "rel" {
             return None;
         }
@@ -4600,33 +6897,13 @@ impl AstAdapter for TextModel {
     }
 
     fn backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
-        if let Some(row) = ann::ann_row(node) {
-            return self.a_backlinks(row);
-        }
-        if tier::virt(node).is_some() {
-            return Vec::new();
-        }
-        let n = &self.nodes[node.0 as usize];
-        let mut out: Vec<(String, NodeId)> = n
-            .ref_cites
-            .iter()
-            .map(|&c| {
-                let label = if self.nodes[c.0 as usize].kind == Kind::Cit {
-                    "cit"
-                } else {
-                    "ref"
-                };
-                (label.to_string(), c)
-            })
-            .collect();
-        let label = n.kind.name().unwrap_or("footnote");
-        out.extend(n.cites.iter().map(|&c| (label.to_string(), c)));
-        let mention_label = if n.kind == Kind::Place {
-            "place"
-        } else {
-            "character"
-        };
-        out.extend(n.mentions.iter().map(|&m| (mention_label.to_string(), m)));
+        let mut out = self.own_backlinks(node);
+        out.extend(
+            self.callout_backlinks(node)
+                .into_iter()
+                .map(|(l, s, _)| (l, s)),
+        );
+        out.extend(self.milestone_backlinks(node));
         out
     }
 
@@ -4729,6 +7006,27 @@ impl AstAdapter for TextModel {
         self.onyms.get(fragment).copied()
     }
 
+    /// A name of the level's own vocabulary is never evidence of a
+    /// slip (ruling 2026-11-25): the vocabulary is closed, no
+    /// document can extend it, and a node without one of its names
+    /// is data (`//*<cell>[::lemma]` over cells that have no lemma,
+    /// `::year` on a reference entry that gives none). On an entry
+    /// the vocabulary is its campi and their aliases as well. Any
+    /// other name (a treebank's comments, a token's features, a
+    /// span's sims are the document's own keys) is judged by the
+    /// run.
+    fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+        if VOCABULARY.contains(&name) {
+            return false;
+        }
+        let entry = tier::virt(node).is_none()
+            && self
+                .nodes
+                .get(node.0 as usize)
+                .is_some_and(|n| n.kind == Kind::Bib);
+        !(entry && self.names_a_campus(name))
+    }
+
     /// Ruling #29: the text level's surface is the vocabulary
     /// itself — no document can introduce a property name — so
     /// its two annotations answer at `::` as well.
@@ -4739,7 +7037,7 @@ impl AstAdapter for TextModel {
     /// The `:::` keys this adapter answers (`:meta` lists the ones
     /// a node answers).
     fn metadata_catalogue(&self) -> &'static [&'static str] {
-        &["level", "lang", "n", "at"]
+        &["level", "lang", "n", "at", "offset"]
     }
 
     /// `:::level` on sections (the source heading level) and
@@ -4752,6 +7050,46 @@ impl AstAdapter for TextModel {
         // What the document declares is the record `::head` (ruling
         // 2026-11-14); three colons are the adapter's own facts.
         match key {
+            // (to leave in 0.77) the name a kind of this reading bore
+            // in an earlier release, for the engine's note
+            quarb::adapter::KINDS_RENAMED if node == self.root => Some(Value::record(vec![
+                (
+                    SPEECH_UNTIL_075.to_string(),
+                    Value::Str(format!(
+                        "no node of a text reading is named '{SPEECH_UNTIL_075}': the \
+                         drama speech is '{SPEECH}' since 0.75"
+                    )),
+                ),
+                (
+                    POETRY_UNTIL_075.to_string(),
+                    Value::Str(format!(
+                        "no node of a text reading is named '{POETRY_UNTIL_075}': the \
+                         block of verse is '{POETRY}' since 0.75"
+                    )),
+                ),
+                (
+                    STANZA_UNTIL_075.to_string(),
+                    Value::Str(format!(
+                        "no node of a text reading is named '{STANZA_UNTIL_075}': the \
+                         stanza of a poetry block is '{STANZA}' since 0.75"
+                    )),
+                ),
+                (
+                    LINE_UNTIL_075.to_string(),
+                    Value::Str(format!(
+                        "no node of a text reading is named '{LINE_UNTIL_075}': the \
+                         line of a poetry block is '{LINE}' since 0.75"
+                    )),
+                ),
+                // (in angle brackets: a trait no node wears any more)
+                (
+                    format!("<{UNDEF_UNTIL_075}>"),
+                    Value::Str(format!(
+                        "no node of a text reading wears '{UNDEF_UNTIL_075}': an \
+                         undefined reference wears '{UNDEF}ref' since 0.75"
+                    )),
+                ),
+            ])),
             "level" => n.level.map(|l| Value::Int(l as i64)),
             // A verbatim block's declared language; on the
             // literary reading, the genos after `foreign`
@@ -4764,7 +7102,18 @@ impl AstAdapter for TextModel {
                     n.genoses.get(i + 1).cloned()
                 })
                 .map(Value::Str),
-            "at" if n.at.is_some() => n.at.map(|(lo, _)| Value::Int(lo as i64)),
+            // A span's two ends, its place in its block in characters
+            // (`:::start`, `:::end`: where its prose begins and where
+            // it stops, as a token's `:::at` and `:::end` are counted).
+            "start" if n.outside => n.at.map(|(lo, _)| Value::Int(self.chars_at(node, lo))),
+            "end" if n.outside => n.at.map(|(_, hi)| Value::Int(self.chars_at(node, hi))),
+            // (in characters, as a token's: [`TextModel::chars_at`])
+            "at" if n.at.is_some() => n.at.map(|(lo, _)| Value::Int(self.chars_at(node, lo))),
+            // Where the node starts in the source file, in bytes:
+            // the adapter's own fact, null where its producer does
+            // not know (the user's words of 2026-11-27: "if this is
+            // an adapter-provided thing, then it's :::offset").
+            "offset" => self.source_offset(node),
             // The corpus reading: a token's position and sentence.
             // A sentence node's document-wide ordinal, under both
             // spellings, so `/paragraph[7]/sentence[3]:::n` and a
@@ -4791,12 +7140,11 @@ impl AstAdapter for TextModel {
                     self.chars_to(block, r.at) + self.ann_names.get(r.form).chars().count() as i64
                 }))
             }
-            // `:::resolved` on a callout: the broken-apparatus
-            // linter's fact.
-            "resolved" if n.deixis => Some(Value::Bool(!n.dangling)),
-            // …and on an internal ref: the broken-cross-reference
-            // linter's fact. External refs resolve at query time,
-            // so the fact is not theirs to answer.
+            // `:::resolved` on an internal ref and a citation mark:
+            // the broken-cross-reference linter's fact. External
+            // refs resolve at query time, so the fact is not theirs
+            // to answer. (A callout is no node, and its place
+            // answers none: the `undef-` traits say it.)
             "resolved" if n.kind == Kind::Cit || (n.kind == Kind::Ref && n.internal) => {
                 Some(Value::Bool(n.ref_edge.is_some()))
             }

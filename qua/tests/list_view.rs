@@ -62,7 +62,7 @@ fn the_list_view_of_a_value_is_a_list() {
         // so the kind and the count no longer follow the data
         ("= @(5) | @ | type", "list"),
         ("= 5 | @ | count", "1"),
-        // inside parentheses and under the iteration pipe alike
+        // inside parentheses and under the map pipe alike
         ("= 5 | ($_ | @)", "@(5)"),
         ("= @(5; 6) $| @", "@(@(5); @(6))"),
     ] {

@@ -8,9 +8,9 @@
 //! count, which is always exact, must answer the same.
 //!
 //! Beside them: two walks of two totals are two walks under a budget,
-//! a budget over a group that holds a group is refused until its
-//! inner steps are weighed, a tie cut at the quantifier bound is
-//! said, and `edges` refuses what is written on a group and not read.
+//! a budget weighs the legs of a group nested inside it, each level
+//! keeping its own total, a tie cut at the quantifier bound is said,
+//! and `edges` refuses what is written on a group and not read.
 
 use std::path::{Path, PathBuf};
 
@@ -233,43 +233,167 @@ fn two_walks_of_two_totals_are_two_under_a_budget() {
     }
 }
 
-/// A budget weighs the steps of its own group. Over a group that
-/// holds a group it bounded nothing and read a total of the first
-/// leg: refused until the inner steps are weighed.
+/// A budget weighs every leg walked under it, those of a group nested
+/// inside among them (the user, 2026-11-23, of the refusal 0.74 gave
+/// such a form: "OK, make impl enqueue it for 0.75"). The nested walk
+/// begins costs of its own and the walk around it keeps its own
+/// beside: `$total` reads the nearest group's, `$total2` the group's
+/// around it. Until 0.74 the outer budget bounded nothing and
+/// `$total` read the first leg.
 #[test]
-fn a_budget_over_a_group_that_holds_a_group_is_refused() {
-    let d = fixture("nested", &[("A", "B", 10), ("B", "C", 10), ("C", "D", 10)]);
-    for q in [
-        format!("{FROM_A}((->x){{1}}){{;15_EUR}}::name"),
-        format!("{FROM_A}(->x (->x){{1;2}}){{;25_EUR}} | $total"),
+fn a_budget_weighs_the_legs_of_a_group_nested_inside() {
+    let d = fixture(
+        "nested",
+        &[
+            ("A", "B", 10),
+            ("B", "C", 10),
+            ("C", "D", 10),
+            ("D", "E", 10),
+            ("E", "F", 10),
+        ],
+    );
+    let run = |q: &str| lines(&d, "plain.model", &format!("{FROM_A}{q}"));
+    // each nested form answers as the same walk written in one group
+    for (nested, flat) in [
+        ("((->x){1}){;15_EUR}::name", "(->x){;15_EUR}::name"),
+        ("((->x){1}){;25_EUR} | $total", "(->x){;25_EUR} | $total"),
+        (
+            "((->x){1}){20_EUR;35_EUR} | %(n = ::name; t = $total)",
+            "(->x){20_EUR;35_EUR} | %(n = ::name; t = $total)",
+        ),
+        (
+            "(->x (->x){1}){;45_EUR} | $total",
+            "(->x ->x){;45_EUR} | $total",
+        ),
     ] {
-        let e = refused(&d, &[], "plain.model", &q);
-        assert!(
-            e.contains(
-                "a cost budget on a group that holds a group does not weigh the inner group's \
-                 steps yet"
-            ),
-            "{q}: {e}"
-        );
+        let answer = run(flat);
+        assert!(!answer.is_empty(), "{flat}");
+        assert_eq!(run(nested), answer, "{nested}");
     }
-    // the steps written in one group are weighed
+    assert_eq!(run("((->x){1}){;15_EUR}::name"), ["A", "B"]);
+    // the inner group takes one step or two, and the outer ceiling
+    // ends the walk that would take the third leg
     assert_eq!(
-        lines(
-            &d,
-            "plain.model",
-            &format!("{FROM_A}(->x ->x){{;25_EUR}} | $total")
-        ),
-        ["0_EUR", "20_EUR"]
+        run("(->x (->x){1;2}){;35_EUR} | %(n = ::name; t = $total)"),
+        [
+            r#"%(n = "A"; t = 0_EUR)"#,
+            r#"%(n = "C"; t = 20_EUR)"#,
+            r#"%(n = "D"; t = 30_EUR)"#,
+        ]
     );
-    // and a budget on the inner group weighs its own
+    // A budget at each level: the inner walk begins anew in every
+    // repetition of the outer one, which sums them all. C is two
+    // repetitions of one leg, 10_EUR under the inner brace and
+    // 20_EUR under the outer.
     assert_eq!(
-        lines(
-            &d,
-            "plain.model",
-            &format!("{FROM_A}((->x){{;15_EUR}}){{1}}::name")
+        run(
+            "((->x .p(%(i = $total; o = $total2))){1;}{;15_EUR}){;25_EUR} \
+             | %(n = ::name; p = $.p ?? null)"
         ),
-        ["A", "B"]
+        [
+            r#"%(n = "A"; p = null)"#,
+            r#"%(n = "B"; p = %(i = 10_EUR; o = 10_EUR))"#,
+            r#"%(n = "C"; p = %(i = 10_EUR; o = 20_EUR))"#,
+        ]
     );
+    // the outer total in the inner group's guard, and the outer
+    // braces' costs as a list: a count brace's steps, a budget's cost
+    assert_eq!(
+        run("((->x){1;2}[$total2 >= 20_EUR]){;45_EUR} | %(n = ::name; t = $total)"),
+        [
+            r#"%(n = "A"; t = 0_EUR)"#,
+            r#"%(n = "C"; t = 20_EUR)"#,
+            r#"%(n = "D"; t = 30_EUR)"#,
+            r#"%(n = "E"; t = 40_EUR)"#,
+        ]
+    );
+    assert_eq!(
+        run("((->x .o(@total2)){1;2}){1}{;35_EUR} | %(n = ::name; o = $.o)"),
+        [
+            r#"%(n = "B"; o = @(1; 10_EUR))"#,
+            r#"%(n = "C"; o = @(2; 20_EUR))"#,
+        ]
+    );
+    // a budget on the inner group alone weighs its own, as before
+    assert_eq!(run("((->x){;15_EUR}){1}::name"), ["A", "B"]);
+}
+
+/// A repetition of a group in which no step is walked adds no walk,
+/// and the walk does not go on from it (the user, 2026-11-25: "yes,
+/// first reading"). A group nested inside may admit a walk of no
+/// steps: a quantifier around it repeated the standing path to the
+/// quantifier bound and was refused there. The empty repetition
+/// fills the quantifier's floor all the same, the pattern read as a
+/// regular expression over the edges, each sequence of edges one
+/// walk; it is never counted, so `$iter` is the repetitions that
+/// walked a step, zero at the start.
+#[test]
+fn a_repetition_that_walks_no_step_adds_no_walk() {
+    let d = fixture("nostep", &[("A", "B", 10), ("B", "C", 10), ("C", "D", 10)]);
+    let run = |q: &str| lines(&d, "plain.model", &format!("{FROM_A}{q}"));
+    let all = ["A", "B", "C", "D"];
+    // as before the rule
+    assert_eq!(run("(->x)*::name"), all);
+    assert_eq!(run("((->x)+)+::name"), ["B", "C", "D"]);
+    assert_eq!(run("((->x){1;})*::name"), all);
+    assert_eq!(run("((->x)*){1;3}::name"), all);
+    assert_eq!(run("((->x)*){2}::name"), all);
+    // refused at the quantifier bound until the rule
+    assert_eq!(run("((->x)*)+::name"), all);
+    assert_eq!(run("((->x)*)*::name"), all);
+    assert_eq!(run("((->x){;2})+::name"), all);
+    // The counters: the division with the fewest repetitions, the
+    // empty ones not counted. (`{2}` read 2 at every node, the start
+    // among them, two empty repetitions.)
+    assert_eq!(
+        run("((->x)*){2} | %(n = ::name; i = $iter; s = $steps)"),
+        [
+            r#"%(n = "A"; i = 0; s = 0)"#,
+            r#"%(n = "B"; i = 1; s = 1)"#,
+            r#"%(n = "C"; i = 1; s = 2)"#,
+            r#"%(n = "D"; i = 1; s = 3)"#,
+        ]
+    );
+    // What an empty repetition pushed goes with it: the start
+    // carries no push, and B is reached by one repetition alone.
+    // (The start answered twice, with 1 and with 2.)
+    assert_eq!(
+        run("((->x)* .p($iter)){1;2} | %(n = ::name; p = $.p ?? null)"),
+        [
+            r#"%(n = "A"; p = null)"#,
+            r#"%(n = "B"; p = 1)"#,
+            r#"%(n = "C"; p = 1)"#,
+            r#"%(n = "D"; p = 1)"#,
+            r#"%(n = "C"; p = 2)"#,
+            r#"%(n = "D"; p = 2)"#,
+        ]
+    );
+    // a budget at each level with no floor inside answers as its
+    // floored form does
+    assert_eq!(
+        run("((->x){;15_EUR}){;25_EUR}::name"),
+        run("((->x){1;}{;15_EUR}){;25_EUR}::name")
+    );
+    assert_eq!(run("((->x){;15_EUR}){;25_EUR}::name"), ["A", "B", "C"]);
+    // the nearest and the farthest
+    assert_eq!(run("((->x)*)+?::name"), ["A"]);
+    assert_eq!(run("((->x)*)+!::name"), ["D"]);
+
+    // The quantifier bound is for a walk that really grows past it:
+    // a chain of forty links under an exact walk is refused as ever.
+    let names: Vec<String> = (0..=40).map(|i| format!("N{i}")).collect();
+    let chain: Vec<(&str, &str, u32)> = names
+        .windows(2)
+        .map(|w| (w[0].as_str(), w[1].as_str(), 1))
+        .collect();
+    let long = fixture("nostep-long", &chain);
+    let e = refused(
+        &long,
+        &[],
+        "plain.model",
+        r#"/nodes/*[::name = "N0"]((->x)*)+ @| count"#,
+    );
+    assert!(e.contains("QUANTIFIER_BOUND"), "{e}");
 }
 
 /// A walk that ties with the answer and is cut at the quantifier

@@ -144,3 +144,40 @@ root  (/; ∅)
          └─ ::year  (…; 1813)  [.t = \"Pride and Prejudice\"]"
     );
 }
+
+/// A projection glued to the head's path is a level of its own, as
+/// it is after a pipe (spec: threads, "a glued projection a level of
+/// its own"). A navigation command recorded it and the head's path
+/// did not: the tree drew no `::title` level and an empty topic at
+/// its leaves (lang's finding of 2026-11-28).
+#[test]
+fn a_projection_glued_to_the_heads_path_is_a_level() {
+    let glued = text("/books/*[::year > 1700]::title @| threads");
+    assert_eq!(
+        glued,
+        "\
+root  (/; ∅)
+└─ /books/*[::year > 1700]
+   ├─ (…/1; ∅)
+   │  └─ ::title  (…; Pride and Prejudice)
+   └─ (…/3; ∅)
+      └─ ::title  (…; Tom Sawyer)"
+    );
+    // character for character the piped form's tree
+    assert_eq!(glued, text("/books/*[::year > 1700] | ::title @| threads"));
+    // and before a reduction, its members' lines
+    assert_eq!(
+        text("/books/*::year @| sum @| threads"),
+        "\
+root  (/; ∅)
+└─ /books/*
+   ├─ (…/1; ∅)
+   │  └─ ::year  (…; 1813)
+   ├─ (…/2; ∅)
+   │  └─ ::year  (…; 1603)
+   └─ (…/3; ∅)
+      └─ ::year  (…; 1876)
+@| sum
+└─ (∅; 5292)"
+    );
+}

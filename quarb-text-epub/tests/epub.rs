@@ -155,7 +155,7 @@ fn chapter_ids_keep_to_their_chapter() {
     let m = parse(&cursor.into_inner()).unwrap();
     assert_eq!(values(&m, "//ref @| count"), ["2"]);
     assert_eq!(values(&m, "//ref-->::"), ["A's note.", "B's note."]);
-    assert_eq!(values(&m, "//ref<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "//ref<undef-ref> @| count"), ["0"]);
     assert_eq!(
         values(&m, "//paragraph[::onym = \"a.xhtml#n1\"]::"),
         ["A's note."]

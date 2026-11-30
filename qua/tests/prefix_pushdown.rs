@@ -69,8 +69,43 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
         &["--diagnostics=info", "/books/* @| [2] | ::title", "lib.db"],
     );
     assert_eq!(out, "Emma");
-    assert!(err.contains("info TAKE_NOT_PUSHED (query): "), "{err}");
+    // and the line that tells of it says what the run asks for: it
+    // closed on "scanning", of a table whose first two rows are read
+    assert_eq!(
+        err.trim(),
+        "info TAKE_NOT_PUSHED (query): an ordinal predicate beyond '@| [..n]'; the engine \
+         answers it, asking the source for the first 2 rows"
+    );
     assert!(!err.contains("PUSHED (prefix)"), "{err}");
+    // a head slice of row nodes, and `first`
+    let (out, err) = qua(&d, &["--diagnostics=info", "/books/* @| [..3]", "lib.db"]);
+    assert_eq!(out, "/books/1\n/books/2\n/books/3");
+    assert_eq!(
+        err.trim(),
+        "info TAKE_NOT_PUSHED (query): a sorted, reversed or cut selection of row nodes \
+         (project a column or build a record after it: '| ::col', '| %(…)'); the engine \
+         answers it, asking the source for the first 3 rows"
+    );
+    let (_, err) = qua(&d, &["--diagnostics=info", "/books/* @| first", "lib.db"]);
+    assert_eq!(
+        err.trim(),
+        "info REDUCER_NOT_PUSHED (query): the 'first' command after '@|'; the engine answers \
+         it, asking the source for the first row. Spell it another way: qua man \
+         REDUCER_NOT_PUSHED"
+    );
+    // what keeps no head still scans: the last of the context, a
+    // head of a sorted one, an ordinal on the step
+    for q in [
+        "/books/* @| [-1] | ::title",
+        "/books/* @| sort_by(::pages) @| [..2]",
+        "/books/*[..2]",
+    ] {
+        let (_, err) = qua(&d, &["--diagnostics=info", q, "lib.db"]);
+        assert!(
+            err.contains("info TAKE_NOT_PUSHED (query): ") && err.trim().ends_with("; scanning"),
+            "{q}: {err}"
+        );
+    }
     assert_eq!(
         qua(&d, &["/books/* @| first(3) | ::title", "lib.db"]).0,
         "Iliad\nEmma\nOdyssey"

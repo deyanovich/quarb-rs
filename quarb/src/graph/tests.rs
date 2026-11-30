@@ -53,7 +53,8 @@ fn quantital_coercion_and_arith() {
     let q = |value: f64, base: &str, written: Option<(f64, &str)>| Value::Quantity {
         value,
         base: base.into(),
-        written: written.map(|(v, u)| (v, u.to_string())),
+        written: written.map(|(v, u)| (v, u.into())),
+        glued: false,
     };
     let len = q(42000.0, "m", Some((42.0, "km")));
     // Coercion: unit text either side; a bare number carries no
@@ -139,6 +140,7 @@ fn durational_coercion_and_lift() {
         value: 5.0,
         base: "kg".into(),
         written: Some((5.0, "kg".into())),
+        glued: false,
     };
     let kg_s = crate::value::quantity::compose_base("s", "kg", true).unwrap();
     for product in [
@@ -448,7 +450,8 @@ impl AstAdapter for MockTree {
                         Value::Quantity {
                             value: bv,
                             base,
-                            written: Some((mag, unit)),
+                            written: Some((mag, unit.into())),
+                            glued: false,
                         }
                     })
                 }
@@ -516,6 +519,83 @@ fn universal_search_reaches_the_whole_arbor() {
         vec![Value::record(vec![
             ("n".to_string(), Value::Int(2)),
             ("d".to_string(), Value::Int(1)),
+        ])]
+    );
+}
+
+/// A non-tree node may hold nodes of its own (a note holds its
+/// paragraphs), and they are nodes of the arbor outside the tree
+/// with it: the universal search reaches them, the descendant search
+/// from the root does not. The components that locate a node from
+/// the root answer null for all of them, none is a root, and the
+/// name and the id answer as every node's do (spec: the arbor; the
+/// search tested a non-tree node and did not descend from it, and a
+/// parentless node answered the root's own path and `:is-root` true:
+/// no adapter had emitted one).
+#[test]
+fn a_non_tree_node_and_what_it_holds_stand_outside_the_tree() {
+    let mut t = MockTree::sample();
+    t.names.push(Some("note".into())); // 8
+    t.names.push(Some("inner.txt".into())); // 9
+    t.loose.push(8);
+    t.kids.insert(8, vec![9]);
+    t.links.insert(3, vec![("see".to_string(), 8)]);
+    assert_eq!(run("*//inner.txt", &t), vec![9]);
+    assert_eq!(run("//inner.txt", &t), Vec::<u64>::new());
+    assert_eq!(run("*//*", &t), vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(run("//*", &t), vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(run("*//*[:is-non-tree]", &t), vec![8, 9]);
+    // reached by its edge, steps continue beneath it as usual
+    assert_eq!(run("//y.txt->see/inner.txt", &t), vec![9]);
+    assert_eq!(
+        vals(
+            "*//note | %(:name; :id; :index; :depth; :is-root; :is-top-level; \
+             p = :name-path; i = :id-path; x = :index-path)",
+            &t
+        ),
+        vec![Value::record(vec![
+            ("name".to_string(), Value::Str("note".into())),
+            ("id".to_string(), Value::Int(8)),
+            ("index".to_string(), Value::Null),
+            ("depth".to_string(), Value::Null),
+            ("is-root".to_string(), Value::Bool(false)),
+            ("is-top-level".to_string(), Value::Bool(false)),
+            ("p".to_string(), Value::Null),
+            ("i".to_string(), Value::Null),
+            ("x".to_string(), Value::Null),
+        ])]
+    );
+    // what it holds has a parent and a place among its siblings, and
+    // no path from the root
+    assert_eq!(
+        vals(
+            "*//inner.txt | %(:name; :index; :parent-name; :depth; :is-root; p = :name-path)",
+            &t
+        ),
+        vec![Value::record(vec![
+            ("name".to_string(), Value::Str("inner.txt".into())),
+            ("index".to_string(), Value::Int(1)),
+            ("parent-name".to_string(), Value::Str("note".into())),
+            ("depth".to_string(), Value::Null),
+            ("is-root".to_string(), Value::Bool(false)),
+            ("p".to_string(), Value::Null),
+        ])]
+    );
+    // the root and the tree answer as they did
+    assert_eq!(
+        vals("^ | %(:is-root; :depth; p = :name-path)", &t),
+        vec![Value::record(vec![
+            ("is-root".to_string(), Value::Bool(true)),
+            ("depth".to_string(), Value::Int(0)),
+            ("p".to_string(), Value::Str("/".into())),
+        ])]
+    );
+    assert_eq!(
+        vals("//w.rs | %(:depth; :is-non-tree; p = :name-path)", &t),
+        vec![Value::record(vec![
+            ("depth".to_string(), Value::Int(3)),
+            ("is-non-tree".to_string(), Value::Bool(false)),
+            ("p".to_string(), Value::Str("/b/deep/w.rs".into())),
         ])]
     );
 }
@@ -1724,7 +1804,8 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
         vec![Value::Quantity {
             value: 3000.0,
             base: "m".into(),
-            written: Some((3.0, "km".into()))
+            written: Some((3.0, "km".into())),
+            glued: false,
         }]
     );
     assert_eq!(
@@ -1741,6 +1822,7 @@ fn a_budget_sums_an_edge_weight_along_the_walk() {
         value: 3000.0,
         base: "m".into(),
         written: Some((magnitude, unit.into())),
+        glued: false,
     };
     assert_eq!(vals(&deep("$total<_km>"), &t), vec![metres(3.0, "km")]);
     assert_eq!(vals(&deep("$total<_m>"), &t), vec![metres(3000.0, "m")]);
@@ -2525,7 +2607,7 @@ fn marks() {
     // is parsed, as the value recall of such a name is.
     let e = parse(&lex("/a/*[$$.nope:name = \"a\"]").unwrap()).unwrap_err();
     assert!(
-        e.to_string().contains("no push '.nope' before this point"),
+        e.to_string().contains("no push '.nope' in the query"),
         "{e}"
     );
     // Marks seed sub-navigation: an anchored operand's NESTED
@@ -2900,7 +2982,7 @@ fn nav_command_mode_discipline() {
     assert!(refuse("/a | :name | /b").contains("value mode"));
     // Steps are per-thread: neither `@|` nor `$|` takes them.
     assert!(refuse("/a @| /b").contains("per-thread"));
-    assert!(refuse("/a | ... $| /b").contains("iteration pipe"));
+    assert!(refuse("/a | ... $| /b").contains("map pipe"));
 }
 
 #[test]
@@ -3076,9 +3158,15 @@ fn record_push_in_one_step() {
         !anon.is_empty() && anon.iter().all(|v| matches!(v, Value::Int(2))),
         "{anon:?}"
     );
-    let unnamed = vals("/a/* | .%(:name; n = 2) | $.n", &t);
+    // (its fields are no regulae: the read of one is refused where
+    // a host runs the query, UNBOUND_REGULA; this harness reads the
+    // values alone, and the query answers for the absence)
+    let unnamed = vals("/a/* | .%(:name; n = 2) | $.n ?? \"no regula\"", &t);
     assert!(
-        !unnamed.is_empty() && unnamed.iter().all(|v| matches!(v, Value::Null)),
+        !unnamed.is_empty()
+            && unnamed
+                .iter()
+                .all(|v| matches!(v, Value::Str(s) if s == "no regula")),
         "{unnamed:?}"
     );
     // the enriched form carries the register's named regulae
@@ -4038,7 +4126,8 @@ fn graph_distance_counts_steps_or_sums_weights_from_the_seeds() {
         Value::Quantity {
             value: 0.0,
             base: "m".into(),
-            written: Some((0.0, "km".into()))
+            written: Some((0.0, "km".into())),
+            glued: false,
         }
     );
     assert!(
@@ -4880,6 +4969,10 @@ fn withheld_data_reads_absent_with_one_warning() {
 fn keying_on_a_withheld_property_refuses() {
     for q in [
         "//a(->e)*[::salary > 5]",
+        // (in a path inside a command too: a test's reads are
+        // dropped there as origins, and the mark of what was
+        // withheld is not)
+        "//a | (^//a(->e)*[::salary > 5] @| count)",
         "//a(->e)* @| collapse | [::salary > 5]",
         "//a(->e)* @| collapse | ::salary @| sum",
         "//a(->e)* @| collapse | ::salary @| sort",

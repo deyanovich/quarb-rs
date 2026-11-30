@@ -430,8 +430,8 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
         "/row @| #(-c=(:Age<float>; :Fare<text>)) | header",
         "/row @| #(-c=@(:Age<float>; :Fare<text>)) | header",
         "/row @| #(-c=:Age<float> -c=:Fare<text>) | header",
-        "= @(:Age<float>; :Fare<text>) | .c | /row @| #(-c=$.c) | header",
-        "= @(:Age<float>; :Fare<text>) | .c | /row @| # | #(-c=$.c) | header",
+        "= q(@(:Age<float>; :Fare<text>)) | .c | /row @| #(-c=$.c) | header",
+        "= q(@(:Age<float>; :Fare<text>)) | .c | /row @| # | #(-c=$.c) | header",
         "/row @| # | #(:Name; :Age; :Fare; :Note; -c=(:Age<float>; :Fare<text>)) | header",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), cast, "{q}");
@@ -440,7 +440,7 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
     for q in [
         "/row @| #(-i=(:Note; :Name)) | header",
         "/row @| #(-i=:Note -i=:Name) | header",
-        "= @(:Note; :Name) | .k | /row @| #(-i=$.k) | header",
+        "= q(@(:Note; :Name)) | .k | /row @| #(-i=$.k) | header",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), indexed, "{q}");
     }
@@ -451,7 +451,7 @@ fn a_many_valued_option_takes_a_list_or_repeats() {
     for q in [
         "/row @| # | sum(--by=:Note --by=:Name --of=:Fare)",
         "/row @| # | sum(--by=@(:Note; :Name) --of=:Fare)",
-        "= @(:Note; :Name) | .k | /row @| # | sum(--by=$.k --of=:Fare)",
+        "= q(@(:Note; :Name)) | .k | /row @| # | sum(--by=$.k --of=:Fare)",
     ] {
         assert_eq!(ok(&d, &[q, "u.csv"]), grouped, "{q}");
     }

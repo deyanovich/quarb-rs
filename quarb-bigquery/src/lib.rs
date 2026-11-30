@@ -60,6 +60,12 @@ fn parse_target(target: &str) -> Result<Target, BigqueryError> {
         Some((p, q)) => (p, Some(q)),
         None => (rest, None),
     };
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(query, &["account"]) {
+        return Err(BigqueryError::Target(quarb::target::Quoted::of(&why)));
+    }
     let (project, dataset) = path
         .split_once('/')
         .ok_or_else(|| BigqueryError::Target(quarb::target::Quoted::of(target)))?;
@@ -439,8 +445,13 @@ fn introspect(client: &Client, dataset: &str) -> Result<Vec<TableSpec>, Bigquery
          WHERE tc.constraint_type = 'PRIMARY KEY' \
          ORDER BY kcu.table_name, kcu.ordinal_position"
     ))?;
+    // (a row a pair of a key's column and a column it refers to:
+    // a key of several columns comes as several rows under one
+    // constraint's name, and declares no reference,
+    // `quarb_relational::one_column_keys`)
     let (_, fks) = client.sql(&format!(
-        "SELECT kcu.table_name, kcu.column_name, ccu.table_name, ccu.column_name \
+        "SELECT kcu.table_name, kcu.column_name, ccu.table_name, ccu.column_name, \
+                kcu.constraint_name \
          FROM {dataset}.INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
          JOIN {dataset}.INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
            ON tc.constraint_name = kcu.constraint_name \
@@ -466,16 +477,20 @@ fn introspect(client: &Client, dataset: &str) -> Result<Vec<TableSpec>, Bigquery
         let pk = (table_pks.len() == 1)
             .then(|| columns.iter().position(|c| *c == table_pks[0]))
             .flatten();
-        let table_fks = fks
-            .iter()
-            .filter(|r| text(&r[0]) == name)
-            .filter_map(|r| {
-                columns
-                    .iter()
-                    .position(|c| *c == text(&r[1]))
-                    .map(|idx| (idx, text(&r[2]), text(&r[3])))
-            })
-            .collect();
+        let table_fks = quarb_relational::one_column_keys(
+            fks.iter()
+                .filter(|r| text(&r[0]) == name)
+                .map(|r| (r.get(4).map(text), (text(&r[1]), text(&r[2]), text(&r[3]))))
+                .collect(),
+        )
+        .into_iter()
+        .filter_map(|(from, target, to)| {
+            columns
+                .iter()
+                .position(|c| *c == from)
+                .map(|idx| (idx, target, to))
+        })
+        .collect();
         out.push(TableSpec {
             name,
             columns,

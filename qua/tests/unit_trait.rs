@@ -90,21 +90,33 @@ fn a_unit_trait_stands_as_a_value() {
     // in a predicate: legal and idle, the criterion converting anyway
     assert_eq!(q("^ | [::time<_h> > 1_h] | ::n"), "12");
     assert_eq!(q("^ | [::time<_h> > 2_h] | ::n"), "");
-    // a type trait as a value stays refused, with the cast pointer —
-    // on a bare projection at the walk, on any other projection
-    // spelling at parse (`$.x<int>`, `$-::price<float>`)
-    let e = refused(&d, &["^ | ::n<int> + 1", "leg.json"]);
+    // a type trait as a value is the type on a read (ruling
+    // 2026-11-29, "A type stands on a read in the same way"): the
+    // value cast, on a bare projection, on a held value and right
+    // of `=`, where the key stays undeclared. All three were
+    // refused, "a trait describes a field, never a value".
+    assert_eq!(q("^ | ::n<int> + 1"), "13");
+    assert_eq!(q("^ | .n(::n) | $.n<int> + 1"), "13");
+    assert_eq!(q("^ | %(k = ::n<int>)"), "%(k = 12)");
+    assert_eq!(q("^ | %(k = ::n<int>) | :::header"), "@(:k<*; int>)");
+    // what does not read under the type is null, and told
+    let (success, out, err) = qua(&d, &["^ | ::time<int>", "leg.json"]);
+    assert!(success, "{err}");
+    assert_eq!(out, "null");
     assert!(
-        e.contains("a trait describes a field, never a value"),
+        err.contains(
+            "warning NOT_OF_TYPE (::time<int>): '<int>' reads a value as int: 1 value does \
+             not read as int (\"110 min\") and answers null."
+        ),
+        "{err}"
+    );
+    // the star declares a column and stands on no value, as before
+    let e = refused(&d, &["^ | ::n<*>", "leg.json"]);
+    assert!(
+        e.contains("'::n<*>' declares a column and reads nothing: a read has no column to declare"),
         "{e}"
     );
-    let e = refused(&d, &["^ | .n(::n) | $.n<int> + 1", "leg.json"]);
-    assert!(
-        e.contains("'$.n<int>' declares a field, and stands where a value does")
-            && e.contains("cast a value with int($.n)"),
-        "{e}"
-    );
-    let e = refused(&d, &["^ | %(k = ::n<int>)", "leg.json"]);
+    let e = refused(&d, &["^ | %(k = ::n<*>)", "leg.json"]);
     assert!(e.contains("right of '=' declares nothing"), "{e}");
 }
 

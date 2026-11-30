@@ -9,6 +9,7 @@ pub mod highlight;
 pub mod lexer;
 pub(crate) mod local_ordinal;
 pub mod man;
+pub(crate) mod metadata_step;
 pub mod parser;
 pub(crate) mod quantifiers;
 pub mod registry;

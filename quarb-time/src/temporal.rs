@@ -19,6 +19,34 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// An instant moved by whole calendar months (spec: The calendar
+/// offset; the user's ruling of 2026-11-29: `1y` "should increment
+/// the year in an instant by 1"): its day and its time of day kept,
+/// read at `offset_min` (UTC where none is written); a day the
+/// target month lacks becomes that month's last day
+/// (`2024-02-29` and twelve months is `2025-02-28`). `None` past the
+/// years a period may name.
+pub fn shift_months(secs: i64, offset_min: Option<i16>, months: i64) -> Option<i64> {
+    let off = offset_min.unwrap_or(0) as i64 * 60;
+    let local = secs.checked_add(off)?;
+    let (day, time) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(day);
+    let total = y
+        .checked_mul(12)?
+        .checked_add(m as i64 - 1)?
+        .checked_add(months)?;
+    let (y, m) = (total.div_euclid(12), total.rem_euclid(12) as u32 + 1);
+    if !(-999_999..=999_999).contains(&y) {
+        return None;
+    }
+    let last = (days_from_civil(if m == 12 { y + 1 } else { y }, m % 12 + 1, 1)
+        - days_from_civil(y, m, 1)) as u32;
+    days_from_civil(y, m, d.min(last))
+        .checked_mul(86_400)?
+        .checked_add(time)?
+        .checked_sub(off)
+}
+
 /// Civil date (year, month, day) for days since 1970-01-01.
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
@@ -382,6 +410,16 @@ fn parse_systemd_span(s: &str) -> Option<i128> {
             .unwrap_or(rest.len());
         let num = &rest[..num_end];
         rest = rest[num_end..].trim_start();
+        // A unit with no number before it is a span only where the
+        // designation carries its own count (Arabic's one day,
+        // `يوم`). Any other text is known for no span here, before
+        // the table of every language's designations is walked: a
+        // word beside a word is asked this in every comparison of
+        // two texts, and a word that opened like some unit (`w…`,
+        // `m…`) walked the whole table to be told no.
+        if num.is_empty() && !opens_a_counted_designation(rest) {
+            return None;
+        }
         let (unit_ns, len, implied) = match_span_unit(rest)?;
         rest = rest[len..].trim_start();
         let count = match (num.is_empty(), implied) {
@@ -396,6 +434,38 @@ fn parse_systemd_span(s: &str) -> Option<i128> {
         return None;
     }
     Some(total)
+}
+
+/// Whether `rest` opens with the first character, case folded, of a
+/// designation that carries its own count: the only way a unit with
+/// no number before it is a span ([`parse_systemd_span`]). The test
+/// [`match_span_unit`] makes of every designation's first character,
+/// kept to the counted ones.
+fn opens_a_counted_designation(rest: &str) -> bool {
+    static OPENERS: std::sync::OnceLock<Vec<char>> = std::sync::OnceLock::new();
+    let openers = OPENERS.get_or_init(|| {
+        let mut firsts: Vec<char> = crate::durnames::designations()
+            .iter()
+            .filter(|(_, _, implied)| implied.is_some())
+            .filter_map(|(text, ..)| text.chars().next())
+            .filter_map(|c| c.to_lowercase().next())
+            .collect();
+        firsts.sort_unstable();
+        firsts.dedup();
+        firsts
+    });
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    let folded = if first.is_ascii() {
+        first.to_ascii_lowercase()
+    } else {
+        match first.to_lowercase().next() {
+            Some(c) => c,
+            None => return false,
+        }
+    };
+    openers.binary_search(&folded).is_ok()
 }
 
 /// The unit at the start of `rest`: its nanoseconds, the matched
@@ -1632,6 +1702,13 @@ mod tests {
         for text in ["search", "3 search", "3 hello", "3 dx", "день"] {
             assert_eq!(parse_span(text), None, "{text}");
         }
+        // a unit with no number before it is no span (it is told so
+        // before the table is walked), but for the designation that
+        // carries its own count
+        for text in ["week", "w123", "min", "hours", "h2"] {
+            assert_eq!(parse_span(text), None, "{text}");
+        }
+        assert_eq!(parse_span("يوم"), Some((86400, 0)));
     }
 
     #[test]

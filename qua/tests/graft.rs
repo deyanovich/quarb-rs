@@ -2,8 +2,9 @@
 //! Grafting): a text topic parses as the notation named, or as it
 //! declares itself, and the thread then stands on the parsed
 //! document's root in navigation mode, so a step walks on into what a
-//! program or a column handed over as text. A text that does not
-//! parse as asked refuses; a null topic stays null.
+//! program or a column handed over as text. A text that is not
+//! written in the notation asked answers null, and the run says so
+//! (NOT_IN_NOTATION); a null topic stays null.
 
 use quarb::{QueryResult, Value};
 
@@ -85,9 +86,20 @@ fn a_text_that_declares_itself_may_omit_the_operand() {
 }
 
 #[test]
-fn a_text_that_does_not_parse_as_asked_refuses() {
-    let e = refuse(r#"= "not json" | graft(json)"#);
-    assert!(e.contains("does not parse as json"), "{e}");
+fn a_text_that_is_not_in_the_notation_answers_null() {
+    // it refused the query ("does not parse as json"): null, as a
+    // null topic answers, and told (the line is held in
+    // notation_asserted.rs)
+    // (the helper prints a null as the empty text)
+    assert_eq!(run(r#"= "not json" | graft(json)"#).unwrap(), vec![""]);
+    let d = doc();
+    let out = quarb::Query::parse(r#"= "not json" | graft(json)"#, &d)
+        .unwrap()
+        .run(&d, &quarb::Run::ambient())
+        .unwrap();
+    let codes: Vec<&str> = out.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["NOT_IN_NOTATION"]);
+    // what the operand does not name is still the query's refusal
     let e = refuse(r#"= "x" | graft(nope)"#);
     assert!(e.contains("names no notation"), "{e}");
     // The library harness installs no host reader: a reading other

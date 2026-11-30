@@ -38,7 +38,11 @@ pub fn parse(text: &str) -> TextModel {
     let Some((entries, body)) = quarb_yaml::front_matter(text) else {
         return TextModel::build(blocks(text));
     };
-    let mut model = TextModel::build(blocks(body));
+    // (the body's places count from the start of the text: the
+    // header stands before it. Where the body is not the text's own
+    // tail, no block knows its place.)
+    let base = text.ends_with(body).then(|| text.len() - body.len());
+    let mut model = TextModel::build(blocks_from(body, base));
     model.set_head_meta(HeadMeta::from_header(entries));
     model
 }
@@ -145,6 +149,22 @@ fn drain_refs(refs: &mut Vec<(String, String, bool)>, out: &mut Vec<Block>) {
 /// The event stream `parse` builds from — exposed for testing and
 /// composition.
 pub fn blocks(text: &str) -> Vec<Block> {
+    blocks_from(text, Some(0))
+}
+
+/// [`blocks`], each block and each callout followed by where it
+/// starts ([`Block::Source`]): the byte of `text` the parser read it
+/// at, counted from `base`; none said where `base` is not known.
+fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
+    // (`:::offset`: the byte of the source the node starts at)
+    let source = |out: &mut Vec<Block>, at: usize| {
+        if let Some(base) = base {
+            out.push(Block::Source {
+                offset: (base + at) as u32,
+            });
+        }
+    };
+    let placed = |at: usize| base.map(|base| (base + at) as u32);
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_TABLES);
     opts.insert(Options::ENABLE_STRIKETHROUGH);
@@ -164,42 +184,39 @@ pub fn blocks(text: &str) -> Vec<Block> {
     let mut table: Option<TableState> = None;
     // Fence info of the open code block, taken at its end.
     let mut fence: Option<String> = None;
-    // Footnote callouts met in the open block ([^name] — the
-    // markdown footnote extension declares the footnote family),
-    // emitted after the block in source order.
-    let mut callouts: Vec<String> = Vec::new();
-    // In-prose links met in the open block: (target, text,
-    // internal) — mentions, emitted after the block like the
-    // callouts. `link_open` remembers where the link's text began
-    // in the running capture.
-    let mut refs: Vec<(String, String, bool)> = Vec::new();
-    // Pandoc-style bracketed citations met in the open block,
-    // emitted after it like the callouts.
-    let mut cites: Vec<(String, Option<String>)> = Vec::new();
+    // The marks met in the open block, emitted after it in source
+    // order ([`Marks`]). `link_open` remembers where a link's text
+    // began in the running capture.
+    let mut marks = Marks::default();
     let mut link_open: Option<(String, usize)> = None;
     // The heading's `{#id}` attribute — the section's label.
     let mut heading_id: Option<String> = None;
     // The identifiers already given, for numbering a repeat.
     let mut slugs: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // Where the block being captured began (a heading, a paragraph,
+    // a code block, a table): said when the block is handed over.
+    let mut began = 0usize;
 
-    for event in Parser::new_ext(text, opts) {
+    for (event, range) in Parser::new_ext(text, opts).into_offset_iter() {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { id, .. } => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     heading_id = id.map(|i| i.to_string());
                     cap = Some(String::new());
+                    began = range.start;
                 }
                 Tag::Paragraph => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     cap = Some(String::new());
+                    began = range.start;
                 }
                 Tag::Link { dest_url, .. } => {
                     let at = cap.as_ref().map_or(run.len(), String::len);
                     link_open = Some((dest_url.to_string(), at));
                 }
                 Tag::CodeBlock(kind) => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     fence = match kind {
                         CodeBlockKind::Fenced(info) => info
                             .split_whitespace()
@@ -209,32 +226,39 @@ pub fn blocks(text: &str) -> Vec<Block> {
                         CodeBlockKind::Indented => None,
                     };
                     cap = Some(String::new());
+                    began = range.start;
                 }
                 Tag::BlockQuote(_) => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     out.push(Block::Open {
                         kind: Container::Blockquote,
                         lemma: None,
                     });
+                    source(&mut out, range.start);
                 }
                 Tag::List(start) => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     let kind = match start {
                         Some(n) => Container::OrderedList { start: n as i64 },
                         None => Container::UnorderedList,
                     };
                     out.push(Block::Open { kind, lemma: None });
+                    source(&mut out, range.start);
                 }
                 Tag::Item => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     out.push(Block::Open {
                         kind: Container::Item,
                         lemma: None,
                     });
+                    source(&mut out, range.start);
                 }
                 Tag::Table(_) => {
-                    flush(&mut run, &mut out);
-                    table = Some(TableState::default());
+                    flush(&mut run, &mut marks, &mut out);
+                    table = Some(TableState {
+                        began: range.start,
+                        ..TableState::default()
+                    });
                 }
                 Tag::TableHead => {
                     if let Some(t) = table.as_mut() {
@@ -252,7 +276,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 // The footnote body: a note container of the
                 // footnote family; its paragraphs flow inside.
                 Tag::FootnoteDefinition(name) => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     out.push(Block::Open {
                         kind: Container::Note {
                             onym: name.to_string(),
@@ -261,6 +285,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
                         },
                         lemma: None,
                     });
+                    source(&mut out, range.start);
                 }
                 // Emphasis, links, …: their inner text flows.
                 _ => {}
@@ -268,7 +293,7 @@ pub fn blocks(text: &str) -> Vec<Block> {
             Event::End(tag) => match tag {
                 TagEnd::Heading(level) => {
                     let lemma = cap.take().unwrap_or_default();
-                    scan_citations(&lemma, &mut cites);
+                    scan_citations(&lemma, &mut marks.cites);
                     // The heading is a link's landing place: by its
                     // `{#id}` when it declares one, else by the
                     // identifier pandoc derives from its text.
@@ -295,25 +320,23 @@ pub fn blocks(text: &str) -> Vec<Block> {
                         level: heading_level(level),
                         lemma,
                     });
+                    source(&mut out, began);
                     out.push(Block::Label { onym: id });
-                    drain_callouts(&mut callouts, &mut out);
-                    drain_refs(&mut refs, &mut out);
-                    drain_cites(&mut cites, &mut out);
+                    marks.drain(&mut out);
                 }
                 TagEnd::Paragraph => {
                     let text = cap.take().unwrap_or_default();
-                    scan_citations(&text, &mut cites);
+                    scan_citations(&text, &mut marks.cites);
                     out.push(Block::Paragraph { text });
-                    drain_callouts(&mut callouts, &mut out);
-                    drain_refs(&mut refs, &mut out);
-                    drain_cites(&mut cites, &mut out);
+                    source(&mut out, began);
+                    marks.drain(&mut out);
                 }
                 TagEnd::Link => {
                     if let Some((dest, at)) = link_open.take() {
                         let buf = cap.as_deref().unwrap_or(&run);
                         let text = buf.get(at..).unwrap_or_default().trim().to_string();
                         let internal = dest.starts_with('#');
-                        refs.push((dest, text, internal));
+                        marks.refs.push((dest, text, internal));
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -325,13 +348,23 @@ pub fn blocks(text: &str) -> Vec<Block> {
                         lang,
                         text: text.trim_end_matches('\n').to_string(),
                     });
+                    source(&mut out, began);
                 }
                 TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     out.push(Block::Close { hypograph: None });
                 }
                 TagEnd::TableCell => {
                     if let Some(t) = table.as_mut() {
+                        // the cell's marks are the cell's: a body
+                        // row's by its number and the cell's place in
+                        // it; a header cell is no node, and its marks
+                        // are the table's, with no place (row 0)
+                        if !marks.is_empty() {
+                            let row = if t.in_head { 0 } else { t.rows.len() + 1 };
+                            t.marks
+                                .push((row, t.row.len() + 1, std::mem::take(&mut marks)));
+                        }
                         t.row.push(cap.take().unwrap_or_default());
                     }
                 }
@@ -358,11 +391,21 @@ pub fn blocks(text: &str) -> Vec<Block> {
                             headers: t.headers,
                             rows: t.rows,
                         });
+                        source(&mut out, t.began);
+                        for (row, cell, mut met) in t.marks {
+                            if row == 0 {
+                                for c in met.callouts.iter_mut() {
+                                    c.1 = None;
+                                }
+                            }
+                            out.push(Block::AtCell { row, cell });
+                            met.drain(&mut out);
+                        }
                     }
                 }
                 TagEnd::Image => image = image.saturating_sub(1),
                 TagEnd::FootnoteDefinition => {
-                    flush(&mut run, &mut out);
+                    flush(&mut run, &mut marks, &mut out);
                     out.push(Block::Close { hypograph: None });
                 }
                 _ => {}
@@ -373,10 +416,16 @@ pub fn blocks(text: &str) -> Vec<Block> {
                 }
             }
             Event::SoftBreak | Event::HardBreak => sink(&mut cap, &mut run, " "),
-            Event::Rule => flush(&mut run, &mut out),
+            Event::Rule => flush(&mut run, &mut marks, &mut out),
             // The callout: a footnote-family reference, no marker
-            // text in the prose.
-            Event::FootnoteReference(name) => callouts.push(name.to_string()),
+            // text in the prose; its place is the length of the text
+            // read so far in its block.
+            Event::FootnoteReference(name) => {
+                let at = cap.as_ref().map_or(run.len(), String::len);
+                marks
+                    .callouts
+                    .push((name.to_string(), Some(at as u32), placed(range.start)));
+            }
             // Raw HTML, task-list checkboxes, math: not prose.
             Event::Html(_)
             | Event::InlineHtml(_)
@@ -385,16 +434,54 @@ pub fn blocks(text: &str) -> Vec<Block> {
             | Event::DisplayMath(_) => {}
         }
     }
-    flush(&mut run, &mut out);
+    flush(&mut run, &mut marks, &mut out);
+    // (marks with no text of their own block before the end)
+    marks.drain(&mut out);
     out
 }
 
 #[derive(Default)]
 struct TableState {
+    /// Where the table begins in the text read.
+    began: usize,
     in_head: bool,
     headers: Option<Vec<String>>,
     rows: Vec<Vec<quarb_text::Cell>>,
     row: Vec<String>,
+    /// The marks met in a cell: its row among the body rows (0 for
+    /// the header), its place in the row, both from one.
+    marks: Vec<(usize, usize, Marks)>,
+}
+
+/// The marks met in the block being read, emitted after it in
+/// source order: footnote callouts (`[^name]`, the footnote family
+/// by the extension's own declaration) with the place each stood
+/// at, in-prose links (target, text, internal) and pandoc-style
+/// bracketed citations. A block is a paragraph, a heading, a tight
+/// list item's own text or a table cell: each files its own. (The
+/// marks of a tight item and of a cell were emitted after the next
+/// paragraph or heading, whichever came: a link in a list of links
+/// was filed on the paragraph after the list, and a callout in the
+/// last item of a document on the paragraph of its own note.)
+#[derive(Default)]
+struct Marks {
+    /// (onym, its place in the block's text, where it stands in the
+    /// source)
+    callouts: Vec<(String, Option<u32>, Option<u32>)>,
+    refs: Vec<(String, String, bool)>,
+    cites: Vec<(String, Option<String>)>,
+}
+
+impl Marks {
+    fn is_empty(&self) -> bool {
+        self.callouts.is_empty() && self.refs.is_empty() && self.cites.is_empty()
+    }
+
+    fn drain(&mut self, out: &mut Vec<Block>) {
+        drain_callouts(&mut self.callouts, out);
+        drain_refs(&mut self.refs, out);
+        drain_cites(&mut self.cites, out);
+    }
 }
 
 /// The identifier pandoc gives a heading without one
@@ -443,20 +530,28 @@ fn sink(cap: &mut Option<String>, run: &mut String, text: &str) {
     }
 }
 
-fn drain_callouts(callouts: &mut Vec<String>, out: &mut Vec<Block>) {
-    for onym in callouts.drain(..) {
+fn drain_callouts(callouts: &mut Vec<(String, Option<u32>, Option<u32>)>, out: &mut Vec<Block>) {
+    for (onym, at, offset) in callouts.drain(..) {
         out.push(Block::NoteRef {
             onym,
             family: Some(NoteFamily::Footnote),
             margin: false,
-            at: None,
+            at,
         });
+        if let Some(offset) = offset {
+            out.push(Block::Source { offset });
+        }
     }
 }
 
-fn flush(run: &mut String, out: &mut Vec<Block>) {
+/// Emit the bare run as its block, and after it the marks met in it.
+fn flush(run: &mut String, marks: &mut Marks, out: &mut Vec<Block>) {
     if !run.trim().is_empty() {
         out.push(Block::Text { text: run.clone() });
     }
+    // (marks with no text beside them, a list item that holds a
+    // callout alone, are still the open block's: they waited for the
+    // next text, and were filed on the item after)
+    marks.drain(out);
     run.clear();
 }

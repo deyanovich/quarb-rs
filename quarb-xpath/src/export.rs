@@ -22,11 +22,24 @@
 //! immediate text nodes, which `:::texts` lists).
 
 use crate::{Translation, XPathError};
+use quarb::diagnostic as d;
 use quarb::reflect::QueryArbor;
 use quarb::{AstAdapter, NodeId, Value};
 
-/// Translate a Quarb query to an XPath 1.0 expression.
+/// Translate a Quarb query to an XPath 1.0 expression. A construct
+/// whose XPath form answers otherwise is refused, the refusal naming
+/// `--lenient`.
 pub fn export(quarb: &str) -> Result<Translation, XPathError> {
+    export_with(quarb, false)
+}
+
+/// The same under `--lenient`: such a construct is written in its
+/// nearest XPath form, with a warning that names what differs.
+pub fn export_lenient(quarb: &str) -> Result<Translation, XPathError> {
+    export_with(quarb, true)
+}
+
+fn export_with(quarb: &str, lenient: bool) -> Result<Translation, XPathError> {
     let arbor = QueryArbor::parse(quarb).map_err(|e| XPathError::Query(e.to_string()))?;
     if has_group(&arbor) {
         return Err(XPathError::Syntax(
@@ -38,12 +51,14 @@ pub fn export(quarb: &str) -> Result<Translation, XPathError> {
         arbor,
         notes: Vec::new(),
         texts: false,
+        lenient,
+        warnings: Vec::new(),
     };
     let query = ex.query()?;
     Ok(Translation {
         query,
         notes: ex.notes,
-        warnings: Vec::new(),
+        warnings: ex.warnings,
     })
 }
 
@@ -67,6 +82,9 @@ struct Exporter {
     /// A branch ends in `:::texts`: a spread after it is `text()`'s
     /// own shape.
     texts: bool,
+    /// `--lenient`: write the nearest form and warn.
+    lenient: bool,
+    warnings: Vec<String>,
 }
 
 impl Exporter {
@@ -191,11 +209,18 @@ impl Exporter {
             // `text()` (ruling 2026-11-11)
             "adapter" if self.prop_s(p, "key") == "texts" => {
                 self.texts = true;
-                let note = "text(): ':::texts' lists the element's immediate text runs with \
-                            white space collapsed and trimmed; XPath keeps its text nodes as \
-                            written, the white-space-only ones included";
-                if !self.notes.iter().any(|n| n == note) {
-                    self.notes.push(note.to_string());
+                let differs = "text(): ':::texts' lists the element's immediate text runs, \
+                               each trimmed and the empty ones left out, where XPath's text() \
+                               keeps its text nodes as written, those of white space alone \
+                               among them";
+                if !self.lenient {
+                    return Err(XPathError::Lenient(
+                        d::TEXTS_NOT_TRANSLATED,
+                        differs.to_string(),
+                    ));
+                }
+                if !self.warnings.iter().any(|w| w == differs) {
+                    self.warnings.push(differs.to_string());
                 }
                 Ok("/text()".to_string())
             }
@@ -347,6 +372,12 @@ impl Exporter {
                 Ok(match op.as_str() {
                     "=" | "<" | "<=" | ">" | ">=" => format!("{l} {op} {r}"),
                     "!=" => format!("{l} != {r}"),
+                    // a negated ordering is its ordering negated
+                    // whole (the user's ruling of 2026-11-29,
+                    // `(a !op b) === !(a op b)`); a path that
+                    // reaches several nodes holds where none of them
+                    // does, in XPath as here
+                    "!<" | "!<=" | "!>" | "!>=" => format!("not({l} {} {r})", &op[1..]),
                     "*=" => format!("contains({l}, {r})"),
                     "==" | "!==" => {
                         return Err(XPathError::Unsupported(
@@ -417,6 +448,16 @@ impl Exporter {
             {
                 Ok("not(*)".to_string())
             }
+            // a negation that stands as an operand, `!::a > 5`: it
+            // takes what stands right after it (engine 0.75), so the
+            // side is a truth value, which nothing here writes. It
+            // was refused as "the 'not' operand", with the reason of
+            // a pushed value.
+            "not" => Err(XPathError::Unsupported(
+                "a negation as an operand: '!' takes what stands right after it, and the \
+                 comparison negated is written '!(a > b)' or 'a !> b'"
+                    .into(),
+            )),
             other => Err(XPathError::Unsupported(format!(
                 "the '{other}' operand (pushed values and topics are Quarb-side state)"
             ))),

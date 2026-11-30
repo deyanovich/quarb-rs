@@ -572,17 +572,14 @@ impl TextModel {
             .map(|_| Value::Str(self.a_form(row).to_string()))
     }
 
-    pub(super) fn a_cite_row(&self, row: u32) -> Option<String> {
-        let r = self.ann.get(row as usize)?;
-        self.cite_in_block(r.block as usize, r.at)
-    }
-
     pub(super) fn a_property(&self, row: u32, name: &str) -> Option<Value> {
         let r = self.ann.get(row as usize)?;
         let names = &self.ann_names;
         let text = |k: Option<u32>| k.map(|k| Value::Str(names.get(k).to_string()));
+        if let Some(answer) = self.place_property(r.block as usize, r.at, name) {
+            return answer;
+        }
         match name {
-            "cite" => self.a_cite_row(row).map(Value::Str),
             "lemma" => text(r.lemma),
             "upos" => text(r.upos),
             "xpos" => text(r.xpos),

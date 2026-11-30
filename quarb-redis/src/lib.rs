@@ -170,6 +170,14 @@ impl RedisAdapter {
         if !target.starts_with("redis://") && !target.starts_with("rediss://") {
             return Err(RedisError::Target(quarb::target::Quoted::of(target)));
         }
+        // an option the scheme does not take is refused, naming the
+        // one it takes (ruling 2026-11-29, decision 10): what stood
+        // after the `?` beside `scan=` was dropped in silence
+        if let Some(why) =
+            quarb::target::unknown_option(target.split_once('?').map(|(_, q)| q), &["scan"])
+        {
+            return Err(RedisError::Target(quarb::target::Quoted::of(&why)));
+        }
         let (url, scan) = match target.split_once('?') {
             Some((u, q)) => (
                 u.to_string(),

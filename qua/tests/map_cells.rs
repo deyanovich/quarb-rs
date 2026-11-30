@@ -115,11 +115,22 @@ fn to_restricts_the_mapping() {
         one("= %(a = null; b = 2; c = null) | map(?? 0; --to=[1])"),
         "%(a = 0; b = 2; c = null)"
     );
-    // a column the table lacks is appended last, the body filling it
-    // from null (ruling 2026-11-05: `--to=:new`)
+    // a column the table lacks is appended last by a body that
+    // computes it (ruling 2026-11-05: `--to=:new`); a body that reads
+    // the cell it names has none to read there and is refused (ruling
+    // 2026-11-24: "map shoud refuse reading inexistant
+    // fields/columns, but writing is fine"; `?? 0` filled it from
+    // null)
     assert_eq!(
-        one(&format!("{T} | map(?? 0; --to=:zz) | $_:zz")),
+        one(&format!("{T} | map(0; --to=:zz) | $_:zz")),
         "@(0; 0; 0)"
+    );
+    let refused = run(&format!("{T} | map(?? 0; --to=:zz)")).unwrap_err();
+    assert!(
+        refused.to_string().contains(
+            "map: no column 'zz' (the header: a, b), and the body reads the cell it names"
+        ),
+        "{refused}"
     );
 }
 

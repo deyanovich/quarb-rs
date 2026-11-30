@@ -126,6 +126,41 @@ pub enum ListAnswer {
     Always,
 }
 
+/// The inventory's kinds (`langspec/commands.tsv`, the `kind`
+/// column), each constructor's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// One value in, one out, per thread on the plain pipe.
+    Scalar,
+    /// A reducer that is a scalar command too (`| count` on a list).
+    Both,
+    /// The context to one value.
+    Reducing,
+    /// The context to a context, row-aligned or redrawn.
+    Context,
+    /// A closing renderer, and a scalar command after a value.
+    Rendering,
+    /// Threads in, threads out: the selections by key, `collapse`.
+    Thread,
+    /// An association of two columns.
+    Assoc,
+}
+
+impl Kind {
+    /// The inventory's word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Kind::Scalar => "scalar",
+            Kind::Both => "both",
+            Kind::Reducing => "reducing",
+            Kind::Context => "context",
+            Kind::Rendering => "rendering",
+            Kind::Thread => "thread",
+            Kind::Assoc => "assoc",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FnSpec {
     pub name: &'static str,
@@ -137,8 +172,12 @@ pub struct FnSpec {
     pub agg: Option<Agg>,
     /// The parser's argument check.
     pub check: Check,
-    /// One line for people: completion, the manual.
-    pub doc: &'static str,
+    /// The inventory's word for the command's kind, which the two
+    /// flags above do not decide alone: a context command with a
+    /// value form (`shift`, `tree`) rides both pipes as a renderer
+    /// does, and `collapse` reads the context as a context command
+    /// and is a thread command.
+    pub kind: Kind,
     /// The answer to a null topic on the plain pipe.
     pub null: OnNull,
     /// A scalar command that reads a list, a record or a table whole
@@ -165,14 +204,14 @@ pub struct FnSpec {
     pub by_column: bool,
 }
 
-const fn scalar(name: &'static str, doc: &'static str) -> FnSpec {
+const fn scalar(name: &'static str) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: true,
         agg: None,
         check: Check::None,
-        doc,
+        kind: Kind::Scalar,
         null: OnNull::Null,
         whole: false,
         numeric: None,
@@ -199,14 +238,14 @@ pub fn takes_of(name: &str) -> bool {
     spec(name).is_some_and(|s| matches!(s.agg, Some(Agg::Reducing)) && !s.scalar)
 }
 
-const fn reducing(name: &'static str, doc: &'static str) -> FnSpec {
+const fn reducing(name: &'static str) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: false,
         agg: Some(Agg::Reducing),
         check: Check::None,
-        doc,
+        kind: Kind::Reducing,
         null: OnNull::Keep,
         whole: false,
         numeric: None,
@@ -215,14 +254,14 @@ const fn reducing(name: &'static str, doc: &'static str) -> FnSpec {
     }
 }
 
-const fn context(name: &'static str, doc: &'static str) -> FnSpec {
+const fn context(name: &'static str) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: false,
         agg: Some(Agg::Context),
         check: Check::None,
-        doc,
+        kind: Kind::Context,
         null: OnNull::Keep,
         whole: false,
         numeric: None,
@@ -234,20 +273,21 @@ const fn context(name: &'static str, doc: &'static str) -> FnSpec {
 /// A closing renderer: an aggregate the tool takes off and renders
 /// (`@| csv`, `@| pretty`), and a scalar command after a value
 /// (`| pretty` after a table).
-const fn rendering(name: &'static str, doc: &'static str) -> FnSpec {
-    let mut s = context(name, doc);
+const fn rendering(name: &'static str) -> FnSpec {
+    let mut s = context(name);
     s.scalar = true;
+    s.kind = Kind::Rendering;
     s
 }
 
-const fn keyed(name: &'static str, doc: &'static str) -> FnSpec {
+const fn keyed(name: &'static str) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: false,
         agg: Some(Agg::Keyed),
         check: Check::Keyed,
-        doc,
+        kind: Kind::Thread,
         null: OnNull::Keep,
         whole: false,
         numeric: None,
@@ -256,14 +296,14 @@ const fn keyed(name: &'static str, doc: &'static str) -> FnSpec {
     }
 }
 
-const fn assoc(name: &'static str, agreement: bool, doc: &'static str) -> FnSpec {
+const fn assoc(name: &'static str, agreement: bool) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: false,
         agg: Some(Agg::Association { agreement }),
         check: Check::Stat,
-        doc,
+        kind: Kind::Assoc,
         null: OnNull::Keep,
         whole: false,
         numeric: None,
@@ -272,20 +312,25 @@ const fn assoc(name: &'static str, agreement: bool, doc: &'static str) -> FnSpec
     }
 }
 
-const fn both(name: &'static str, doc: &'static str) -> FnSpec {
+const fn both(name: &'static str) -> FnSpec {
     FnSpec {
         name,
         layer: Layer::Value,
         scalar: true,
         agg: Some(Agg::Reducing),
         check: Check::None,
-        doc,
+        kind: Kind::Both,
         null: OnNull::Null,
         whole: false,
         numeric: None,
         list: ListAnswer::Bare,
         by_column: false,
     }
+}
+
+/// The kind the inventory names, where the constructor's is another.
+const fn kind(spec: FnSpec, kind: Kind) -> FnSpec {
+    FnSpec { kind, ..spec }
 }
 
 const fn with_check(spec: FnSpec, check: Check) -> FnSpec {
@@ -329,760 +374,396 @@ const fn on_node(spec: FnSpec) -> FnSpec {
     }
 }
 
+/// The retired commands, each with the pointer its refusal gives:
+/// the one place a retired command is named. The parser refuses by
+/// it ([`retired`]), the advice for a mistyped word leaves these out
+/// ([`nearest`]), and a listing shows the pointer where a live
+/// command has its line. Three of them keep a row below for what the
+/// engine still does under the name: `rec` and `record` are how the
+/// tree holds `%(…)`, and `strip` was a command one release ago.
+const RETIRED: &[(&str, &str)] = &[
+    ("rec", "'rec(…)' is retired: the record is '%(…)'"),
+    ("record", "'record(…)' is retired: the record is '%(…)'"),
+    // retired 2026-11-04 (spec: The Pipeline, the fold by a regula):
+    // the key is pushed and the fold by it gathers the groups
+    (
+        "group",
+        "'group(key)' is retired: push the key and fold by it, '| .k(key) @|{.k} …' \
+         ('@| group(k) | f' is '| .k(k) @|{.k} f'; the members as one list, '@|{.k} (@@_)')",
+    ),
+    // retired 2026-11-15 (it was an alias of `deaccent`, kept one
+    // release on 2026-11-03): the name is Python's `strip` to one
+    // reader and the old alias to another, so the pointer names
+    // both commands
+    (
+        "strip",
+        "'strip' is retired: 'deaccent' without an operand removes every combining \
+         mark, and 'trim' removes surrounding whitespace",
+    ),
+    (
+        "types",
+        "'types' is retired: the type of a table's columns is 'type'",
+    ),
+    ("table", "'table' is retired: the table is '@| pretty'"),
+    // retired 2026-10-31 (spec: The graph library): the rank is
+    // the library's, a float per node, the table `@| nodes`
+    (
+        "pagerank",
+        "'@| pagerank' is retired: the graph library ranks the context, '@| graph:pagerank(->link)' (a float per node; '@| nodes' for the table)",
+    ),
+    // retired at 0.75.0 (the user's ruling of 2026-11-29, relayed by
+    // lang: "Let's retire window and ungroup in 0.75"; they were
+    // deprecated since 2026-11-25, the windowed push replacing the
+    // window, and due to leave in 0.76)
+    (
+        "window",
+        "'@| window' is retired: the windowed push reads a thread's neighbours, \
+         '| .name@[span](body)', its body fed their topics and its answer filed under the \
+         name on each thread; by a key, '| .k(key) | .name@{.k}[span](body)'",
+    ),
+    (
+        "ungroup",
+        "'@| ungroup' is retired: it handed a window's members back as the context, and \
+         '@| window' is retired with it; the windowed push, '| .name@[span](body)', keeps \
+         every thread where it is, and nothing is left to ungroup",
+    ),
+    // retired at 0.42.0 (spec: Projectors, the projection operator)
+    (
+        "project",
+        "'project(…)' is retired: the projection operator — 'v:%(…)', 't:#(:A; :B)', 'v:$.p' — and '| %' for a node's record",
+    ),
+];
+
+/// The pointer a retired command's refusal gives, where the name is
+/// one.
+pub fn retired(name: &str) -> Option<&'static str> {
+    RETIRED
+        .iter()
+        .find(|(retired, _)| *retired == name)
+        .map(|(_, pointer)| *pointer)
+}
+
+/// The command's one line for people (completion, the listing): the
+/// inventory's own, `langspec/commands.tsv` vendored beside this
+/// file, so that the line a reader meets is the one the manual
+/// prints; a retired command's pointer. The registry held a line of
+/// its own for every command, and the two had drifted.
+pub fn doc(name: &str) -> Option<&'static str> {
+    retired(name).or_else(|| crate::syntax::man::row(canonical(name)).map(|e| e.en.as_str()))
+}
+
 /// Every command, in the order the manual lists them.
 pub const SPECS: &[FnSpec] = &[
     // Text.
-    scalar("upper", "the text in upper case"),
-    scalar("lower", "the text in lower case"),
-    scalar("title", "the text with each word capitalized"),
-    scalar("trim", "the text without leading and trailing whitespace"),
-    scalar(
-        "slug",
-        "the text as a slug: lowercased, every run of characters that are neither letters nor digits replaced by the separator ('_' by default, slug(\"-\") for anchors and file names), the ends trimmed; letters of any script stay; a list item by item; null where nothing is left",
-    ),
-    scalar("ltrim", "the text without leading whitespace"),
-    scalar("rtrim", "the text without trailing whitespace"),
-    scalar("alpha", "the letters of the text"),
-    scalar("digit", "the digits of the text"),
-    scalar("alnum", "the letters and digits of the text"),
-    scalar("cc", "the count of codepoints"),
-    scalar("bc", "the count of UTF-8 bytes"),
-    scalar("wc", "the count of words"),
-    scalar("lc", "the count of lines"),
-    scalar("sc", "the count of sentences"),
-    with_null(
-        scalar("lines", "the lines of the text, one thread each"),
-        OnNull::Nothing,
-    ),
-    with_null(
-        scalar("words", "the words of the text, one thread each"),
-        OnNull::Nothing,
-    ),
+    scalar("upper"),
+    scalar("lower"),
+    scalar("title"),
+    scalar("trim"),
+    scalar("slug"),
+    scalar("ltrim"),
+    scalar("rtrim"),
+    scalar("alpha"),
+    scalar("digit"),
+    scalar("alnum"),
+    scalar("cc"),
+    scalar("bc"),
+    scalar("wc"),
+    scalar("lc"),
+    scalar("sc"),
+    with_null(scalar("lines"), OnNull::Nothing),
+    with_null(scalar("words"), OnNull::Nothing),
     list(
-        with_check(
-            with_null(
-                both(
-                    "ngrams",
-                    "the word n-grams of the text: ngrams(N); after the aggregation \
-             pipe, the adjacent N-windows of the stream, full windows only",
-                ),
-                OnNull::Nothing,
-            ),
-            Check::Command,
-        ),
+        with_check(with_null(both("ngrams"), OnNull::Nothing), Check::Command),
         ListAnswer::Always,
     ),
-    scalar("levenshtein", "the edit distance to the operand"),
-    scalar(
-        "jaro_winkler",
-        "the Jaro–Winkler similarity to the operand, 0 to 1",
-    ),
-    with_null(
-        scalar(
-            "tokens",
-            "the corpus tier's tokens of the text as a list; tokens(word) the \
-         word class alone",
-        ),
-        OnNull::Nothing,
-    ),
-    scalar("casefold", "Unicode case folding (ß to ss, final sigma)"),
-    scalar(
-        "deaccent",
-        "the text without the accents of a language, its letters kept: \
-         deaccent(fr); bare, every combining mark off",
-    ),
+    scalar("levenshtein"),
+    scalar("jaro_winkler"),
+    with_null(scalar("tokens"), OnNull::Nothing),
+    scalar("casefold"),
+    scalar("deaccent"),
     // retired 2026-11-15 (the user: "Retire strip in 0.65"): it was
     // an alias of `deaccent`, kept one release on 2026-11-03.
     // Registered for its pointer alone, as `record` is.
-    scalar(
-        "strip",
-        "retired: deaccent without an operand removes every combining mark, and trim removes surrounding whitespace",
-    ),
-    scalar(
-        "stem",
-        "the Snowball stem under a language: stem(en), stem(ru), …",
-    ),
-    scalar(
-        "s",
-        "regex substitution: s/pattern/replacement/mods (mods from g, i, m, s, x)",
-    ),
-    with_null(
-        scalar(
-            "split",
-            "the pieces between a separator, or between whitespace with none",
-        ),
-        OnNull::Nothing,
-    ),
-    scalar("chars", "the characters of the text, as a list"),
-    scalar("substr", "the codepoints of a range: substr(a..b)"),
-    scalar("pad", "the text padded on the right to a width"),
-    scalar("lpad", "the text padded on the left to a width"),
-    scalar("rpad", "the text padded on the right to a width"),
-    scalar("repeat", "the text repeated N times"),
-    scalar("indent", "every line indented by N spaces"),
-    with_null(
-        scalar(
-            "sentences",
-            "the sentences of the text, under the session's bonds",
-        ),
-        OnNull::Nothing,
-    ),
-    with_null(
-        scalar("default", "the operand where the topic is null"),
-        OnNull::Keep,
-    ),
-    whole(with_check(
-        scalar(
-            "map",
-            "the body applied to every value one level deep — the cells of a table, the items of a list, \
-                 the fields of a record, each the topic of the body in turn — and the structure answered \
-                 with the results in place (a table re-types its columns); --to=:col, or a parenthesised \
-                 list of columns, restricts the mapping",
-        ),
-        Check::Command,
-    )),
+    scalar("strip"),
+    scalar("stem"),
+    scalar("s"),
+    with_null(scalar("split"), OnNull::Nothing),
+    scalar("chars"),
+    scalar("substr"),
+    scalar("pad"),
+    scalar("lpad"),
+    scalar("rpad"),
+    scalar("repeat"),
+    scalar("indent"),
+    with_null(scalar("sentences"), OnNull::Nothing),
+    with_null(scalar("default"), OnNull::Keep),
+    whole(with_check(scalar("map"), Check::Command)),
     // (`project` is retired at 0.42.0: the projection operator, see
     // `retired_command` in the parser)
     // Unicode, stress, transliteration, spelling.
-    scalar("nfc", "the text in Unicode NFC"),
-    scalar("nfd", "the text in Unicode NFD"),
-    scalar("vowels", "the vowel count of the word"),
-    scalar("stress", "the word with the stress mark on vowel N"),
-    scalar("stress_at", "the index of the stressed vowel"),
-    scalar("unstress", "the word without stress marks"),
-    scalar("accent", "the stress mark rendered in a style"),
-    scalar(
-        "translit",
-        "the text transliterated under a table: the script's ISO table by \
-         default; gost, scientific, bgn, passport, ala, slug, iso9-cyrl, \
-         gost-cyrl, uk, bg, be, kk, mn, sr-latn, sr-cyrl; elot, betacode; \
-         din31635, buckwalter, heb; ka; iast, hunterian; hepburn, pinyin, wade, \
-         rr, mr; de, mrz, ascii",
-    ),
-    scalar(
-        "modernize",
-        "historical orthography modernized under a table",
-    ),
-    scalar("gc", "the count of grapheme clusters"),
+    scalar("nfc"),
+    scalar("nfd"),
+    scalar("vowels"),
+    scalar("stress"),
+    scalar("stress_at"),
+    scalar("unstress"),
+    scalar("accent"),
+    scalar("translit"),
+    scalar("modernize"),
+    scalar("gc"),
     // Numbers.
-    with_check(
-        scalar(
-            "number",
-            "the numeric cast under a locale's conventions (number(fr) reads 1 234,56)",
-        ),
-        Check::Command,
-    ),
-    numeric(
-        scalar("round", "the number rounded to N digits"),
-        Takes::NumberOrQuantity,
-    ),
-    numeric(
-        scalar("floor", "the number rounded down"),
-        Takes::NumberOrQuantity,
-    ),
-    numeric(
-        scalar("ceil", "the number rounded up"),
-        Takes::NumberOrQuantity,
-    ),
-    numeric(scalar("abs", "the absolute value"), Takes::NumberOrQuantity),
-    numeric(scalar("neg", "the number negated"), Takes::NumberOrQuantity),
-    numeric(
-        scalar("factorial", "the factorial of a non-negative integer"),
-        Takes::CountTo20,
-    ),
+    with_check(scalar("number"), Check::Command),
+    numeric(scalar("round"), Takes::NumberOrQuantity),
+    numeric(scalar("floor"), Takes::NumberOrQuantity),
+    numeric(scalar("ceil"), Takes::NumberOrQuantity),
+    numeric(scalar("abs"), Takes::NumberOrQuantity),
+    numeric(scalar("neg"), Takes::NumberOrQuantity),
+    numeric(scalar("factorial"), Takes::CountTo20),
     // it reads no topic, null included: the pipe before it says how
     // many threads draw
     whole(with_null(
-        with_check(
-            scalar(
-                "rnd",
-                "a random float, integer of a range, or member of a list",
-            ),
-            Check::Command,
-        ),
+        with_check(scalar("rnd"), Check::Command),
         OnNull::Keep,
     )),
-    numeric(
-        scalar("choose", "the number of ways to choose K of the number"),
-        Takes::Count,
-    ),
+    numeric(scalar("choose"), Takes::Count),
     // null is false, and its negation true: `not` reads it
-    with_null(
-        scalar("not", "the negation of the value's truth"),
-        OnNull::Keep,
-    ),
-    numeric(scalar("log", "the natural logarithm"), Takes::Number),
-    numeric(scalar("log2", "the base-2 logarithm"), Takes::Number),
-    numeric(scalar("log10", "the base-10 logarithm"), Takes::Number),
-    numeric(scalar("exp", "e to the power of the number"), Takes::Number),
-    numeric(scalar("sqrt", "the square root"), Takes::Number),
-    numeric(
-        scalar("pow", "the number to the power of the operand"),
-        Takes::Number,
-    ),
-    scalar(
-        "loglik",
-        "the log-likelihood keyness of a count against a reference",
-    ),
-    scalar(
-        "chi2",
-        "the chi-squared keyness of a count against a reference",
-    ),
-    scalar("mi", "the mutual-information collocation measure"),
-    scalar("t_score", "the t-score collocation measure"),
-    scalar("log_dice", "the logDice collocation measure"),
-    scalar("dice", "the Dice coefficient of a collocation"),
-    scalar("haversine", "the great-circle distance to a point"),
-    scalar("quantity", "the text read as a quantity with a unit"),
-    scalar("convert", "the quantity converted to a unit"),
-    whole(scalar(
-        "exchange",
-        "the currency exchanged by a rates record",
-    )),
-    scalar(
-        "scale",
-        "the quantity in the prefix of its unit that brings the magnitude to one or more",
-    ),
-    scalar(
-        "dfmt",
-        "the duration as mixed span text, in a locale's designations with (LOCALE), or ISO-8601 with (iso)",
-    ),
-    scalar(
-        "unit",
-        "the written unit as unit text; with (U), the topic in U",
-    ),
-    scalar(
-        "magnitude",
-        "the number in the written unit; with (U), the number in U",
-    ),
-    whole(scalar(
-        "dimension",
-        "the dimension of a quantity over the base dimensions",
-    )),
+    with_null(scalar("not"), OnNull::Keep),
+    numeric(scalar("log"), Takes::Number),
+    numeric(scalar("log2"), Takes::Number),
+    numeric(scalar("log10"), Takes::Number),
+    numeric(scalar("exp"), Takes::Number),
+    numeric(scalar("sqrt"), Takes::Number),
+    numeric(scalar("pow"), Takes::Number),
+    scalar("loglik"),
+    scalar("chi2"),
+    scalar("mi"),
+    scalar("t_score"),
+    scalar("log_dice"),
+    scalar("dice"),
+    scalar("haversine"),
+    scalar("quantity"),
+    scalar("convert"),
+    whole(scalar("exchange")),
+    scalar("scale"),
+    scalar("dfmt"),
+    scalar("unit"),
+    scalar("magnitude"),
+    whole(scalar("dimension")),
     // The two readings of a table (spec: Command Libraries, "A
     // library value") and the reshapes that need no algorithm.
-    with_null(
-        both(
-            "@",
-            "the row reading: a library value as its rows, a record of lists as a list of records",
-        ),
-        OnNull::Nothing,
-    ),
-    both(
-        "%",
-        "the column reading: a library value as its columns, a list of records as a record of lists",
-    ),
-    both(
-        "transpose",
-        "a list of lists with its rows and columns exchanged",
-    ),
-    both(
-        "#",
-        "the table reading: a list of records as a frame, a list of lists as a headerless table, a list of values as a sample",
-    ),
-    with_null(
-        both(
-            "rows",
-            "the row reading of a table or a library value, as '| @'",
-        ),
-        OnNull::Nothing,
-    ),
-    both(
-        "columns",
-        "the column reading of a table or a library value, as '| %'",
-    ),
-    both(
-        "header",
-        "a table's header, the list of column names (null where the table has none)",
-    ),
-    both("dim", "a table's shape, @(rows; columns)"),
-    both(
-        "keys",
-        "a record's field names as a list, in order; a table's header",
-    ),
-    both(
-        "fields",
-        "the field projections of the topic as a list (:a): a record's fields, a table's columns, a node's core fields",
-    ),
-    both(
-        "values",
-        "a record's values as a list, in order; a table's rows as a headerless table, columns and types kept",
-    ),
-    with_null(
-        both(
-            "flatten",
-            "every nested list opened to any depth (flatten(n): n levels), scalars and nulls in order; a table's cells row by row",
-        ),
-        OnNull::Keep,
-    ),
-    with_null(
-        both(
-            "type",
-            "a table's column types, one word per column: boolean, integer, float, instant, duration, period, quantity, text",
-        ),
-        OnNull::Keep,
-    ),
-    both(
-        "[]",
-        "the bracket after a pipe: '@| [cond]' keeps the threads that hold ('| [cond]' is accepted), '@| [n]' and '@| [a..b]' select threads by ordinal; inside a value the bracket is written on it, 'v[n]', '#[a..b]'",
-    ),
-    both(
-        "cell",
-        "one cell of a table: cell(i; j), the row by ordinal, the column by ordinal or name",
-    ),
-    both("row-to-header", "the first row lifted into the header"),
-    both(
-        "header-to-row",
-        "the header lowered into the first row (as text), the table then headerless",
-    ),
-    both(
-        "pivot",
-        "long to wide: pivot(row; column; value) makes one record per row key with a field per column key",
-    ),
-    with_null(
-        both(
-            "melt",
-            "wide to long: melt(id; …) makes one record per other field, as name and value",
-        ),
-        OnNull::Nothing,
-    ),
+    with_null(both("@"), OnNull::Nothing),
+    both("%"),
+    both("transpose"),
+    both("#"),
+    with_null(both("rows"), OnNull::Nothing),
+    both("columns"),
+    both("header"),
+    both("dim"),
+    both("keys"),
+    both("fields"),
+    both("values"),
+    with_null(both("flatten"), OnNull::Keep),
+    with_null(both("type"), OnNull::Keep),
+    both("[]"),
+    both("cell"),
+    both("row-to-header"),
+    both("header-to-row"),
+    both("pivot"),
+    with_null(both("melt"), OnNull::Nothing),
     // Serializations.
-    with_null(
-        both("json", "the topic (per thread) or the context (@|) as JSON"),
-        OnNull::Keep,
-    ),
-    with_null(
-        both(
-            "jsonl",
-            "the topic (per thread) or the context (@|) as JSON Lines",
-        ),
-        OnNull::Keep,
-    ),
-    with_null(
-        both("kaiv", "the topic (per thread) or the context (@|) as kaiv"),
-        OnNull::Keep,
-    ),
-    whole(on_node(scalar("link", "the node's link address"))),
-    with_null(
-        scalar(
-            "graft",
-            "the text parsed as the notation named (json, yaml, xml, csv, …), under a reading (text:markdown, corpus:latex, koine:tei, code:rust) or as it declares itself; the thread then stands on the document's root",
-        ),
-        OnNull::Keep,
-    ),
-    whole(scalar("xml", "the node as XML")),
-    whole(scalar("markdown", "the node as Markdown")),
-    whole(scalar("html", "the node as HTML")),
-    whole(scalar("atrep", "the node as atrep text")),
-    whole(scalar("conllu", "the node as CoNLL-U")),
-    scalar("bibref", "the reference parsed into its fields"),
+    with_null(both("json"), OnNull::Keep),
+    with_null(both("jsonl"), OnNull::Keep),
+    with_null(both("kaiv"), OnNull::Keep),
+    whole(on_node(scalar("link"))),
+    with_null(scalar("graft"), OnNull::Keep),
+    whole(scalar("xml")),
+    whole(scalar("markdown")),
+    whole(scalar("html")),
+    whole(scalar("atrep")),
+    whole(scalar("conllu")),
+    scalar("bibref"),
     whole(with_check(
-        with_null(
-            scalar("record", "retired: the record is %(…)"),
-            OnNull::Keep,
-        ),
+        with_null(scalar("record"), OnNull::Keep),
         Check::Record,
     )),
     whole(with_check(
-        with_null(scalar("rec", "retired: the record is %(…)"), OnNull::Keep),
+        with_null(scalar("rec"), OnNull::Keep),
         Check::Record,
     )),
     // The temporal fragment.
-    scalar("datetime", "the instant read from text"),
-    scalar("epoch", "the instant as seconds since the epoch"),
-    scalar(
-        "truncate",
-        "the instant floored to a multiple of a fixed-length duration from the epoch",
-    ),
-    scalar("isoformat", "the instant in ISO 8601"),
-    scalar(
-        "offset",
-        "the offset the instant is written at, as text; with (O), the instant declared or displayed at O",
-    ),
-    scalar("year", "the instant's year"),
-    scalar("month", "the instant's month"),
-    scalar("day", "the instant's day of the month"),
-    scalar("hour", "the instant's hour"),
-    scalar("minute", "the instant's minute"),
-    scalar("second", "the instant's second"),
-    scalar("weekday", "the instant's day of the week"),
-    scalar("date", "the instant's calendar date"),
-    scalar("isodate", "the instant's date in ISO 8601"),
-    scalar("isomonth", "the instant's year and month in ISO 8601"),
-    scalar("isoweek", "the instant's ISO week"),
-    scalar("seconds", "the duration in seconds"),
-    scalar("minutes", "the duration in minutes"),
-    scalar("hours", "the duration in hours"),
-    scalar("days", "the duration in days"),
-    scalar(
-        "duration",
-        "the duration read from text, or from one instant to another with (FROM; TO)",
-    ),
-    scalar(
-        "calendar",
-        "the instant or period read in a calendar with (NAME); bare, the name of its reading",
-    ),
-    scalar(
-        "era",
-        "the era of the instant's calendar reading, as its CLDR code",
-    ),
-    scalar(
-        "strptime",
-        "the instant read under a format, a locale and a calendar",
-    ),
-    scalar(
-        "strftime",
-        "the instant written under a format and a locale",
-    ),
-    with_null(
-        scalar("timex", "the time expressions of the text"),
-        OnNull::Nothing,
-    ),
-    whole(scalar(
-        "time_anchor",
-        "the time expression resolved against an anchor",
-    )),
-    scalar("period", "the period a time expression denotes"),
-    scalar("grain", "the granularity of a time expression"),
+    scalar("datetime"),
+    scalar("epoch"),
+    scalar("truncate"),
+    scalar("isoformat"),
+    scalar("offset"),
+    scalar("year"),
+    scalar("month"),
+    scalar("day"),
+    scalar("hour"),
+    scalar("minute"),
+    scalar("second"),
+    scalar("weekday"),
+    scalar("date"),
+    scalar("isodate"),
+    scalar("isomonth"),
+    scalar("isoweek"),
+    scalar("seconds"),
+    scalar("minutes"),
+    scalar("hours"),
+    scalar("days"),
+    scalar("duration"),
+    scalar("calendar"),
+    scalar("era"),
+    scalar("strptime"),
+    scalar("strftime"),
+    with_null(scalar("timex"), OnNull::Nothing),
+    whole(scalar("time_anchor")),
+    scalar("period"),
+    scalar("grain"),
     // Encodings and the shell.
-    scalar("sha256", "the SHA-256 digest, hex"),
-    scalar("base64", "the text in base64"),
-    scalar("base64url", "the text in URL-safe base64"),
-    scalar("base32", "the text in base32"),
-    scalar("crockford32", "the text in Crockford base32"),
-    scalar("hex", "the text in hexadecimal"),
-    with_check(
-        scalar("decode", "the text decoded from a scheme"),
-        Check::Decode,
-    ),
+    scalar("sha256"),
+    scalar("base64"),
+    scalar("base64url"),
+    scalar("base32"),
+    scalar("crockford32"),
+    scalar("hex"),
+    with_check(scalar("decode"), Check::Decode),
     // (`sh(cmd)` is retired, 2026-11-02: the shell is the environment
     // mount `sh=shell:`, its programs the commands `sh:tr(…)`.)
     // Reductions.
-    reducing(
-        "count",
-        "how many; --values (-v) the non-null values alone, --nulls (-n) the nulls alone",
-    ),
-    by_column(reducing("sum", "the sum")),
-    reducing(
-        "any",
-        "true when any element is true (false on an empty list; null counts false)",
-    ),
-    reducing(
-        "all",
-        "true when every element is true (true on an empty list; null counts false)",
-    ),
-    by_column(reducing("prod", "the product")),
-    by_column(reducing("min", "the least")),
-    by_column(reducing("max", "the greatest")),
-    by_column(reducing("mean", "the arithmetic mean")),
-    reducing(
-        "describe",
-        "the summary statistics: count, mean, std, min, the quartiles, max",
-    ),
-    reducing(
-        "nulls",
-        "the count of null fields; on a table one count per row",
-    ),
+    reducing("count"),
+    by_column(reducing("sum")),
+    reducing("any"),
+    reducing("all"),
+    by_column(reducing("prod")),
+    by_column(reducing("min")),
+    by_column(reducing("max")),
+    by_column(reducing("mean")),
+    reducing("describe"),
+    reducing("nulls"),
     FnSpec {
-        ..scalar(
-            "session",
-            "the session's settings: --pretty=always|structures|off prints the results through pretty, --precision=n sets its digits; alone, the settings as a record",
-        )
+        ..scalar("session")
     },
-    whole(scalar(
-        "stack",
-        "the header's innermost level moved into the index",
-    )),
-    whole(scalar(
-        "unstack",
-        "the index's innermost level moved into the header",
-    )),
-    whole(scalar(
-        "autoindex",
-        "the implicit index made explicit: a column `index` of consecutive labels, one per row, prepended and named the index; --start=x where to begin (a number, a quantity, an instant), --step=d the step (1 for a number; required for a quantity of the start's dimension, a duration for an instant)",
-    )),
-    whole(scalar(
-        "autocast",
-        "the columns typed again from the cells present, by the rule of the build: every undeclared column, or the columns named (autocast(:a; :b)); a declared column stays as declared",
-    )),
-    whole(scalar(
-        "clean",
-        "a scraped table's text columns cleaned into values: cells trimmed, footnote marks dropped, the null words null (--null=list; the dashes, n/a, N/A, NA by default), a percent the quantity (12 % → 12_%, the percent unit), a scale suffix applied (330.5 k → 330500; M, G, bn), numbers read under --locale=\"tag\"; every text column, or the columns named (clean(:a; :b)); a text or a list of texts likewise",
-    )),
-    whole(scalar(
-        "correlate",
-        "the foreign-key join: the topic's rows with the operand table's columns appended where the topic's key (--on=:col, or its own index) matches the operand's index as = matches; the topic's order and index kept, an unmatched row keeping nulls (--inner drops it), a clashing title landing as title_2; a label repeated in the argument's index refuses unless --first-wins or --last-wins take one row or --many every one",
-    )),
-    by_column(reducing("median", "the median")),
-    by_column(reducing("percentile", "the Nth percentile")),
-    by_column(with_check(
-        reducing(
-            "std",
-            "the standard deviation (std(--sample) divides by n−1)",
-        ),
-        Check::Stat,
-    )),
-    by_column(with_check(
-        reducing("var", "the variance (n − 1 with --sample)"),
-        Check::Stat,
-    )),
-    reducing(
-        "entropy",
-        "the Shannon entropy, bits: of a stream of counts, or of the \
-         distribution of a stream of values",
-    ),
-    reducing("ttr", "the type-token ratio: distinct values over all"),
-    reducing(
-        "hapax",
-        "the values that occur once, in first-occurrence order",
-    ),
+    whole(scalar("stack")),
+    whole(scalar("unstack")),
+    whole(scalar("autoindex")),
+    whole(scalar("autocast")),
+    whole(scalar("clean")),
+    whole(scalar("correlate")),
+    by_column(reducing("median")),
+    by_column(reducing("percentile")),
+    by_column(with_check(reducing("std"), Check::Stat)),
+    by_column(with_check(reducing("var"), Check::Stat)),
+    reducing("entropy"),
+    reducing("ttr"),
+    reducing("hapax"),
     list(
-        with_check(
-            reducing(
-                "skipgrams",
-                "the n-grams with up to k skipped positions: skipgrams(n; k)",
-            ),
-            Check::Command,
-        ),
+        with_check(reducing("skipgrams"), Check::Command),
         ListAnswer::Always,
     ),
-    reducing(
-        "jaccard",
-        "the Jaccard similarity of the stream's distinct values to a list",
-    ),
-    reducing("yule_k", "Yule's K over a stream of counts"),
-    reducing(
-        "mtld",
-        "the measure of textual lexical diversity over tokens",
-    ),
+    reducing("jaccard"),
+    reducing("yule_k"),
+    reducing("mtld"),
     list(
-        with_check(
-            reducing("bigrams", "the adjacent pairs of the stream (ngrams(2))"),
-            Check::Command,
-        ),
+        with_check(reducing("bigrams"), Check::Command),
         ListAnswer::Always,
     ),
     list(
-        with_check(
-            reducing("trigrams", "the adjacent triples of the stream (ngrams(3))"),
-            Check::Command,
-        ),
+        with_check(reducing("trigrams"), Check::Command),
         ListAnswer::Always,
     ),
     list(
-        with_check(
-            reducing(
-                "frequencies",
-                "each distinct value with its count, most frequent first, as \
-                 records (value, n); frequencies(K) keeps the top K; --nulls (-n) adds a \
-                 row for the nulls",
-            ),
-            Check::Command,
-        ),
+        with_check(reducing("frequencies"), Check::Command),
         ListAnswer::Kept,
     ),
-    with_check(
-        reducing(
-            "bins",
-            "the numbers of the stream binned: n equal-width bins over min..max \
-             (10 unless given) as the table #(@(from; to; count)), the nulls a last row",
-        ),
-        Check::Command,
-    ),
-    with_check(
-        reducing(
-            "histogram",
-            "the stream drawn as bars, one text value: numbers in n equal-width \
-                 bins (10 unless given), other values one bar per distinct value, most \
-                 frequent first (n the most shown, the rest one 'other' bar), the nulls \
-                 last; --width (-w) the longest bar in cells (40)",
-        ),
-        Check::Command,
-    ),
+    with_check(reducing("bins"), Check::Command),
+    with_check(reducing("histogram"), Check::Command),
     list(
-        with_check(
-            reducing("combinations", "every combination of N threads"),
-            Check::Command,
-        ),
+        with_check(reducing("combinations"), Check::Command),
         ListAnswer::Always,
     ),
     list(
-        with_check(
-            reducing(
-                "permutations",
-                "every ordering of the threads, or of N of them",
-            ),
-            Check::Command,
-        ),
+        with_check(reducing("permutations"), Check::Command),
         ListAnswer::Always,
     ),
     list(
-        with_check(reducing("pairs", "every pair of threads"), Check::Command),
+        with_check(reducing("pairs"), Check::Command),
         ListAnswer::Always,
     ),
     list(
-        with_check(
-            reducing("sample", "N of the threads at random, in their order"),
-            Check::Command,
-        ),
+        with_check(reducing("sample"), Check::Command),
         ListAnswer::Always,
     ),
+    list(reducing("shuffle"), ListAnswer::Always),
     list(
-        reducing("shuffle", "the threads in a random order"),
+        with_check(reducing("triples"), Check::Command),
         ListAnswer::Always,
     ),
-    list(
-        with_check(
-            reducing("triples", "every triple of threads"),
-            Check::Command,
-        ),
-        ListAnswer::Always,
-    ),
-    list(
-        with_check(
-            reducing(
-                "sort",
-                "the threads sorted by value (sort(LOCALE), sort(-a) a tergo); --desc (-d) descending",
-            ),
-            Check::Keyed,
-        ),
-        ListAnswer::Kept,
-    ),
-    list(reducing("unique", "the distinct values"), ListAnswer::Kept),
-    list(
-        reducing("reverse", "the threads in reverse order"),
-        ListAnswer::Kept,
-    ),
-    list(
-        reducing("first", "the first N (one unless given)"),
-        ListAnswer::KeptByCount,
-    ),
-    list(
-        reducing("last", "the last N (one unless given)"),
-        ListAnswer::KeptByCount,
-    ),
-    reducing("join", "the values joined with a separator"),
+    list(with_check(reducing("sort"), Check::Keyed), ListAnswer::Kept),
+    list(reducing("unique"), ListAnswer::Kept),
+    list(reducing("reverse"), ListAnswer::Kept),
+    list(reducing("first"), ListAnswer::KeptByCount),
+    list(reducing("last"), ListAnswer::KeptByCount),
+    reducing("join"),
     // Associations.
-    assoc("corr", false, "Pearson correlation of two expressions"),
-    assoc(
-        "spearman",
-        false,
-        "Spearman rank correlation of two expressions",
-    ),
-    assoc("cosine", false, "cosine similarity of two expressions"),
-    assoc("delta", false, "Burrows's Delta between two expressions"),
-    assoc("dp", false, "Gries's deviation of proportions"),
-    assoc(
-        "kappa",
-        true,
-        "Cohen's kappa agreement of two label expressions",
-    ),
-    assoc(
-        "precision",
-        true,
-        "precision of a prediction against a truth",
-    ),
-    assoc("recall", true, "recall of a prediction against a truth"),
-    assoc("f1", true, "the F1 score of a prediction against a truth"),
+    assoc("corr", false),
+    assoc("spearman", false),
+    assoc("cosine", false),
+    assoc("delta", false),
+    assoc("dp", false),
+    assoc("kappa", true),
+    assoc("precision", true),
+    assoc("recall", true),
+    assoc("f1", true),
     // Whole-context commands.
-    context("ungroup", "the windows' members as the context again"),
-    with_check(
-        context(
-            "window",
-            "each thread with its neighbours: window(-2..0), window(3)",
-        ),
-        Check::Command,
-    ),
+    // (`ungroup` and `window` are retired: registered for their
+    // rows of the inventory, refused through the retired table)
+    context("ungroup"),
+    context("window"),
     with_check(
         // after `|` the value form: a list's items, a record's or an
         // indexed table's values moved, the keys and labels kept
         FnSpec {
             scalar: true,
-            ..context("shift", "each thread's value from N threads back")
+            ..context("shift")
         },
         Check::Command,
     ),
+    with_check(context("zscore"), Check::Command),
+    with_check(context("outline"), Check::Command),
+    with_check(context("timeline"), Check::Command),
+    with_check(on_node(context("edges")), Check::Command),
+    with_check(on_node(context("nodes")), Check::Command),
     with_check(
-        context("zscore", "each value standardized over the context"),
+        // threads in, threads out: the inventory's thread command,
+        // which reads the context as a context command does
+        kind(on_node(context("collapse")), Kind::Thread),
         Check::Command,
     ),
     with_check(
-        context("outline", "the context as a nested outline"),
+        // `tree` draws the context on `@|` and each thread's node on
+        // `|` (ruling 2026-11-11): a context command still, no
+        // renderer the tool takes off
+        kind(on_node(rendering("tree")), Kind::Context),
         Check::Command,
     ),
-    with_check(
-        context("timeline", "the context ordered on its time anchors"),
-        Check::Command,
-    ),
-    with_check(
-        on_node(context(
-            "edges",
-            "the edges among the context's nodes as a table, the induced subgraph: source, target, label, directed and the edge's properties; operand the collecting step, edges(->road), edges(<-road), edges(--road), edges(~*), bare edges = edges(->*); --weight=UNIT (-w) adds the weight of the unit's dimension",
-        )),
-        Check::Command,
-    ),
-    with_check(
-        on_node(context(
-            "nodes",
-            "the context's nodes as a table: node, name, kind",
-        )),
-        Check::Command,
-    ),
-    with_check(
-        on_node(context(
-            "collapse",
-            "one thread per distinct node among the context's threads, in order of first arrival: @- the union of their arriving edges, the capsa gathered (equal regulae once, differing ones as lists); collapse(-e) one thread per node and arriving edge",
-        )),
-        Check::Command,
-    ),
-    with_check(
-        on_node(rendering(
-            "tree",
-            "the context drawn as a tree, the mount root on top, each node a starting point with its subtree and its crosslinks; after a plain pipe each thread's node drawn as its own tree, the drawing the thread's topic; operands: column expressions; --depth=n (-d=n) the depth; switches --kind (-k), --traits (-t), --props (-p), --record (-r); --sample=n (-s=n) draws the first n children of every node that has more",
-        )),
-        Check::Command,
-    ),
-    with_check(
-        context(
-            "threads",
-            "the context's thread tree drawn as text, the lineage the run records when the query holds the command: every step of the expanded query a level printed as its text, a thread's line its cursor after the step as ($$_; $_), the forks children box-drawn as tree draws, alike threads merging marked (N merged) / ⤴ merged, every aggregation pipe or fold a paragraph of its own with its answers as children; --depth=n (-d=n) the steps drawn within a paragraph; --capsa (-c) every leaf's capsa after its cursor",
-        ),
-        Check::Command,
-    ),
-    with_check(
-        rendering(
-            "csv",
-            "the records as CSV (closing: the tool renders it); after a table value, the table as CSV",
-        ),
-        Check::Command,
-    ),
+    with_check(context("threads"), Check::Command),
+    with_check(rendering("csv"), Check::Command),
     with_check(
         FnSpec {
-            ..rendering(
-                "pretty",
-                "the records as an aligned table (closing: the tool renders it); after a value, the value pretty-printed: a table the grid, a record one field per line, a list one item per line; a float with at most six digits after the point (-p=n sets them), numeric columns right-aligned",
-            )
+            ..rendering("pretty")
         },
         Check::Command,
     ),
-    context(
-        "encoding",
-        "the output encoding (closing: the tool applies it)",
-    ),
-    both(
-        "copy",
-        "the output to the clipboard instead of the screen, exactly as it would have printed, on either pipe (closing: the tool applies it and says what it copied)",
-    ),
+    context("encoding"),
+    both("copy"),
     // Keyed aggregates.
-    keyed(
-        "sort_by",
-        "the threads sorted by keys; --desc (-d) descending",
-    ),
-    keyed("unique_by", "the first thread per distinct key"),
-    keyed("min_by", "the thread with the least key"),
-    keyed("max_by", "the thread with the greatest key"),
-    keyed("top", "the N threads with the greatest key"),
-    keyed("bottom", "the N threads with the least key"),
+    keyed("sort_by"),
+    keyed("unique_by"),
+    keyed("min_by"),
+    keyed("max_by"),
+    keyed("top"),
+    keyed("bottom"),
 ];
 
 /// The canonical name of a command written by an alias, the name
@@ -1098,6 +779,19 @@ pub fn canonical(name: &str) -> &str {
     crate::syntax::man::alias_of(name).unwrap_or(name)
 }
 
+/// Whether a command takes a range operand, `a..b`: `window`'s span,
+/// `substr`'s, a rank range on the commands that select by rank, the
+/// range `rnd` draws an integer of. A bound of it may be computed,
+/// in parentheses as a bound of a range in brackets is (the rule of
+/// 2026-11-24, "every operand that takes a number takes an
+/// expression"): `substr(..(n))`, `substr(2..(n))`, `substr((n)..)`.
+pub fn range_operand(name: &str) -> bool {
+    matches!(
+        name,
+        "substr" | "frequencies" | "top" | "bottom" | "first" | "last" | "rnd"
+    )
+}
+
 /// The registered command called `name`; an alias answers with its
 /// command's entry.
 /// Whether the operand at `place` (among a call's positional
@@ -1111,9 +805,9 @@ pub fn canonical(name: &str) -> &str {
 /// operands on its thread, and `--of` is read on each item.)
 pub fn value_operand(name: &str, place: usize) -> bool {
     match name {
-        "first" | "last" | "top" | "bottom" | "shift" | "window" | "sample" | "frequencies"
-        | "bins" | "histogram" | "percentile" | "ngrams" | "combinations" | "permutations"
-        | "join" | "mtld" | "flatten" | "jaccard" => place == 0,
+        "first" | "last" | "top" | "bottom" | "shift" | "sample" | "frequencies" | "bins"
+        | "histogram" | "percentile" | "ngrams" | "combinations" | "permutations" | "join"
+        | "mtld" | "flatten" | "jaccard" => place == 0,
         "skipgrams" | "cell" => place <= 1,
         _ => false,
     }
@@ -1180,9 +874,9 @@ pub fn count_option(command: &str, written: &str) -> bool {
 /// value named.
 pub fn integer_operand(name: &str, place: usize) -> bool {
     match name {
-        "first" | "last" | "top" | "bottom" | "shift" | "window" | "sample" | "frequencies"
-        | "bins" | "histogram" | "ngrams" | "combinations" | "permutations" | "flatten" | "pad"
-        | "lpad" | "rpad" | "repeat" | "indent" | "round" | "stress" | "choose" => place == 0,
+        "first" | "last" | "top" | "bottom" | "shift" | "sample" | "frequencies" | "bins"
+        | "histogram" | "ngrams" | "combinations" | "permutations" | "flatten" | "pad" | "lpad"
+        | "rpad" | "repeat" | "indent" | "round" | "stress" | "choose" => place == 0,
         "skipgrams" | "cell" => place <= 1,
         _ => false,
     }
@@ -1252,7 +946,6 @@ mod tests {
         for s in SPECS {
             assert!(seen.insert(s.name), "{} registered twice", s.name);
             assert!(s.scalar || s.agg.is_some(), "{} stands nowhere", s.name);
-            assert!(!s.doc.is_empty(), "{} has no doc", s.name);
         }
         // an alias is no entry of its own and names one command
         for s in SPECS {
@@ -1267,6 +960,58 @@ mod tests {
         }
         assert_eq!(canonical("mean"), "mean");
         assert_eq!(canonical("no-such-word"), "no-such-word");
+    }
+
+    /// Every command has its one line, the inventory's or a retired
+    /// command's pointer: the registry holds none of its own. A
+    /// command registered with no row in the vendored inventory
+    /// would be listed with an empty line.
+    #[test]
+    fn every_command_has_its_line() {
+        for s in SPECS {
+            // `session` heads a query and rides no pipe: it is
+            // registered for its options' sake and not listed
+            if s.name == "session" && doc(s.name).is_none() {
+                continue;
+            }
+            assert!(
+                doc(s.name).is_some_and(|line| !line.is_empty()),
+                "{} has no line: no row in commands.tsv and no pointer in RETIRED",
+                s.name
+            );
+        }
+        // a retired command is named once, and its pointer says so
+        let mut seen = std::collections::HashSet::new();
+        for (name, pointer) in RETIRED {
+            assert!(seen.insert(name), "{name} retired twice");
+            assert!(pointer.contains("is retired: "), "{name}: {pointer}");
+            assert_eq!(doc(name), Some(*pointer));
+            // and it is no advice for a mistyped word
+            assert!(!nearest(name, false).contains(name), "{name} is advised");
+        }
+    }
+
+    /// The kind is the constructor's, and the inventory's word where
+    /// the vendored row has one: the listing (`qua --commands`) is
+    /// held to the inventory by the lang gate, and the same holds
+    /// here without a binary.
+    #[test]
+    fn the_kind_is_the_inventorys() {
+        for s in SPECS {
+            if retired(s.name).is_some() {
+                continue;
+            }
+            let Some(row) = crate::syntax::man::row(s.name) else {
+                continue;
+            };
+            // an expression function's row (`pipes` is `expr`) is no
+            // pipeline command's: the name is registered for another
+            // reason, as the lang gate has it
+            if row.pipes == "expr" {
+                continue;
+            }
+            assert_eq!(s.kind.word(), row.kind, "{}", s.name);
+        }
     }
 
     #[test]
@@ -1356,7 +1101,7 @@ pub fn nearest(word: &str, agg_only: bool) -> Vec<&'static str> {
         .iter()
         .filter(|s| !agg_only || s.agg.is_some())
         // a retired command is no advice (`recc` was told `rec`)
-        .filter(|s| !s.doc.starts_with("retired:"))
+        .filter(|s| retired(s.name).is_none())
         .flat_map(with_aliases)
         // (the sigil commands, `@`, `%`, `#`, `[]`, are no words)
         .filter(|name| name.chars().any(char::is_alphabetic))

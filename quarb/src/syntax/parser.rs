@@ -127,6 +127,7 @@ pub fn parse_with_data_spanned(
         crate::syntax::quantifiers::check(&q).map_err(QuarbError::parse)?;
         crate::syntax::written_lists::check(&q).map_err(QuarbError::parse)?;
         crate::syntax::local_ordinal::check(&q).map_err(QuarbError::parse)?;
+        crate::syntax::metadata_step::check(&q).map_err(QuarbError::parse)?;
         Ok(q)
     });
     match (out, spans) {
@@ -311,6 +312,10 @@ struct Def {
     /// a join condition admits it, anywhere else the invocation is
     /// the parse error.
     uses_driver: bool,
+    /// The body holds a private binder (`.&t`): each splice names it
+    /// afresh. A body without one is spliced as it always was, with
+    /// no walk of its own.
+    private: bool,
     /// The unit operands the body spells (`convert(U)`, `unit(U)`,
     /// `magnitude(U)`: the command and the operand), when the body
     /// parsed without a dataset to judge them by (a definitions
@@ -350,6 +355,16 @@ fn reg_ref(rest: &str) -> Result<RegRef> {
         {
             return Ok(RegRef::Index(n));
         }
+    } else if let Some(private) = rest.strip_prefix(crate::syntax::ast::PRIVATE) {
+        // `$.&t` — the read of a private binder (ruling 2026-11-25),
+        // its sigil read into the name by the lexer
+        if private.chars().next().is_some_and(|c| c.is_alphabetic())
+            && private
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        {
+            return Ok(RegRef::Named(rest.to_string()));
+        }
     } else if rest
         .chars()
         .next()
@@ -359,6 +374,22 @@ fn reg_ref(rest: &str) -> Result<RegRef> {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
     {
         return Ok(RegRef::Named(rest.to_string()));
+    }
+    // `$.y0..1803`: the name runs on through the dots, so a range
+    // that starts at a regula takes the read in parentheses
+    if let Some((name, to)) = rest.split_once("..")
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(QuarbError::parse(format!(
+            "'$.{rest}' is no capsa read: a name runs on through its dots, so a range that \
+             starts at a regula takes the read in parentheses, '($.{name})..{to}'"
+        )));
     }
     Err(QuarbError::parse(format!(
         "'$.{rest}' is no capsa read: '$.' is the latest value regula, '$.N' the N-th, \
@@ -538,9 +569,18 @@ fn lp_in_command(c: &Command) -> Option<String> {
         Command::Expr(e)
         | Command::AggExpr(e)
         | Command::ExprPush { expr: e, .. }
-        | Command::AggPush { body: e, .. } => lp_in_operand(e),
+        | Command::AggPush {
+            body: e,
+            window: None,
+            ..
+        } => lp_in_operand(e),
+        Command::AggPush {
+            body: e,
+            window: Some(w),
+            ..
+        } => lp_in_operand(e).or_else(|| w.cond.as_ref().and_then(lp_in_pred)),
         Command::Subcontext { body, .. } => leftover_param(body),
-        Command::Iterate(inner)
+        Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
         | Command::Fold { command: inner, .. } => lp_in_command(inner),
@@ -620,9 +660,11 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         Operand::Lit(Value::Quarq(q)) => leftover_in_commands(&q.body)
             .or_else(|| q.holes.iter().find_map(|h| lp_in_operand(&h.expr))),
         Operand::Hole(h) => lp_in_operand(&h.expr),
-        Operand::Piped { expr, commands } => {
-            lp_in_operand(expr).or_else(|| leftover_in_commands(commands))
-        }
+        Operand::Piped { expr, commands }
+        | Operand::RelRead {
+            rel: expr,
+            reads: commands,
+        } => lp_in_operand(expr).or_else(|| leftover_in_commands(commands)),
         Operand::Rel { steps, anchor, .. } => {
             let anchor = match anchor {
                 Anchor::Id(op) => lp_in_operand(op),
@@ -638,8 +680,11 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
             .or_else(|| lp_in_index(rows))
             .or_else(|| cols.as_ref().and_then(lp_in_index)),
         Operand::Neg(i)
+        | Operand::Not(i, _)
+        | Operand::Doubled { inner: i, .. }
         | Operand::Desc(i)
         | Operand::Gathered(i)
+        | Operand::Deref(i)
         | Operand::Spread(i)
         | Operand::Invoking(i)
         | Operand::Position(i)
@@ -648,7 +693,7 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         | Operand::Field { base, .. }
         | Operand::ValueMeta { base, .. } => lp_in_operand(base),
         Operand::Projected { base, shape } => lp_in_operand(base).or_else(|| match shape {
-            ProjShape::Value(v) => lp_in_operand(v),
+            ProjShape::Value(v) | ProjShape::Key { key: v, .. } => lp_in_operand(v),
             ProjShape::Columns { items, index, .. } => items
                 .iter()
                 .find_map(|(_, item)| lp_in_operand(item))
@@ -656,7 +701,8 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         }),
         Operand::Typed { inner, .. }
         | Operand::InUnit { inner, .. }
-        | Operand::InOffset { inner, .. } => lp_in_operand(inner),
+        | Operand::InOffset { inner, .. }
+        | Operand::InType { inner, .. } => lp_in_operand(inner),
         Operand::List(items) => items.iter().find_map(lp_in_operand),
         Operand::Row(items) => items.iter().find_map(|(_, e)| lp_in_operand(e)),
         Operand::Cond { cond, then, other } => lp_in_pred(cond)
@@ -759,10 +805,26 @@ fn rename_in_query(q: &mut Query, f: &mut dyn FnMut(&str) -> String) {
     rename_in_commands(&mut q.pipeline, f);
 }
 
-fn rename_in_branch(b: &mut Branch, f: &mut dyn FnMut(&str) -> String) {
-    if let Anchor::Id(op) = &mut b.anchor {
-        rename_in_operand(op, f);
+/// An anchor's part in the renaming: the name a mark is read under
+/// goes with its binder (`$$.m`, `((@m))`). It did not: a template's
+/// own mark was renamed at the graft and its read left as written,
+/// so `q(| .m | /title | $$.m::year)` in a macro was "no push '.m'
+/// before this point; the regulae are .m·1" (found 2026-11-25,
+/// building the private mark, which is read the same way).
+fn rename_anchor(a: &mut Anchor, f: &mut dyn FnMut(&str) -> String) {
+    match a {
+        Anchor::Id(op) => rename_in_operand(op, f),
+        Anchor::Mark(n) | Anchor::MarksNamed(n) => {
+            if crate::syntax::ast::name_hole(n).is_none() {
+                *n = f(n);
+            }
+        }
+        _ => {}
     }
+}
+
+fn rename_in_branch(b: &mut Branch, f: &mut dyn FnMut(&str) -> String) {
+    rename_anchor(&mut b.anchor, f);
     for e in &mut b.steps {
         rename_in_elem(e, f);
     }
@@ -784,8 +846,23 @@ fn rename_name(n: &mut Option<String>, f: &mut dyn FnMut(&str) -> String) {
     if let Some(n) = n
         && crate::syntax::ast::name_hole(n).is_none()
     {
-        *n = f(n);
+        *n = binder(n, f);
     }
+}
+
+thread_local! {
+    /// Whether the name a renaming closure is being handed is a
+    /// binder's: a push's, a mark's, an attaching push's. A recall's
+    /// name is handed with this unset.
+    static AT_BINDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f` over a binder's name, told as one ([`AT_BINDER`]).
+fn binder(name: &str, f: &mut dyn FnMut(&str) -> String) -> String {
+    AT_BINDER.with(|b| b.set(true));
+    let named = f(name);
+    AT_BINDER.with(|b| b.set(false));
+    named
 }
 
 fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
@@ -793,7 +870,7 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
         Command::Push(name) => rename_name(name, f),
         Command::SessionPush(name) => {
             if crate::syntax::ast::name_hole(name).is_none() {
-                *name = f(name);
+                *name = binder(name, f);
             }
         }
         Command::Subcontext { name, body } => {
@@ -806,15 +883,22 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
         }
         // the selector's regulae with the push: a template folds by
         // its own binder (`q(| .g($col) @|{.g} count)` was "no push
-        // '.g' before this point", the binder renamed and the
+        // '.g' in the query", the binder renamed and the
         // selector not)
         Command::AggPush {
-            name, body, regs, ..
+            name,
+            body,
+            regs,
+            window,
+            ..
         } => {
             rename_name(name, f);
             rename_in_operand(body, f);
             for r in regs {
                 rename_reg(r, f);
+            }
+            if let Some(cond) = window.as_mut().and_then(|w| w.cond.as_mut()) {
+                rename_in_pred(cond, f);
             }
         }
         Command::RecordPush { name, call, .. } => {
@@ -838,7 +922,7 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
         // `@| [$.k]`
         Command::Select(Predicate::Computed(o)) => rename_in_operand(o, f),
         Command::Nav(b) => rename_in_branch(b, f),
-        Command::Iterate(inner) | Command::Repeat { command: inner, .. } => {
+        Command::MapPipe(inner) | Command::Repeat { command: inner, .. } => {
             rename_in_command(inner, f)
         }
         Command::Fold { regs, command } => {
@@ -970,9 +1054,7 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
         }
         Operand::Hole(h) => rename_in_operand(&mut h.expr, f),
         Operand::Rel { steps, anchor, .. } => {
-            if let Anchor::Id(op) = anchor {
-                rename_in_operand(op, f);
-            }
+            rename_anchor(anchor, f);
             for e in steps {
                 rename_in_elem(e, f);
             }
@@ -994,15 +1076,19 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
             }
         }
         Operand::Neg(i)
+        | Operand::Not(i, _)
+        | Operand::Doubled { inner: i, .. }
         | Operand::Desc(i)
         | Operand::Gathered(i)
+        | Operand::Deref(i)
         | Operand::Spread(i)
         | Operand::Invoking(i)
         | Operand::Position(i)
         | Operand::Driver(i)
         | Operand::Typed { inner: i, .. }
         | Operand::InUnit { inner: i, .. }
-        | Operand::InOffset { inner: i, .. } => rename_in_operand(i, f),
+        | Operand::InOffset { inner: i, .. }
+        | Operand::InType { inner: i, .. } => rename_in_operand(i, f),
         Operand::Through { base, .. }
         | Operand::Field { base, .. }
         | Operand::ValueMeta { base, .. } => rename_in_operand(base, f),
@@ -1024,7 +1110,7 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
         Operand::Projected { base, shape } => {
             rename_in_operand(base, f);
             match shape {
-                ProjShape::Value(v) => rename_in_operand(v, f),
+                ProjShape::Value(v) | ProjShape::Key { key: v, .. } => rename_in_operand(v, f),
                 ProjShape::Columns { items, index, .. } => {
                     for (_, item) in items {
                         rename_in_operand(item, f);
@@ -1051,7 +1137,11 @@ fn rename_in_operand(o: &mut Operand, f: &mut dyn FnMut(&str) -> String) {
                 rename_in_operand(bound, f);
             }
         }
-        Operand::Piped { expr, commands } => {
+        Operand::Piped { expr, commands }
+        | Operand::RelRead {
+            rel: expr,
+            reads: commands,
+        } => {
             rename_in_operand(expr, f);
             rename_in_commands(commands, f);
         }
@@ -1128,12 +1218,20 @@ struct Parser<'a> {
     /// wildcard; outside, it stays a literal name. Predicates reset
     /// the scope (their operand paths are not pattern content).
     pattern_depth: usize,
+    /// The name of the step being read, where it is an interpolated
+    /// text (`/"${.k}"`): the condition `finish_step` gives the step
+    /// in its place.
+    computed_step_name: Option<Operand>,
     /// How many predicates enclose the current position. Inside one,
     /// reverse resolution (`<--`) is refused: it walks the whole arbor
     /// per candidate node, so the spec restricts a predicate's nested
     /// paths to descending navigation and outgoing edges (`<-` — an
     /// adapter-indexed backlink — is allowed).
     predicate_depth: usize,
+    /// Whether `&::n`, the dereferenced projection, may stand where
+    /// the parser is: reading an ordinal in a value's brackets, and
+    /// in no bracket written inside that reading.
+    deref_stands: bool,
     /// What the pipe item being read follows, as a bracket would be
     /// written on it without the pipe (`#`, `sort_by(:Year; --desc)`,
     /// `::tags`): the refusal of a retired piped bracket names the
@@ -1152,6 +1250,14 @@ struct Parser<'a> {
     /// at a step: a predicate fragment's definition reads it, and
     /// takes the bracket by the value's reading.
     short_refused: Option<String>,
+    /// The operands being read are a command's that takes a range
+    /// ([`range_operand`](crate::syntax::registry::range_operand)):
+    /// a bound of the range may be computed, `substr(..(n))`.
+    range_operands: bool,
+    /// The `..` token after which such an operand's range may end
+    /// open, `substr((n)..)`: a range value needs its end anywhere
+    /// else outside brackets.
+    open_end_at: Option<usize>,
     /// How many correlations enclose the cursor: `$$0` names the
     /// driver only inside a join condition.
     correlation_depth: usize,
@@ -1227,6 +1333,22 @@ struct Parser<'a> {
     /// The expansions this parser grafted structurally, numbering
     /// the fresh names of each.
     expansions: std::cell::Cell<usize>,
+    /// How deep the parse stands in quarq literals: a private binder
+    /// takes its fresh name where the OUTERMOST literal closes, so a
+    /// nested quarq reads the outer's (ruling 2026-11-25).
+    quarq_depth: usize,
+    /// Whether the tokens hold a private binder at all (`.&t`, a
+    /// read, a mark): the walks that name one or refuse one run only
+    /// then. An ordinary query pays nothing for them, and a long
+    /// flat expression is not walked to its depth a second time (`=
+    /// 1 + 1 + …` overflowed the stack in the refusal's probe).
+    private_seen: bool,
+    /// The property pushes the selector just read holds
+    /// (`@|{.::name}`, ruling 2026-11-26): each is made on every
+    /// thread before the command the selector stands on, so the
+    /// reader of that command places them first
+    /// ([`Parser::selector_pushes_first`]).
+    selector_pushes: Vec<(String, String)>,
 }
 
 /// Nesting depth past which parsing refuses (see
@@ -1512,7 +1634,7 @@ pub(crate) fn command_mode_out(command: &Command, cur: PipeMode) -> PipeMode {
         | Command::Recall(_)
         | Command::RecordWith(_)
         | Command::Spread { .. }
-        | Command::Iterate(_) => PipeMode::Value,
+        | Command::MapPipe(_) => PipeMode::Value,
         Command::Repeat { command, .. }
         | Command::Attach { command, .. }
         | Command::Fold { command, .. } => command_mode_out(command, cur),
@@ -1566,11 +1688,15 @@ impl<'a> Parser<'a> {
             def_params: Vec::new(),
             expander,
             pattern_depth: 0,
+            computed_step_name: None,
             predicate_depth: 0,
+            deref_stands: false,
             before_pipe: None,
             head_base: None,
             short_side: Vec::new(),
             short_refused: None,
+            range_operands: false,
+            open_end_at: None,
             correlation_depth: 0,
             in_def_body: false,
             body_uses_driver: false,
@@ -1589,6 +1715,9 @@ impl<'a> Parser<'a> {
             hole_sites: Vec::new(),
             in_macro_body: false,
             expansions: std::cell::Cell::new(0),
+            quarq_depth: 0,
+            private_seen: toks.iter().any(private_token),
+            selector_pushes: Vec::new(),
         }
     }
 
@@ -1661,6 +1790,21 @@ impl Parser<'_> {
             ));
         }
         if let Some(tok) = self.peek() {
+            // `@.[..2]`: the capsa's list takes no bracket of its own
+            // (the review of 2026-11-26, B15)
+            if matches!(tok, Token::LBracket) && self.pos >= 2 {
+                let before: String = self.toks[self.pos - 2..self.pos]
+                    .iter()
+                    .map(|t| t.written().trim_matches('\'').to_string())
+                    .collect();
+                if before.ends_with("@.") {
+                    return Err(QuarbError::parse(
+                        "'@.[' is no slice: the capsa's list is sliced in parentheses, \
+                         '(@.)[..2]' (a regula and a property slice as written, '$.r[..2]', \
+                         '::tags[..2]')",
+                    ));
+                }
+            }
             // `:name` spaced after a path: a core field glues to
             // its step.
             if matches!(tok, Token::Field)
@@ -1702,6 +1846,9 @@ impl Parser<'_> {
             )));
         }
         validate_correlation_refs(&query)?;
+        if self.private_seen {
+            refuse_private_outside(&query)?;
+        }
         refuse_unmade_names(&query)?;
         self.sweep_captures(&query)?;
         Ok(query)
@@ -1828,6 +1975,34 @@ impl Parser<'_> {
         // (`::tags[1]`, a bracket after the projection, is read the
         // same way, ruling 2026-11-21: `| $_[1]` on the projected
         // value.)
+        // A TRAIT glued to the closing projection, `/row::age<int>`,
+        // `/row::took<_h>` (ruling 2026-11-29): the projection read
+        // under the trait, which is the read `| ::age<int>` makes.
+        // A branch alone is parsed to exactly that, the projection
+        // moved off the path into the read, so the canonical text is
+        // one that reads back (`/row | ::age<int>`) and a planner
+        // meets the form it knows. (Held as a read of the topic it
+        // printed `/row::age | $_<int>`, which is no query: a trait
+        // on a held value is refused or only converts.) In a union
+        // the branches share one pipeline, so each keeps the read as
+        // its own and prints it on its projection.
+        if chains.iter().any(|c| trait_read(c.first()).is_some()) {
+            match (branches.as_mut_slice(), chains.as_mut_slice()) {
+                ([b], [chain]) if b.projection.is_some() => {
+                    if let Some(piped) = trait_read(chain.first())
+                        .and_then(|read| piped_trait_read(read, b.projection.clone()))
+                    {
+                        b.projection = None;
+                        chain[0] = Command::Expr(piped);
+                    }
+                }
+                _ => {
+                    for (b, own) in branches.iter_mut().zip(std::mem::take(&mut chains)) {
+                        b.fields = own;
+                    }
+                }
+            }
+        }
         if let Some(fields) = chains.iter().find(|c| !c.is_empty()).cloned() {
             let text = |c: &[Command]| -> Vec<String> {
                 c.iter().map(crate::syntax::unparse::command).collect()
@@ -2002,6 +2177,7 @@ impl Parser<'_> {
                         anchor: Anchor::Root,
                         fields: Vec::new(),
                     });
+                    pipeline.extend(self.selector_pushes_first()?);
                     pipeline.push(command);
                     return Ok(());
                 }
@@ -2011,7 +2187,7 @@ impl Parser<'_> {
             // a `||` after the operand is the union the head refuses
             // `= !true` — a negation opens a condition at the head
             // as it does after a pipe (ruling 2026-11-15)
-            let mut expr = if matches!(self.peek(), Some(Token::Bang)) {
+            let mut expr = if self.negation_ahead() {
                 self.negated_head()?
             } else {
                 let left = self.additive()?;
@@ -2023,17 +2199,49 @@ impl Parser<'_> {
                 }
                 self.expr_head_from(left)?
             };
-            // the head has no cursor: a bare projection there, of
-            // any rung, is a projector (draft 166), so
-            // `= %(::Name; ::Fare)` stores two property projections
+            // NO BARE READ IN A HEAD (the user's ruling of
+            // 2026-11-28, relayed by lang: "= can only start a query
+            // (no navigation), therefore there is nothing to project
+            // from, the position is null"; "no projectors unless you
+            // construct a record or a table then project it
+            // downstream a pipe"). The head opens one thread with no
+            // position (ruling 2026-11-06), and only the lone read
+            // was refused then: under an operator the read became a
+            // projector and the arithmetic null (`= ::n + 1`), a
+            // constructor held it (`= %(::Name; ::Fare)`), and a
+            // command's input or a comparison read the root's own
+            // property. All are refused where the head itself would
+            // read them. A quarq keeps a projector (`q(::lang)`); a
+            // path with a step or an anchor is a subquery and reads
+            // what it reaches; a command's key and an option's
+            // expression are the command's.
+            //
+            // WHO JUDGES. A run's parse does, and a definition's
+            // body, which the user wrote (`def &t: = upper(::title);`
+            // is refused where it is defined, a model's too). Where
+            // the run supplies a topic (the calculator's piped
+            // input) `$_` denotes it and is let through alone: a
+            // projection is refused there as elsewhere, a text on
+            // the input being no node and no record. Any other
+            // parse that is no run's judges nothing: a printed
+            // query is read back there, and the tree does not tell
+            // `= expr` from `^ | expr` (`^ | ::title` prints
+            // `= ::title`).
+            let supplied = HEAD_TOPIC.with(|c| c.get());
+            let no_topic = supplied == Some(false);
+            if (supplied.is_some() || self.in_def_body)
+                && let Some(read) = bare_read_in_head(&expr, no_topic)
+            {
+                return Err(QuarbError::parse(format!(
+                    "'{read}': the expression head stands on no node and holds no topic \
+                     yet: nothing to project from — write the path ('= /html::lang'), read \
+                     after a pipe ('= %(a = 1; b = 2) | :a'), or keep a projector in a quarq \
+                     ('q(::lang)')"
+                )));
+            }
+            // (in a parse that is no run's, the reads become
+            // projectors as before)
             head_projections(&mut expr);
-            // The head opens one thread with no position and the
-            // expression's value as its topic (ruling 2026-11-06): a
-            // bare read there — `= ::lang`, `= :name`, `= $_` — has
-            // nothing to project from, and a projector is an operand
-            // of the commands that take it, never a value of its own.
-            // A runner that pipes a topic into the head (the calculator's
-            // stdin) gives the bare read something to read: admitted.
             let refuse_bare = HEAD_TOPIC.with(|c| c.get()) == Some(false);
             if bare_read_at_head(&expr) && refuse_bare {
                 return Err(QuarbError::parse(
@@ -2130,9 +2338,15 @@ impl Parser<'_> {
             // `//x:%(:props...)`, `//x:$.cols` — the projection
             // operator on a path at the query head: the path is the
             // operand, the query an expression head on each node.
-            if branches.is_empty() && matches!(self.peek(), Some(Token::ProjectColon)) {
-                self.pos += 1;
-                let shape = self.project_shape()?;
+            if branches.is_empty()
+                && (matches!(self.peek(), Some(Token::ProjectColon)) || self.held_key_ahead())
+            {
+                let shape = if self.held_key_ahead() {
+                    self.held_key_shape()?
+                } else {
+                    self.pos += 1;
+                    self.project_shape()?
+                };
                 let base = Operand::Rel {
                     steps: b.steps,
                     projection: b.projection,
@@ -2153,10 +2367,11 @@ impl Parser<'_> {
             // the fields and brackets read after the branch's
             // projection (`/x::head:year`, `/x::tags[1]`): gathered
             // here, read by the query (see `parse_query`)
-            let fields = match b.projection {
+            let mut fields = match b.projection {
                 Some(_) => self.value_reads(false)?,
                 None => Vec::new(),
             };
+            site_of_trait_read(&mut fields, b.projection.as_ref());
             chains.resize(branches.len(), Vec::new());
             chains.push(fields);
             branches.push(b);
@@ -2258,6 +2473,12 @@ impl Parser<'_> {
                     };
                     let command = self.pipe_item(mode);
                     self.before_pipe = None;
+                    // (`.n@{.::k}(body)`: the selector's property
+                    // pushes stand before the push that goes by them)
+                    for push in self.selector_pushes_first()? {
+                        mode = command_mode_out(&push, mode);
+                        pipeline.push(push);
+                    }
                     let command = self.quantified_push(command?)?;
                     mode = command_mode_out(&command, mode);
                     // `| /x::head:year` — a navigation that projects,
@@ -2271,16 +2492,26 @@ impl Parser<'_> {
                     mode = command_mode_out(&command, mode);
                     pipeline.push(command);
                     if projects {
-                        for command in self.value_reads(false)? {
+                        let mut reads = self.value_reads(false)?;
+                        // `| /x::age<int>`: the projection read under
+                        // the trait, as at the head of a query
+                        if let Some(Command::Nav(b)) = pipeline.last_mut()
+                            && let Some(piped) = trait_read(reads.first())
+                                .and_then(|read| piped_trait_read(read, b.projection.clone()))
+                        {
+                            b.projection = None;
+                            reads[0] = Command::Expr(piped);
+                        }
+                        for command in reads {
                             mode = command_mode_out(&command, mode);
                             pipeline.push(command);
                         }
                     }
                 }
-                // `$| command` — the iteration pipe.
+                // `$| command` — the map pipe.
                 Some(Token::Dollar) if matches!(self.toks.get(self.pos + 1), Some(Token::Pipe)) => {
                     self.pos += 2;
-                    let command = Command::Iterate(Box::new(self.iteration_command()?));
+                    let command = Command::MapPipe(Box::new(self.map_pipe_command()?));
                     mode = command_mode_out(&command, mode);
                     pipeline.push(command);
                 }
@@ -2310,6 +2541,12 @@ impl Parser<'_> {
                     // `@|{.g}` — the fold by a regula: the selector
                     // read first, the command after it wrapped below
                     let fold = self.fold_selector()?;
+                    // (the selector's property pushes are made on
+                    // every thread before the pipe)
+                    for push in self.selector_pushes_first()? {
+                        mode = command_mode_out(&push, mode);
+                        pipeline.push(push);
+                    }
                     let before = pipeline.len();
                     if fold.is_some()
                         && (matches!(self.peek(), Some(Token::Amp | Token::Expansion(_)))
@@ -2536,14 +2773,28 @@ impl Parser<'_> {
         let name = &call.name;
         // (a thread command over one thread holding a table answers
         // the table, so the second spelling is offered for it too)
-        let answers = match crate::syntax::man::row(name).is_some_and(|e| e.kind == "thread") {
+        let threads = crate::syntax::man::row(name).is_some_and(|e| e.kind == "thread");
+        let answers = match threads {
             true => "answers threads",
             false => "may answer several threads",
         };
+        let select = format!("select the threads with '@| {written} @| {bracket}'");
+        let inside = format!("read inside each answer with '@| {written} | $_{bracket}'");
+        // The spelling most likely meant stands first: among the
+        // threads, but for a command whose input is a table, which
+        // answers one table in one thread, where a selection of
+        // threads keeps it whole (`@| melt(…) @| [..3]` prints the
+        // whole table, `| $_[..3]` its three rows: lang's finding
+        // of 2026-11-28).
+        let one_table = crate::syntax::man::row(name)
+            .is_some_and(|e| e.synopsis.starts_with(&format!("{}{{table}}", e.name)));
+        let (first, second) = match one_table {
+            true => (inside, select),
+            false => (select, inside),
+        };
         Err(QuarbError::parse(format!(
-            "after '@|' '{name}' {answers}, and a bracket reads inside one value: select the \
-             threads with '@| {written} @| {bracket}', or read inside each answer with \
-             '@| {written} | $_{bracket}'"
+            "after '@|' '{name}' {answers}, and a bracket reads inside one value: {first}, or \
+             {second}"
         )))
     }
 
@@ -2619,9 +2870,33 @@ impl Parser<'_> {
             };
             let mut commands = vec![func_command(call)?];
             commands.extend(self.inline_pipe_tail()?);
-            return Ok(Operand::Piped {
+            if commands.len() > 1 || matches!(self.peek(), Some(Token::RParen) | None) {
+                return Ok(Operand::Piped {
+                    expr: Box::new(head),
+                    commands,
+                });
+            }
+            // An operator after the call: the call, read as this
+            // body reads it (over the context, its operands its
+            // own), is the expression's first operand, as it is in a
+            // plain push's body (`.s(sum(--of=::n) - 1)`). (The body
+            // ended at the call, and `.s@(sum(--of=::n) - 1)` was
+            // "expected ')' to close the aggregate push's body".)
+            let left = Operand::Piped {
                 expr: Box::new(head),
                 commands,
+            };
+            let left = self.multiplicative_from(left)?;
+            let left = self.additive_from(left)?;
+            let expr = self.expr_head_from(left)?;
+            let commands = self.inline_pipe_tail()?;
+            return Ok(if commands.is_empty() {
+                expr
+            } else {
+                Operand::Piped {
+                    expr: Box::new(expr),
+                    commands,
+                }
             });
         }
         let expr = self.cond_expr()?;
@@ -2647,12 +2922,44 @@ impl Parser<'_> {
         // every thread; the threads pass on.
         if matches!(self.peek(), Some(Token::PushAt)) {
             self.pos += 1;
+            // `.name@[span](body)` — the windowed push (ruling
+            // 2026-11-25): the body over each thread's neighbours
+            // within the span, filed on that thread
+            // (the whole scope: `@{selector}[span][condition]`, the
+            // selector and the condition each optional, narrowing in
+            // the order written: the partition, the offsets counted
+            // inside it, the neighbours the condition keeps)
             let regs = self.fold_selector()?.unwrap_or_default();
+            let window = match self.peek() {
+                Some(Token::PushSpan(text)) => {
+                    let span = crate::syntax::ast::Span::parse(text).map_err(QuarbError::parse)?;
+                    self.pos += 1;
+                    let cond = if matches!(self.peek(), Some(Token::LBracket)) {
+                        match self.predicate()? {
+                            Predicate::Expr(e) => Some(e),
+                            other => {
+                                return Err(QuarbError::parse(format!(
+                                    "'{}' after a windowed push's span is its condition, which \
+                                     keeps of the neighbours those it holds for: \
+                                     '.n@[-10..-1][::lemma = $.who](count)'; the offsets are the \
+                                     span's",
+                                    crate::syntax::unparse::predicate(&other)
+                                )));
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Some(crate::syntax::ast::Window { span, cond })
+                }
+                _ => None,
+            };
             if !matches!(self.peek(), Some(Token::LParen)) {
                 return Err(QuarbError::parse(
                     "the aggregate push takes a body: '| .name@(body)' pushes the body's value \
                      over the whole context into every thread's capsa, '| .name@{.x}(body)' per \
-                     partition of the regula .x",
+                     partition of the regula .x, '| .name@[-1..1](body)' over each thread's \
+                     neighbours within the span into that thread's",
                 ));
             }
             self.pos += 1;
@@ -2663,6 +2970,7 @@ impl Parser<'_> {
                 body,
                 regs,
                 keep: true,
+                window,
             });
         }
         // `.%(...)` / `.name%(...)` — the record push
@@ -2737,6 +3045,25 @@ impl Parser<'_> {
                 });
             }
             self.rewind(&save);
+            // A body that opens with a push of its own is neither a
+            // path nor a value (the review of 2026-11-26, B17: it was
+            // "expected ')' to close a subcontext").
+            if let Some(Token::Name {
+                text: inner,
+                quoted: false,
+                ..
+            }) = self.peek()
+                && inner.len() > 1
+                && inner.starts_with('.')
+                && matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
+            {
+                let shown = name.as_deref().unwrap_or("m");
+                return Err(QuarbError::parse(format!(
+                    "a push's body opens with a path or a value, and this one opens with a \
+                     push of its own, '{inner}(…)': a value the body needs is pushed before \
+                     it, '| {inner}(…) | .{shown}(…)'"
+                )));
+            }
             // The push's own parentheses delimit the body, so
             // a conditional needs no second pair:
             // `.born(::quarter ? … : …)`.
@@ -2788,7 +3115,7 @@ impl Parser<'_> {
         {
             let save = self.checkpoint();
             let b = self.branch()?;
-            if !self.expr_continues() {
+            if !self.path_expr_continues() {
                 return Ok(Command::Nav(b));
             }
             self.rewind(&save);
@@ -2858,7 +3185,7 @@ impl Parser<'_> {
         // the topic (ruling 2026-11-15). No operator of two sides is
         // written `!`, so it takes nothing from the topic, where a
         // minus there is the topic's own subtraction.
-        if matches!(self.peek(), Some(Token::Bang)) {
+        if self.negation_ahead() {
             return Ok(Command::Expr(self.negated_head()?));
         }
         // A command that starts like a path is a navigation command —
@@ -2887,7 +3214,7 @@ impl Parser<'_> {
                     if matches!(self.peek(), Some(Token::LParen)) && !self.mark_anchor_ahead() {
                         let save = self.checkpoint();
                         if let Ok(b) = self.branch()
-                            && !self.expr_continues()
+                            && !self.path_expr_continues()
                         {
                             return Ok(Command::Nav(b));
                         }
@@ -2899,7 +3226,7 @@ impl Parser<'_> {
                         // operand reading. A bare path is a step.
                         let save = self.checkpoint();
                         let b = self.branch()?;
-                        if !self.expr_continues() {
+                        if !self.path_expr_continues() {
                             return Ok(Command::Nav(b));
                         }
                         self.rewind(&save);
@@ -3216,7 +3543,15 @@ impl Parser<'_> {
                     };
                     let n = n.clone();
                     self.pos += 1;
-                    if !n.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                    // (a private name carries its mark in front:
+                    // `.:&name`, ruling 2026-11-25)
+                    if !n
+                        .strip_prefix(crate::syntax::ast::PRIVATE)
+                        .unwrap_or(&n)
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic())
+                    {
                         return Err(QuarbError::parse(format!(
                             "an attaching push's name starts with a letter ('.:name'), not '{n}'"
                         )));
@@ -3230,6 +3565,20 @@ impl Parser<'_> {
                     return Ok(Command::Attach {
                         name: Some(n),
                         command: Box::new(inner),
+                    });
+                }
+                // `.::name` — the property push: `.name(::name)`
+                if name.is_none()
+                    && matches!(
+                        self.peek(),
+                        Some(Token::ColonColon | Token::ColonColonColon)
+                    )
+                {
+                    let key = self.property_push_key()?;
+                    let read = self.property_push_trait()?;
+                    return Ok(Command::Subcontext {
+                        body: Box::new(self.property_push_body(&key, &read)?),
+                        name: Some(key),
                     });
                 }
                 // A push name is an identifier — it starts with a
@@ -3247,7 +3596,12 @@ impl Parser<'_> {
                 }
                 if let Some(n) = &name
                     && text.len() > 1
-                    && !n.chars().next().is_some_and(|c| c.is_alphabetic())
+                    && !n
+                        .strip_prefix(crate::syntax::ast::PRIVATE)
+                        .unwrap_or(n)
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic())
                 {
                     return Err(QuarbError::parse(format!(
                         "a push name starts with a letter ('| .name'); quote any other \
@@ -3376,6 +3730,11 @@ impl Parser<'_> {
             Some(Token::ColonColon | Token::ColonColonColon | Token::LParen | Token::Interp(_)) => {
                 Ok(Command::Expr(self.expr_head()?))
             }
+            // `| :($.k)`, `| :$.k` — the topic's field by a held key,
+            // as `| :name` reads it by a written one
+            Some(Token::Colon { spaced: false }) if self.leading_key_ahead() => {
+                Ok(Command::Expr(self.expr_head()?))
+            }
             // A literal where a command name would stand opens an
             // expression (spec: Literals and constructors): `| 0`
             // yields 0 per thread, `| 10 + $_` is `| + 10`, `| "x"`
@@ -3466,7 +3825,7 @@ impl Parser<'_> {
         };
         match self.peek() {
             Some(t) if axis(t) => true,
-            Some(Token::Caret) => true,
+            Some(Token::Caret | Token::RootOut) => true,
             Some(Token::MarkOpen) => self.mark_anchor_ahead(),
             Some(Token::IdAnchorOpen) => true,
             // `(${…})` — a group whose one alternative is an
@@ -3499,6 +3858,16 @@ impl Parser<'_> {
                 self.toks.get(pos + 2),
                 Some(Token::Resolve | Token::ReverseResolve | Token::ValueMatch)
             ))
+    }
+
+    /// Whether what follows a path read as a command makes the
+    /// command an expression: an operator (see `expr_continues`), or
+    /// a key held after two or three colons, which reads the path's
+    /// nodes as its base (`| /row::$.k`, `| /row::("name")`). The
+    /// query's head reads the same; after a pipe the colons were
+    /// refused as trailing input.
+    fn path_expr_continues(&self) -> bool {
+        self.expr_continues() || self.held_key_ahead()
     }
 
     /// Whether the next token continues a value expression after a
@@ -3636,6 +4005,7 @@ impl Parser<'_> {
             self.expect(Token::RParen, "')' to close the parameter list")?;
         }
         self.expect_separator("':' between the fragment name and its body")?;
+        let body_from = self.pos;
 
         self.def_params = params.clone();
         // The body is spliced text: `$$0` in it is judged where the
@@ -3708,12 +4078,67 @@ impl Parser<'_> {
             // Placement of correlated references is checked at the
             // splice site, where the join's shape is known — not
             // here.
+            // A body that opens a parenthesis is a value written
+            // where a path, a predicate or a pipeline stands (the
+            // review of 2026-11-26, B8: it was pointed at the
+            // pipeline fragment).
+            // So is a body behind `=`, the expression head: what it
+            // refuses there (a bare read, since 2026-11-28) is cured
+            // by the read and its pipe, not by a fragment's pipe.
+            let value_headed = matches!(self.peek(), Some(Token::LParen | Token::Eq));
+            // A body that opens with a command's call is a value too
+            // (`def &t: upper(::title);`). The query's own refusal
+            // offered the expression head, '= expr', and behind that
+            // sign the body is a whole query read from the root: the
+            // root's title on every book, in silence (lang's finding
+            // of 2026-11-28). The read and its pipe is what answers.
+            //
+            // THE QUERY'S REFUSAL IS WHAT IS ASKED, NOT THE SHAPE. A
+            // name and a parenthesis also open what a query may
+            // begin with: a quarq literal, `def &t: q(| %(…));`, and
+            // the session statement, `session(--pretty=always)`,
+            // which `quai` makes a definition of as of every cell.
+            // Judged by the shape, both were refused: the first
+            // found by the full pass, the second in pin 48, where a
+            // cell that sets the session was told "not
+            // referenceable". So the body is read as it always was,
+            // and only where the query refuses the name for wanting
+            // a navigation operator is this said in its place.
+            let called = match (self.peek(), self.toks.get(self.pos + 1)) {
+                (
+                    Some(Token::Name {
+                        text,
+                        quoted: false,
+                        ..
+                    }),
+                    Some(Token::LParen),
+                ) if !text.starts_with('.') => Some(text.clone()),
+                _ => None,
+            };
             DefBody::Query(self.parse_chain().map_err(|e| {
-                QuarbError::parse(format!(
-                    "in fragment '&{name}' body: {e} (a pipeline \
-                     fragment's body starts with its pipe: \
-                     'def &{name}: | ...')"
-                ))
+                if let Some(called) = &called
+                    && e.to_string()
+                        .contains(&format!("expected a navigation operator before '{called}'"))
+                {
+                    return QuarbError::parse(format!(
+                        "in fragment '&{name}' body: '{called}(…)' is a command's call, a \
+                         value written where a path, a predicate or a pipeline stands; a value \
+                         is defined from a read and its pipe: 'def &{name}: ::title | upper;'"
+                    ));
+                }
+                QuarbError::parse(if value_headed {
+                    format!(
+                        "in fragment '&{name}' body: {e} (a definition's body is a path, a \
+                         predicate or a pipeline; a value is defined from a read and its \
+                         pipe: 'def &{name}: ::pages | $_ div 1000;')"
+                    )
+                } else {
+                    format!(
+                        "in fragment '&{name}' body: {e} (a pipeline \
+                         fragment's body starts with its pipe: \
+                         'def &{name}: | ...')"
+                    )
+                })
             })?)
         };
         self.def_params.clear();
@@ -3721,6 +4146,22 @@ impl Parser<'_> {
         let unit_operands = std::mem::replace(&mut self.body_unit_operands, outer_units);
         self.in_def_body = outer_body;
         self.body_uses_driver = outer_uses;
+        // `def &kp: ::pages div 1000;`: the body read its path and an
+        // operator follows: a value goes on by its pipe
+        if let Some(Token::Name {
+            text: word,
+            quoted: false,
+            ..
+        }) = self.peek()
+            && matches!(word.as_str(), "div" | "idiv" | "mod" | "+" | "-" | "*")
+        {
+            return Err(QuarbError::parse(format!(
+                "expected ';' to end the definition: '{word}' goes on from the path as an \
+                 expression would, and a definition's body is a path, a predicate or a \
+                 pipeline; a value is defined from a read and its pipe: \
+                 'def &{name}: ::pages | $_ div 1000;'"
+            )));
+        }
         self.expect(Token::Semi, "';' to end the definition")?;
         self.defs.entries.push((
             name,
@@ -3729,6 +4170,7 @@ impl Parser<'_> {
                 rest: None,
                 data_aware: false,
                 uses_driver,
+                private: self.toks[body_from..self.pos].iter().any(private_token),
                 unit_operands,
                 short_at_step,
                 body,
@@ -3777,6 +4219,15 @@ impl Parser<'_> {
         let mut rest = None;
         if matches!(self.peek(), Some(Token::LParen)) {
             self.pos += 1;
+            // `macro &gen(): …`: a macro with no parameter takes no
+            // parentheses (it was "expected '$name' or a trailing
+            // '@rest' parameter")
+            if matches!(self.peek(), Some(Token::RParen)) {
+                return Err(QuarbError::parse(format!(
+                    "a macro with no parameter is written without the parentheses, 'macro \
+                     &{name}: …;', and invoked so, '&{name}'"
+                )));
+            }
             loop {
                 let is_rest = match self.peek() {
                     Some(Token::Dollar) => false,
@@ -3844,6 +4295,12 @@ impl Parser<'_> {
         let body = self.parse_query();
         self.in_macro_body = false;
         let body = body?;
+        // (a template's private binders carry the template's mark
+        // in front; one with the bare mark stands in the macro's own
+        // query, where it means nothing)
+        if self.private_seen {
+            refuse_private_outside(&body)?;
+        }
         self.def_params.clear();
         self.expect(Token::Semi, "';' to end the definition")?;
         self.defs.entries.push((
@@ -3853,6 +4310,9 @@ impl Parser<'_> {
                 rest,
                 data_aware,
                 uses_driver: false,
+                // (a template's are named at the graft, with its
+                // other binders)
+                private: false,
                 unit_operands: Vec::new(),
                 short_at_step: None,
                 body: DefBody::Macro(body),
@@ -3944,13 +4404,55 @@ impl Parser<'_> {
     ) {
         let n = self.expansions.get() + 1;
         self.expansions.set(n);
+        // The names the template itself binds. A recall of a name it
+        // binds nowhere is no binder of the template's: it reads the
+        // regula the invoking query holds, and is left as written.
+        // (Every template name was renamed, a recall of the caller's
+        // regula with them, into a name nothing pushes: "no push
+        // '.n·1' in the query". The review of 2026-11-26, A15.)
+        let mut born: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        apply(&mut |name: &str| {
+            if AT_BINDER.with(|b| b.get())
+                && let Some(bare) = crate::syntax::ast::template_bare(name)
+            {
+                born.insert(bare.to_string());
+            }
+            name.to_string()
+        });
         apply(
             &mut |name: &str| match crate::syntax::ast::template_bare(name) {
+                // a private binder: fresh whatever the invocation
+                // spells (ruling 2026-11-25)
+                Some(bare) if bare.starts_with(crate::syntax::ast::PRIVATE) => {
+                    crate::syntax::ast::fresh_name(bare, n)
+                }
                 Some(bare) if invited.contains(bare) => bare.to_string(),
+                Some(bare) if !born.contains(bare) => bare.to_string(),
                 Some(bare) => crate::syntax::ast::fresh_name(bare, n),
                 None => name.to_string(),
             },
         );
+    }
+
+    /// A piece's private binders take their fresh names (ruling
+    /// 2026-11-25): every name that carries the bare private mark,
+    /// consistently across the piece, under one new number. A `def`'s
+    /// body at each splice, a quarq literal where it is written. The
+    /// number is taken only where a private name is met, so the
+    /// numbers of a query without one stand as they were.
+    fn freshen_private(&self, apply: &mut dyn FnMut(&mut dyn FnMut(&str) -> String)) {
+        let mut number: Option<usize> = None;
+        apply(&mut |name: &str| {
+            if !name.starts_with(crate::syntax::ast::PRIVATE) {
+                return name.to_string();
+            }
+            let n = *number.get_or_insert_with(|| {
+                let n = self.expansions.get() + 1;
+                self.expansions.set(n);
+                n
+            });
+            crate::syntax::ast::fresh_name(name, n)
+        });
     }
 
     /// The texts of an all-text answer joined, the expansion as the
@@ -4637,6 +5139,10 @@ impl Parser<'_> {
                 resolve_range_forms_query(&mut q, &name, &map)?;
                 refuse_leftover(&name, leftover_param(&q))?;
                 revalidate_records_query(&q)?;
+                // the body's private binders: fresh at this splice
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
+                }
                 q
             }
             DefBody::Pipeline(_) => {
@@ -4693,7 +5199,7 @@ impl Parser<'_> {
             }
             self.pos += 1;
             let r = self.splice_register()?;
-            pipeline.push(match self.splice_suffix() {
+            pipeline.push(match self.splice_suffix()? {
                 Some(shot) => Command::SpliceAs { reg: r, shot },
                 None => Command::Splice(r),
             });
@@ -4728,6 +5234,10 @@ impl Parser<'_> {
                 resolve_range_forms_commands(&mut commands, &name, &map)?;
                 refuse_leftover(&name, leftover_in_commands(&commands))?;
                 revalidate_records_commands(&commands)?;
+                // the body's private binders: fresh at this splice
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_commands(&mut commands, f));
+                }
                 pipeline.extend(commands);
                 Ok(())
             }
@@ -4830,6 +5340,12 @@ impl Parser<'_> {
             universalize(&mut elem)?;
             return self.branch_tail(Anchor::Root, vec![elem], None);
         }
+        // `^\name` — the metadata step: a branch head only, from the
+        // root to what stands beyond it.
+        if matches!(self.peek(), Some(Token::RootOut)) {
+            let elem = self.metadata_head()?;
+            return self.branch_tail(Anchor::Root, vec![elem], None);
+        }
         let anchor = if matches!(self.peek(), Some(Token::Caret)) {
             self.pos += 1;
             Anchor::Root
@@ -4837,6 +5353,24 @@ impl Parser<'_> {
             self.mark_anchor()?.unwrap_or(Anchor::Current)
         };
         self.branch_tail(anchor, Vec::new(), None)
+    }
+
+    /// The metadata step at a path's head, the parser standing on its
+    /// token: `^\name`, `^\*<span>`, `^\footnote[1]`. `^\\name` is
+    /// refused and kept (the user's ruling of 2026-11-27): it will be
+    /// every node beyond the root at any depth, and was the root's
+    /// ancestors, which are none.
+    fn metadata_head(&mut self) -> Result<PathElem> {
+        if matches!(
+            self.toks.get(self.pos + 1),
+            Some(Token::Backslash | Token::BackslashBackslash)
+        ) {
+            return Err(QuarbError::parse(
+                "'^\\\\' is kept for every node beyond the root at any depth, and is not \
+                 built: two steps reach that depth, '^\\*//name'",
+            ));
+        }
+        self.path_elem()
     }
 
     /// A branch's step loop and projection, continuing from
@@ -4878,7 +5412,7 @@ impl Parser<'_> {
             if self.peek_word(OR_WORDS) {
                 break;
             }
-            // `$|` at pipeline level is the iteration pipe — a command, not a
+            // `$|` at pipeline level is the map pipe — a command, not a
             // path step; end the branch so `pipeline_items` sees it.
             // `finish_step` deliberately leaves this `$` unconsumed.
             if matches!(tok, Token::Dollar)
@@ -4997,6 +5531,10 @@ impl Parser<'_> {
                 resolve_range_forms_query(&mut q, &name, &map)?;
                 refuse_leftover(&name, leftover_param(&q))?;
                 revalidate_records_query(&q)?;
+                // the body's private binders: fresh at this splice
+                if def.private {
+                    self.freshen_private(&mut |f| rename_in_query(&mut q, f));
+                }
                 q
             }
             DefBody::Macro(_) => {
@@ -5371,7 +5909,12 @@ impl Parser<'_> {
         // operator character that would collide with an
         // expression reading (`(@*)` is the parenthesized threads
         // operand, never an anchor).
+        // (a private mark's name carries its private mark in front:
+        // `$$.&m`, `((=m))`, ruling 2026-11-25)
         let word = |text: &str| {
+            let text = text
+                .strip_prefix(crate::syntax::ast::PRIVATE)
+                .unwrap_or(text);
             text.chars()
                 .next()
                 .is_some_and(|c| c.is_alphabetic() || c == '_')
@@ -5452,8 +5995,13 @@ impl Parser<'_> {
         let op = self.additive()?;
         for _ in 0..2 {
             if !matches!(self.peek(), Some(Token::RParen)) {
+                // (a reader who wrote a group that opens with a
+                // negated group, `((!a) && b)`, meant no anchor and
+                // may never have met one: say what to write)
                 return Err(QuarbError::parse(
-                    "expected '))' to close the node-id anchor '((!…))'",
+                    "expected '))' to close the node-id anchor '((!…))'; a group that opens \
+                     with a negated group takes a space after its first parenthesis, '( (!x) \
+                     && … )'",
                 ));
             }
             self.pos += 1;
@@ -7205,9 +7753,18 @@ impl Parser<'_> {
         let sigil = matches!(
             self.peek(),
             Some(Token::At | Token::Dollar | Token::Expansion(_))
-        );
+        ) || (matches!(self.peek(), Some(Token::Amp))
+            && matches!(
+                self.toks.get(self.pos + 1),
+                Some(Token::ColonColon | Token::ColonColonColon)
+            ));
+        // (`&::n` is read where an ordinal stands: in this reading
+        // of the brackets, and in no bracket written inside it)
+        let deref_stood = std::mem::replace(&mut self.deref_stands, true);
+        let open = self.open_start_range();
+        self.deref_stands = deref_stood;
         // `v[..($.n)]` — a range open at its start with a computed end
-        if let Some(range) = self.open_start_range()? {
+        if let Some(range) = open? {
             if !ends(self) {
                 return Err(QuarbError::parse(
                     "brackets on a value close after one index or condition: ']'",
@@ -7218,7 +7775,10 @@ impl Parser<'_> {
             }
             return Ok(IndexSpec::Expr(Box::new(range)));
         }
-        if let Ok(op) = self.additive()
+        let deref_stood = std::mem::replace(&mut self.deref_stands, true);
+        let ordinal = self.additive();
+        self.deref_stands = deref_stood;
+        if let Ok(op) = ordinal
             && ends(self)
         {
             // a range with a computed bound, `v[1..($.n)]`,
@@ -7231,7 +7791,11 @@ impl Parser<'_> {
             if computed_range && !position_expr(&op) {
                 return Err(range_reads_a_candidate(&op, None));
             }
-            if (sigil || matches!(op, Operand::Arith { .. }) || computed_range)
+            // (a negation is arithmetic too: `v[-$.k]` is the k-th
+            // from the end, as `v[0 - $.k]` is and as `[-$THREAD]`
+            // is at a step. It fell to the condition below, judged
+            // once for its truth, and answered the value whole.)
+            if (sigil || matches!(op, Operand::Arith { .. } | Operand::Neg(_)) || computed_range)
                 && position_expr(&op)
             {
                 return Ok(IndexSpec::Expr(Box::new(op)));
@@ -7284,11 +7848,25 @@ impl Parser<'_> {
     /// (draft 166): `[:A > 0]`, `[$_ > 2]`, `[nulls = 0]`.
     fn index_condition(&mut self, start: usize) -> Result<IndexSpec> {
         self.pos = start;
+        // (`&::n` stands where an ordinal stands and not in a
+        // condition: the user took the condition case back the day he
+        // gave it, 2026-11-24, "Yes, withdraw the condition case". A
+        // bare `::n` in a condition on a value's items reads the
+        // thread's node already, `v[$_ = ::n]`, so the form was a
+        // second spelling of the same answer.)
         let expr = self.pred_or().map_err(|e| {
+            // (the refusal of `&::n` in a condition says all there is
+            // to say of these brackets)
+            if e.to_string().contains("is read once for a value's brackets") {
+                return e;
+            }
             QuarbError::parse(format!(
                 "brackets on a value hold an index — an ordinal ([2]), a range ([2..4], [..3]), a column name ([\"age\"]) — or a condition on its rows or items ([:A > 0], [$_ > 2]): {e}"
             ))
         })?;
+        // the null default at the condition's own level, as a
+        // step's bracket and a pipe read it
+        let expr = self.coalesce_tail(expr)?;
         if !matches!(
             self.peek(),
             Some(Token::RBracket | Token::Semi | Token::Comma)
@@ -7316,6 +7894,23 @@ impl Parser<'_> {
                     break;
                 }
             }
+        }
+        // A pipe after a field's value: the field is an expression,
+        // and its pipe tail stands in parentheses of its own. (The
+        // refusal was the closing parenthesis's alone, "expected ')'
+        // to close the record", for `%(a = 1; says = v[..6] |
+        // join(" "))`.)
+        if matches!(self.peek(), Some(Token::Pipe))
+            || matches!(
+                (self.peek(), self.toks.get(self.pos + 1)),
+                (Some(Token::At), Some(Token::Pipe))
+            )
+        {
+            return Err(QuarbError::parse(
+                "a pipe after a field's value stands in the field's own parentheses: \
+                 '%(name = (value | command))'; the record's fields are separated by ';' and \
+                 it closes at ')'",
+            ));
         }
         self.expect(Token::RParen, "')' to close the record")?;
         Ok(FnCall {
@@ -7367,6 +7962,11 @@ impl Parser<'_> {
                 quoted: false,
                 ..
             }) => text.clone(),
+            // `| (/x[::n == (/a/)] | f)`: the parenthesis was read
+            // as a regex literal's
+            Some(Token::Regex(pat)) if swallowed_path(pat).is_some() => {
+                return Err(QuarbError::parse(swallowed_path(pat).expect("asked above")));
+            }
             _ => {
                 return Err(QuarbError::parse("expected a command name after '|'"));
             }
@@ -7423,7 +8023,10 @@ impl Parser<'_> {
             }
             let saved_keyed = self.keyed_args;
             self.keyed_args = crate::syntax::registry::known_keyed(&name);
+            let saved_range = self.range_operands;
+            self.range_operands = crate::syntax::registry::range_operand(&name);
             let parsed = self.func_args(&name, convention, &mut args);
+            self.range_operands = saved_range;
             self.keyed_args = saved_keyed;
             self.arg_depth = saved_depth;
             parsed?;
@@ -7719,6 +8322,22 @@ impl Parser<'_> {
         }
     }
 
+    /// The closing parenthesis of a group. A correlation met there is
+    /// told where it stands (the review of 2026-11-26, B5: it was
+    /// "expected ')' to close a group", and an article built a
+    /// section on the refusal).
+    fn close_group(&mut self) -> Result<()> {
+        if matches!(self.peek(), Some(Token::Correlate)) {
+            return Err(QuarbError::parse(
+                "a correlation stands at the top of a query, not inside parentheses: write \
+                 the join as the stream, 'A <=> B[::x = $$0::x] @| count', or read the table \
+                 it saved",
+            ));
+        }
+        self.expect(Token::RParen, "')' to close a group")?;
+        Ok(())
+    }
+
     /// The option segment of a simple command: whitespace-separated
     /// options in shell spelling, `=` binding a value (read as an
     /// operand reads: a bare word is a string). Once entered, every
@@ -7830,6 +8449,19 @@ impl Parser<'_> {
                 }
                 Some(Token::RParen) => return Ok(()),
                 Some(Token::Comma | Token::Semi) => {
+                    // an option after the separator: the two are
+                    // options both, and stand last as they are (the
+                    // review of 2026-11-26, B9)
+                    self.pos += 1;
+                    let option_next = self.option_ahead();
+                    self.pos -= 1;
+                    if option_next {
+                        return Err(QuarbError::parse(format!(
+                            "the options of '{command}' are separated by a space, as in the \
+                             shell, and take no ';' between them: \
+                             '{command}(-opt --opt=value)'"
+                        )));
+                    }
                     return Err(QuarbError::parse(format!(
                         "the options of '{command}' stand last: write the operands before the \
                          option segment, '{command}(operand; …; -opt --opt=value)'"
@@ -8076,16 +8708,14 @@ impl Parser<'_> {
                 }));
             }
         }
-        // A range argument is `window`'s span, `substr`'s, a rank
-        // range on the commands that select by rank, or the range
-        // `rnd` draws an integer of.
-        if !matches!(
-            name.as_str(),
-            "window" | "substr" | "frequencies" | "top" | "bottom" | "first" | "last" | "rnd"
-        ) && args.iter().any(|a| matches!(a, Arg::Range(_, _)))
+        // A range argument is `substr`'s span, a rank range on the
+        // commands that select by rank, or the range `rnd` draws an
+        // integer of.
+        if !crate::syntax::registry::range_operand(&name)
+            && args.iter().any(|a| matches!(a, Arg::Range(_, _)))
         {
             return Err(QuarbError::parse(format!(
-                "'{name}' takes no range operand ('window(a..b)' does)"
+                "'{name}' takes no range operand ('substr(a..b)' does)"
             )));
         }
         let mut call = FnCall {
@@ -8105,7 +8735,7 @@ impl Parser<'_> {
     }
 
     /// One command operand: a full value expression; a plain
-    /// literal stays a literal. An offset range (`window(-2..0)`,
+    /// literal stays a literal. A range (`substr(2..4)`, `first(..3)`,
     /// either end optional) lexes as a single name token — digits,
     /// `-`, and `.` are all name characters — like the positional
     /// range predicate.
@@ -8332,17 +8962,85 @@ impl Parser<'_> {
         }) = self.peek()
             && let Some((a, b)) = text.split_once("..")
         {
-            let start = if a.is_empty() { None } else { a.parse().ok() };
+            let start: Option<i64> = if a.is_empty() { None } else { a.parse().ok() };
             let end = if b.is_empty() { None } else { b.parse().ok() };
             if (a.is_empty() || start.is_some()) && (b.is_empty() || end.is_some()) {
+                // `substr(..(n))`, `substr(2..(n))`: the end computed,
+                // in parentheses as a bound of a range in brackets is
+                // (`v[..(n)]`). It is the range of its bounds as read
+                // ([`operand_read`](crate::pipeline::operand_read)),
+                // never the list a range value yields. (The parse
+                // stopped at the parenthesis: "expected ')' to close
+                // the command's operands".)
+                if self.range_operands && b.is_empty() {
+                    match self.toks.get(self.pos + 1) {
+                        Some(Token::LParen) => {
+                            self.pos += 2;
+                            let end = self.additive()?;
+                            self.expect(Token::RParen, "')' to close the range's bound")?;
+                            return Ok(Arg::Expr(Operand::Range {
+                                from: start.map(|n| Box::new(Operand::Lit(Value::Int(n)))),
+                                to: Some(Box::new(end)),
+                                step: None,
+                            }));
+                        }
+                        Some(Token::Dollar | Token::At) => {
+                            return Err(QuarbError::parse(
+                                "a range's computed bound stands in parentheses: '..($.n)', \
+                                 '1..($.n)', '($.n)..'",
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
                 self.pos += 1;
                 return Ok(Arg::Range(start, end));
             }
         }
+        // `substr((n)..)`: the range open at its end, its start
+        // computed; the `..` after the group's parenthesis is the one
+        // that may end the operand.
+        let open_end_was = self.open_end_at;
+        if self.range_operands
+            && matches!(self.peek(), Some(Token::LParen))
+            && let Some(close) = self.matching_paren(self.pos)
+            && matches!(
+                self.toks.get(close + 1),
+                Some(Token::Name { text, quoted: false, .. }) if text == ".."
+            )
+        {
+            self.open_end_at = Some(close + 1);
+        }
+        let parsed = self.cond_expr();
+        self.open_end_at = open_end_was;
+        // A command written with its parenthesis and no operand,
+        // `unique(--as=text)`, is the simple command the bare word
+        // is (spec: "a command name followed by a parenthesis is a
+        // simple command"), and in a body it takes the pipe after it
+        // as the word does: `%(u = unique(--as=text) | count)`. The
+        // bare `unique | count` was a body there and the call was
+        // refused, "a pipe after a field's value stands in the
+        // field's own parentheses" (lang's finding of 2026-11-29).
+        let parsed = match parsed {
+            Ok(Operand::Piped { expr, mut commands })
+                if self.arg_depth == 0
+                    && matches!(*expr, Operand::Topic)
+                    && matches!(self.peek(), Some(Token::Pipe))
+                    && matches!(
+                        commands.as_slice(),
+                        [Command::Func(call)]
+                            if call.args.iter().all(|a| matches!(a, Arg::Opt { .. }))
+                    ) =>
+            {
+                commands.extend(self.inline_pipe_tail()?);
+                Ok(Operand::Piped { expr, commands })
+            }
+            other => other,
+        };
         // Function parentheses already delimit each argument, so a
         // conditional argument needs no second pair:
         // `rec("age", ::Age ? ::Age * 1 : 1912 - $.born)`.
-        match self.cond_expr()? {
+        match parsed? {
             // `%(${…})`, `f(${…})` — a sequence expansion among the
             // arguments (design paper: the quasiquote)
             Operand::Hole(h) => Ok(Arg::Hole(h)),
@@ -8369,8 +9067,57 @@ impl Parser<'_> {
         }
     }
 
+    /// Whether a lone colon stands next with a key held after it, in
+    /// parentheses or in a regula (`:($.k)`, `:$.k`), where an
+    /// operand starts: the topic's field of that name.
+    fn leading_key_ahead(&self) -> bool {
+        matches!(self.peek(), Some(Token::Colon { spaced: false }))
+            && matches!(
+                self.toks.get(self.pos + 1),
+                Some(Token::LParen | Token::Dollar)
+            )
+    }
+
+    /// Whether two or three colons stand next with a key held after
+    /// them: an expression in parentheses, a regula, or a
+    /// double-quoted name that interpolates (`::($.k)`, `::$.k`,
+    /// `::"${$.k}_id"`). Nothing else was written so: a projection's
+    /// name is a name, and the bare `::` takes no parenthesis.
+    fn held_key_ahead(&self) -> bool {
+        matches!(
+            self.peek(),
+            Some(Token::ColonColon | Token::ColonColonColon)
+        ) && matches!(
+            self.toks.get(self.pos + 1),
+            Some(Token::LParen | Token::Dollar | Token::Interp(_))
+        )
+    }
+
+    /// The key held after two or three colons, as the shape that
+    /// reads it on a node (spec: Projection by the Glued Colon, the
+    /// key held).
+    fn held_key_shape(&mut self) -> Result<ProjShape> {
+        let level = match self.bump() {
+            Some(Token::ColonColon) => 2,
+            _ => 3,
+        };
+        let saved_depth = self.arg_depth;
+        self.arg_depth = 0;
+        let key = self.unary_primary();
+        self.arg_depth = saved_depth;
+        Ok(ProjShape::Key {
+            level,
+            key: Box::new(key?),
+        })
+    }
+
     /// Parse an optional trailing projection (`:`, `::`, `:::`).
     fn projection(&mut self) -> Result<Option<Projection>> {
+        // a key held after the colons is no projection of the path:
+        // the operand that reads it takes the path as its base
+        if self.held_key_ahead() {
+            return Ok(None);
+        }
         let proj = match self.peek() {
             // `:name` — the core rung (draft 157: the ladder counts
             // from the core); `:%provenance` the shaped read.
@@ -8503,7 +9250,13 @@ impl Parser<'_> {
                 }
             } else {
                 let n = &text[1..];
-                if !n.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                if !n
+                    .strip_prefix(crate::syntax::ast::PRIVATE)
+                    .unwrap_or(n)
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic())
+                {
                     return Err(QuarbError::parse(format!(
                         "a mark name starts with a letter ('.name'); quote any other \
                          ('.\"{n}\"'), and recall by ordinal with ((.N))"
@@ -8521,7 +9274,40 @@ impl Parser<'_> {
             return Ok(PathElem::Step(self.bare_resolution_step()?));
         }
         if matches!(self.peek(), Some(Token::LParen)) {
-            return Ok(PathElem::Group(self.group(None)?));
+            // `/books/* .book(::title) /tags/*`: outside a group a
+            // dotted name is a mark, and the parentheses after it are
+            // read as a group of steps. Where that reading fails, the
+            // writer meant a push with a body, which stands after a
+            // pipe (the review of 2026-11-26, B2: it was "expected a
+            // navigation operator").
+            let mark = match self.pos.checked_sub(1).and_then(|at| self.toks.get(at)) {
+                Some(Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                }) if self.pattern_depth == 0
+                    && text.len() > 1
+                    && text.starts_with('.')
+                    && !text[1..].starts_with('.') =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            };
+            return match (self.group(None), mark) {
+                (Ok(group), _) => Ok(PathElem::Group(group)),
+                (Err(e), None) => Err(e),
+                (Err(e), Some(mark)) => {
+                    let why = e.to_string();
+                    Err(QuarbError::parse(format!(
+                        "'{mark}(…)' between two steps is no push: a push with a body stands \
+                         after a pipe, '| {mark}(…) | /step', and between steps a mark names \
+                         the node, '/a/* .B /b/*[$$.B::x = …]' (read as the mark '{mark}' and \
+                         a group of steps: {})",
+                        why.trim_start_matches("parse error: ")
+                    )))
+                }
+            };
         }
         let axis = self.axis()?;
         if matches!(self.peek(), Some(Token::LParen)) {
@@ -8773,6 +9559,26 @@ impl Parser<'_> {
                 {
                     elems.push(self.pattern_push()?);
                 }
+                // `.::name` — the property push as the path walks:
+                // `.name(::name)`, the node's property a breadcrumb
+                Some(Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                }) if text == "."
+                    && matches!(
+                        self.toks.get(self.pos + 1),
+                        Some(Token::ColonColon | Token::ColonColonColon)
+                    ) =>
+                {
+                    self.pos += 1;
+                    let key = self.property_push_key()?;
+                    let read = self.property_push_trait()?;
+                    elems.push(PathElem::Push {
+                        body: PushBody::Query(Box::new(self.property_push_body(&key, &read)?)),
+                        name: Some(key),
+                    });
+                }
                 _ => elems.push(self.path_elem()?),
             }
         }
@@ -8789,6 +9595,85 @@ impl Parser<'_> {
             ));
         }
         Ok(elems)
+    }
+
+    /// The key of a property push, `.::name` (the user's rulings of
+    /// 2026-11-26: "I do like .::severity as an ergonomic shorthand
+    /// for .severity(::severity)", named by him "property push" since
+    /// "it only works with ::, not with : or :::"): the property of
+    /// the thread's node pushed under the property's own name,
+    /// `.name(::name)` exactly, wherever a named push stands. The
+    /// cursor is on the colons, after the dot. Only the property
+    /// projection: `.:name` is the attaching push, and `.:::name` is
+    /// refused naming the long form. It takes no body, and no
+    /// record, selector or span of its own. Where the long form is
+    /// refused the short one is: a name that does not start with a
+    /// letter is quoted, `.::"first name"`.
+    /// The trait glued to a property push's name, `.::age<int>`,
+    /// `.::took<_h>`, as its text; empty where none stands. The push
+    /// is then `.age(::age<int>)`: the property read under the type
+    /// or the unit, under the property's own name.
+    fn property_push_trait(&mut self) -> Result<String> {
+        if !matches!(self.peek(), Some(Token::Lt { spaced: false, .. })) {
+            return Ok(String::new());
+        }
+        Ok(match self.typing_brackets()? {
+            Some(typing) => typing.spelling(),
+            None => String::new(),
+        })
+    }
+
+    fn property_push_key(&mut self) -> Result<String> {
+        let long = |key: &str, colons: &str| {
+            if key.chars().next().is_some_and(char::is_alphabetic) {
+                format!(".{key}({colons}{key})")
+            } else {
+                format!(".\"{key}\"({colons}\"{key}\")")
+            }
+        };
+        if matches!(self.peek(), Some(Token::ColonColonColon)) {
+            let key = match self.toks.get(self.pos + 1) {
+                Some(Token::Name { text, .. }) => text.clone(),
+                _ => "name".to_string(),
+            };
+            return Err(QuarbError::parse(format!(
+                "'.:::{key}' is no push: the property push reads a property, '.::name'; a fact \
+                 of the adapter is pushed in the long form, '{}'",
+                long(&key, ":::")
+            )));
+        }
+        self.pos += 1;
+        let Some(Token::Name {
+            text,
+            quoted,
+            glued: true,
+        }) = self.peek()
+        else {
+            return Err(QuarbError::parse(
+                "a property push names the property it reads and pushes under that name: \
+                 '.::name' is '.name(::name)'; the node's own value is pushed under a name of \
+                 yours, '.name(::)'",
+            ));
+        };
+        let (key, quoted) = (text.clone(), *quoted);
+        if !quoted && !key.chars().next().is_some_and(char::is_alphabetic) {
+            return Err(QuarbError::parse(format!(
+                "a push name starts with a letter ('.::name'); quote any other ('.::\"{key}\"'), \
+                 and recall by ordinal with $.N or ((.N))"
+            )));
+        }
+        self.pos += 1;
+        if matches!(
+            self.peek(),
+            Some(Token::LParen | Token::Percent | Token::PushAt | Token::Quant { .. })
+        ) {
+            return Err(QuarbError::parse(format!(
+                "a property push is whole as written: '.::{key}' is '{}'; a body, a record, a \
+                 quantifier or a scope of its own is written in the long form",
+                long(&key, "::")
+            )));
+        }
+        Ok(key)
     }
 
     /// Parse a pattern push `.(body)` / `.name(body)` — the same
@@ -9002,6 +9887,19 @@ impl Parser<'_> {
             traits.extend(clauses);
         }
         let mut predicates = Vec::new();
+        // (a step named by an interpolated text: the name is its
+        // first condition, [`Parser::matcher`])
+        if let Some(name) = self.computed_step_name.take() {
+            predicates.push(Predicate::Expr(PredExpr::Compare(
+                Operand::Rel {
+                    steps: Vec::new(),
+                    projection: Some(Projection::CoreMeta("name".to_string())),
+                    anchor: Anchor::Current,
+                },
+                CmpOp::Eq,
+                name,
+            )));
+        }
         while matches!(self.peek(), Some(Token::LBracket)) {
             predicates.push(self.predicate()?);
         }
@@ -9010,7 +9908,7 @@ impl Parser<'_> {
         // "retire it"): the test `[:is-leaf]` says the same, and the
         // anchor read two ways by what followed it, `/a/b$ | :name`
         // being `/a/b $| :name`. At pipeline level a `$` glued to a
-        // pipe is the iteration pipe `$|`, a command the caller must see;
+        // pipe is the map pipe `$|`, a command the caller must see;
         // inside a path-pattern group (`pattern_depth > 0`) a
         // following `|` is the alternation separator, and the `$`
         // there was the anchor.
@@ -9031,6 +9929,26 @@ impl Parser<'_> {
             traits,
             predicates,
         };
+        // A definition's parameter glued to the step, outside a
+        // template: the body is run, the parameter is a value there
+        // and stands after a pipe. (It was told as the retired leaf
+        // anchor, "'/row$' is retired", of an anchor nobody wrote.)
+        if matches!(self.peek(), Some(Token::Dollar))
+            && self.template_holes.is_none()
+            && let Some(Token::Name {
+                text,
+                quoted: false,
+                ..
+            }) = self.toks.get(self.pos + 1)
+            && self.def_params.iter().any(|p| p == text)
+        {
+            let written = crate::syntax::unparse::step(&step);
+            return Err(QuarbError::parse(format!(
+                "the parameter '${text}' is glued to the step '{written}': in a definition's \
+                 body a parameter stands after a pipe, '{written} | ${text}'; a quarq's template \
+                 takes it glued, 'q({written}${text})'"
+            )));
+        }
         if matches!(self.peek(), Some(Token::Dollar)) && !map_pipe_ahead && !param_ahead {
             let written = crate::syntax::unparse::step(&step);
             return Err(QuarbError::parse(format!(
@@ -9475,10 +10393,12 @@ impl Parser<'_> {
         // unless the operand opens a pattern of its own.
         let depth = std::mem::take(&mut self.pattern_depth);
         self.predicate_depth += 1;
+        let deref_stood = std::mem::replace(&mut self.deref_stands, false);
         self.short_side.push((self.pos + 1, value));
         let result = self.predicate_inner();
         self.short_side.pop();
         self.predicate_depth -= 1;
+        self.deref_stands = deref_stood;
         self.pattern_depth = depth;
         result
     }
@@ -9611,7 +10531,17 @@ impl Parser<'_> {
         // end, read as the other computed ranges are
         let expr = match self.open_start_range()? {
             Some(range) => PredExpr::Truthy(range),
-            None => self.pred_or()?,
+            // The condition takes the null default at its own level,
+            // as an expression after a pipe does (the user's ruling
+            // of 2026-11-29, "the predicate reads what the pipe
+            // reads"): `[::x ?? true]`, and `[!::x ?? true]`, the
+            // negation's truth value defaulted. (A bracket read the
+            // default only inside parentheses, and refused it bare:
+            // "expected ']' to close a predicate".)
+            None => {
+                let condition = self.pred_or()?;
+                self.coalesce_tail(condition)?
+            }
         };
         self.expect(
             Token::RBracket,
@@ -9873,15 +10803,71 @@ impl Parser<'_> {
         r
     }
 
+    /// Whether a negation stands next: `!`, or its word in any of
+    /// the languages (`.not.` is taken wherever `!` is, the user's
+    /// ruling of 2026-11-29: "I would take .not. anywhere ! is
+    /// taken").
+    fn negation_ahead(&self) -> bool {
+        matches!(self.peek(), Some(Token::Bang)) || self.peek_word(NOT_WORDS)
+    }
+
+    /// A negation binds to the atom after it (the user's ruling of
+    /// 2026-11-29: "Users will expect tight binding, and it's more
+    /// intuitive to require the parenthesis [!(...)]"): `[!::ok]`,
+    /// `[!/child]`, `[!(::age > 18)]`. Where an operator follows the
+    /// atom, the negation is that operator's left operand
+    /// (`[!::age > 18]` compares the truth value of `::age`), which
+    /// the run tells (`NEGATED_OPERAND`). It took the whole
+    /// comparison after it.
     fn pred_not_inner(&mut self) -> Result<PredExpr> {
-        if matches!(self.peek(), Some(Token::Bang)) {
-            self.pos += 1;
-            return Ok(PredExpr::Not(Box::new(self.pred_not()?)));
+        if !self.negation_ahead() {
+            return self.pred_primary();
         }
-        if self.eat_word(NOT_WORDS) {
-            return Ok(PredExpr::Not(Box::new(self.pred_not()?)));
+        // `[!> 3]` with a space lost (`[!>3]` is no following
+        // sibling `3`) is not met here: the step is an atom
+        let negated = self.negation_operand()?;
+        // an operator after the atom takes the negation as its left
+        // side: a comparison, or the arithmetic that opens one
+        let arithmetic = self.concat_word_ahead().is_some()
+            || matches!(
+                self.peek(),
+                Some(Token::Name { text, quoted: false, .. })
+                    if matches!(text.as_str(), "+" | "-" | "-." | "*" | "div" | "idiv" | "mod")
+            );
+        // (an ordering that lacks a space is told there, too)
+        let ordering = matches!(self.peek(), Some(Token::Gt { .. } | Token::Lt { .. }));
+        if arithmetic || ordering || self.cmp_ahead() {
+            let left = self.multiplicative_from(negated)?;
+            let left = self.additive_from(left)?;
+            return self.pred_primary_from(left);
         }
-        self.pred_primary()
+        // alone, it is the condition's own negation
+        fn condition(o: Operand) -> PredExpr {
+            match o {
+                Operand::Not(inner, _) => PredExpr::Not(Box::new(condition(*inner))),
+                atom => PredExpr::Truthy(atom),
+            }
+        }
+        Ok(condition(negated))
+    }
+
+    /// `!atom`, the negation with the one atom it takes; `!!atom`
+    /// negates twice.
+    fn negation_operand(&mut self) -> Result<Operand> {
+        // the word it was written in, where it was one (`.not.`)
+        let word = match self.peek() {
+            Some(Token::Name { text, .. }) => Some(text.clone()),
+            _ => None,
+        };
+        self.pos += 1;
+        self.descend()?;
+        let inner = if self.negation_ahead() {
+            self.negation_operand()
+        } else {
+            self.unary()
+        };
+        self.nest_depth -= 1;
+        Ok(Operand::Not(Box::new(inner?), word))
     }
 
     fn pred_primary(&mut self) -> Result<PredExpr> {
@@ -9903,6 +10889,21 @@ impl Parser<'_> {
                 self.toks.get(self.pos - 1),
                 Some(Token::Pipe | Token::LParen | Token::LBracket)
             );
+        // `::x!> 3`, `::x !>3` — a negated ordering that lacks a
+        // space on one side: nothing else is written so after an
+        // operand
+        if matches!(self.peek(), Some(Token::Bang))
+            && let Some(t @ (Token::Gt { .. } | Token::Lt { .. })) = self.toks.get(self.pos + 1)
+        {
+            let c = if matches!(t, Token::Gt { .. }) {
+                '>'
+            } else {
+                '<'
+            };
+            return Err(QuarbError::parse(format!(
+                "'!{c}' is an operator and takes a space on both sides: write ' !{c} '"
+            )));
+        }
         if let Some(t @ (Token::Gt { spaced: false, .. } | Token::Lt { spaced: false, .. })) =
             self.peek()
         {
@@ -10363,6 +11364,16 @@ impl Parser<'_> {
         let leading_colon = matches!(self.peek(), Some(Token::Field));
         let mut o = if leading_colon {
             Operand::Topic
+        } else if self.leading_key_ahead() {
+            // `:($.k)`, `:$.k` alone: the topic's field by a held
+            // key (spec: Projection by the Glued Colon, the key
+            // held), as the leading `:name` reads it by a written one
+            self.pos += 1;
+            let shape = self.project_shape()?;
+            Operand::Projected {
+                base: Box::new(Operand::Topic),
+                shape,
+            }
         } else if let Some(Token::Capsa(body)) = self.peek() {
             // `:.name` / `:%.` alone — the node read of the current
             // node (spec: Attached Regulae), inside a predicate as
@@ -10408,6 +11419,33 @@ impl Parser<'_> {
                 return Err(reads_too_long());
             }
             match self.peek() {
+                // `//speech::cite[3]`, `//x::head:year` — what is
+                // glued to the projection of a path that walks is
+                // read on each node the path reaches, on its own
+                // value, as at the head of a query (the user's
+                // ruling of 2026-11-27; it was read on the operand's
+                // value, the list of every node's, so `[3]` was the
+                // third NODE's whole value).
+                Some(Token::LBracket | Token::Field)
+                    if o.reads_each_node()
+                        // (after a parenthesis the bracket reads what
+                        // the group answers: `(//speech::cite)[3]`)
+                        && !matches!(
+                            self.pos.checked_sub(1).and_then(|at| self.toks.get(at)),
+                            Some(Token::RParen)
+                        )
+                        && (matches!(self.peek(), Some(Token::LBracket))
+                            || matches!(self.toks.get(self.pos + 1), Some(Token::Name { .. }))) =>
+                {
+                    let glued = self.value_reads(false)?;
+                    if glued.is_empty() {
+                        break;
+                    }
+                    o = Operand::RelRead {
+                        rel: Box::new(o),
+                        reads: glued,
+                    };
+                }
                 // `:source:.l` — a node read after a field chain
                 // (the field holds a node reference).
                 Some(Token::Capsa(_)) => {
@@ -10424,18 +11462,43 @@ impl Parser<'_> {
                         shape,
                     };
                 }
-                // `v&$.f`, `v&$.f!`, `v&$.f#` — the sigil glued to a
+                // `v&$.f`, `v&$.f!`, `v&$.f!!` — the sigil glued to a
                 // value applies the held quarq to it (spec: Quarqs,
                 // the held quarq's recalls); `&&` lexes apart, and a
                 // path takes its own `&` before this loop
                 Some(Token::Amp) if matches!(self.toks.get(self.pos + 1), Some(Token::Dollar)) => {
                     self.pos += 1;
                     let reg = self.splice_register()?;
-                    let shot = self.splice_suffix();
+                    let shot = self.splice_suffix()?;
                     o = Operand::Apply {
                         base: Box::new(o),
                         reg,
                         shot,
+                    };
+                }
+                // `/row::($.k)`, `/row::$.k`, `/row:::("ident")` — a
+                // key held after the colons, read at their level on
+                // each node the path reaches (the user's ruling of
+                // 2026-11-29: "fill the gaps, including the computed
+                // key")
+                Some(Token::ColonColon | Token::ColonColonColon) if self.held_key_ahead() => {
+                    if !matches!(
+                        o,
+                        Operand::Rel {
+                            projection: None,
+                            ..
+                        }
+                    ) {
+                        return Err(QuarbError::parse(
+                            "a key held after '::' or ':::' is read on a node: write it after a \
+                             path ('/row::($.k)') or alone for the current node ('::($.k)'); a \
+                             record's field by a held key takes one colon, 'v:($.k)'",
+                        ));
+                    }
+                    let shape = self.held_key_shape()?;
+                    o = Operand::Projected {
+                        base: Box::new(o),
+                        shape,
                     };
                 }
                 // `REF::prop`: a property read through the node the
@@ -10446,6 +11509,20 @@ impl Parser<'_> {
                     o = Operand::Through {
                         base: Box::new(o),
                         projection: Projection::Property(name),
+                    };
+                }
+                // `v:"${$.k}_id"` — a double-quoted key interpolates,
+                // as every double-quoted name does (the user's ruling
+                // of 2026-11-29: "agreed, steps as well"): the text
+                // it makes is the key held
+                Some(Token::Field)
+                    if matches!(self.toks.get(self.pos + 1), Some(Token::Interp(_))) =>
+                {
+                    self.pos += 1;
+                    let key = self.unary_primary()?;
+                    o = Operand::Projected {
+                        base: Box::new(o),
+                        shape: ProjShape::Value(Box::new(key)),
                     };
                 }
                 Some(Token::Field) => {
@@ -10545,9 +11622,28 @@ impl Parser<'_> {
             }
             self.pos += 1;
             let key = self.require_projection_name("value provenance `:::`")?;
-            return Err(QuarbError::parse(format!(
-                "':::{key}' after a value is retired: its provenance reads as ':%provenance:{key}' (the record), ':@provenance', ':%origin' or ':@origin'"
-            )));
+            // (the pointer named `:%provenance:KEY` for any key, a
+            // spelling that reads null where the record has no such
+            // field: `:::provenance` was sent to
+            // `:%provenance:provenance`; lang's finding of
+            // 2026-11-29)
+            let field = matches!(
+                key.as_str(),
+                "source" | "path" | "instant" | "instant-from" | "dpid" | "elided" | "text"
+            );
+            return Err(QuarbError::parse(if field {
+                format!(
+                    "':::{key}' after a value is retired: its provenance reads as \
+                     ':%provenance:{key}' (a field of the record ':%provenance'), \
+                     ':@provenance', ':%origin' or ':@origin'"
+                )
+            } else {
+                format!(
+                    "':::{key}' after a value is retired: its provenance reads as \
+                     ':%provenance' (the record; ':%provenance:source' for one field), \
+                     ':@provenance', ':%origin' or ':@origin'"
+                )
+            }));
         }
         // `:A<int>`, `::price<float>`, `:A<*>` — the typed projector
         // (spec: Projectors, draft 166): the trait brackets glued to a
@@ -10618,18 +11714,38 @@ impl Parser<'_> {
                     // here: the pointer at the cast (lang's note,
                     // 2026-11-08), where the brackets once fell through
                     // to "unexpected trailing input"
+                    // a type on a projection that is no bare one,
+                    // `$-::since<int>`, `$$0::n<float>`, `$.x<int>`:
+                    // the read under the type (ruling 2026-11-29: "A
+                    // type stands on a read in the same way"). It
+                    // was refused below, "a trait describes a
+                    // field, never a value".
+                    None if !is_bare_projection(&o)
+                        && is_projection_spelling(&o)
+                        && typing.declared().is_some() =>
+                    {
+                        o = Operand::Typed {
+                            inner: Box::new(o),
+                            typing,
+                        };
+                    }
                     None if !is_bare_projection(&o) && is_projection_spelling(&o) => {
                         let spelled = crate::syntax::unparse::operand(&o);
-                        let cast = match typing.declared() {
-                            Some(t) => format!("; cast a value with {}({spelled})", t.word()),
-                            None => String::new(),
+                        // where the field is made, shown with the
+                        // read as written; a typing that names no one
+                        // type keeps the general pointer
+                        let pointer = match crate::syntax::ast::declare_the_field(&o, &typing) {
+                            p if p.is_empty() => format!(
+                                " — a bare projection ('::price{}') or a key ('price{} = \
+                                 {spelled}') declares one",
+                                typing.spelling(),
+                                typing.spelling()
+                            ),
+                            p => p,
                         };
                         return Err(QuarbError::parse(format!(
-                            "'{spelled}{}' declares a field, and stands where a value does: a trait \
-                             describes a field, never a value — a bare projection ('::price{}') or a \
-                             key ('price{} = {spelled}') declares one{cast}",
-                            typing.spelling(),
-                            typing.spelling(),
+                            "'{spelled}{}' declares a column and reads nothing: a read has no \
+                             column to declare{pointer}",
                             typing.spelling()
                         )));
                     }
@@ -10759,6 +11875,27 @@ impl Parser<'_> {
     /// 166). White space before the bracket changes nothing (ruling
     /// 2026-11-21: "glued" meant "not through a pipe").
     fn bracket_on(&mut self, o: Operand) -> Result<Operand> {
+        // `round(words[1] div n; 4)`: among a call's operands a bare
+        // word is text, and the bracket indexes the text, which the
+        // run refuses ("a string is not indexed"). Where the word is
+        // a command's name the writer meant the command (the
+        // articles' review of 2026-11-26, B11): told here, with the
+        // spelling that names it.
+        if let Operand::Lit(Value::Str(word)) = &o
+            && let Some(Token::Name {
+                text,
+                quoted: false,
+                ..
+            }) = self.pos.checked_sub(1).and_then(|at| self.toks.get(at))
+            && text == word
+            && crate::syntax::registry::spec(word).is_some()
+        {
+            return Err(QuarbError::parse(format!(
+                "'{word}[' indexes the text \"{word}\": among a call's operands a bare word \
+                 is text. Where '{word}' is the command, the expression stands before the \
+                 call and is piped into it, '({word}[1] … | call(…))'"
+            )));
+        }
         let o = spread_as_list(o);
         if matches!(self.toks.get(self.pos + 1), Some(Token::LBracket)) {
             let labels = self.label_brackets()?;
@@ -10807,6 +11944,40 @@ impl Parser<'_> {
     /// chain.
     fn value_reads(&mut self, bracket_first: bool) -> Result<Vec<Command>> {
         let mut reads = Vec::new();
+        // A trait glued to the projection a path ends in,
+        // `/row::took<_h>`, `/row::age<int>` (spec: Projection
+        // values; the user's ruling of 2026-11-29, relayed by lang:
+        // "Also glued at a path's end"): the read under the unit, the
+        // offset or the type, as `| ::took<_h>` is over the pipe. It
+        // was "unexpected trailing input at '<'".
+        if !bracket_first
+            && matches!(self.peek(), Some(Token::Lt { spaced: false, .. }))
+            && let Some(typing) = self.typing_brackets()?
+        {
+            let inner = Box::new(Operand::Topic);
+            let read = match (typing.unit(), typing.declared()) {
+                (Some(unit), _) => Operand::InUnit {
+                    inner,
+                    unit: unit.to_string(),
+                },
+                (None, Some(ty)) => match ty.offset() {
+                    Some(minutes) => Operand::InOffset { inner, minutes },
+                    None => Operand::InType {
+                        inner,
+                        ty,
+                        site: None,
+                    },
+                },
+                (None, None) => {
+                    return Err(QuarbError::parse(format!(
+                        "'{}' declares a column and stands on no read: a path's projection takes \
+                         a unit, an offset or a type, '::took<_h>', '::age<int>'",
+                        typing.spelling()
+                    )));
+                }
+            };
+            reads.push(Command::Expr(read));
+        }
         loop {
             match self.peek() {
                 Some(Token::LBracket) => {
@@ -11180,7 +12351,7 @@ impl Parser<'_> {
                 })();
                 self.arg_depth = saved_depth;
                 let commands = parsed?;
-                self.expect(Token::RParen, "')' to close a group")?;
+                self.close_group()?;
                 return Ok(Operand::Piped {
                     expr: Box::new(Operand::Seed),
                     commands,
@@ -11202,7 +12373,7 @@ impl Parser<'_> {
             })();
             self.arg_depth = saved_depth;
             let (inner, commands) = parsed?;
-            self.expect(Token::RParen, "')' to close a group")?;
+            self.close_group()?;
             // `(n)..5` — a parenthesized lower bound of a range.
             if commands.is_empty()
                 && let Some(Token::Name {
@@ -11236,6 +12407,8 @@ impl Parser<'_> {
     /// expression that follows; a step may ride the next token
     /// (`1..(n)..2`). One bound is the end, two the end and the step.
     fn range_rest(&mut self, from: Operand, mut parts: Vec<String>) -> Result<Operand> {
+        // (the token that held the dots was the last one read)
+        let dots_at = self.pos.checked_sub(1);
         let mut bounds: Vec<Operand> = Vec::new();
         let mut i = 0;
         while i < parts.len() {
@@ -11245,7 +12418,14 @@ impl Parser<'_> {
                 // `[($.n)..]`, `[2..]` read as an operand: open at
                 // its end, which only brackets close (ruling
                 // 2026-11-24: a computed bound in the open forms too)
-                if parts.len() == 1 && matches!(self.peek(), Some(Token::RBracket)) {
+                // (and the range operand of a command that takes
+                // one, `substr((n)..)`: [`Parser::func_arg`])
+                let operand_ends = self.open_end_at.is_some()
+                    && self.open_end_at == dots_at
+                    && !matches!(self.peek(), Some(Token::LParen));
+                if parts.len() == 1
+                    && (matches!(self.peek(), Some(Token::RBracket)) || operand_ends)
+                {
                     return Ok(Operand::Range {
                         from: Some(Box::new(from)),
                         to: None,
@@ -11354,7 +12534,7 @@ impl Parser<'_> {
                 }
                 Some(Token::Dollar) if matches!(self.toks.get(self.pos + 1), Some(Token::Pipe)) => {
                     self.pos += 2;
-                    commands.push(Command::Iterate(Box::new(self.iteration_command()?)));
+                    commands.push(Command::MapPipe(Box::new(self.map_pipe_command()?)));
                 }
                 _ => break,
             }
@@ -11383,6 +12563,24 @@ impl Parser<'_> {
             && crate::syntax::registry::spec(&name).is_none()
             && retired_command(&name).is_none()
         {
+            // a parameter in scope and an accessor's word stand
+            // alone in an expansion's braces (`${col}`, `${THREAD}`;
+            // the user's ruling of 2026-11-29); in an expression
+            // they are the operands they are anywhere
+            let named = if self.def_params.iter().any(|p| *p == name) {
+                Some("parameter")
+            } else if lexer::is_accessor_word(&name) {
+                Some("accessor")
+            } else {
+                None
+            };
+            if let Some(kind) = named {
+                return Err(QuarbError::parse(format!(
+                    "'{name}' is not a command; the {kind} is '${name}' in an expression \
+                     (its name alone stands only as the whole of an expansion's braces, \
+                     '${{{name}}}')"
+                )));
+            }
             return Err(QuarbError::parse(format!(
                 "'{name}' is not a command; a bare word in a body names one: \
                  quote a string \"{name}\""
@@ -11603,12 +12801,12 @@ impl Parser<'_> {
     /// predicate filters its elements (`$_` = the element), and
     /// any per-value command transforms them. Pushes and subcontexts
     /// refuse, as in inline pipes.
-    fn iteration_command(&mut self) -> Result<Command> {
+    fn map_pipe_command(&mut self) -> Result<Command> {
         // Steps are per-thread; `$|` transforms elements of a list
         // topic in place.
         if self.nav_command_ahead() {
             return Err(QuarbError::parse(
-                "navigation doesn't ride the iteration pipe; '$|' transforms \
+                "navigation doesn't ride the map pipe; '$|' transforms \
                  the elements of a list topic — write '| /path' as its \
                  own command",
             ));
@@ -11704,6 +12902,7 @@ impl Parser<'_> {
                     body,
                     regs: Vec::new(),
                     keep: false,
+                    window: None,
                 }))
             }
             // `@| #.`, `@| #.*`, `@| ##.`, `@| #_` — the context's
@@ -11870,7 +13069,9 @@ impl Parser<'_> {
         {
             return Ok(hole.clone());
         }
-        let expr = match self.parse_hole(text)? {
+        // the body is read as a string's braces read it: a lone name
+        // without its dollar, the doubled form told deprecated
+        let expr = match told_doubled(self.parse_hole(&self.hole_source(text))?, text, false) {
             InterpSeg::Expr(e) => e,
             _ => {
                 return Err(QuarbError::parse(format!(
@@ -11879,9 +13080,15 @@ impl Parser<'_> {
                 )));
             }
         };
+        // canonical text writes a doubled form as the form that
+        // replaces it
+        let written = match &expr {
+            Operand::Doubled { .. } => text.trim_start()[1..].to_string(),
+            _ => text.to_string(),
+        };
         let holes = self.template_holes.as_mut().expect("checked above");
         let hole = Hole {
-            text: text.to_string(),
+            text: written,
             expr: Box::new(expr),
             index: holes.len(),
         };
@@ -11896,6 +13103,93 @@ impl Parser<'_> {
     fn name_hole(&mut self, text: &str) -> Result<String> {
         let hole = self.expansion_hole(text)?;
         Ok(hole_name(hole.index, text))
+    }
+
+    /// A hole of an interpolated string. A body that opens with a
+    /// dot is the regula of that name, with whatever the braces
+    /// carry after it (`${.k}`, `${.n:-none}`, and the `$.k` the
+    /// lexer reads without braces), and a regula written with its
+    /// sigil inside the braces, `${$.n}`, is the deprecated doubled
+    /// form (the user's ruling of 2026-11-29: "together with ${.n},
+    /// deprecate ${$.n}").
+    /// A double-quoted string's parts as segments. A `$word` is the
+    /// parameter in scope whose name is the longest head of the word
+    /// (`"$col-1"` is `col` and the text `-1` where no `col-1` is in
+    /// scope); a word that names none is the text it was written as,
+    /// one text with the texts beside it.
+    fn interp_segments(&mut self, parts: Vec<lexer::InterpPart>) -> Result<Vec<InterpSeg>> {
+        fn text(segs: &mut Vec<InterpSeg>, t: &str) {
+            match segs.last_mut() {
+                Some(InterpSeg::Text(before)) => before.push_str(t),
+                _ => segs.push(InterpSeg::Text(t.to_string())),
+            }
+        }
+        let mut segs = Vec::new();
+        for part in parts {
+            match part {
+                lexer::InterpPart::Text(t) => text(&mut segs, &t),
+                lexer::InterpPart::Hole(src) => segs.push(self.interp_hole(&src)?),
+                lexer::InterpPart::Word(w) => {
+                    let params = &self.def_params;
+                    match lexer::parameter_head(&w, |n| params.iter().any(|p| p == n)) {
+                        Some(head) => {
+                            segs.push(InterpSeg::Expr(Operand::Param(head.to_string())));
+                            if head.len() < w.len() {
+                                text(&mut segs, &w[head.len()..]);
+                            }
+                        }
+                        None => text(&mut segs, &format!("${w}")),
+                    }
+                }
+            }
+        }
+        Ok(segs)
+    }
+
+    fn interp_hole(&mut self, src: &str) -> Result<InterpSeg> {
+        let seg = self.parse_hole(&self.hole_source(src))?;
+        Ok(told_doubled(seg, src, true))
+    }
+
+    /// A hole's body as it is read, in a string's braces and in a
+    /// quarq's (the user's rulings of 2026-11-29: "${.2} should be
+    /// the shorter spelling, just like ${.n} is"; "only "$col" and
+    /// "${col}" should remain"). A body that is one name stands
+    /// without its dollar: `.name` and `.N` the regula, by name and
+    /// by ordinal; a parameter in scope by its bare name, which wins
+    /// over a command of that name; an accessor's word (`THREAD`,
+    /// `ord`, a quantifier's fact). A name before a glued bash
+    /// operator is read the same (`${.n:-none}`, `${col:?}`). A body
+    /// that opens with a dot and a letter is the regula whatever
+    /// follows it, as it was (`${.n + 1}`); one that opens with a dot
+    /// and a digit and goes on is the decimal it was (`${.5 * 2}`).
+    /// The topic and a capture keep their dollar (`${$_}`, `${$1}`):
+    /// a lone `_` and a numeral are values in braces.
+    fn hole_source(&self, src: &str) -> String {
+        let head = hole_head(src);
+        let mut opening = head.chars();
+        let (first, second) = (opening.next(), opening.next());
+        let regula = first == Some('.')
+            && match second {
+                Some(c) if c.is_alphabetic() || matches!(c, '_' | '"' | '\'') => true,
+                // by ordinal: the digits alone
+                Some(c) if c.is_ascii_digit() => head[1..].chars().all(|c| c.is_ascii_digit()),
+                // the dot alone: the top regula (the user's ruling
+                // of 2026-11-29 on `${.}`, relayed by lang: "Yes,
+                // like the others"; it spliced a dot)
+                None => true,
+                _ => false,
+            };
+        let word = first.is_some_and(|c| c.is_alphabetic() || c == '_')
+            && head.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let named = word
+            && head != "_"
+            && (self.def_params.iter().any(|p| p == head) || lexer::is_accessor_word(head));
+        if regula || named {
+            format!("${src}")
+        } else {
+            src.to_string()
+        }
     }
 
     fn parse_hole(&mut self, src: &str) -> Result<InterpSeg> {
@@ -11918,7 +13212,7 @@ impl Parser<'_> {
             });
         }
         let context = |e: QuarbError| QuarbError::parse(format!("in '${{{src}}}': {e}"));
-        let tokens = lexer::lex(src).map_err(context)?;
+        let tokens = lexer::lex_in(src, &self.def_params).map_err(context)?;
         let mut p = self.child(&tokens, self.defs.clone())?;
         p.def_params = self.def_params.clone();
         let expr = p.additive().map_err(context)?;
@@ -11975,7 +13269,7 @@ impl Parser<'_> {
     /// option does.
     fn hole_expr(&mut self, part: &str, whole: &str, word: bool) -> Result<Operand> {
         let context = |e: QuarbError| QuarbError::parse(format!("in '${{{whole}}}': {e}"));
-        let tokens = lexer::lex(part).map_err(context)?;
+        let tokens = lexer::lex_in(part, &self.def_params).map_err(context)?;
         let mut depth = 0i32;
         for t in &tokens {
             match t {
@@ -12042,7 +13336,35 @@ impl Parser<'_> {
                 | Token::TildeTilde
                 | Token::LParen,
             ) => true,
-            Some(Token::ReverseResolve) => reverse,
+            // (the bare forward arrow mid-path, as a branch's walk
+            // takes it: `(//ref--> @| count)` was "expected ')' to
+            // close a group", where the same path stands at the top
+            // of a query and in a push's body; the review of
+            // 2026-11-26, A10)
+            Some(Token::ReverseResolve | Token::Resolve) => reverse,
+            // The bare sibling steps, glued to the name they step to
+            // (spec: Spacing: "glued to what follows they are the
+            // sibling steps", "in every position"). An operand's path
+            // could open with one and not go on with one: inside a
+            // predicate `[/token>token]` was refused with the
+            // comparison's pointer, where the same path stands at the
+            // top of a query, and the printer writes the rounded
+            // `;-` as `>`, so what it printed did not read back. With
+            // the trait filter's closer (the user's ruling of
+            // 2026-11-29) `[/token<word>>token<word>]` is two
+            // filtered steps inside a predicate as outside. Before a
+            // number, a string or a read the sign is taken for the
+            // comparison written glued, and its pointer stands
+            // (`[/price>3]`, `[/shelf>"m"]`): a sibling of such a
+            // name is stepped to in parentheses or by `;-`.
+            Some(Token::Gt { spaced: false, .. } | Token::Lt { spaced: false, .. }) => {
+                matches!(
+                    self.toks.get(self.pos + 1),
+                    Some(Token::Name { text, quoted: false, .. })
+                        if !text.starts_with(|c: char| c.is_ascii_digit())
+                            && text.parse::<f64>().is_err()
+                )
+            }
             _ => false,
         }
     }
@@ -12088,6 +13410,28 @@ impl Parser<'_> {
             }
             if self.path_continues(true) {
                 steps.push(self.path_elem()?);
+                continue;
+            }
+            // A fragment invocation splices into the walk, as it does
+            // in a branch's: a predicate fragment refines the step
+            // before it (`/span&cls("price")::`), a path fragment
+            // extends the path, and a projection its body carries
+            // ends it. (An operand's path did not read it: "expected
+            // ')' to close the record".) `&$.f` and `&::n` are no
+            // invocations.
+            if !steps.is_empty()
+                && matches!(self.peek(), Some(Token::Amp))
+                && matches!(self.toks.get(self.pos + 1), Some(Token::Name { .. }))
+            {
+                if let Some(projection) =
+                    self.splice_path_fragment(&mut steps, SplicePos::MidPath)?
+                {
+                    return Ok(Operand::Rel {
+                        steps,
+                        projection: Some(projection),
+                        anchor: Anchor::Current,
+                    });
+                }
                 continue;
             }
             break;
@@ -12170,14 +13514,17 @@ impl Parser<'_> {
             // `*//name` opens one too: the universal search as an
             // operand (`(*//p @| count)`), root-anchored as in a
             // branch head.
-            Some(Token::Caret) | Some(Token::Name { quoted: false, .. })
-                if matches!(self.peek(), Some(Token::Caret))
+            // `^\name` opens one as well: the metadata step.
+            Some(Token::Caret) | Some(Token::RootOut) | Some(Token::Name { quoted: false, .. })
+                if matches!(self.peek(), Some(Token::Caret | Token::RootOut))
                     || (matches!(self.peek(), Some(Token::Name { text, .. }) if text == "*")
                         && matches!(self.toks.get(self.pos + 1), Some(Token::SlashSlash))) =>
             {
                 let mut steps = Vec::new();
                 if matches!(self.peek(), Some(Token::Caret)) {
                     self.pos += 1;
+                } else if matches!(self.peek(), Some(Token::RootOut)) {
+                    steps.push(self.metadata_head()?);
                 } else {
                     // The `*` of `*//`: the head step follows.
                     self.pos += 1;
@@ -12268,6 +13615,15 @@ impl Parser<'_> {
                     anchor: Anchor::Current,
                 })
             }
+            // `::($.k)` alone: the node the read stands on is the
+            // base, and the loop of reads takes the key
+            Some(Token::ColonColon | Token::ColonColonColon) if self.held_key_ahead() => {
+                Ok(Operand::Rel {
+                    steps: Vec::new(),
+                    projection: None,
+                    anchor: Anchor::Current,
+                })
+            }
             Some(Token::ColonColon | Token::ColonColonColon) => {
                 let projection = self.projection()?.expect("projection start");
                 Ok(Operand::Rel {
@@ -12305,6 +13661,7 @@ impl Parser<'_> {
                 // the body may navigate (`q(//item[::n > 3])`, spliced
                 // later with `| &$.p`) and push: it is a pipeline's
                 // tail, read as the pipeline would read it
+                self.quarq_depth += 1;
                 let parsed = (|| {
                     let mut commands = Vec::new();
                     if piped && let Some(Token::Expansion(text)) = self.peek() {
@@ -12360,8 +13717,42 @@ impl Parser<'_> {
                             agg: false,
                         });
                         self.pos += 2;
+                    } else if !piped
+                        && matches!(self.peek(), Some(Token::At))
+                        && matches!(self.toks.get(self.pos + 1), Some(Token::Pipe))
+                    {
+                        // `q(@| count)`: the aggregation pipe heads
+                        // the body, and the pipeline's own reader
+                        // takes it as it takes one after any command:
+                        // `q($_ @| count)` written short (the user's
+                        // ruling of 2026-11-28, relayed by lang:
+                        // "Agreed"). The head was read as one pipe
+                        // item, and `@` alone is one, the row
+                        // reading: so the body was the view and then
+                        // a plain pipe, `count` on each thread, and
+                        // `q(@| count)` over three titles answered 1,
+                        // 1, 1. The space is not read here, as it is
+                        // not after a command (`/x @ | count` is the
+                        // aggregation): the view at a body's head
+                        // stands after the body's own pipe, `q(| @ |
+                        // count)`.
+                        //
+                        // `q(@|{.k} count)`: a fold heads the body.
+                        // The pipeline's own reader takes it below,
+                        // the selector and its property pushes with
+                        // it, as it takes a fold after any command.
+                        // (The head was read as one command, and a
+                        // selector there was "expected a command
+                        // name after '|'", where `q(@| count)`
+                        // parsed.)
                     } else {
-                        commands.push(self.pipe_item(PipeMode::Nav)?);
+                        // (a push that heads the body takes its
+                        // quantifier as one after a pipe does:
+                        // `q(.t(1){3} | $.t)` was "expected ')' to
+                        // close the quarq")
+                        let item = self.pipe_item(PipeMode::Nav)?;
+                        commands.extend(self.selector_pushes_first()?);
+                        commands.push(self.quantified_push(item)?);
                     }
                     let mode = commands
                         .iter()
@@ -12375,8 +13766,39 @@ impl Parser<'_> {
                 let holes =
                     std::mem::replace(&mut self.template_holes, saved_holes).unwrap_or_default();
                 self.hole_sites = saved_sites;
+                self.quarq_depth -= 1;
                 let mut commands = parsed?;
                 self.expect(Token::RParen, "')' to close the quarq")?;
+                // a quarq written outside a definition: its private
+                // binders are its locals, named where the outermost
+                // literal closes (ruling 2026-11-25); inside a
+                // definition's body they wait for the splice or the
+                // graft, which names the body's with them
+                //
+                // The literal keeps the spelling it was written in:
+                // a quarq prints as its source, and `q(.&t(1) |
+                // $.&t)` reads back as the quarq it is, where the
+                // fresh name (`.t·1`) reads as nothing. The fresh
+                // name is the body's, and an expansion's to show.
+                let mut written: Option<String> = None;
+                if self.private_seen
+                    && !self.in_macro_body
+                    && !self.in_def_body
+                    && self.quarq_depth == 0
+                {
+                    let before = crate::syntax::unparse::quarq_source(&commands);
+                    let mut renamed = false;
+                    self.freshen_private(&mut |f| {
+                        rename_in_commands(&mut commands, &mut |n: &str| {
+                            let fresh = f(n);
+                            renamed |= fresh != n;
+                            fresh
+                        })
+                    });
+                    if renamed {
+                        written = Some(before);
+                    }
+                }
                 // a macro's own template: its binders and their
                 // recalls are marked template-born, for the graft to
                 // rename unless invited (design paper: Hygiene)
@@ -12385,11 +13807,15 @@ impl Parser<'_> {
                         crate::syntax::ast::template_name(n)
                     });
                 }
-                Ok(Operand::Lit(if holes.is_empty() {
+                let mut literal = if holes.is_empty() {
                     quarq_literal(commands)
                 } else {
                     Value::quarq_template(commands, holes)
-                }))
+                };
+                if let (Some(written), Value::Quarq(q)) = (written, &mut literal) {
+                    q.source = written;
+                }
+                Ok(Operand::Lit(literal))
             }
             // A call operand: a command word glued to `(` — the
             // pipe–call duality, `f(x, args) ≡ (x | f(args))`, the
@@ -12508,13 +13934,43 @@ impl Parser<'_> {
                 // input would be (`sum(/*::n)` = 6, `count(/*)` = 3);
                 // a scalar callee takes them one at a time and forks
                 // (`upper(/*::k)`) — draft 164.
+                // A list command's call form with a lone literal first:
+                // the literal is taken for the input, and the command
+                // is then held to what is left. Where that is refused
+                // the refusal names the spelling with the input first
+                // (the user's "1. ok." of 2026-11-26): `percentile(50)`
+                // was told "percentile takes a number from 0 to 100",
+                // `top(1)` "top takes a count or a rank range first".
+                let input_first = match &first {
+                    Operand::Lit(v)
+                        if !crate::pipeline::iterable(v)
+                            && crate::pipeline::takes_a_list(&command_call.name) =>
+                    {
+                        Some(crate::syntax::unparse::call_form_spellings(
+                            &command_call,
+                            v,
+                        ))
+                    }
+                    _ => None,
+                };
                 let first = if crate::syntax::registry::takes_of(&command_call.name) {
                     Operand::Gathered(Box::new(first))
                 } else {
                     first
                 };
                 self.check_unit_call(&command_call)?;
-                let command = func_command_at(command_call, true)?;
+                let command =
+                    func_command_at(command_call, true).map_err(|e| match &input_first {
+                        Some((written, spelled)) => {
+                            let why = e.to_string();
+                            QuarbError::parse(format!(
+                                "{}; '{written}' takes its first operand for its input: the input \
+                             stands first, '{spelled}'",
+                                why.trim_start_matches("parse error: ")
+                            ))
+                        }
+                        None => e,
+                    })?;
                 Ok(Operand::Piped {
                     expr: Box::new(first),
                     commands: vec![command],
@@ -12623,23 +14079,22 @@ impl Parser<'_> {
             Some(Token::Interp(parts)) => {
                 let parts = parts.clone();
                 self.pos += 1;
-                let mut segs = Vec::new();
-                for part in parts {
-                    match part {
-                        lexer::InterpPart::Text(t) => segs.push(InterpSeg::Text(t)),
-                        lexer::InterpPart::Hole(src) => {
-                            segs.push(self.parse_hole(&src)?);
-                        }
-                    }
-                }
-                Ok(Operand::Interp(segs))
+                let segs = self.interp_segments(parts)?;
+                // (every `$word` of it was a word of another scope:
+                // the text it was written as)
+                Ok(match segs.as_slice() {
+                    [] => Operand::Lit(Value::Str(String::new())),
+                    [InterpSeg::Text(t)] => Operand::Lit(Value::Str(t.clone())),
+                    _ => Operand::Interp(segs),
+                })
             }
             Some(Token::Regex(pat)) => {
                 // a construct the regex has no reading of (look-around,
                 // a back-reference) refuses here, naming it, rather than
                 // matching nothing (the review's row 6674)
-                Regex::new(pat).map_err(|e| {
-                    QuarbError::parse(format!("bad regex '/{pat}/': {}", regex_reason(&e)))
+                Regex::new(pat).map_err(|e| match swallowed_path(pat) {
+                    Some(why) => QuarbError::parse(why),
+                    None => QuarbError::parse(format!("bad regex '/{pat}/': {}", regex_reason(&e))),
                 })?;
                 let value = Value::Str(pat.clone());
                 self.pos += 1;
@@ -13060,7 +14515,7 @@ impl Parser<'_> {
                 }
                 // `$ord` — the ordinal within a construct
                 // (ruling 2026-11-23): of the nearest
-                // condition in brackets or iteration pipe
+                // condition in brackets or map pipe
                 // around it; the check after the parse
                 // refuses it with neither. (It was the
                 // thread ordinal's own spelling through
@@ -13299,10 +14754,122 @@ impl Parser<'_> {
         }
         let text = text.clone();
         self.pos += 1;
-        text.split(';')
-            .map(|part| Self::fold_reference(part.trim()))
-            .collect::<Result<Vec<_>>>()
-            .map(Some)
+        let mut regs = Vec::new();
+        for part in text.split(';') {
+            let part = part.trim();
+            // `.::name` — a property push in the selector: the
+            // property pushed on every thread before the command,
+            // which then goes by the regula it made
+            match Self::selector_property(part)? {
+                Some((key, read)) => {
+                    regs.push(RegRef::Named(key.clone()));
+                    self.selector_pushes.push((key, read));
+                }
+                None => regs.push(Self::fold_reference(part)?),
+            }
+        }
+        Ok(Some(regs))
+    }
+
+    /// The property a selector's item pushes, `.::name` (the user's
+    /// ruling of 2026-11-26: "@|{.::name} as syntactic sugar for
+    /// .name(::name) @|{.name} - which pushes and groups all in
+    /// one"): `@|{.::name}` is `| .::name @|{.name}`, in the fold's
+    /// selector, the aggregate push's and the windowed push's alike,
+    /// beside plain references and its like (`@|{.a; .::b}`). The
+    /// property push's own limits hold: a property only, a name
+    /// that is no word quoted, nothing after it.
+    fn selector_property(item: &str) -> Result<Option<(String, String)>> {
+        // with no dot the item is no selector's: told the form
+        if let Some(name) = item.strip_prefix("::")
+            && !name.starts_with(':')
+        {
+            return Err(QuarbError::parse(format!(
+                "a selector's item starts with its dot: the property push is '.::{name}' \
+                 ('@|{{.::{name}}}' pushes the property on every thread and goes by it)"
+            )));
+        }
+        let Some(rest) = item.strip_prefix(".::") else {
+            return Ok(None);
+        };
+        // `.::when<instant>`, `.::size<_MB>` — the property read
+        // under a type or a unit, the key the fold goes by (spec:
+        // the keyed commands, "it is how a fold's key is read")
+        let (rest, read) = match rest.find('<') {
+            Some(at) if rest.ends_with('>') && !rest.starts_with('"') => rest.split_at(at),
+            _ => (rest, ""),
+        };
+        if let Some(name) = rest.strip_prefix(':') {
+            return Err(QuarbError::parse(format!(
+                "'.:::{name}' is no push: the property push reads a property, '.::name'; a \
+                 fact of the adapter is pushed before the pipe, '| .{name}(:::{name})', and \
+                 the selector names the regula, '.{name}'"
+            )));
+        }
+        let key = match rest.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            Some(quoted) if !quoted.is_empty() && !quoted.contains('"') => quoted,
+            Some(_) => {
+                return Err(QuarbError::parse(format!(
+                    "'{item}' names no property: a property push in a selector is '.::name', \
+                     a name that is no word quoted, '.::\"first name\"'"
+                )));
+            }
+            None if rest.chars().next().is_some_and(char::is_alphabetic)
+                && rest.chars().all(crate::syntax::lexer::is_name_char) =>
+            {
+                rest
+            }
+            None if rest.is_empty() => {
+                return Err(QuarbError::parse(
+                    "a property push names the property it reads and pushes under that name: \
+                     '@|{.::name}' is '| .name(::name) @|{.name}'",
+                ));
+            }
+            None => {
+                return Err(QuarbError::parse(format!(
+                    "'{item}' is no selector's item: a property push is whole as written, \
+                     '.::name' (a name that is no word quoted, '.::\"first name\"'); a key that \
+                     is computed is pushed before the pipe, '| .k(…) @|{{.k}}'"
+                )));
+            }
+        };
+        Ok(Some((key.to_string(), read.to_string())))
+    }
+
+    /// The property pushes the selector just read holds, as the
+    /// commands they are, to stand before the command the selector
+    /// is on.
+    fn selector_pushes_first(&mut self) -> Result<Vec<Command>> {
+        let keys: Vec<(String, String)> = self.selector_pushes.drain(..).collect();
+        keys.into_iter()
+            .map(|(key, read)| {
+                Ok(Command::Subcontext {
+                    body: Box::new(self.property_push_body(&key, &read)?),
+                    name: Some(key),
+                })
+            })
+            .collect()
+    }
+
+    /// The body of a property push, as the long form's is read: the
+    /// one projection `::name`, parsed as the query a push's
+    /// parentheses hold. `.::name` is `.name(::name)` exactly, so it
+    /// builds what that text parses to, and the reflection, a plan
+    /// and the planner's notes name one command for both spellings.
+    /// (It built an expression push, and OPERATOR_NOT_PUSHED named
+    /// "the 'expr-push' command" for the short form where the long
+    /// one was "the 'subcontext' command".)
+    fn property_push_body(&self, key: &str, read: &str) -> Result<Query> {
+        // (`read`: the trait glued to the property, `<int>`, `<_h>`,
+        // or nothing; `.::age<int>` is `.age(::age<int>)`)
+        let text = format!(
+            "{}{read}",
+            crate::syntax::unparse::projection(&Projection::Property(Some(key.to_string())))
+        );
+        let tokens = lexer::lex(&text)?;
+        let mut p = self.child(&tokens, self.defs.clone())?;
+        p.subquery_depth = 1;
+        p.parse_query()
     }
 
     /// One thread reference of the selector, without its `$`.
@@ -13356,25 +14923,100 @@ impl Parser<'_> {
     /// The applier's suffix after a held quarq's register (spec:
     /// Quarqs, the held quarq's appliers): `!` applies it under the
     /// capsa windowed before the regula with the applying cursor,
-    /// `#` (true) with the cursor recorded at the push; none is the
-    /// late-bound application.
-    fn splice_suffix(&mut self) -> Option<bool> {
-        let shot = match self.peek() {
-            Some(Token::Hash) => true,
-            Some(Token::Bang) => false,
-            _ => return None,
-        };
-        self.pos += 1;
-        Some(shot)
+    /// `!!` (true) with the cursor recorded at the push, the frozen
+    /// closure; none is the late-bound application.
+    ///
+    /// The frozen closure was written `#` through 0.74 (the user's
+    /// ruling of 2026-11-25: the session's `&N#` replayed a stored
+    /// result and ran nothing, the quarq's `&$.f#` ran the body, and
+    /// `#` is the table's sigil; "if they are that different, it
+    /// makes no sense to use the same syntax"). `#` there is refused,
+    /// naming the spelling.
+    fn splice_suffix(&mut self) -> Result<Option<bool>> {
+        match self.peek() {
+            Some(Token::Hash) => Err(QuarbError::parse(
+                "'#' after a held quarq is retired: the frozen closure is '!!', as in '&$.f!!'",
+            )),
+            Some(Token::Bang) => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(Token::Bang)) {
+                    self.pos += 1;
+                    Ok(Some(true))
+                } else {
+                    Ok(Some(false))
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
+    /// A fragment where an operand stands. One that is a bare path
+    /// goes on as a path does: `&inf::price` is `/info::price`,
+    /// `&inf/price::` and `&inf&vis::price` likewise, as they are in
+    /// a path. (The fragment was the whole operand, and a projection
+    /// written after it was read as a projection of the operand's
+    /// VALUE, a path's existence: `%(p = &inf::price)` and
+    /// `[&inf::price > 10]` answered null and nothing, in silence,
+    /// where `--expand` printed the path that answers.)
     fn splice_operand_fragment(&mut self) -> Result<Operand> {
+        match self.fragment_operand()? {
+            Operand::Rel {
+                steps,
+                projection: None,
+                anchor,
+            } => Ok(match self.rel_operand_continue(steps)? {
+                Operand::Rel {
+                    steps, projection, ..
+                } => Operand::Rel {
+                    steps,
+                    projection,
+                    anchor,
+                },
+                other => other,
+            }),
+            other => Ok(other),
+        }
+    }
+
+    fn fragment_operand(&mut self) -> Result<Operand> {
+        // `&::n` — the dereferenced projection, in a value's brackets
+        // where an ordinal stands: `v[&::n]`, `v[&::n + 1]`,
+        // `v[..(&::n)]`
+        if matches!(
+            self.toks.get(self.pos + 1),
+            Some(Token::ColonColon | Token::ColonColonColon)
+        ) {
+            let at = self.pos;
+            self.pos += 1;
+            let inner = self.operand()?;
+            let written = crate::syntax::unparse::operand_text(&inner);
+            if !matches!(&inner, Operand::Rel { steps, projection: Some(_), anchor: Anchor::Current } if steps.is_empty())
+            {
+                self.pos = at;
+                return Err(QuarbError::parse(format!(
+                    "'&{written}': the ampersand dereferences one projection of the thread's \
+                     own node, '&::name'"
+                )));
+            }
+            if !self.deref_stands {
+                self.pos = at;
+                return Err(QuarbError::parse(format!(
+                    "'&{written}' is read once for a value's brackets, where an ordinal \
+                     stands: 'v[&{written}]', 'v[&{written} + 1]', 'v[..(&{written})]'. In a \
+                     condition of such brackets the projection written bare reads the \
+                     thread's node already, 'v[$_ = {written}]'. At a step and after a pipe \
+                     the form is not read: push the value first, '| .n({written})', and \
+                     write '[$.n]'"
+                )));
+            }
+            return Ok(Operand::Deref(Box::new(inner)));
+        }
         // `&$.p` as an operand: the held quarq run on the thread, as
         // a piped body would be (spec: Quarqs)
         if matches!(self.toks.get(self.pos + 1), Some(Token::Dollar)) {
             self.pos += 1;
             let r = self.splice_register()?;
-            let command = match self.splice_suffix() {
+            let command = match self.splice_suffix()? {
                 Some(shot) => Command::SpliceAs { reg: r, shot },
                 None => Command::Splice(r),
             };
@@ -13604,7 +15246,7 @@ impl Parser<'_> {
                 {
                     return Err(QuarbError::parse(
                         "the colon projects and takes no suffix; the recalls are the sigil's: \
-                         v&$.f!, v&$.f# (or v | &$.f!)",
+                         v&$.f!, v&$.f!! (or v | &$.f!)",
                     ));
                 }
                 Ok(ProjShape::Value(Box::new(v)))
@@ -13637,7 +15279,10 @@ impl Parser<'_> {
     fn expr_head_from(&mut self, left: Operand) -> Result<Operand> {
         // a comparison, a boolean connective, a null default or a
         // conditional may follow (`| $_ = null`, `| $_ > 3 ? $_ :
-        // null`, `| $_ ?? 0`): the full expression
+        // null`, `| $_ ?? 0`): the full expression. A connective's
+        // word stands where its symbol does (`= true .and. false`
+        // was "unexpected trailing input": the look-ahead knew the
+        // symbols alone; lang's finding of 2026-11-29).
         if self.cmp_ahead()
             || matches!(
                 self.peek(),
@@ -13649,6 +15294,8 @@ impl Parser<'_> {
                         | Token::QuestionEq
                 )
             )
+            || self.peek_word(AND_WORDS)
+            || self.peek_word(OR_WORDS)
         {
             let first = self.pred_primary_from(left)?;
             let first = self.pred_and_from(first)?;
@@ -13698,6 +15345,10 @@ impl Parser<'_> {
             Token::Encloses => CmpOp::Encloses,
             Token::NotWithin => CmpOp::NotWithin,
             Token::NotEncloses => CmpOp::NotEncloses,
+            Token::NotLt => CmpOp::NotLt,
+            Token::NotLe => CmpOp::NotLe,
+            Token::NotGt => CmpOp::NotGt,
+            Token::NotGe => CmpOp::NotGe,
             // The spelled ordering comparisons — a bare word in
             // operator position, like `and` / `or` / `not`.
             Token::Name {
@@ -13965,7 +15616,17 @@ impl Parser<'_> {
             );
         // the selector written, for the refusal's pointer
         let distal = filter_after_mark && matches!(self.toks.get(self.pos - 1), Some(Token::Bang));
+        // (a name right after the root's anchor: for the pointer)
+        let after_root = matches!(
+            self.pos.checked_sub(1).and_then(|at| self.toks.get(at)),
+            Some(Token::Caret)
+        );
+        // (read before the token is taken: the refusal of a bare
+        // name words itself by it)
+        let in_def_body = self.in_def_body;
         let axis = match self.bump() {
+            // `^\` — the metadata step, where a path begins
+            Some(Token::RootOut) => Axis::Metadata,
             Some(Token::Slash) => Axis::Child,
             Some(Token::SlashSlash) => Axis::Descendant(self.reach()),
             Some(Token::Backslash) => Axis::Parent,
@@ -13994,6 +15655,26 @@ impl Parser<'_> {
             Some(Token::DashDash) => Axis::BothLink,
             Some(Token::Tilde) => Axis::Any,
             Some(Token::TildeTilde) => Axis::AnyDeep(self.reach()),
+            // `^name`: the root, and a name with no step between.
+            // A backslash is what a host language's string eats
+            // (`"^\name"` hands over `^name`), so the pointer names
+            // it (the user's ruling of 2026-11-27).
+            Some(Token::Name { text, .. }) if after_root => {
+                return Err(QuarbError::parse(format!(
+                    "'^' is the root, and '{text}' follows it with no step between: \
+                     '^/{text}' is its child, '^\\{text}' its metadata (in a \
+                     string of a host language the backslash is written twice, \
+                     \"^\\\\{text}\")"
+                )));
+            }
+            // (in a definition's body the expression head is no
+            // advice to give: behind '=' the body is read from the
+            // root wherever it is invoked)
+            Some(Token::Name { text, .. }) if in_def_body => {
+                return Err(QuarbError::parse(format!(
+                    "expected a navigation operator before '{text}' (a path starts with '/')"
+                )));
+            }
             Some(Token::Name { text, .. }) => {
                 return Err(QuarbError::parse(format!(
                     "expected a navigation operator before '{text}' \
@@ -14095,6 +15776,27 @@ impl Parser<'_> {
                          is the quoted name ('/\".\"')",
                     ));
                 }
+                // A lone `+` or `-` named a node so called and
+                // matched nothing, in silence: `/books/+` is "one or
+                // more steps" to a reader of regular expressions and
+                // answered no node, exit 0 (the user's ruling of
+                // 2026-11-28, relayed by lang: "agreed"). Glued to a
+                // name either is part of it, as before (`/a-b`,
+                // `/c++`).
+                if !*quoted && text == "+" {
+                    return Err(QuarbError::parse(
+                        "'+' alone names no node here: one or more steps is the quantifier \
+                         after a group ('(/*)+'), and a node called \"+\" is the quoted name \
+                         ('/\"+\"')",
+                    ));
+                }
+                if !*quoted && text == "-" {
+                    return Err(QuarbError::parse(
+                        "'-' alone names no node here: a node called \"-\" is the quoted \
+                         name ('/\"-\"'), and a quantifier stands after a group ('(/*)+', \
+                         '(/*){2;}')",
+                    ));
+                }
                 matcher_for(text, *quoted)
             }
             // `/${…}` — a name expansion: the value spelled as the
@@ -14102,6 +15804,30 @@ impl Parser<'_> {
             Some(Token::Expansion(text)) => {
                 let text = text.clone();
                 Ok(Matcher::Name(self.name_hole(&text)?))
+            }
+            // `/"${.k}"` — a step named by an interpolated text (spec:
+            // Escaping, "double quotes are interpolated"; the user's
+            // ruling of 2026-11-29, relayed by lang: "agreed, steps
+            // as well", and of its first cut "If there is a quick
+            // fix ... let's make it work even if it doesn't cover
+            // all cases for now"). It is read as any node on the
+            // axis whose name is that text, `/*[:name = "${.k}"]`:
+            // nothing new walks, the text is read for each thread
+            // from its regulae, and the step is no name the planner
+            // could look up or push. (It was a parse error.)
+            Some(Token::Interp(parts)) => {
+                let parts = parts.clone();
+                let segs = self.interp_segments(parts)?;
+                match segs.as_slice() {
+                    // (every `$word` of it was a word of another
+                    // scope: the quoted name it was written as)
+                    [] => matcher_for("", true),
+                    [InterpSeg::Text(t)] => matcher_for(t, true),
+                    _ => {
+                        self.computed_step_name = Some(Operand::Interp(segs));
+                        Ok(Matcher::Any)
+                    }
+                }
             }
             Some(Token::Regex(pat)) => Regex::new(pat)
                 .map(Matcher::Regex)
@@ -14284,7 +16010,7 @@ fn written_range(text: &str) -> Result<Option<(Option<i64>, Option<i64>, Option<
 /// The refusal of a range in brackets one of whose bounds is read on
 /// each candidate: a node, the topic, or the brackets' own ordinal,
 /// `own`, the word named where it is the one (`$ord` at a step and
-/// under the iteration pipe, `$THREAD` after a pipe at the top of
+/// under the map pipe, `$THREAD` after a pipe at the top of
 /// the query, `$thread` after one inside parentheses). A range is
 /// read once, before the candidates (it was taken for a value and
 /// judged by its truth, a list that is never empty, so the brackets
@@ -14377,9 +16103,6 @@ fn agg_command(mut call: FnCall) -> Result<Command> {
         }
         return Err(no_such_command(&call.name, true));
     };
-    if call.name == "ungroup" && !call.args.is_empty() {
-        return Err(QuarbError::parse("'ungroup' takes no operand"));
-    }
     if spec.agg == Some(crate::syntax::registry::Agg::Reducing)
         && let Some(why) = by_after_the_aggregation_pipe(&call)
     {
@@ -14442,18 +16165,26 @@ fn by_after_the_aggregation_pipe(call: &FnCall) -> Option<String> {
         Some((k, written)) => (format!(":{k}"), format!(".{k}({written})"), format!(".{k}")),
         None => (":col".to_string(), ".k(KEY)".to_string(), ".k".to_string()),
     };
+    // a property is pushed by the selector itself (the property push
+    // in a selector, ruling 2026-11-26): the short form is the one
+    // the pages teach
+    let fold = match &named {
+        Some((k, written)) if *written == format!("::{k}") => {
+            format!("@|{{.::{k}}} {alone}")
+        }
+        _ => format!("| {push} @|{{{selector}}} {alone}"),
+    };
     Some(format!(
         "--by groups a table's rows, and after '@|' the reduction runs over the threads: write \
          '| {name}({rest}--by={column})' on the table, or group the threads with the fold, \
-         '| {push} @|{{{selector}}} {alone}'"
+         '{fold}'"
     ))
 }
 
 /// A `|` command: a scalar, or an aggregate that also works per thread
-/// — a keyed aggregate on a window's members (`@| window(-1..1) |
-/// max_by(::v)`), a reducing one on a list topic (`| :rows | mean`).
-/// A whole-context command (`ungroup`, `window`, `shift`) never takes
-/// the plain pipe. The arguments pass the registry's check.
+/// — a reducing one on a list topic (`| :rows | mean`). A
+/// whole-context command (`shift`, `zscore`) never takes the plain
+/// pipe. The arguments pass the registry's check.
 /// The refusal of a unit operand nobody knows, in the command's
 /// words: `convert(KB): no unit 'KB' (kB is 1000 B, KiB is 1024 B)`.
 fn unit_operand_refusal(command: &str, operand: &str, names: &[String]) -> Option<String> {
@@ -14471,8 +16202,11 @@ fn unit_operand_refusal(command: &str, operand: &str, names: &[String]) -> Optio
 /// A typed operand right of `=`: the unit trait stands as a value
 /// (ruling 2026-11-08) and becomes the reading under its unit, the
 /// key undeclared, and the offset trait likewise (ruling 2026-11-10),
-/// the reading at its offset; a type trait is refused there, with
-/// the pointer at the declared key and the cast.
+/// the reading at its offset; a type is the read under the type
+/// (ruling 2026-11-29: "A type stands on a read in the same way"),
+/// the value cast and the key undeclared, where it was refused. A
+/// star or a level declares a column and is refused there still,
+/// with the pointer at the declared key.
 fn value_in_unit(key: &str, arg: Arg) -> Result<Arg> {
     match arg {
         Arg::Expr(Operand::Typed { inner, typing }) => match typing.unit() {
@@ -14483,6 +16217,11 @@ fn value_in_unit(key: &str, arg: Arg) -> Result<Arg> {
             None if let Some(minutes) = typing.declared().and_then(|t| t.offset()) => {
                 Ok(Arg::Expr(Operand::InOffset { inner, minutes }))
             }
+            None if let Some(ty) = typing.declared() => Ok(Arg::Expr(Operand::InType {
+                inner,
+                ty,
+                site: None,
+            })),
             None => Err(typed_value_refusal(key, &inner, typing.clone())),
         },
         other => Ok(other),
@@ -14509,7 +16248,82 @@ fn is_projection_spelling(o: &Operand) -> bool {
             | Operand::PeerReg { .. }
             | Operand::ValueMeta { .. }
             | Operand::Projected { .. }
-    )
+    ) || slot_read(o)
+}
+
+/// The trait read glued to a path's projection, as `value_reads`
+/// hands it over: a unit, an offset or a type on the topic.
+fn trait_read(first: Option<&Command>) -> Option<&Operand> {
+    match first {
+        Some(Command::Expr(
+            read @ (Operand::InType { inner, .. }
+            | Operand::InUnit { inner, .. }
+            | Operand::InOffset { inner, .. }),
+        )) if matches!(**inner, Operand::Topic) => Some(read),
+        _ => None,
+    }
+}
+
+/// That read as the read of the projection itself over the pipe:
+/// `::age<int>` from the thread's node, what `| ::age<int>` parses
+/// to.
+fn piped_trait_read(read: &Operand, projection: Option<Projection>) -> Option<Operand> {
+    let typing = match read {
+        Operand::InType { ty, .. } => crate::Typing::Declared(ty.clone()),
+        Operand::InUnit { unit, .. } => {
+            crate::Typing::Declared(ColumnType::Unit(unit.as_str().into()))
+        }
+        Operand::InOffset { minutes, .. } => crate::Typing::Declared(ColumnType::Offset(*minutes)),
+        _ => return None,
+    };
+    Some(Operand::Typed {
+        inner: Box::new(Operand::Rel {
+            steps: Vec::new(),
+            projection: Some(projection?),
+            anchor: Anchor::Current,
+        }),
+        typing,
+    })
+}
+
+/// The type glued to a projection in a union's branch is told of
+/// under the projection it was written on, `::age<int>`: the read is
+/// held as one of the topic, whose own text is `$_<int>`.
+fn site_of_trait_read(reads: &mut [Command], projection: Option<&Projection>) {
+    if let (Some(Command::Expr(Operand::InType { inner, ty, site })), Some(p)) =
+        (reads.first_mut(), projection)
+        && matches!(**inner, Operand::Topic)
+    {
+        *site = Some(format!(
+            "{}<{}>",
+            crate::syntax::unparse::projection(p),
+            ty.trait_word()
+        ));
+    }
+}
+
+/// A projection read off the node a slot holds, `$$0::span`,
+/// `$$.A::span`: data read where it is, as `$-::duration` is read
+/// off the edge (spec: "Where data is read, glued to a projection or
+/// a field"). The trait on it was refused as on a held value.
+fn slot_read(o: &Operand) -> bool {
+    match o {
+        Operand::Ctx {
+            projection: Some(_),
+            ..
+        } => true,
+        // (the cursors hold their tail as a path from the node)
+        Operand::Invoking(inner) | Operand::Position(inner) | Operand::Driver(inner) => {
+            matches!(
+                **inner,
+                Operand::Rel {
+                    projection: Some(_),
+                    ..
+                }
+            ) || slot_read(inner)
+        }
+        _ => false,
+    }
 }
 
 /// The adjacency rule (spec: Pipelines, "Stdin"): a built-in after
@@ -14600,6 +16414,52 @@ fn check_operand_bound(call: &FnCall, nested: bool, agg: bool) -> Result<()> {
         0 => "no operand".to_string(),
         n => format!("{n} operand{} at most", plural(n)),
     };
+    // `| substr(::; 1..3)`: the input written as the first operand,
+    // a read of the thread's node. After a pipe the input is the
+    // pipe's, and the read stands before it (the review of
+    // 2026-11-26, B3; with `$_` there the refusal above says so).
+    // (`= 1 | abs(3 - 5)` is the same slip with a value: one operand
+    // more than the command takes, the first of them its input)
+    let a_read = |o: &Operand| {
+        matches!(
+            o,
+            Operand::Rel {
+                steps,
+                projection: Some(_),
+                anchor: Anchor::Current,
+            } if steps.is_empty()
+        )
+    };
+    if !nested
+        && !keyed_agg
+        && !reducing
+        && let Some(at) = call.args.iter().position(|a| is_operand(a))
+        && let Arg::Expr(read) = &call.args[at]
+        && (a_read(read) || written == max + 1)
+    {
+        let mut rest = call.args.clone();
+        rest.remove(at);
+        let stripped = FnCall {
+            headless: false,
+            name: call.name.clone(),
+            args: rest,
+        };
+        let command = if agg {
+            Command::Agg(stripped)
+        } else {
+            Command::Func(stripped)
+        };
+        let what = if a_read(read) { "read" } else { "value" };
+        let read = crate::syntax::unparse::operand_text(read);
+        return Err(QuarbError::parse(format!(
+            "'{}' takes {takes}, {written} given: after a pipe its input is the pipe's, so \
+             the {what} stands before the pipe, '{read} {}', and inside an expression the \
+             call takes it first, '({})'; the signature: {signature}",
+            call.name,
+            crate::syntax::unparse::command(&command),
+            crate::syntax::unparse::fn_call_text(call)
+        )));
+    }
     Err(QuarbError::parse(if nested {
         format!(
             "'{}' inside an expression takes its input and {takes} after it, {written} given; the signature: {signature}",
@@ -14779,43 +16639,12 @@ fn validate_record(call: &FnCall) -> Result<()> {
     validate_record_convention(call, "record")
 }
 
-/// The retired command names, each with its pointer: `rec` /
-/// `record` (the record sigil `%(…)`) and `chars`
-/// (the pre-0.25 spelling of `cc`).
+/// The pointer a retired command's refusal gives. The registry's
+/// table names every retired command once (`registry::RETIRED`):
+/// this function held a second list of them, and the registry's
+/// rows a third, by a prefix of their doc line.
 pub(crate) fn retired_command(name: &str) -> Option<String> {
-    match name {
-        "rec" | "record" => Some(format!("'{name}(…)' is retired: the record is '%(…)'")),
-        // retired 2026-11-04 (spec: The Pipeline, the fold by a regula):
-        // the key is pushed and the fold by it gathers the groups
-        "group" => Some(
-            "'group(key)' is retired: push the key and fold by it, '| .k(key) @|{.k} …' \
-             ('@| group(k) | f' is '| .k(k) @|{.k} f'; the members as one list, '@|{.k} (@@_)')"
-                .into(),
-        ),
-        // retired 2026-11-15 (it was an alias of `deaccent`, kept one
-        // release on 2026-11-03): the name is Python's `strip` to one
-        // reader and the old alias to another, so the pointer names
-        // both commands
-        "strip" => Some(
-            "'strip' is retired: 'deaccent' without an operand removes every combining \
-             mark, and 'trim' removes surrounding whitespace"
-                .into(),
-        ),
-        "types" => Some("'types' is retired: the type of a table's columns is 'type'".into()),
-        "table" => Some("'table' is retired: the table is '@| pretty'".into()),
-        // retired 2026-10-31 (spec: The graph library): the rank is
-        // the library's, a float per node, the table `@| nodes`
-        "pagerank" => Some(
-            "'@| pagerank' is retired: the graph library ranks the context, '@| graph:pagerank(->link)' (a float per node; '@| nodes' for the table)"
-                .into(),
-        ),
-        // retired at 0.42.0 (spec: Projectors, the projection operator)
-        "project" => Some(
-            "'project(…)' is retired: the projection operator — 'v:%(…)', 't:#(:A; :B)', 'v:$.p' — and '| %' for a node's record"
-                .into(),
-        ),
-        _ => None,
-    }
+    crate::syntax::registry::retired(name).map(str::to_string)
 }
 
 /// The record-convention argument check, for `record(...)`.
@@ -15236,12 +17065,10 @@ pub(crate) fn count_option_shape(call: &FnCall) -> std::result::Result<(), Strin
     Ok(())
 }
 
-/// Check `window` / `shift` argument shapes at parse time. `window`
-/// takes an offset range (`window(-2..0)`, 0 = self, either end
-/// optional) or a trailing count (`window(3)` ≡ `window(-2..0)`),
-/// then an optional partition-key expression. `shift` takes an
-/// integer distance (positive looks back, negative forward), then an
-/// optional partition key.
+/// Check the argument shapes of the commands that declare a check
+/// of their own at parse time. `shift` takes an integer distance
+/// (positive looks back, negative forward), then an optional
+/// partition key.
 fn validate_window_shift(call: &FnCall) -> Result<()> {
     let key_ok = |rest: &[Arg]| matches!(rest, [] | [Arg::Expr(_)]);
     // a size: a written integer no less than `least`, or an
@@ -15252,26 +17079,8 @@ fn validate_window_shift(call: &FnCall) -> Result<()> {
         _ => false,
     };
     match call.name.as_str() {
-        "window" => match call.args.split_first() {
-            Some((Arg::Range(a, b), rest)) if key_ok(rest) => {
-                if let (Some(a), Some(b)) = (a, b)
-                    && a > b
-                {
-                    return Err(QuarbError::parse(format!(
-                        "window({a}..{b}) is empty: the range needs start <= end"
-                    )));
-                }
-                Ok(())
-            }
-            Some((Arg::Lit(Value::Int(n)), rest)) if *n >= 1 && key_ok(rest) => Ok(()),
-            // (a count written as an expression, read where the
-            // command runs: ruling 2026-11-24, here and below)
-            Some((Arg::Expr(_), rest)) if key_ok(rest) => Ok(()),
-            _ => Err(QuarbError::parse(
-                "window takes an offset range or a count, then an optional \
-                 partition key: window(-2..0), window(3, ::group)",
-            )),
-        },
+        // (a distance written as an expression is read where the
+        // command runs: ruling 2026-11-24, here and below)
         "shift" => match call.args.split_first() {
             Some((Arg::Lit(Value::Int(_)) | Arg::Expr(_), rest)) if key_ok(rest) => Ok(()),
             _ => Err(QuarbError::parse(
@@ -15385,6 +17194,9 @@ fn validate_window_shift(call: &FnCall) -> Result<()> {
             if call.args.iter().all(|a| {
                 matches!(a, Arg::Lit(Value::Str(_)) | Arg::Opt { .. })
                     || matches!(a, Arg::Named { name, .. } if name == "delimiter")
+                    // (the mark of a closing table a tool draws, which
+                    // no query writes)
+                    || matches!(a, Arg::Named { name, .. } if name == crate::stdlib::ROWS_FOR_RENDERING)
             }) {
                 Ok(())
             } else {
@@ -15656,6 +17468,29 @@ fn reach_of(selector: char) -> Reach {
 /// The one-line reason of a regex compile error: the library's
 /// message spans lines with the pattern and a caret; the last line
 /// names the construct ("look-around … is not supported").
+/// What to say of a regex literal that is a path the lexer took for
+/// one: `(/rack[::name == (/1/)] | count)` reads as a regex from
+/// `(/` to the first `/)`, the one that closes the regex written
+/// inside, and what was refused then named a regex's fault or a
+/// missing command (lang's request of 2026-11-29: "a reader ... gets
+/// a regex error that names the wrong thing"). The sign of it is a
+/// regex's opener inside the body.
+fn swallowed_path(pat: &str) -> Option<String> {
+    if !pat.contains("(/") {
+        return None;
+    }
+    let head: String = pat
+        .chars()
+        .take_while(|c| !matches!(c, '[' | ' ' | '|'))
+        .take(24)
+        .collect();
+    Some(format!(
+        "'(/{head}…' is read as a regex literal, from '(/' to the first '/)', which is the one \
+         that closes the regex written inside it: a path that opens a parenthesis takes a space \
+         after the parenthesis, '( /{head}…'"
+    ))
+}
+
 fn regex_reason(e: &regex::Error) -> String {
     let text = e.to_string();
     let last = text
@@ -15695,7 +17530,8 @@ pub(crate) fn literal_value(
             return Value::Quantity {
                 value,
                 base,
-                written: Some((wv, wu)),
+                written: Some((wv, wu.into())),
+                glued: false,
             };
         }
         let glued = text.replacen('_', "", 1);
@@ -15717,6 +17553,26 @@ pub(crate) fn literal_value(
         "inf" => return Value::Float(f64::INFINITY),
         "-inf" => return Value::Float(f64::NEG_INFINITY),
         _ => {}
+    }
+    // A date written bare at reduced precision is the period it
+    // writes (the user's ruling of 2026-11-29, relayed by lang:
+    // "agreed"): a year with its dash, `2025-`, a year and a month,
+    // `2025-10`, a date and an hour, `2025-10-31T10`. It was a text,
+    // which a comparison beside another text read as a period all
+    // the same; two texts compare as texts now, so the query's own
+    // literal says what it is, as a full date written bare is the
+    // instant: `"2025-10-31" <<= 2025-10` holds by the typed side.
+    if text.len() >= 5
+        && text.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && text.as_bytes()[4] == b'-'
+        && crate::temporal::parse_iso(text).is_none()
+        && let Some(period) = Value::Str(text.to_string()).calendar_reading()
+    {
+        return Value::Period {
+            start: period.start,
+            grain: period.grain,
+            calendar: period.calendar,
+        };
     }
     // an ISO date or instant written bare is the instant literal
     // (spec: Numbers, draft 166: a literal of any kind)
@@ -15752,6 +17608,42 @@ pub(crate) fn literal_value(
         && f.is_finite()
     {
         return Value::Float(f);
+    }
+    // A GLUED LITERAL (spec: Glued literals; the user's ruling of
+    // 2026-11-29, relayed by lang: "agreed on both. Note that the
+    // first one applies only on built in units, not custom units"):
+    // a bare word that glues a magnitude to a built-in unit is the
+    // value it writes, where it is written, and its text is as
+    // written. It was a text that arithmetic alone read, and a
+    // comparison of two texts read both; with two texts compared as
+    // texts, `[::took > 2h]` needs the literal to say what it is. A
+    // unit a source declares makes no glued literal (`3U` is the
+    // text it spells; its quantity is written `3_U`): the built-in
+    // table alone is asked, never `scale`.
+    if text.starts_with(|c: char| c.is_ascii_digit()) && !text.contains(|c: char| c.is_whitespace())
+    {
+        if let Some((value, base, wv, wu)) =
+            crate::value::quantity::parse_unit_text_with(text, &|e| {
+                crate::value::quantity::scale_expr(e)
+            })
+            // (a calendar offset is a whole number of months or
+            // years: `1.5y` makes no literal and stays the text)
+            .filter(|(_, base, wv, _)| {
+                base != crate::value::quantity::CALENDAR_BASE || wv.fract() == 0.0
+            })
+        {
+            return Value::Quantity {
+                value,
+                base,
+                written: Some((wv, wu.into())),
+                glued: true,
+            };
+        }
+        // a span of several units, `5d3h`, has no one unit to stay
+        // glued to: the duration, which prints as a computed span
+        if let Some((secs, nanos)) = crate::temporal::parse_span(text) {
+            return Value::seconds(secs, nanos);
+        }
     }
     Value::Str(text.to_string())
 }
@@ -16119,8 +18011,8 @@ fn subst_command(command: &mut Command, map: &Subst<'_>) {
                         subst_operand(e, map);
                         // a parameter bound to a literal stands as the
                         // literal argument the parser reads written
-                        // (`first($n)` → `first(3)`, `window($r)` →
-                        // `window(2..3)`): the form where the form
+                        // (`first($n)` → `first(3)`, `first($r)` →
+                        // `first(2..3)`): the form where the form
                         // stands (spec: Fragments)
                         if was_param && let Some(folded) = literal_arg(e) {
                             *arg = folded;
@@ -16150,7 +18042,21 @@ fn subst_command(command: &mut Command, map: &Subst<'_>) {
         Command::Expr(e)
         | Command::AggExpr(e)
         | Command::ExprPush { expr: e, .. }
-        | Command::AggPush { body: e, .. } => subst_operand(e, map),
+        | Command::AggPush {
+            body: e,
+            window: None,
+            ..
+        } => subst_operand(e, map),
+        Command::AggPush {
+            body: e,
+            window: Some(w),
+            ..
+        } => {
+            subst_operand(e, map);
+            if let Some(cond) = &mut w.cond {
+                subst_pred_expr(cond, map);
+            }
+        }
         Command::AggRecord { call, .. } => {
             for arg in &mut call.args {
                 match arg {
@@ -16174,7 +18080,7 @@ fn subst_command(command: &mut Command, map: &Subst<'_>) {
         Command::Subcontext { body, .. } => subst_query(body, map),
         Command::Filter(e) => subst_pred_expr(e, map),
         Command::Select(Predicate::Expr(e)) => subst_pred_expr(e, map),
-        Command::Iterate(inner)
+        Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
         | Command::Fold { command: inner, .. } => subst_command(inner, map),
@@ -16327,7 +18233,7 @@ fn resolve_range_forms_command(
         Command::Nav(b) => resolve_range_forms_elems(&mut b.steps, name, map),
         Command::Subcontext { body, .. } => resolve_range_forms_query(body, name, map),
         // `$| [$n]` bound is the slice `$| [2]` is
-        Command::Iterate(inner) if matches!(&**inner, Command::Filter(PredExpr::Truthy(op)) if node_free(op)) =>
+        Command::MapPipe(inner) if matches!(&**inner, Command::Filter(PredExpr::Truthy(op)) if node_free(op)) =>
         {
             if let Command::Filter(cond) = &**inner {
                 let mut p = Predicate::Expr(cond.clone());
@@ -16336,7 +18242,7 @@ fn resolve_range_forms_command(
             }
             Ok(())
         }
-        Command::Iterate(inner)
+        Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. } => resolve_range_forms_command(inner, name, map),
         _ => Ok(()),
@@ -16631,14 +18537,17 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
             }
         }
         Operand::Neg(inner)
+        | Operand::Not(inner, _)
+        | Operand::Doubled { inner, .. }
         | Operand::Desc(inner)
         | Operand::Gathered(inner)
+        | Operand::Deref(inner)
         | Operand::Spread(inner) => subst_operand(inner, map),
         Operand::Through { base, .. } => subst_operand(base, map),
         Operand::Projected { base, shape } => {
             subst_operand(base, map);
             match shape {
-                ProjShape::Value(v) => subst_operand(v, map),
+                ProjShape::Value(v) | ProjShape::Key { key: v, .. } => subst_operand(v, map),
                 ProjShape::Columns { items, index, .. } => {
                     for (_, item) in items {
                         subst_operand(item, map);
@@ -16651,7 +18560,8 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
         }
         Operand::Typed { inner, .. }
         | Operand::InUnit { inner, .. }
-        | Operand::InOffset { inner, .. } => subst_operand(inner, map),
+        | Operand::InOffset { inner, .. }
+        | Operand::InType { inner, .. } => subst_operand(inner, map),
         Operand::LabelIndex { base, labels } => {
             subst_operand(base, map);
             for l in labels {
@@ -16721,13 +18631,26 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
                 outer: map.hole,
                 hole: map.hole,
             };
+            // (the sides of a bash operator hold a parameter as the
+            // plain hole does: `"${col:-none}"` kept its parameter
+            // unfilled, so the default always answered and `:?`
+            // refused a value that was there)
             for seg in segs {
-                if let InterpSeg::Expr(e) = seg {
-                    subst_operand(e, &inside);
+                match seg {
+                    InterpSeg::Text(_) => {}
+                    InterpSeg::Expr(e) | InterpSeg::Strict(e, _) => subst_operand(e, &inside),
+                    InterpSeg::Default(e, d) => {
+                        subst_operand(e, &inside);
+                        subst_operand(d, &inside);
+                    }
                 }
             }
         }
-        Operand::Piped { expr, commands } => {
+        Operand::Piped { expr, commands }
+        | Operand::RelRead {
+            rel: expr,
+            reads: commands,
+        } => {
             subst_operand(expr, map);
             subst_commands(commands, map);
         }
@@ -17118,7 +19041,7 @@ impl visit::Visitor for PushNames {
                 | Command::AggPush { .. }
                 | Command::RecordPush { .. }
         );
-        let repeats = matches!(c, Command::Repeat { .. } | Command::Iterate(_));
+        let repeats = matches!(c, Command::Repeat { .. } | Command::MapPipe(_));
         let whole = self.whole;
         // what this push pushes, and what stood before its body
         let (named, makers, moved) = (self.pushed.len(), self.makers, self.reference_moved);
@@ -17316,6 +19239,41 @@ impl visit::Visitor for PushNames {
     }
 }
 
+/// Whether a token holds a private binder's name: the lexer alone
+/// writes the private mark, into a name or into a node read.
+fn private_token(t: &Token) -> bool {
+    match t {
+        Token::Name { text, .. } | Token::Capsa(text) => text.contains(crate::syntax::ast::PRIVATE),
+        _ => false,
+    }
+}
+
+/// The refusal of a private binder that never took its fresh name
+/// (ruling 2026-11-25): one written in the bare text of a query, or
+/// in a macro's own body outside its template. A quarq's and a
+/// definition's have theirs by now: what still carries the bare mark
+/// stands where a private binder means nothing.
+fn refuse_private_outside(q: &Query) -> Result<()> {
+    let mut left: Option<String> = None;
+    let mut probe = q.clone();
+    rename_in_query(&mut probe, &mut |name: &str| {
+        if left.is_none()
+            && let Some(bare) = name.strip_prefix(crate::syntax::ast::PRIVATE)
+        {
+            left = Some(bare.to_string());
+        }
+        name.to_string()
+    });
+    match left {
+        Some(name) => Err(QuarbError::parse(format!(
+            "'.&{name}' is a private binder and means nothing outside a quarq or a \
+             definition's body: write it in a 'q(…)', where it is the quarq's local, or in \
+             a 'def' or a macro's template, or push the plain '.{name}'"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The refusal for a recalled name no push made, if any.
 fn refuse_unmade_names(q: &Query) -> Result<()> {
     let mut v = PushNames {
@@ -17338,7 +19296,8 @@ fn refuse_unmade_names(q: &Query) -> Result<()> {
                 crate::syntax::unparse::fold_selector(std::slice::from_ref(r)),
                 v.values,
                 if v.values == 1 { "" } else { "s" }
-            )));
+            ))
+            .with_code(crate::diagnostic::UNBOUND_REGULA));
         }
     }
     // the node side, the same way (ruling 2026-11-11), where the
@@ -17367,10 +19326,25 @@ fn refuse_unmade_names(q: &Query) -> Result<()> {
             } else {
                 format!("the regulae are .{}", seen.join(", ."))
             };
+            // `/books/*.c | … $$.c`: the mark glued to the wildcard
+            // is the name pattern `*.c`, which marks nothing
+            let shown = crate::syntax::ast::display_name(name);
+            let glued = format!("*.{shown}");
+            let pattern = if crate::syntax::unparse::unparse(q).contains(&glued) {
+                format!(
+                    "; '{glued}' on a step is a name pattern: a mark stands apart from its \
+                     step, '* .{shown}'"
+                )
+            } else {
+                String::new()
+            };
+            // (the check has no point to be before: it is the
+            // whole query's, and the message said "before this
+            // point" of a name pushed nowhere)
             return Err(QuarbError::parse(format!(
-                "no push '.{}' before this point; {exist}",
-                crate::syntax::ast::display_name(name)
-            )));
+                "no push '.{shown}' in the query; {exist}{pattern}"
+            ))
+            .with_code(crate::diagnostic::UNBOUND_REGULA));
         }
     }
     // a name every push of which pushes a value holds no node: read
@@ -17424,6 +19398,24 @@ pub(crate) fn quarq_literal(commands: Vec<Command>) -> Value {
         {
             fold_projector_record(call)
         }
+        // `q(#(::title; p = ::pages))` as the pipe reads it: the table
+        // shape on the topic, its columns the one row of a table of
+        // projectors (spec: a structured projector is a quarq shaped
+        // as a list, a record or a table; the table was left a quarq,
+        // lang's finding of 2026-11-28). A shape that carries an
+        // index, the ordinals or a cast is a command's, not a value.
+        [Command::Expr(Operand::Projected { base, shape })]
+            if matches!(**base, Operand::Topic)
+                && let ProjShape::Columns {
+                    items,
+                    index: None,
+                    autoindex: false,
+                    casts,
+                } = shape
+                && casts.is_empty() =>
+        {
+            fold_projector_columns(items)
+        }
         [Command::Expr(op)] => {
             let mut folded = op.clone();
             head_projections(&mut folded);
@@ -17463,12 +19455,60 @@ fn fold_projector_record(call: &FnCall) -> Option<Value> {
     fold_record(&args)
 }
 
+/// The structured projector a table shape folds to (`#(::title; p =
+/// ::pages)`): the table of one row its columns spell, each item
+/// read as the head reads it, as a shape nested in a record or a
+/// list is read. `None` where a column has no name of its own.
+fn fold_projector_columns(items: &[(Option<String>, Operand)]) -> Option<Value> {
+    let mut header = Vec::with_capacity(items.len());
+    let mut row = Vec::with_capacity(items.len());
+    for (name, op) in items {
+        header.push(
+            name.clone()
+                .or_else(|| crate::syntax::ast::auto_field_name(op).map(str::to_string))?,
+        );
+        let mut op = op.clone();
+        head_projections(&mut op);
+        row.push((name.clone().map(RowKey::bare), op));
+    }
+    fold_closed(&Operand::Table {
+        header: Some(header),
+        declared: Vec::new(),
+        rows: vec![TableRow::Record(row)],
+        levels: false,
+    })
+}
+
 /// A constant operand's value: a literal, a list of constants, a
-/// record constructor of constants; anything read at run time is
-/// `None`.
+/// record constructor of constants, a table literal of constants;
+/// anything read at run time is `None`.
 fn fold_closed(op: &Operand) -> Option<Value> {
     match op {
         Operand::Lit(v) => Some(v.clone()),
+        // A table literal whose cells are constants, built by the
+        // evaluator's own builder so that the literal's laws are the
+        // same ones (the header from the named items, the widths). A
+        // literal the builder refuses folds to nothing: the quarq
+        // keeps its body, and is told when it runs.
+        Operand::Table {
+            header,
+            declared,
+            rows,
+            levels,
+        } => {
+            let closed = rows.iter().all(|row| match row {
+                TableRow::List(items) => items.iter().all(|o| fold_closed(o).is_some()),
+                TableRow::Record(items) => items.iter().all(|(_, o)| fold_closed(o).is_some()),
+            });
+            if !closed {
+                return None;
+            }
+            crate::pipeline::table_literal(header.clone(), declared, rows, |e| {
+                fold_closed(e).unwrap_or(Value::Null)
+            })
+            .ok()
+            .map(|t| Value::table(t.with_levels(*levels)))
+        }
         Operand::List(items) => Some(Value::list(
             items.iter().map(fold_closed).collect::<Option<Vec<_>>>()?,
         )),
@@ -17509,9 +19549,99 @@ pub(crate) fn fold_record(args: &[Arg]) -> Option<Value> {
     Some(Value::Record(fields.into()))
 }
 
-/// Whether the head's operand is a bare read of the node or topic the
-/// head does not have: a projector made of `::k` / `:k` / `:::k`,
-/// typed or not, or the topic `$_` itself.
+/// The bare read, as written, that an expression head would itself
+/// read: `::k`, `:::k`, `:k`, `::` with no path before it, and `$_`
+/// where no topic was given the head (`no_topic`). Found alone; under an
+/// operator (arithmetic, a sign, a concatenation, a null default, a
+/// conditional and its test, a comparison, a negation); as the input
+/// of a command, the call form's first operand; and as an item of a
+/// list, a row of a table, a field of a record. NOT walked, being
+/// no read of the head: a quarq literal; a path with a step or an
+/// anchor and whatever its predicates read; a command's other
+/// operands and its options, which the command applies to the
+/// members of its input.
+fn bare_read_in_head(op: &Operand, no_topic: bool) -> Option<String> {
+    use crate::syntax::ast::{Anchor, TableRow};
+    let it = |o: &Operand| bare_read_in_head(o, no_topic);
+    let written = || Some(crate::syntax::unparse::operand(op));
+    fn in_condition(e: &PredExpr, no_topic: bool) -> Option<String> {
+        let it = |o: &Operand| bare_read_in_head(o, no_topic);
+        match e {
+            PredExpr::Compare(l, _, r) => it(l).or_else(|| it(r)),
+            PredExpr::Chain(operands, _) => operands.iter().find_map(it),
+            PredExpr::And(a, b) | PredExpr::Or(a, b) => {
+                in_condition(a, no_topic).or_else(|| in_condition(b, no_topic))
+            }
+            PredExpr::Not(a) => in_condition(a, no_topic),
+            PredExpr::Truthy(o) => it(o),
+        }
+    }
+    match op {
+        // (`::` alone among them, the position's own value: the head
+        // has no position, and it answered null in silence)
+        Operand::Rel {
+            steps,
+            projection: Some(_),
+            anchor: Anchor::Current,
+        } if steps.is_empty() => written(),
+        Operand::Field { base, .. } if matches!(**base, Operand::Topic) => written(),
+        Operand::Topic if no_topic => written(),
+        Operand::Typed { inner, .. }
+        | Operand::InUnit { inner, .. }
+        | Operand::InOffset { inner, .. }
+        | Operand::InType { inner, .. }
+        | Operand::Neg(inner)
+        | Operand::Not(inner, _)
+        | Operand::Doubled { inner, .. }
+        | Operand::Desc(inner)
+        | Operand::Spread(inner)
+        | Operand::Gathered(inner) => it(inner),
+        Operand::Arith { left, right, .. }
+        | Operand::Concat { left, right, .. }
+        | Operand::Coalesce { left, right } => it(left).or_else(|| it(right)),
+        Operand::Cond { cond, then, other } => in_condition(cond, no_topic)
+            .or_else(|| it(then))
+            .or_else(|| it(other)),
+        Operand::Group(e) => in_condition(e, no_topic),
+        Operand::List(items) => items.iter().find_map(it),
+        Operand::Table { rows, .. } => rows.iter().find_map(|row| match row {
+            TableRow::List(items) => items.iter().find_map(it),
+            TableRow::Record(items) => items.iter().find_map(|(_, o)| it(o)),
+        }),
+        // a value read through its own base: `%(a = 1):a`
+        Operand::Field { base, .. }
+        | Operand::Projected { base, .. }
+        | Operand::Index { base, .. }
+        | Operand::LabelIndex { base, .. }
+        | Operand::ValueMeta { base, .. }
+        | Operand::Through { base, .. } => it(base),
+        // A constructor at the head, `%(…)`, is `($_ | %(…))` with
+        // the pipe unwritten: its fields are the head's reads. (The
+        // implied `$_` is not: the tree does not tell it from a
+        // written one, which therefore stays as it was.)
+        Operand::Piped { expr, commands } if matches!(**expr, Operand::Topic | Operand::Seed) => {
+            commands.iter().find_map(|command| match command {
+                Command::Func(call) if matches!(call.name.as_str(), "rec" | "record") => {
+                    call.args.iter().find_map(|a| match a {
+                        // (a named field's value follows its key
+                        // as an argument of its own)
+                        Arg::Expr(e) => it(e),
+                        Arg::Pairs { values, .. } => it(values),
+                        _ => None,
+                    })
+                }
+                Command::Expr(e) => it(e),
+                _ => None,
+            })
+        }
+        // the input of a command, the call form's first operand:
+        // `upper(::store)`. The command's own operands and options
+        // are left to it.
+        Operand::Piped { expr, .. } => it(expr),
+        _ => None,
+    }
+}
+
 fn bare_read_at_head(op: &Operand) -> bool {
     match op {
         Operand::Lit(Value::Projection { .. }) | Operand::Topic => true,
@@ -17700,9 +19830,11 @@ fn head_projections(op: &mut Operand) {
         }
         Operand::Projected { base, .. } => head_projections(base),
         Operand::Index { base, .. } => head_projections(base),
-        Operand::Spread(inner) | Operand::Neg(inner) | Operand::Desc(inner) => {
-            head_projections(inner)
-        }
+        Operand::Spread(inner)
+        | Operand::Neg(inner)
+        | Operand::Not(inner, _)
+        | Operand::Doubled { inner, .. }
+        | Operand::Desc(inner) => head_projections(inner),
         Operand::Arith { left, right, .. }
         | Operand::Concat { left, right, .. }
         | Operand::Coalesce { left, right } => {
@@ -17788,6 +19920,8 @@ fn position_expr(op: &Operand) -> bool {
         | Operand::WalkFact { .. } => true,
         // a template's expansion, filled before the index is read
         Operand::Hole(_) => true,
+        // read once on the thread that holds the value
+        Operand::Deref(_) => true,
         Operand::List(items) => items.iter().all(position_expr),
         Operand::Arith { left, right, .. } => position_expr(left) && position_expr(right),
         Operand::Neg(inner) | Operand::Desc(inner) => position_expr(inner),
@@ -17815,9 +19949,16 @@ fn validate_correlation_refs(q: &Query) -> Result<()> {
     for st in &q.pipeline {
         let m = max_ctx_command(st);
         if m > n {
+            let joined = match n {
+                0 => "no expression is joined ('A <=> B[::x = $$0::x]' joins one)".to_string(),
+                1 => "one expression is joined: '$$0' is the driver, '$$1' its witness".to_string(),
+                n => format!(
+                    "{n} expressions are joined: '$$0' is the driver, '$$1' to '$${n}' their \
+                     witnesses"
+                ),
+            };
             return Err(QuarbError::parse(format!(
-                "the pipeline references '$*{m}', but only {n} \
-                 expression(s) are joined"
+                "the pipeline reads '$${m}', and {joined}"
             )));
         }
     }
@@ -17965,7 +20106,7 @@ pub(crate) fn field_of_topic((name, quoted): (String, bool)) -> Command {
 fn navigates(c: &Command) -> bool {
     match c {
         Command::Nav(_) => true,
-        Command::Iterate(inner) => navigates(inner),
+        Command::MapPipe(inner) => navigates(inner),
         Command::Repeat { command, .. } => navigates(command),
         _ => false,
     }
@@ -18406,7 +20547,7 @@ mod tests {
                 "joined expression #1",
             ),
             // The pipeline cannot outrun the join count.
-            ("/a/* <=> /b/* | %($$2::n)", "only 1 expression"),
+            ("/a/* <=> /b/* | %($$2::n)", "one expression is joined"),
             // Join conditions sit on the final step.
             ("/a/* <=> /b[$$0::x]/c/*", "final step"),
             // Selection by ordinal after an ON clause is ambiguous.
@@ -18544,11 +20685,11 @@ mod tests {
 
     #[test]
     fn a_dollar_glued_to_a_pipe_is_the_iteration_pipe() {
-        // `$|` after a navigation step is the iteration pipe, a command.
+        // `$|` after a navigation step is the map pipe, a command.
         let toks = lexer::lex("/data/tags $| upper").unwrap();
         let q = parse(&toks).unwrap();
         assert!(
-            q.pipeline.iter().any(|s| matches!(s, Command::Iterate(_))),
+            q.pipeline.iter().any(|s| matches!(s, Command::MapPipe(_))),
             "expected a map command, got {:?}",
             q.pipeline
         );
@@ -18620,6 +20761,86 @@ mod tests {
         assert!(parse(&lexer::lex("//g | %(n = (<-b<--(::r) @| count))").unwrap()).is_ok());
         assert!(parse(&lexer::lex("//g | %(n = (<--(::r)::x-->::y))").unwrap()).is_ok());
     }
+}
+
+/// The name part of a hole's body: up to a glued bash operator.
+fn hole_head(src: &str) -> &str {
+    match top_level_bash_op(src) {
+        Some((at, _)) => src[..at].trim(),
+        None => src.trim(),
+    }
+}
+
+/// A hole's segment with its name marked where the body wrote it with
+/// a dollar inside the braces, the deprecated doubled form: a regula
+/// by name or by ordinal, a parameter, an accessor's word, alone or
+/// before a bash operator. The topic, a capture, a session value and
+/// any expression keep their dollars and are not told. `in_string`
+/// says whose braces they are, for the line.
+fn told_doubled(seg: InterpSeg, src: &str, in_string: bool) -> InterpSeg {
+    let head = hole_head(src);
+    if !head.starts_with('$') {
+        return seg;
+    }
+    let wrap = |e: Operand| match doubled_remedy(&e, head, src, in_string) {
+        Some(remedy) => Operand::Doubled {
+            written: format!("${{{src}}}"),
+            remedy,
+            inner: Box::new(e),
+        },
+        None => e,
+    };
+    match seg {
+        InterpSeg::Expr(e) => InterpSeg::Expr(wrap(e)),
+        InterpSeg::Strict(e, m) => InterpSeg::Strict(wrap(e), m),
+        InterpSeg::Default(e, d) => InterpSeg::Default(wrap(e), d),
+        text => text,
+    }
+}
+
+/// What replaces a doubled form, as its line says it; `None` for an
+/// operand that is no lone name of the kinds that drop their dollar.
+fn doubled_remedy(e: &Operand, head: &str, src: &str, in_string: bool) -> Option<String> {
+    let (kind, how, ordinal) = match e {
+        Operand::Recall(RegRef::Named(_)) => ("a regula", "with the dot alone", false),
+        Operand::Recall(RegRef::Index(_)) => {
+            ("a regula by its ordinal", "with the dot alone", true)
+        }
+        // (no form without braces: `"$."` is a sign and a full stop)
+        Operand::Recall(RegRef::Top) => ("the top regula", "with the dot alone", true),
+        Operand::Param(_) => ("a parameter", "without its dollar", false),
+        Operand::ThreadOrdinal
+        | Operand::GroupOrdinal
+        | Operand::LocalOrdinal
+        | Operand::StepsTaken
+        | Operand::WalkFact { .. } => ("an accessor", "without its dollar", false),
+        _ => return None,
+    };
+    // the whole expansion with the dollar gone
+    let replaced = format!("${{{}}}", &src.trim_start()[1..]);
+    if !in_string {
+        return Some(format!(
+            "in an expansion's braces {kind} stands {how}, '{replaced}'"
+        ));
+    }
+    if head.len() < src.trim().len() {
+        return Some(format!(
+            "before an operator {kind} stands {how} inside the braces, '{replaced}'"
+        ));
+    }
+    // a name the string reads without braces is told in both forms
+    let chars: Vec<char> = head.chars().collect();
+    let bare = !ordinal
+        && (matches!(e, Operand::Param(_))
+            || matches!(lexer::bare_expansion(&chars, 0), Some((_, end)) if end == chars.len()));
+    Some(if bare {
+        format!(
+            "{kind} is spliced without the braces, '{head}', or {how} inside them, \
+             '{replaced}', where a letter, a digit or an operator follows"
+        )
+    } else {
+        format!("{kind} is spliced {how} inside the braces, '{replaced}'")
+    })
 }
 
 /// Find a top-level bash hole operator: a `:` followed
@@ -18755,15 +20976,20 @@ fn universalize(elem: &mut PathElem) -> Result<()> {
 
 /// `a = :x<int>` — a typed projector right of `=` is refused (spec:
 /// Projectors, draft 166): a trait describes a field, never a value;
-/// the pointer names the declared key and the cast.
+/// the pointer names the declared key. (It went on to "or cast the
+/// value, 'a = int(:x)'": the type's word written as a command, and
+/// none stands under a type's name. A text reads as a number through
+/// `| number`, which the numeric types are told of.)
 fn typed_value_refusal(key: &str, inner: &Operand, typing: crate::value::Typing) -> QuarbError {
     let value = crate::syntax::unparse::operand(inner);
     let cast = match typing.declared() {
-        Some(t) => format!(", or cast the value, '{key} = {}({value})'", t.word()),
-        None => String::new(),
+        Some(crate::ColumnType::Integer | crate::ColumnType::Float) => {
+            " (a text reads as a number through '| number')"
+        }
+        _ => "",
     };
     QuarbError::parse(format!(
-        "'{value}{}' right of '=' declares nothing: a trait describes a field, never a value; declare the key, '{key}{} = {value}'{cast}",
+        "'{value}{}' right of '=' declares nothing: a read has no column to declare; write it on the key, '{key}{} = {value}'{cast}",
         typing.spelling(),
         typing.spelling()
     ))

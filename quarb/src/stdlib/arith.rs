@@ -48,7 +48,8 @@ pub(crate) fn temporal_arith(
                         .map(|(value, base, wv, wu)| Value::Quantity {
                             value,
                             base,
-                            written: Some((wv, wu)),
+                            written: Some((wv, wu.into())),
+                            glued: false,
                         })
                         .or_else(|| {
                             crate::temporal::parse_span(s)
@@ -59,7 +60,10 @@ pub(crate) fn temporal_arith(
             _ => None,
         }
     };
-    let typed = |v: &Value| matches!(v, Value::Instant { .. }) || v.is_duration();
+    // (a calendar offset beside a text reads the text as the instant
+    // it moves, as a span does)
+    let typed =
+        |v: &Value| matches!(v, Value::Instant { .. }) || v.is_duration() || calendar_offset(v);
     // A time quantity × n / ÷ n keeps the number a NUMBER: handled
     // by the quantity arithmetic, never lifted as an epoch.
     if !(matches!(op, ArithOp::Mul) && (typed(left) || typed(right))
@@ -74,6 +78,29 @@ pub(crate) fn temporal_arith(
             (false, true) => {
                 if let Some(l) = lift(left) {
                     return temporal_arith(op, &l, right, scale);
+                }
+            }
+            // Two texts, neither typed: an instant's text less an
+            // instant's text is the span between them, and an
+            // instant's text takes a span's text, as either does
+            // beside a typed partner (the review of 2026-11-26, A5:
+            // `$.a - $.b` over two timestamps read from data was
+            // null, where `$.a - "2016-07-25T00:00:00Z"` answered).
+            // Nothing else is lifted here: a sum of two instants'
+            // texts keeps the null it had.
+            (false, false) => {
+                if let (Value::Str(_), Value::Str(_)) = (left, right)
+                    && let (Some(l), Some(r)) = (lift(left), lift(right))
+                {
+                    let instant = |v: &Value| matches!(v, Value::Instant { .. });
+                    let defined = match op {
+                        ArithOp::Sub => instant(&l),
+                        ArithOp::Add => instant(&l) != instant(&r),
+                        _ => false,
+                    };
+                    if defined {
+                        return temporal_arith(op, &l, &r, scale);
+                    }
                 }
             }
             _ => {}
@@ -93,7 +120,70 @@ pub(crate) fn temporal_arith(
         }
         Some((secs, nanos as u32))
     };
+    // instant ± a calendar offset (spec: The calendar offset): moved
+    // by whole months, the day and the time kept, a day the target
+    // month lacks its last day
+    let moved = |secs: i64, nanos: u32, offset_min: Option<i16>, c: &Value, sign: i64| -> Value {
+        let Value::Quantity { value: months, .. } = c else {
+            return Value::Null;
+        };
+        if months.fract() != 0.0 || !months.is_finite() {
+            crate::record_refusal(format!(
+                "a calendar offset is a whole number of months, and {} is {months} months; \
+                 an instant moves by whole months",
+                c.to_quarb()
+            ));
+            return Value::Null;
+        }
+        match crate::temporal::shift_months(secs, offset_min, sign * *months as i64) {
+            Some(secs) => Instant {
+                secs,
+                nanos,
+                offset_min,
+                calendar: Default::default(),
+            },
+            None => Value::Null,
+        }
+    };
     match (left, right, op) {
+        (
+            Instant {
+                secs,
+                nanos,
+                offset_min,
+                ..
+            },
+            c,
+            ArithOp::Add | ArithOp::Sub,
+        ) if calendar_offset(c) => {
+            let sign = if matches!(op, ArithOp::Add) { 1 } else { -1 };
+            Some(moved(*secs, *nanos, *offset_min, c, sign))
+        }
+        (
+            c,
+            Instant {
+                secs,
+                nanos,
+                offset_min,
+                ..
+            },
+            ArithOp::Add,
+        ) if calendar_offset(c) => Some(moved(*secs, *nanos, *offset_min, c, 1)),
+        // The year as a span, `1_yr`, 365.25 days, is not added to an
+        // instant (the user's ruling of 2026-11-29: "1yr works as a
+        // unit on durations but not adding to instants, and with 1y
+        // it is the other way around"). `2025-01-01 + 1yr` answered
+        // 2026-01-01T06:00:00.
+        (Instant { .. }, d, ArithOp::Add | ArithOp::Sub) | (d, Instant { .. }, ArithOp::Add)
+            if span_year(d).is_some() =>
+        {
+            let unit = span_year(d).unwrap_or_default();
+            crate::record_refusal(format!(
+                "a span in '{unit}' is so many times 365.25 days and is not added to an \
+                 instant: the calendar's year is 'y', as in '2025-01-01 + 1y'"
+            ));
+            Some(Value::Null)
+        }
         // instant − instant: a span, in seconds
         (
             Instant {
@@ -168,8 +258,13 @@ pub(crate) fn temporal_arith(
         // both operands have a reading; an operand without one keeps
         // the null that propagates
         (Instant { .. }, other, _) | (other, Instant { .. }, _) => {
+            // (a quantity that is no span has a reading too: `now() -
+            // 5_m` and `now() - 2_wk` were null, and in a predicate an
+            // empty answer in silence; the review of 2026-11-26, A6)
+            let other_quantity = matches!(other, Value::Quantity { .. }) && !other.is_duration();
             let reads = matches!(other, Instant { .. })
                 || other.is_duration()
+                || other_quantity
                 || other.numeric_reading().is_some();
             if reads {
                 crate::record_refusal(format!(
@@ -184,11 +279,13 @@ pub(crate) fn temporal_arith(
                         ArithOp::MatMul => "the matrix product",
                     },
                     if matches!(other, Instant { .. }) {
-                        "an instant"
+                        "an instant".to_string()
                     } else if other.is_duration() {
-                        "a span"
+                        "a span".to_string()
+                    } else if other_quantity {
+                        format!("a quantity that is no span ({})", other.to_quarb())
                     } else {
-                        "a number"
+                        "a number".to_string()
                     }
                 ));
             }
@@ -214,6 +311,7 @@ pub(crate) fn quantital_arith(
             value,
             base,
             written,
+            ..
         } = q
         else {
             unreachable!("rescale is called on quantities only");
@@ -226,6 +324,7 @@ pub(crate) fn quantital_arith(
             written: written
                 .as_ref()
                 .map(|(v, u)| (crate::value::quantity::settled(v * k), u.clone())),
+            glued: false,
         }
     };
     // Scaling factors stay numbers, as with durations.
@@ -241,11 +340,13 @@ pub(crate) fn quantital_arith(
                 value: a,
                 base: ba,
                 written: wa,
+                ..
             },
             Quantity {
                 value: b,
                 base: bb,
                 written: wb,
+                ..
             },
         ) = (left, right)
         else {
@@ -279,7 +380,8 @@ pub(crate) fn quantital_arith(
         Some(Quantity {
             value,
             base,
-            written,
+            written: written.map(|(m, u)| (m, u.into())),
+            glued: false,
         })
     };
     // A quantity of dimension one (a percent, an angle: base `1`)
@@ -377,10 +479,11 @@ pub(crate) fn quantital_arith(
                 value,
                 base,
                 written,
+                ..
             } => Some((
                 *value,
                 base.clone(),
-                written.as_ref().map(|(_, u)| u.clone()),
+                written.as_ref().map(|(_, u)| u.to_string()),
             )),
             Value::Str(s) => crate::value::quantity::parse_unit_text_with(s, scale)
                 .map(|(bv, b, _, wu)| (bv, b, Some(wu))),
@@ -421,9 +524,19 @@ pub(crate) fn quantital_arith(
             // unlike dimensions is an operation the arithmetic is not
             // defined for — a refusal, not a silence
             if ba != bb {
+                // a calendar offset beside a span: the pointer at the
+                // year that is a span
+                let calendar = crate::value::quantity::CALENDAR_BASE;
+                let pointer = match (ba.as_str(), bb.as_str()) {
+                    (c, "s") | ("s", c) if c == calendar => {
+                        "; a calendar offset has no length in days: the year as a span, \
+                         365.25 days, is 'yr'"
+                    }
+                    _ => "; convert first",
+                };
                 crate::record_refusal(format!(
                     "{} of quantities of unlike dimensions ({ba} and {bb}): arithmetic is not defined \
-                     for them; convert first",
+                     for them{pointer}",
                     if matches!(op, ArithOp::Add) {
                         "the sum"
                     } else {
@@ -447,7 +560,8 @@ pub(crate) fn quantital_arith(
             Some(Value::Quantity {
                 value: v,
                 base: ba,
-                written,
+                written: written.map(|(m, u)| (m, u.into())),
+                glued: false,
             })
         }
         // The whole quotient and the remainder of a quantity by a
@@ -460,6 +574,7 @@ pub(crate) fn quantital_arith(
                 value,
                 base,
                 written,
+                ..
             } = left
                 && !typed(right)
                 && let Some(k) = right.numeric_reading()
@@ -483,12 +598,14 @@ pub(crate) fn quantital_arith(
                             value: in_base,
                             base: base.clone(),
                             written: Some((r, u.clone())),
+                            glued: false,
                         }
                     }
                     None => Quantity {
                         value: r,
                         base: base.clone(),
                         written: None,
+                        glued: false,
                     },
                 });
             }
@@ -547,7 +664,8 @@ pub(crate) fn quantital_arith(
                 return Some(Quantity {
                     value: rest,
                     base: ba,
-                    written,
+                    written: written.map(|(m, u)| (m, u.into())),
+                    glued: false,
                 });
             }
             // a number by a quantity has no ruling to compute by:
@@ -562,6 +680,45 @@ pub(crate) fn quantital_arith(
         }
         _ => Some(Value::Null),
     }
+}
+
+/// Whether arithmetic reads `v`, a text: as a number, or as the
+/// instant, the quantity or the span it writes.
+pub(crate) fn reads_as_an_operand(v: &Value, scale: UnitScale) -> bool {
+    v.numeric_reading().is_some() || shaped_text(v, scale).is_some()
+}
+
+/// What a text writes beside an arithmetic operator, where it is no
+/// number: the instant of ISO text, the quantity of unit text (so a
+/// one-component span, `2h`, keeps its written unit), the span of
+/// ISO-8601 and multi-component span text. `None` for any other
+/// value, and for a text that writes a number or nothing.
+fn shaped_text(v: &Value, scale: UnitScale) -> Option<Value> {
+    let Value::Str(s) = v else {
+        return None;
+    };
+    if v.numeric_reading().is_some() {
+        return None;
+    }
+    if let Some((secs, nanos, offset_min)) = crate::temporal::parse_iso(s) {
+        return Some(Value::Instant {
+            secs,
+            nanos,
+            offset_min,
+            calendar: Default::default(),
+        });
+    }
+    if let Some((value, base, wv, wu)) = crate::value::quantity::parse_unit_text_with(s, scale) {
+        return Some(Value::Quantity {
+            value,
+            base,
+            written: Some((wv, wu.into())),
+            glued: false,
+        });
+    }
+    crate::temporal::parse_span(s)
+        .or_else(|| crate::temporal::span_from_units(s, scale))
+        .map(|(secs, nanos)| Value::seconds(secs, nanos))
 }
 
 /// Combine two values arithmetically (spec: Value Expressions and
@@ -581,14 +738,74 @@ pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) 
                 value,
                 base,
                 written,
+                ..
             } if value < 0.0 => Value::Quantity {
                 value: 0.0,
                 base,
                 written: written.map(|(_, unit)| (0.0, unit)),
+                glued: false,
             },
             other => other,
         };
     }
+    // A text is read as what it writes, as the reducers read it
+    // (the user's ruling of 2026-11-29, relayed by lang: "yes,
+    // that's 2.5_h - the + implicitly wants a sum"; and of `sum`,
+    // "just like sum implicitly casts to int, it should accept
+    // quantities as well"): a number where it writes one, the
+    // numeric arithmetic below; else the instant, the quantity or
+    // the span. A literal the query writes and a text read from the
+    // document alike: two text reads of "2h" and "30min" added to
+    // null, where `sum` over them answers 2.5_h.
+    let (mut read_left, mut read_right) = (shaped_text(left, scale), shaped_text(right, scale));
+    if let (Value::Str(_), Value::Str(_)) = (left, right) {
+        match (&read_left, &read_right) {
+            // Two texts are read together or not at all: where one of
+            // them writes no such value the pair is what it was, two
+            // texts with no sum.
+            (Some(l), Some(r)) => {
+                // An instant's text less an instant's text is the
+                // span between them, and an instant's text takes a
+                // span's text. Nothing else is defined between two
+                // texts where one writes an instant, and the answer
+                // keeps the null it had (the review of 2026-11-26,
+                // A5: "a sum of two instants' texts keeps the null"):
+                // a column of dates added to another is no refusal
+                // of the query.
+                let instant = |v: &Value| matches!(v, Value::Instant { .. });
+                let defined = match op {
+                    ArithOp::Sub => instant(l) || !instant(r),
+                    ArithOp::Add => !(instant(l) && instant(r)),
+                    _ => !instant(l) && !instant(r),
+                };
+                if !defined {
+                    return Value::Null;
+                }
+            }
+            // A scaling factor (spec: "Scaling factors are exempt (a
+            // number beside × / ÷ stays a number), and a text operand
+            // is read as what it writes"): under `*` and `div` a
+            // number's text beside a quantity's or a span's is the
+            // number, and each text is read for itself. (The pair
+            // was taken for two texts with nothing between them:
+            // `"1.8 GiB" div "716"` and `::size div ::pages` over
+            // such cells answered null with no word, pins 51 and 52;
+            // lang's finding of 2026-11-29.)
+            (Some(q), None)
+                if matches!(op, ArithOp::Mul | ArithOp::Div)
+                    && matches!(q, Value::Quantity { .. })
+                    && right.numeric_reading().is_some() => {}
+            (None, Some(q))
+                if matches!(op, ArithOp::Mul | ArithOp::Div)
+                    && matches!(q, Value::Quantity { .. })
+                    && left.numeric_reading().is_some() => {}
+            _ => (read_left, read_right) = (None, None),
+        }
+    }
+    let (left, right) = (
+        read_left.as_ref().unwrap_or(left),
+        read_right.as_ref().unwrap_or(right),
+    );
     // (From here on the operator is never the monus: the arms that
     // name it beside the minus, below and in the temporal and the
     // quantity arithmetic, which this function alone calls, are
@@ -674,22 +891,138 @@ pub(crate) fn arith(op: ArithOp, left: &Value, right: &Value, scale: UnitScale) 
 // structures; The matrix).
 // ---------------------------------------------------------------------------
 
+/// Whether a value is a calendar offset: a quantity of the
+/// calendar's dimension, so many months (`1y`, `18mo`).
+fn calendar_offset(v: &Value) -> bool {
+    matches!(v, Value::Quantity { base, .. } if base == crate::value::quantity::CALENDAR_BASE)
+}
+
+/// The unit of a span written in years, `yr`, `a` and their
+/// thousands: the year of 365.25 days.
+fn span_year(v: &Value) -> Option<String> {
+    match v {
+        Value::Quantity {
+            base,
+            written: Some((_, unit)),
+            ..
+        } if base == "s" && crate::value::quantity::is_span_year(unit) => Some(unit.to_string()),
+        _ => None,
+    }
+}
+
 /// Whether a value is one of the three structures an operator
 /// broadcasts over.
 fn is_structure(v: &Value) -> bool {
     matches!(v, Value::List(_) | Value::Record(_) | Value::Table(_))
 }
 
-/// Whether a cell's type admits an arithmetic operation under a
-/// scalar: a number, a duration (under `*` and `div` by a number,
-/// `+`/`-` with another span), an instant with a span, a quantity.
-/// Text, booleans, periods and null do not; such a cell stays as it
-/// is when a scalar broadcasts over its structure.
-fn admits(cell: &Value) -> bool {
-    matches!(
-        cell,
-        Value::Int(_) | Value::Float(_) | Value::Instant { .. } | Value::Quantity { .. }
-    )
+/// Whether a cell's type admits an arithmetic operation under the
+/// scalar it meets: a number, a quantity (a duration among them), and
+/// an instant where the operation is one an instant has. Text,
+/// booleans, periods and null do not; such a cell stays as it is when
+/// a scalar broadcasts over its structure.
+///
+/// An instant takes a span by `+` and `-` and gives a span by `-`
+/// from an instant; that is all its arithmetic. Under any other
+/// operator, or beside a scalar that is neither, it is a cell of
+/// another type and is carried through (spec: Arithmetic over
+/// structures, "leaves every other cell as it is"). It was admitted
+/// by its type alone, and a table with a column of dates was refused
+/// whole under `* 2` (lang's finding of 2026-11-28).
+fn admits(op: ArithOp, cell: &Value, scalar: &Value, scalar_left: bool) -> bool {
+    match cell {
+        Value::Int(_) | Value::Float(_) | Value::Quantity { .. } => true,
+        Value::Instant { .. } => {
+            let span = matches!(scalar, Value::Quantity { base, .. } if base == "s");
+            let instant = matches!(scalar, Value::Instant { .. });
+            match op {
+                // `cell + span`, `span + cell`
+                ArithOp::Add => span,
+                // `cell - span`, and the span between two instants
+                // either way; `span - cell` is not defined
+                ArithOp::Sub | ArithOp::Monus => instant || (span && !scalar_left),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The two dimensions of a cell and of the scalar it meets, where
+/// `+`, `-` and the monus do not bring them together: a quantity
+/// beside a quantity of another dimension, or beside a bare number,
+/// which is a quantity of dimension one (the user's ruling of
+/// 2026-11-29: "Bare number is also a quantity with dimension=1, so
+/// the behavior must not be different"). `None` where the operation
+/// is defined, and under `*` and `div`, which meet any dimension. A
+/// quantity of dimension one (a ratio, a percent) meets a number by
+/// the arithmetic's own rule.
+///
+/// Between two lone values this pair is a refusal; over a structure
+/// the cell is left as it is, as a cell whose type does not admit
+/// the operation is, and the run is told ([`carried`]).
+fn unlike_under(op: ArithOp, cell: &Value, scalar: &Value) -> Option<(String, String)> {
+    if !matches!(op, ArithOp::Add | ArithOp::Sub | ArithOp::Monus) {
+        return None;
+    }
+    // `Some(None)` a bare number, `Some(Some(base))` a quantity
+    let of = |v: &Value| -> Option<Option<String>> {
+        match v {
+            Value::Int(_) | Value::Float(_) => Some(None),
+            Value::Quantity { base, .. } => Some(Some(base.clone())),
+            _ => None,
+        }
+    };
+    let name = |d: Option<String>| d.unwrap_or_else(|| crate::stdlib::compare::BARE.to_string());
+    match (of(cell)?, of(scalar)?) {
+        (None, None) => None,
+        (Some(a), Some(b)) if a == b => None,
+        (Some(one), None) | (None, Some(one)) if one == "1" => None,
+        (a, b) => Some((name(a), name(b))),
+    }
+}
+
+/// The cells one scalar's operation left as they were for their
+/// dimension: their count, and the first with the scalar it met and
+/// what each is of.
+#[derive(Default)]
+pub(crate) struct Carried {
+    count: usize,
+    first: Option<[String; 4]>,
+}
+
+impl Carried {
+    /// The count and the first cell, where any was left.
+    pub(crate) fn met(self) -> Option<(usize, [String; 4])> {
+        self.first.map(|first| (self.count, first))
+    }
+}
+
+thread_local! {
+    /// The cells left for their dimension, while an operation over a
+    /// structure listens.
+    static CARRIED: std::cell::RefCell<Option<Carried>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, one operation over a structure, and say which cells it
+/// left as they were for their dimension.
+pub(crate) fn listening_to_carried<T>(f: impl FnOnce() -> T) -> (T, Carried) {
+    let outer = CARRIED.replace(Some(Carried::default()));
+    let out = f();
+    let met = CARRIED.replace(outer).unwrap_or_default();
+    (out, met)
+}
+
+/// Note a cell left as it is for its dimension.
+fn carried(cell: &Value, scalar: &Value, of_cell: String, of_scalar: String) {
+    CARRIED.with(|slot| {
+        if let Some(met) = slot.borrow_mut().as_mut() {
+            met.count += 1;
+            if met.first.is_none() {
+                met.first = Some([cell.to_quarb(), scalar.to_quarb(), of_cell, of_scalar]);
+            }
+        }
+    });
 }
 
 /// The kind words for the refusals.
@@ -897,7 +1230,10 @@ pub(crate) fn broadcast(
                 .map(|r| {
                     r.iter()
                         .map(|cell| {
-                            if !admits(&cell) {
+                            if !admits(op, &cell, s, scalar_left) {
+                                cell.clone()
+                            } else if let Some((of_cell, of_scalar)) = unlike_under(op, &cell, s) {
+                                carried(&cell, s, of_cell, of_scalar);
                                 cell.clone()
                             } else if scalar_left {
                                 arith(op, s, &cell, scale)
@@ -964,7 +1300,7 @@ pub(crate) fn broadcast(
                     if matches!(coord, Value::Null) || matches!(cell, Value::Null) {
                         return Ok((k.clone(), cell.clone()));
                     }
-                    if !is_structure(cell) && !admits(cell) {
+                    if !is_structure(cell) && !admits(op, cell, coord, list_left) {
                         return Err(format!(
                             "{sym}: field '{k}' is {} and takes no {sym}",
                             kind(cell)
@@ -1020,7 +1356,10 @@ pub(crate) fn broadcast(
                             } else {
                                 broadcast(op, cell, s, scale)
                             }
-                        } else if !admits(cell) {
+                        } else if !admits(op, cell, s, scalar_left) {
+                            Ok(cell.clone())
+                        } else if let Some((of_cell, of_scalar)) = unlike_under(op, cell, s) {
+                            carried(cell, s, of_cell, of_scalar);
                             Ok(cell.clone())
                         } else if scalar_left {
                             Ok(arith(op, s, cell, scale))
@@ -1044,7 +1383,10 @@ pub(crate) fn broadcast(
                                 } else {
                                     broadcast(op, cell, s, scale)?
                                 }
-                            } else if !admits(cell) {
+                            } else if !admits(op, cell, s, scalar_left) {
+                                cell.clone()
+                            } else if let Some((of_cell, of_scalar)) = unlike_under(op, cell, s) {
+                                carried(cell, s, of_cell, of_scalar);
                                 cell.clone()
                             } else if scalar_left {
                                 arith(op, s, cell, scale)

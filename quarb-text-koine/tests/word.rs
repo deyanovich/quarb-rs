@@ -24,7 +24,7 @@ fn the_koine_route_agrees_with_the_native_reading() {
     for q in [
         "//section::lemma",
         "//paragraph @| count",
-        "//footnote @| count",
+        "*//footnote @| count",
         "//section[::lemma = \"The Quarrel\"]/paragraph[1]::",
     ] {
         assert_eq!(values(&koine, q), values(&native, q), "{q}");

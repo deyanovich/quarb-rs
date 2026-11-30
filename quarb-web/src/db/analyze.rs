@@ -1,7 +1,28 @@
 //! The analytics pass over a store: degrees, mutual links,
-//! redlinks, PageRank, and the site totals — each column defined
-//! as exactly the cardinality the corresponding axis returns, so
-//! `[::in_degree = 0]` and `[!<-link]` are one test.
+//! redlinks, PageRank, and the site totals.
+//!
+//! The degree columns are numbers of the PAGE GRAPH, the graph the
+//! rank walks (the user's ruling of 2026-11-26; spec: Quarb
+//! Readings, the web reading), and not the cardinality of the link
+//! axis:
+//!
+//! - the nodes are the pages, and a category that has a document of
+//!   its own; no redirect stub, directory, resource or section;
+//! - the edges are the content links (role `link`; the chrome's
+//!   roles count on no column), each to the page it resolved to: a
+//!   fragment is dropped, so a link into a section is its page's; a
+//!   redirect is followed to its end; a redlink and a resource are
+//!   no edge;
+//! - `out_degree` is the number of distinct other nodes a node has
+//!   an edge to, `in_degree` the number with an edge to it,
+//!   `mutual_degree` the number that are both. The node itself is
+//!   never counted, and a link written twice counts once.
+//!
+//! In and out are the two sides of one edge set. `<-link` on a page
+//! lists the pages that link to it or into its sections and never
+//! the page itself, so `[::in_degree = 0]` and `[!<-link]` are one
+//! test; `->link` lands on a link's exact target, a page, a section,
+//! an anchor or a resource, and its count is no degree.
 
 use super::*;
 use std::collections::{HashMap, HashSet};

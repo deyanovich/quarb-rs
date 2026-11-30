@@ -9,8 +9,12 @@ use std::collections::HashMap;
 
 /// The edges of a graph over the nodes `0..n`, folded the way the
 /// algorithms read them: a self-loop is ignored, and parallel edges
-/// are one edge — counting once when unweighted, their weights
-/// added when weighted.
+/// are one edge — counting once when unweighted; when weighted,
+/// their weights added ([`fold`](Edges::fold): a rank, a community,
+/// a modularity, where two ties are a stronger tie) or the lightest
+/// kept ([`fold_lightest`](Edges::fold_lightest): a distance and
+/// whatever walks the lightest way, where two ways are no dearer
+/// than the cheaper).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Edges {
     n: usize,
@@ -26,6 +30,33 @@ impl Edges {
     /// kept for the algorithm to refuse (`distance`) or the caller
     /// to screen.
     pub fn fold(n: usize, edges: impl IntoIterator<Item = (usize, usize, Option<f64>)>) -> Edges {
+        Edges::fold_with(n, edges, |kept, w| *kept += w)
+    }
+
+    /// Fold the triples as [`fold`](Self::fold) does, keeping of
+    /// parallel edges the lightest: the fold of the algorithms that
+    /// walk the lightest way (`distance`, `route`, `closeness`,
+    /// `betweenness`, `edge_betweenness`). Their weights added made a
+    /// way dearer than either edge of it: two flights of 90 and 105
+    /// minutes on one leg read 195.
+    pub fn fold_lightest(
+        n: usize,
+        edges: impl IntoIterator<Item = (usize, usize, Option<f64>)>,
+    ) -> Edges {
+        Edges::fold_with(n, edges, |kept, w| {
+            if w < *kept {
+                *kept = w
+            }
+        })
+    }
+
+    /// The fold, `merge` taking a parallel edge's weight into the one
+    /// kept.
+    fn fold_with(
+        n: usize,
+        edges: impl IntoIterator<Item = (usize, usize, Option<f64>)>,
+        merge: impl Fn(&mut f64, f64),
+    ) -> Edges {
         let mut out: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         let mut slot: HashMap<(usize, usize), usize> = HashMap::new();
         for (a, b, w) in edges {
@@ -44,7 +75,9 @@ impl Edges {
                         continue;
                     }
                     match slot.entry((a, b)) {
-                        std::collections::hash_map::Entry::Occupied(e) => out[a][*e.get()].1 += w,
+                        std::collections::hash_map::Entry::Occupied(e) => {
+                            merge(&mut out[a][*e.get()].1, w)
+                        }
                         std::collections::hash_map::Entry::Vacant(e) => {
                             e.insert(out[a].len());
                             out[a].push((b, w));
@@ -1118,6 +1151,39 @@ mod tests {
             b = nb;
         }
         assert!(close(pr[0], a) && close(pr[1], b), "{pr:?} vs {a} {b}");
+    }
+
+    #[test]
+    fn a_way_takes_the_lightest_of_parallel_edges() {
+        // two edges on one leg, 3 and 5: a way over it costs 3, and
+        // the two folds differ in that alone
+        let legs = [
+            (0, 1, Some(3.0)),
+            (0, 1, Some(5.0)),
+            (1, 2, Some(4.0)),
+            (2, 3, Some(1.0)),
+        ];
+        let lightest = Edges::fold_lightest(4, legs);
+        assert_eq!(
+            distance(&lightest, &[0]).unwrap(),
+            [Some(0.0), Some(3.0), Some(7.0), Some(8.0)]
+        );
+        // the heavier first, the lighter kept all the same
+        let turned =
+            Edges::fold_lightest(4, [(0, 1, Some(5.0)), (0, 1, Some(3.0)), (1, 2, Some(4.0))]);
+        assert_eq!(
+            distance(&turned, &[0]).unwrap(),
+            [Some(0.0), Some(3.0), Some(7.0), None]
+        );
+        // the adding fold, a rank's: the leg weighs 8
+        let added = Edges::fold(4, legs);
+        assert_eq!(
+            distance(&added, &[0]).unwrap(),
+            [Some(0.0), Some(8.0), Some(12.0), Some(13.0)]
+        );
+        // unweighted, parallel edges are one edge under either
+        let plain = [(0, 1, None), (0, 1, None), (1, 2, None)];
+        assert_eq!(Edges::fold_lightest(3, plain), Edges::fold(3, plain));
     }
 
     #[test]

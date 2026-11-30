@@ -699,16 +699,14 @@ struct Para {
 /// One block of a text box (`w:txbxContent`).
 enum BoxItem {
     Para(Para),
-    Table(
-        Option<Vec<String>>,
-        Vec<Vec<Cell>>,
-        Vec<(String, NoteFamily)>,
-    ),
+    Table(Option<Vec<String>>, Vec<Vec<Cell>>, Vec<CellNote>),
 }
 
 /// One piece of inline apparatus met in a paragraph's runs.
 enum Apparatus {
-    Note(String, NoteFamily),
+    /// A note reference run: id, family, and its place, the length
+    /// of the paragraph's text where it was met.
+    Note(String, NoteFamily, u32),
     Mark(String),
     /// A mention met in the runs: (target, text, internal) — a
     /// w:hyperlink, or a REF / PAGEREF / HYPERLINK field.
@@ -792,12 +790,20 @@ fn lower(
     Ok(out)
 }
 
-/// A table, and after it the note callouts met in its cells: a
-/// cell is flat text, so a callout stands on the table.
+/// A note callout met in a table: id, family, the row among the
+/// body rows and the cell's place in it, both from one, and its
+/// place in the cell's text; row 0 for a header cell, which is no
+/// node.
+type CellNote = (String, NoteFamily, usize, usize, u32);
+
+/// A table, and after it the note callouts met in its cells, each
+/// filed on its cell at its place there, a header cell's on the
+/// table. (They were filed on whatever flow block stood before the
+/// table.)
 fn emit_table(
     headers: Option<Vec<String>>,
     rows: Vec<Vec<Cell>>,
-    notes: Vec<(String, NoteFamily)>,
+    notes: Vec<CellNote>,
     out: &mut Vec<Block>,
 ) {
     if rows.is_empty() && headers.is_none() {
@@ -808,12 +814,16 @@ fn emit_table(
         headers,
         rows,
     });
-    for (onym, family) in notes {
+    // (the table's own first: a cell's follow in reading order)
+    let (of_the_table, of_the_cells): (Vec<CellNote>, Vec<CellNote>) =
+        notes.into_iter().partition(|n| n.2 == 0);
+    for (onym, family, row, cell, at) in of_the_table.into_iter().chain(of_the_cells) {
+        out.push(Block::AtCell { row, cell });
         out.push(Block::NoteRef {
             onym,
             family: Some(family),
             margin: false,
-            at: None,
+            at: (row > 0).then_some(at),
         });
     }
 }
@@ -955,11 +965,14 @@ fn emit_callouts(para: &Para, out: &mut Vec<Block>) {
     }
     for a in &para.apparatus {
         match a {
-            Apparatus::Note(onym, family) => out.push(Block::NoteRef {
+            // (its place in the paragraph's text as it is handed
+            // over, folded; none where the paragraph has no text)
+            Apparatus::Note(onym, family, at) => out.push(Block::NoteRef {
                 onym: onym.clone(),
                 family: Some(*family),
                 margin: false,
-                at: None,
+                at: (!para.text.trim().is_empty())
+                    .then(|| quarb_text::normalized_offset(&para.text, *at as usize) as u32),
             }),
             Apparatus::Mark(term) => out.push(Block::IndexMark { term: term.clone() }),
             Apparatus::Ref(target, text, internal) => out.push(Block::Ref {
@@ -1124,14 +1137,16 @@ fn read_para(
                     b"w:tab" | b"w:br" | b"w:cr" => para.text.push(' '),
                     b"w:footnoteReference" => {
                         if let Some(id) = attr(e, b"w:id") {
+                            let at = para.text.len() as u32;
                             para.apparatus
-                                .push(Apparatus::Note(id, NoteFamily::Footnote));
+                                .push(Apparatus::Note(id, NoteFamily::Footnote, at));
                         }
                     }
                     b"w:endnoteReference" => {
                         if let Some(id) = attr(e, b"w:id") {
+                            let at = para.text.len() as u32;
                             para.apparatus
-                                .push(Apparatus::Note(id, NoteFamily::Endnote));
+                                .push(Apparatus::Note(id, NoteFamily::Endnote, at));
                         }
                     }
                     b"w:bookmarkStart" => {
@@ -1322,14 +1337,7 @@ fn on(e: &quick_xml::events::BytesStart) -> bool {
 #[allow(clippy::type_complexity)]
 fn read_table(
     reader: &mut Reader<&[u8]>,
-) -> Result<
-    (
-        Option<Vec<String>>,
-        Vec<Vec<Cell>>,
-        Vec<(String, NoteFamily)>,
-    ),
-    DocxError,
-> {
+) -> Result<(Option<Vec<String>>, Vec<Vec<Cell>>, Vec<CellNote>), DocxError> {
     let mut buf = Vec::new();
     let mut depth = 1usize;
     let mut skip = 0usize;
@@ -1337,7 +1345,11 @@ fn read_table(
     let mut row: Option<(bool, Vec<Cell>)> = None;
     let mut cell: Option<String> = None;
     let mut in_text = false;
-    let mut notes: Vec<(String, NoteFamily)> = Vec::new();
+    // (a callout's row is counted among all the rows until the end,
+    // where a header row leaves them; its place is in the cell's
+    // text as read until the cell closes, where it is folded)
+    let mut notes: Vec<CellNote> = Vec::new();
+    let mut cell_notes_from = 0usize;
     // As in a paragraph: a fallback that repeats its choice (a text
     // box in a cell) is skipped. The mark is the cell's length when
     // the choice began.
@@ -1373,7 +1385,10 @@ fn read_table(
                         }
                     }
                     b"w:tr" => row = Some((false, Vec::new())),
-                    b"w:tc" => cell = Some(String::new()),
+                    b"w:tc" => {
+                        cell = Some(String::new());
+                        cell_notes_from = notes.len();
+                    }
                     b"w:t" => in_text = true,
                     _ => {}
                 }
@@ -1392,15 +1407,18 @@ fn read_table(
                     }
                 }
                 // a callout in a cell: kept for after the table
-                // (it was lost)
-                b"w:footnoteReference" => {
-                    if let Some(id) = attr(e, b"w:id") {
-                        notes.push((id, NoteFamily::Footnote));
-                    }
-                }
-                b"w:endnoteReference" => {
-                    if let Some(id) = attr(e, b"w:id") {
-                        notes.push((id, NoteFamily::Endnote));
+                // (it was lost), with the row and the cell it
+                // stands in and its place in the cell's text
+                name @ (b"w:footnoteReference" | b"w:endnoteReference") => {
+                    if let (Some(id), Some((_, cells)), Some(c)) =
+                        (attr(e, b"w:id"), row.as_ref(), cell.as_ref())
+                    {
+                        let family = if name == b"w:footnoteReference" {
+                            NoteFamily::Footnote
+                        } else {
+                            NoteFamily::Endnote
+                        };
+                        notes.push((id, family, rows.len() + 1, cells.len() + 1, c.len() as u32));
                     }
                 }
                 _ => {}
@@ -1429,6 +1447,10 @@ fn read_table(
                         }
                         b"w:tc" => {
                             if let (Some((_, cells)), Some(text)) = (row.as_mut(), cell.take()) {
+                                for n in notes.iter_mut().skip(cell_notes_from) {
+                                    n.4 = quarb_text::normalized_offset(&text, n.4 as usize) as u32;
+                                }
+                                cell_notes_from = notes.len();
                                 cells.push(Cell {
                                     text: quarb_text::normalize_ws(&text),
                                     label: None,
@@ -1452,6 +1474,12 @@ fn read_table(
                 }
                 if depth == 0 {
                     let headers = if rows.first().is_some_and(|(h, _)| *h) {
+                        // (the header row leaves the rows: its
+                        // callouts are the table's, and every other
+                        // row is one earlier)
+                        for n in notes.iter_mut() {
+                            n.2 -= 1;
+                        }
                         Some(rows.remove(0).1.into_iter().map(|c| c.text).collect())
                     } else {
                         None

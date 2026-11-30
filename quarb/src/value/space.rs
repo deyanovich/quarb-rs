@@ -31,7 +31,7 @@ pub struct Quarq {
     /// commands only approximate (design paper: the node overwrite).
     pub form: Option<Box<crate::syntax::expand::Form>>,
     /// The topic of the pushing thread at the push (spec: Quarqs,
-    /// the held quarq's appliers): what `&$.x#` takes as `$_`. None
+    /// the held quarq's appliers): what `&$.x!!` takes as `$_`. None
     /// until the quarq is pushed.
     pub at: Option<Box<Value>>,
 }
@@ -152,8 +152,21 @@ pub enum Value {
         base: String,
         /// The authored magnitude and unit, for display
         /// (`42 km`); absent for computed quantities, which
-        /// display in the base.
-        written: Option<(f64, String)>,
+        /// display in the base. The unit is a fixed text, a word
+        /// less than a growable one: with the flag below the
+        /// variant is eight words, and a [`Value`] nine (72 bytes,
+        /// held by `value_is_nine_words`). A `String` here made
+        /// every value in every arbor ten.
+        written: Option<(f64, Box<str>)>,
+        /// Whether the query wrote it glued, `2h`, a bare word of a
+        /// magnitude and a built-in unit (spec: Glued literals; the
+        /// user's ruling of 2026-11-29, relayed by lang: "agreed on
+        /// both"). Such a literal IS the value where it is written,
+        /// and its text is as it was written: it prints `2h` and
+        /// gives `2h` to whatever asks for a text, where the
+        /// canonical `2_h` prints `2_h`. The two compare equal, and
+        /// a computed quantity is never glued.
+        glued: bool,
     },
     /// A library value (spec: Command Libraries, "A library
     /// value"): what a command library built and keeps in its own
@@ -1663,10 +1676,37 @@ impl ColumnType {
         }
     }
 
+    /// The type's word in the trait brackets, `<int>`, `<_km>`: the
+    /// word of [`ColumnType::word`] but for the quantity, whose
+    /// canonical trait is the open unit, `<_*>` (the user's ruling of
+    /// 2026-11-29, relayed by lang: "let's rule on <_*> as canonical
+    /// and <quantity> becomes sugar for it"): the quantity a value
+    /// writes, in its own unit. `| type` and a header's reported type
+    /// keep the word.
+    pub fn trait_word(&self) -> String {
+        match self {
+            ColumnType::Quantity => "_*".to_string(),
+            ColumnType::Tuple(items) => format!(
+                "({})",
+                items
+                    .iter()
+                    .map(ColumnType::trait_word)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            other => other.word(),
+        }
+    }
+
     /// The type named by its word, as a declared header names it
     /// (`#(--header=@(:age<int>))`); a tuple by its words in
     /// parentheses, `(int; text)`; `None` for no such word.
     pub fn from_word(word: &str) -> Option<ColumnType> {
+        // `_*` — the open unit, the quantity's trait in its canonical
+        // spelling (ruling 2026-11-29); `quantity` names the same type
+        if word == "_*" {
+            return Some(ColumnType::Quantity);
+        }
         // `_h` — the unit trait's word (ruling 2026-11-08): the
         // underscore a quantity writes, then a unit expression; that
         // the unit is one the run knows is the parser's check
@@ -1754,7 +1794,7 @@ impl Typing {
     /// The brackets' text: `<int>`, `<(int; text)>`, `<*>`, `<*; float>`.
     pub fn spelling(&self) -> String {
         match self {
-            Typing::Declared(t) => format!("<{}>", t.word()),
+            Typing::Declared(t) => format!("<{}>", t.trait_word()),
             Typing::Star(None) => "<*>".to_string(),
             Typing::Star(Some(t)) => format!("<*; {}>", t.word()),
             Typing::Levels(below) => format!(
@@ -1816,13 +1856,15 @@ pub(crate) fn cast_unit(v: &Value, unit: &str) -> Option<Value> {
     let minted = |n: f64| Value::Quantity {
         value: scale_by(n, factor),
         base: base.clone(),
-        written: Some((n, unit.to_string())),
+        written: Some((n, unit.to_string().into())),
+        glued: false,
     };
     let converted = |value: f64, held: &str| {
         (held == base).then(|| Value::Quantity {
             value,
             base: base.clone(),
-            written: Some((unscale_by(value, factor), unit.to_string())),
+            written: Some((unscale_by(value, factor), unit.to_string().into())),
+            glued: false,
         })
     };
     match v {
@@ -1852,16 +1894,25 @@ pub(crate) fn cast_unit(v: &Value, unit: &str) -> Option<Value> {
 
 /// A value's reading under a unit trait in value position (ruling
 /// 2026-11-08): [`cast_unit`] with null where the value does not
-/// read, a list item by item.
-pub(crate) fn unit_reading(v: Value, unit: &str) -> Value {
+/// read, a list item by item. Each value that does not read under
+/// the unit (and is no null) is handed to `other` on its way to
+/// null: the warning's matter (NOT_OF_TYPE; the user's ruling of
+/// 2026-11-29, relayed by lang: "yes, the unit on a read should warn
+/// too"). A unit on a read answered null in silence where a type
+/// told.
+pub(crate) fn unit_reading(v: Value, unit: &str, other: &mut dyn FnMut(&Value)) -> Value {
     match v {
         Value::List(items) => Value::list(
             items
                 .iter()
-                .map(|i| unit_reading(i.clone(), unit))
+                .map(|i| unit_reading(i.clone(), unit, other))
                 .collect(),
         ),
-        other => cast_unit(&other, unit).unwrap_or(Value::Null),
+        Value::Null => Value::Null,
+        v => cast_unit(&v, unit).unwrap_or_else(|| {
+            other(&v);
+            Value::Null
+        }),
     }
 }
 
@@ -2045,7 +2096,8 @@ pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
                     .map(|(value, base, wv, wu)| Value::Quantity {
                         value,
                         base,
-                        written: Some((wv, wu)),
+                        written: Some((wv, wu.into())),
+                        glued: false,
                     })
             }),
         T::Period => crate::period::Period::parse(s).map(Value::period),
@@ -2054,7 +2106,8 @@ pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
                 Value::Quantity {
                     value,
                     base,
-                    written: Some((mag, unit)),
+                    written: Some((mag, unit.into())),
+                    glued: false,
                 }
             })
         }
@@ -2128,7 +2181,8 @@ fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
                         .map(|(value, base, wv, wu)| Value::Quantity {
                             value,
                             base,
-                            written: Some((wv, wu)),
+                            written: Some((wv, wu.into())),
+                            glued: false,
                         })
                 }),
             _ => None,
@@ -2145,7 +2199,8 @@ fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
                     Value::Quantity {
                         value,
                         base,
-                        written: Some((mag, unit)),
+                        written: Some((mag, unit.into())),
+                        glued: false,
                     }
                 })
             }
@@ -3688,7 +3743,8 @@ impl Value {
         Value::Quantity {
             value: n as f64 * 8.0,
             base: "b".to_string(),
-            written: Some((n as f64, "B".to_string())),
+            written: Some((n as f64, "B".into())),
+            glued: false,
         }
     }
 
@@ -3937,6 +3993,7 @@ impl Value {
             value: secs as f64 + nanos as f64 / 1e9,
             base: "s".to_string(),
             written: None,
+            glued: false,
         }
     }
 
@@ -4120,10 +4177,14 @@ impl Value {
                     let n = if n == 0.0 { 0.0 } else { n };
                     return Some(format!("n:{:x}", n.to_bits()));
                 }
-                // unit text compares by magnitude in its dimension
+                // unit text compares by magnitude in its dimension,
+                // and an ISO-8601 duration or span text as the span
+                // it writes (`"PT1H"` equals `"60min"`)
                 if let Value::Str(s) = self {
                     let unit = crate::value::quantity::scale_in_run;
-                    if crate::value::quantity::parse_unit_text_with(s, &unit).is_some() {
+                    if crate::value::quantity::parse_unit_text_with(s, &unit).is_some()
+                        || crate::temporal::parse_span(s).is_some()
+                    {
                         return None;
                     }
                 }
@@ -4223,7 +4284,27 @@ impl Value {
     /// hashable form of [`Value::compare_with`]'s equality, for the
     /// aggregates that partition by key.
     pub(crate) fn sort_key_with(&self, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey {
+        note_key(self);
         sort_key(self, scale)
+    }
+
+    /// The first two of `values` that are one key to a fold, by
+    /// their places: the equality `@|{.k}` partitions by, under the
+    /// built-in units. `None` where every value is a key of its own.
+    /// (A plan that grouped by its database's own equality is the
+    /// scan's only where no two of the keys it gave back meet here.)
+    pub fn first_keys_that_meet<'a>(
+        values: impl IntoIterator<Item = &'a Value>,
+    ) -> Option<(usize, usize)> {
+        let mut seen: std::collections::HashMap<SortKey, usize> = std::collections::HashMap::new();
+        for (at, value) in values.into_iter().enumerate() {
+            let key = sort_key(value, &crate::value::quantity::scale_expr);
+            if let Some(&first) = seen.get(&key) {
+                return Some((first, at));
+            }
+            seen.insert(key, at);
+        }
+        None
     }
 }
 
@@ -4255,7 +4336,10 @@ pub(crate) enum SortKey {
     /// A period: by its start, the coarser first where two start
     /// together.
     Period(i64, u8),
-    /// Text with no reading, by codepoint order.
+    /// A text read as a version under `--as=version`, in semver's
+    /// precedence ([`Version`]).
+    Version(Version),
+    /// Text, by codepoint order.
     Text(String),
     /// Lists then records order after scalars, by display form.
     ListText(String),
@@ -4298,6 +4382,7 @@ impl std::hash::Hash for SortKey {
                 start.hash(state);
                 grain.hash(state);
             }
+            SortKey::Version(v) => v.hash(state),
             SortKey::Text(s) | SortKey::ListText(s) | SortKey::RecordText(s) => s.hash(state),
         }
     }
@@ -4322,9 +4407,10 @@ impl SortKey {
             SortKey::Bool(_) => 1,
             SortKey::Line(..) => 2,
             SortKey::Period(..) => 3,
-            SortKey::Text(_) => 4,
-            SortKey::ListText(_) => 5,
-            SortKey::RecordText(_) => 6,
+            SortKey::Version(_) => 4,
+            SortKey::Text(_) => 5,
+            SortKey::ListText(_) => 6,
+            SortKey::RecordText(_) => 7,
         }
     }
 
@@ -4365,6 +4451,7 @@ impl SortKey {
                 }
             }
             (Period(a, g), Period(b, h)) => a.cmp(b).then(g.cmp(h)),
+            (Version(a), Version(b)) => a.cmp(b),
             (Text(a), Text(b)) | (ListText(a), ListText(b)) | (RecordText(a), RecordText(b)) => {
                 a.cmp(b)
             }
@@ -4373,7 +4460,553 @@ impl SortKey {
     }
 }
 
+/// How a keyed command reads the texts among its keys before it
+/// compares them: its option `--as=KIND` (spec: the keyed commands;
+/// the user's ruling of 2026-11-29, relayed by lang: "commands like
+/// sort etc should have a option for interpreting strings, e.g.
+/// --as=instant --as=version and --as=auto, but without it it should
+/// not interpret them, and compare as they are"). The option changes
+/// how values are compared and never the values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyReading {
+    /// Every text as the number it writes.
+    Number,
+    /// Every text as the instant it writes.
+    Instant,
+    /// Every text as a version, in semver's precedence ([`Version`]).
+    Version,
+    /// Every text as the number, the quantity, the span or the
+    /// instant it writes: the reading every key had before the
+    /// ruling.
+    Auto,
+    /// Every value by its text, a number among them.
+    Text,
+}
+
+impl KeyReading {
+    /// The reading `--as=KIND` names, or `None` for a word that is
+    /// no kind.
+    pub(crate) fn named(kind: &str) -> Option<KeyReading> {
+        Some(match kind {
+            "number" => KeyReading::Number,
+            "instant" => KeyReading::Instant,
+            "version" => KeyReading::Version,
+            "auto" => KeyReading::Auto,
+            "text" => KeyReading::Text,
+            _ => return None,
+        })
+    }
+}
+
+thread_local! {
+    /// The reading the keyed command at work asked for; none, and a
+    /// text is a text.
+    static KEY_READING: std::cell::Cell<Option<KeyReading>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, the work of one keyed command, with the texts among its
+/// keys read as `reading` says. The reading is the command's alone:
+/// what stood before it stands again when `f` ends.
+pub(crate) fn with_key_reading<T>(reading: Option<KeyReading>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<KeyReading>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            KEY_READING.set(self.0);
+        }
+    }
+    let _restore = Restore(KEY_READING.replace(reading));
+    f()
+}
+
+/// What the keys of the command at work were, for its one warning
+/// (NUMBERS_AS_TEXT; the user's ruling of 2026-11-29, relayed by
+/// lang: "agreed"): a command that ORDERS tells whenever it ordered,
+/// as texts, values that write numbers; a command that only TELLS
+/// APART tells where the text reading changed its answer, two texts
+/// that write one number (`"2"`, `"2.0"`) or a text beside the
+/// number it writes, and nowhere else (a `unique` over years or ids
+/// answers what numbers would).
+///
+/// Either tells only where such texts are the bulk of what the
+/// command read (the user's ruling of 2026-11-29, relayed by lang:
+/// "C, agreed"): more than half of the texts it read write a number,
+/// a quantity or a span. A stream of words that holds a few numerals
+/// is a stream of words, and nothing is said of it; a column of
+/// measurements is told. The texts alone are counted, each as often
+/// as the command read it: a null, a number, an instant and a node
+/// are on neither side.
+#[derive(Default)]
+pub(crate) struct KeysMet {
+    /// The texts the command read, and those among them that write
+    /// a number, a quantity or a span.
+    read: u64,
+    writing: u64,
+    /// Every text judged, by its hash: a text met again is not read
+    /// again.
+    seen: std::collections::HashSet<u64>,
+    /// The texts that write a number, a quantity or a span, each
+    /// once, by their hash.
+    texts: std::collections::HashSet<u64>,
+    /// What those texts wrote.
+    wrote: Wrote,
+    /// The first two of them.
+    first: Vec<String>,
+    /// The first number among the keys.
+    number: Option<String>,
+    /// What wrote each value met, by the value in its base unit and
+    /// what it is of: a text (its hash) or a number (`None`), with
+    /// the value as it prints.
+    by_number: std::collections::HashMap<u64, (Option<u64>, Value)>,
+    /// The writings that met another writing of their number, each
+    /// once however often its key is built, and the first such pair.
+    met_again: std::collections::HashSet<(u64, Option<u64>)>,
+    first_again: Option<(String, String)>,
+    /// What the writings that met another wrote.
+    wrote_again: Wrote,
+}
+
+impl KeysMet {
+    /// Whether the texts that write a number, a quantity or a span
+    /// are the bulk of the texts read: more than half, exactly half
+    /// being none.
+    fn bulk(&self) -> bool {
+        2 * self.writing > self.read
+    }
+
+    /// For a command that orders: the count and the first pair where
+    /// values that write numbers were ordered as the texts they are,
+    /// two such texts or one beside a number.
+    pub(crate) fn ordered(self) -> Option<(usize, String, String, Wrote)> {
+        if !self.bulk() {
+            return None;
+        }
+        let count = self.texts.len();
+        let wrote = self.wrote;
+        let mut first = self.first.into_iter();
+        match (first.next(), first.next(), self.number) {
+            (Some(a), Some(b), _) => Some((count, a, b, wrote)),
+            (Some(a), None, Some(n)) => Some((count, a, n, wrote)),
+            _ => None,
+        }
+    }
+
+    /// For a command that tells apart: the count and the first pair
+    /// of values that write one number and were kept apart as texts.
+    pub(crate) fn told_apart(self) -> Option<(usize, String, String, Wrote)> {
+        if !self.bulk() {
+            return None;
+        }
+        let count = self.met_again.len();
+        let wrote = self.wrote_again;
+        self.first_again.map(|(a, b)| (count, a, b, wrote))
+    }
+}
+
+/// What a text writes that a typed read would read: a number, a span
+/// of time, or a quantity of some dimension (its base expansion).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Written {
+    Number,
+    Span,
+    Quantity(String),
+}
+
+/// What the texts one command or comparison met wrote, for the
+/// warning's words and the type it points at: nothing yet, one kind,
+/// or several.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Wrote {
+    #[default]
+    Nothing,
+    Numbers,
+    Quantities,
+    Spans,
+    Several,
+}
+
+impl Wrote {
+    /// With one more text, which wrote `kind`.
+    pub(crate) fn with(self, kind: &Written) -> Wrote {
+        let one = match kind {
+            Written::Number => Wrote::Numbers,
+            Written::Span => Wrote::Spans,
+            Written::Quantity(_) => Wrote::Quantities,
+        };
+        match self {
+            Wrote::Nothing => one,
+            same if same == one => same,
+            _ => Wrote::Several,
+        }
+    }
+
+    /// With what another tally met.
+    pub(crate) fn and(self, other: Wrote) -> Wrote {
+        match (self, other) {
+            (Wrote::Nothing, w) | (w, Wrote::Nothing) => w,
+            (a, b) if a == b => a,
+            _ => Wrote::Several,
+        }
+    }
+}
+
+/// What a text could write, by its look alone: no reader is called.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shape {
+    /// A numeral and nothing after it, `42`, `-1.5`, `3e8`.
+    Number,
+    /// A numeral and a unit's letters, `42 kW`, `90min`, `1h30min`.
+    Unit,
+    /// An ISO 8601 span, `PT12H`.
+    IsoSpan,
+    /// Nothing a typed read would read as a number, a quantity or
+    /// a span: a name, a date, a time, a version, an identifier.
+    No,
+}
+
+/// The shape of a text, one pass over its bytes (the tally of
+/// NUMBERS_AS_TEXT looks before it reads: a reader called on every
+/// text that begins with a digit made an order between two columns
+/// of identifiers four times slower, pin 52). A date, a time and a
+/// version stop at their first `-`, `:` or second `.`; an identifier
+/// such as `0003a1f9` at the digit that follows its letters.
+pub(crate) fn shape(s: &str) -> Shape {
+    let b = s.as_bytes();
+    let mut i = 0;
+    match b.first() {
+        None => return Shape::No,
+        Some(b'P') => {
+            // `P` then digits or `T`: `P2D`, `PT12H`
+            return match b.get(1) {
+                Some(c) if c.is_ascii_digit() || *c == b'T' => Shape::IsoSpan,
+                _ => Shape::No,
+            };
+        }
+        Some(b'+' | b'-') => i = 1,
+        _ => {}
+    }
+    let digits = |from: usize| b[from..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let whole = digits(i);
+    i += whole;
+    let mut fraction = 0;
+    if b.get(i) == Some(&b'.') {
+        fraction = digits(i + 1);
+        // a point that closes the numeral is the numeral's (`2.`
+        // reads as 2: the look let it pass for no number, and the
+        // manual's own `+1 1. 2 2.` was no longer told, pin 53's
+        // content before any pin had it)
+        if fraction > 0 || (whole > 0 && i + 1 == b.len()) {
+            i += 1 + fraction;
+        }
+    }
+    if whole + fraction == 0 {
+        return Shape::No;
+    }
+    // an exponent, where digits follow it
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        let exponent = digits(i + 1 + sign);
+        if exponent > 0 {
+            i += 1 + sign + exponent;
+        }
+    }
+    if i == b.len() {
+        return Shape::Number;
+    }
+    // one space or the underscore, then a unit: a letter of any
+    // script or a sign a unit is written with
+    if matches!(b[i], b' ' | b'_') {
+        i += 1;
+    }
+    let starts = |c: u8| c.is_ascii_alphabetic() || c >= 0x80 || matches!(c, b'%' | b'$');
+    if !b.get(i).copied().is_some_and(starts) {
+        return Shape::No;
+    }
+    // letters, then at most digits that close the text or stand in
+    // a compound (`m2`, `m^2`, `km/h`, `1h30min`): a digit followed
+    // by a letter with no operator between is a span's next part
+    // only where the letters before it were a span's unit, which
+    // the reader settles; an identifier's run of mixed digits and
+    // letters past the first two parts is none
+    let mut parts = 0;
+    let mut in_digits = false;
+    for &c in &b[i..] {
+        match c {
+            c if c.is_ascii_digit() => {
+                if !in_digits {
+                    parts += 1;
+                    in_digits = true;
+                }
+            }
+            b'-' | b':' | b',' | b'.' | b'@' | b'#' | b'=' | b'(' | b')' | b'[' | b']' => {
+                return Shape::No;
+            }
+            _ => in_digits = false,
+        }
+    }
+    if parts > 3 {
+        return Shape::No;
+    }
+    Shape::Unit
+}
+
+/// The value a text of a known [`shape`] writes, in its base unit,
+/// and what it is of: a number, a span, a quantity. `None` for a
+/// text that writes none. A reader is called only on a text whose
+/// shape says it could write one.
+pub(crate) fn written_as(s: &str, shape: Shape) -> Option<(f64, Written)> {
+    match shape {
+        Shape::No => None,
+        Shape::Number => crate::value::number::read(s, crate::value::number::Decimal::Point)
+            .and_then(|n| n.numeric())
+            .map(|n| (n, Written::Number)),
+        Shape::Unit => {
+            if let Some((value, base, ..)) = crate::value::quantity::parse_unit_text(s) {
+                return Some(match base.as_str() {
+                    "s" => (value, Written::Span),
+                    _ => (value, Written::Quantity(base)),
+                });
+            }
+            crate::temporal::parse_span(s)
+                .map(|(secs, nanos)| (secs as f64 + nanos as f64 / 1e9, Written::Span))
+        }
+        Shape::IsoSpan => crate::temporal::parse_span(s)
+            .map(|(secs, nanos)| (secs as f64 + nanos as f64 / 1e9, Written::Span)),
+    }
+}
+
+thread_local! {
+    /// The keys the command at work has built, while one listens.
+    static KEYS_MET: std::cell::RefCell<Option<KeysMet>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f`, the work of one command, and say what its keys were. A
+/// command inside it listens for itself, and what it met is its own.
+pub(crate) fn listening_to_keys<T>(f: impl FnOnce() -> T) -> (T, KeysMet) {
+    let outer = KEYS_MET.replace(Some(KeysMet::default()));
+    let out = f();
+    let met = KEYS_MET.replace(outer).unwrap_or_default();
+    (out, met)
+}
+
+/// A key is built for `v` (once a value: [`Value::sort_key_with`]).
+/// Under a reading the command asked for, nothing is noted: the
+/// command said how its texts are read.
+fn note_key(v: &Value) {
+    if KEY_READING.get().is_some() {
+        return;
+    }
+    KEYS_MET.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(met) = slot.as_mut() else { return };
+        use std::hash::{Hash, Hasher};
+        // the value a key writes (a number, a quantity, a span; the
+        // quantities and the spans since the widening of 2026-11-29:
+        // `sort_by(::draw)` over "6.4 kW" and "10 kW" is the same
+        // trap), and the text's hash where a text writes it
+        let (number, kind, text) = match v {
+            Value::Str(s) => {
+                // every text read counts, as often as it is read
+                met.read += 1;
+                // a text that could write nothing is not hashed
+                let looks = shape(s);
+                if looks == Shape::No {
+                    return;
+                }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                s.hash(&mut hasher);
+                let hash = hasher.finish();
+                // a text met before was judged then
+                if !met.seen.insert(hash) {
+                    if met.texts.contains(&hash) {
+                        met.writing += 1;
+                    }
+                    return;
+                }
+                let Some((n, kind)) = written_as(s, looks) else {
+                    return;
+                };
+                met.writing += 1;
+                (n, kind, Some(hash))
+            }
+            Value::Int(n) => (*n as f64, Written::Number, None),
+            Value::Float(f) => (*f, Written::Number, None),
+            _ => return,
+        };
+        match text {
+            Some(hash) => {
+                if met.texts.insert(hash) {
+                    met.wrote = met.wrote.with(&kind);
+                    if met.first.len() < 2 {
+                        met.first.push(v.to_quarb());
+                    }
+                }
+            }
+            None if met.number.is_none() => met.number = Some(v.to_quarb()),
+            None => {}
+        }
+        // one slot a value and what it is of: `5` and "5 km" are
+        // not two writings of one value
+        let point = if number == 0.0 { 0.0f64 } else { number };
+        let slot = {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            point.to_bits().hash(&mut hasher);
+            kind.hash(&mut hasher);
+            hasher.finish()
+        };
+        match met.by_number.get(&slot) {
+            // (the value is kept as it is and printed only where a
+            // second writing meets it: it was printed for every
+            // distinct key, and a `top` or a sort over a column of
+            // numbers made a string a number to no purpose; the
+            // release candidate's timings, 2026-11-30)
+            None => {
+                met.by_number.insert(slot, (text, v.clone()));
+            }
+            // the same writing again: one value to a text's key too
+            Some((first, _)) if *first == text => {}
+            Some((_, shown)) => {
+                let shown = shown.to_quarb();
+                if met.met_again.insert((slot, text)) {
+                    met.wrote_again = met.wrote_again.with(&kind);
+                    if met.first_again.is_none() {
+                        met.first_again = Some((shown, v.to_quarb()));
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// The key of a text. A text is a text, whatever it writes (spec:
+/// Relations, "the commands that need one class for each value ...
+/// take a text as a text"): `"10"` stands before `"9"`, and `"2"`,
+/// `"2.0"` and `"02"` are three values. (A text that wrote a number,
+/// a quantity, a span or an instant took that value's place on its
+/// line, so the look of a text decided its class.) Under a reading
+/// the command asked for, a text that reads as the kind takes the
+/// kind's place, and one that does not stays a text, in its own
+/// class.
+fn text_key(
+    s: &str,
+    reading: Option<KeyReading>,
+    scale: &dyn Fn(&str) -> Option<(f64, String)>,
+) -> SortKey {
+    let number = || {
+        crate::value::number::read(s, crate::value::number::Decimal::Point)
+            .and_then(|v| v.numeric())
+            .map(SortKey::line)
+    };
+    let instant = || {
+        crate::temporal::parse_iso(s)
+            .map(|(secs, nanos, _)| SortKey::line(secs as f64 + nanos as f64 / 1e9))
+    };
+    let read = match reading {
+        None | Some(KeyReading::Text) => None,
+        Some(KeyReading::Number) => number(),
+        Some(KeyReading::Instant) => instant(),
+        Some(KeyReading::Version) => Version::read(s).map(SortKey::Version),
+        // (a text has at most one of the readings: numeric text
+        // carries no unit, unit text excludes pure time, span text
+        // needs its span grammar, ISO text is none of those)
+        Some(KeyReading::Auto) => number()
+            .or_else(|| {
+                crate::value::quantity::parse_unit_text_with(s, scale).map(|(bv, base, ..)| {
+                    SortKey::line_of(bv, crate::value::quantity::dimension_of(&base))
+                })
+            })
+            .or_else(|| {
+                crate::temporal::parse_span(s).map(|(secs, nanos)| {
+                    SortKey::line_of(secs as f64 + nanos as f64 / 1e9, "T".to_string())
+                })
+            })
+            .or_else(instant),
+    };
+    read.unwrap_or_else(|| SortKey::Text(s.to_string()))
+}
+
+/// A version as `--as=version` orders it (the user's ruling of
+/// 2026-11-29, relayed by lang: "yes, semver precedence"; spec: the
+/// keyed commands). A leading `v` is skipped. The core is the
+/// segments between dots: a segment of digits compares as a number,
+/// a segment with a letter as text and after a number in the same
+/// place, and a shorter core stands before a longer one that begins
+/// with it (`1.2` before `1.2.0`). A tag after the first `-` puts
+/// the version before its release (`1.0.0-rc1` before `1.0.0`), its
+/// own dotted segments compared the same way (`alpha.2` before
+/// `alpha.10`). What follows a `+` is not compared. A text with no
+/// digit is no version.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Version {
+    core: Vec<Segment>,
+    tag: Tag,
+}
+
+/// One dotted segment: a number before a word, by the order of the
+/// two variants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Segment {
+    Number(u128),
+    Word(String),
+}
+
+/// A pre-release before its release, by the order of the two
+/// variants.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Tag {
+    Pre(Vec<Segment>),
+    Release,
+}
+
+impl Version {
+    fn read(text: &str) -> Option<Version> {
+        if !text.contains(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let compared = text.split_once('+').map_or(text, |(before, _)| before);
+        let segments = |part: &str| -> Vec<Segment> {
+            part.split('.')
+                .map(|segment| {
+                    match segment.bytes().all(|b| b.is_ascii_digit()) && !segment.is_empty() {
+                        true => segment
+                            .parse()
+                            .map(Segment::Number)
+                            .unwrap_or_else(|_| Segment::Word(segment.to_string())),
+                        false => Segment::Word(segment.to_string()),
+                    }
+                })
+                .collect()
+        };
+        Some(match compared.split_once('-') {
+            Some((core, tag)) => Version {
+                core: segments(core),
+                tag: Tag::Pre(segments(tag)),
+            },
+            None => Version {
+                core: segments(compared),
+                tag: Tag::Release,
+            },
+        })
+    }
+}
+
 fn sort_key(v: &Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey {
+    // `--as=text` compares every value by its text, a number among
+    // them (a null, a node and a structure keep their own classes)
+    if KEY_READING.get() == Some(KeyReading::Text)
+        && matches!(
+            v,
+            Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Instant { .. }
+                | Value::Period { .. }
+                | Value::Quantity { .. }
+        )
+    {
+        return SortKey::Text(v.to_string());
+    }
     match v {
         Value::Null => SortKey::Null,
         Value::Bool(b) => SortKey::Bool(*b),
@@ -4389,39 +5022,89 @@ fn sort_key(v: &Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey
         Value::Foreign(x) => {
             SortKey::RecordText(format!("\u{0}foreign:{:p}", std::sync::Arc::as_ptr(&x.0)))
         }
-        // A node reference keys by its locator, after lists and
-        // records: references sort in locator order.
-        Value::Node(n) => SortKey::RecordText(format!("\u{0}node:{}", n.locator)),
+        // A node reference keys by its NODE, after lists and records
+        // (spec: Node references, "two references are equal when
+        // they name the same node, whatever path reached it").
+        // References ORDER as their nodes stand in the document
+        // (`node_key`). (The key was the locator alone, and a
+        // reference's text is not always one node's:
+        // every row of a CSV is `/row`, same-named siblings of an
+        // XML document `/shelf/book`. `unique`, `unique_by` and
+        // every command that keys by this comparison merged the
+        // references of different nodes, in silence, where `=` and a
+        // fold's key told them apart. Lang's finding, 2026-11-26.)
+        Value::Node(n) => SortKey::RecordText(node_key(n)),
         // a projection orders and equals as its bare key's text
         Value::Projection { key, .. } => sort_key(&Value::Str(key.clone()), scale),
         // a quarq orders and equals as its source text
         Value::Quarq(q) => sort_key(&Value::Str(q.source.clone()), scale),
         // A table keys by its literal, after lists and records.
         Value::Table(t) => SortKey::RecordText(format!("\u{0}table:{}", t.to_quarb())),
-        // A string has at most one reading — numeric text carries
-        // no unit, unital text excludes pure time (that is span
-        // territory), span text needs its span grammar, ISO text
-        // is none of those — so the priority order below never
-        // actually chooses between readings.
-        Value::Str(s) => {
-            if let Some(f) = crate::value::number::read(s, crate::value::number::Decimal::Point)
-                .and_then(|v| v.numeric())
-            {
-                SortKey::line(f)
-            } else if let Some((bv, base, ..)) =
-                crate::value::quantity::parse_unit_text_with(s, scale)
-            {
-                SortKey::line_of(bv, crate::value::quantity::dimension_of(&base))
-            } else if let Some((secs, nanos)) = crate::temporal::parse_span(s) {
-                SortKey::line_of(secs as f64 + nanos as f64 / 1e9, "T".to_string())
-            } else if let Some((secs, nanos, _)) = crate::temporal::parse_iso(s) {
-                SortKey::line(secs as f64 + nanos as f64 / 1e9)
-            } else {
-                SortKey::Text(s.clone())
+        Value::Str(s) => text_key(s, KEY_READING.get(), scale),
+        Value::List(_) => SortKey::ListText(keyed_text(v)),
+        Value::Record(_) => SortKey::RecordText(keyed_text(v)),
+    }
+}
+
+/// The key text of a node reference: where its node stands in the
+/// document, then the node.
+///
+/// "Nodes in document order" (spec: Lists): the place is the
+/// ordinals from the root down, each written at a fixed width, so the
+/// text orders as the places do and a node stands before what is
+/// under it. (References ordered as their locators READ: twelve items
+/// of a JSON array came `/items/1 /items/10 /items/11 /items/12
+/// /items/2 …`, and references that print alike, the rows of a CSV,
+/// did not order at all. Lang's finding, 2026-11-26.) The node's id
+/// closes the key: two references are one key where they name one
+/// node, and two nodes that one place cannot tell apart (both in no
+/// tree) stay two. Where no run is there to place the node (the
+/// calculator, a comparison after the run) the key is the locator and
+/// the id, after every node that has a place.
+fn node_key(n: &NodeRef) -> String {
+    use std::fmt::Write as _;
+    let mut key = String::from("\u{0}node:");
+    match crate::value::ambient::node_place(n.id) {
+        Some(place) => {
+            for ordinal in place.iter() {
+                let _ = write!(key, "{ordinal:08x}/");
             }
         }
-        Value::List(_) => SortKey::ListText(v.to_string()),
-        Value::Record(_) => SortKey::RecordText(v.to_string()),
+        None => {
+            key.push('~');
+            key.push_str(&n.locator);
+        }
+    }
+    let _ = write!(key, "\u{0}{:020}", n.id);
+    key
+}
+
+/// The key text of a list or a record: its text, and after it the
+/// nodes of the references it holds, in order, where it holds any.
+/// Two structures that print alike and hold references to different
+/// nodes are two keys, as the references are (`%(r = $$_; ::k)`
+/// over the rows of a CSV under `@| unique`).
+fn keyed_text(v: &Value) -> String {
+    // (the output form, in which a text stands quoted: a text is a
+    // text to a key, inside a structure as outside, so `@(1; 2)` and
+    // `@(1; "2")` are two; the plain text wrote both `1, 2`)
+    let mut text = v.to_quarb();
+    let mut nodes = Vec::new();
+    nodes_in(v, &mut nodes);
+    for id in nodes {
+        text.push_str(&format!("\u{0}{id:020}"));
+    }
+    text
+}
+
+/// The nodes of the references `v` holds, at any depth of lists and
+/// records, in the order they stand.
+fn nodes_in(v: &Value, out: &mut Vec<u64>) {
+    match v {
+        Value::Node(n) => out.push(n.id),
+        Value::List(items) => items.iter().for_each(|i| nodes_in(i, out)),
+        Value::Record(fields) => fields.iter().for_each(|(_, f)| nodes_in(f, out)),
+        _ => {}
     }
 }
 
@@ -4472,7 +5155,12 @@ impl fmt::Display for Value {
                 value,
                 base,
                 written,
+                glued,
             } => match written {
+                // a glued literal prints as it was written, the
+                // magnitude as a number prints (`1.50kg` is
+                // `1.5kg`): it reads back as the value it is
+                Some((v, u)) if *glued => write!(f, "{}{}", format_magnitude(*v), u),
                 // magnitude, underscore, unit as written (spec: the
                 // output form of a quantity), so it pastes back; a
                 // Cyrillic designation prints as its SI symbol here,
@@ -4523,10 +5211,11 @@ pub(crate) fn quantital_pair_with(
                 value,
                 base,
                 written,
+                ..
             } => Some((
                 *value,
                 base.clone(),
-                written.as_ref().map(|(_, u)| u.clone()),
+                written.as_ref().map(|(_, u)| u.to_string()),
             )),
             // unit text, else ISO-8601 or span text, a span in seconds
             Value::Str(s) => crate::value::quantity::parse_unit_text_with(s, scale)
@@ -4542,10 +5231,33 @@ pub(crate) fn quantital_pair_with(
     // A bare number is dimensionless: it pairs with a ratio
     // (dimension `1`) and with nothing dimensioned.
     let ratio = |base: &str| crate::value::quantity::dimension_of(base) == "1";
+    // (a pair the dimensions decide is said to a comparison that
+    // listens, `stdlib::compare::unlike_met`: UNLIKE_DIMENSIONS)
+    use crate::stdlib::compare::{BARE, unlike_met};
     match (read(a), read(b)) {
-        (Some((va, ba, _)), Some((vb, bb, _))) => (ba == bb).then_some((va, vb)),
+        (Some((va, ba, _)), Some((vb, bb, _))) => {
+            if ba == bb {
+                Some((va, vb))
+            } else {
+                unlike_met(|| ba, || bb);
+                None
+            }
+        }
         (Some((va, ba, _)), None) if ratio(&ba) => b.numeric().map(|n| (va, n)),
         (None, Some((vb, bb, _))) if ratio(&bb) => a.numeric().map(|n| (n, vb)),
+        // a quantity that has a dimension beside a bare number
+        (Some((_, ba, _)), None) => {
+            if b.numeric().is_some() {
+                unlike_met(|| ba, || BARE.to_string());
+            }
+            None
+        }
+        (None, Some((_, bb, _))) => {
+            if a.numeric().is_some() {
+                unlike_met(|| BARE.to_string(), || bb);
+            }
+            None
+        }
         _ => None,
     }
 }
@@ -4717,6 +5429,21 @@ impl From<&str> for Value {
 
 #[cfg(test)]
 mod tests {
+    /// A value is nine words, 72 bytes where a word is eight: the
+    /// widest kind's eight and the tag. Every node of a JSON arbor,
+    /// every register and every item of a list holds one, so a word
+    /// more is a word more everywhere: the flag a quantity gained
+    /// for the glued literals (2026-11-29) took a value to ten, and
+    /// a JSON fold ran 2% more cycles on 6% more cache misses with
+    /// the same instructions (measured 2026-11-30 against 0.74.0).
+    /// A new field on a wide kind goes behind a pointer, or an old
+    /// one narrows, before this number moves.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn value_is_nine_words() {
+        assert_eq!(std::mem::size_of::<super::Value>(), 72);
+    }
+
     /// Two values that `=` holds for share their equality key where
     /// each has one (the review of 2026-11-23): a projection compares
     /// as its bare key's text and a quarq as its source, and each was
@@ -4729,11 +5456,7 @@ mod tests {
             key: key.to_string(),
             typing: None,
         };
-        for (key, same) in [
-            ("1", Value::Int(1)),
-            ("1", Value::Str("1.0".into())),
-            ("title", Value::Str("title".into())),
-        ] {
+        for (key, same) in [("1", Value::Int(1)), ("title", Value::Str("title".into()))] {
             let p = projection(key);
             assert!(
                 crate::stdlib::compare::compare(&p, crate::syntax::ast::CmpOp::Eq, &same, &|_| {
@@ -4862,11 +5585,21 @@ mod tests {
         .iter()
         .map(|v| v.sort_key_with(&scale))
         .collect();
-        assert_eq!(keys.len(), 5);
-        assert_eq!(
+        // a text is a text to the key (ruling 2026-11-29): `"1"` is
+        // its own value beside the number 1, which 1.0 is too
+        assert_eq!(keys.len(), 6);
+        assert_ne!(
             Value::Int(1).sort_key_with(&scale),
             Value::Str(" 1.0 ".into()).sort_key_with(&scale)
         );
+        // and the number it writes under the reading `--as=number`
+        // asks for
+        with_key_reading(Some(KeyReading::Number), || {
+            assert_eq!(
+                Value::Int(1).sort_key_with(&scale),
+                Value::Str(" 1.0 ".into()).sort_key_with(&scale)
+            )
+        });
         assert_ne!(
             Value::Str("x".into()).sort_key_with(&scale),
             Value::Str("y".into()).sort_key_with(&scale)
@@ -4962,21 +5695,32 @@ pub fn quote_text(text: &str) -> String {
 }
 
 /// A string as a Quarb literal: double-quoted — the quote every
-/// keyboard layout has — with `"`, `\`, and a `${` hole opener
-/// escaped, so the result reparses exactly (a lone `$` is literal
-/// in a double-quoted string). The single-quoted verbatim form
-/// stays as input.
+/// keyboard layout has — with `"`, `\`, and a `$` that would open an
+/// expansion escaped, so the result reparses exactly: the `${` of a
+/// hole, and what opens one without braces, `$.name`, `$_` and an
+/// accessor's word (the lexer says which). Any other `$` is literal
+/// in a double-quoted string and stands as it is. The single-quoted
+/// verbatim form stays as input.
 pub fn quarb_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while let Some(&c) = chars.get(i) {
         match c {
             '"' | '\\' => {
                 out.push('\\');
                 out.push(c);
             }
-            '$' if chars.peek() == Some(&'{') => {
+            // a mark's two signs are literal together, and read
+            // together: neither opens an expansion
+            '$' if chars.get(i + 1) == Some(&'$') => {
+                out.push_str("$$");
+                i += 1;
+            }
+            '$' if chars.get(i + 1) == Some(&'{')
+                || crate::syntax::lexer::bare_expansion(&chars, i).is_some() =>
+            {
                 out.push('\\');
                 out.push('$');
             }
@@ -4984,12 +5728,13 @@ pub fn quarb_string(s: &str) -> String {
             // opener was `(,` before draft 166, and this arm still
             // escaped that one: a printed "n(_1 + 1)" read back as an
             // interpolation.)
-            '(' if chars.peek() == Some(&'_') => {
+            '(' if chars.get(i + 1) == Some(&'_') => {
                 out.push('\\');
                 out.push('(');
             }
             _ => out.push(c),
         }
+        i += 1;
     }
     out.push('"');
     out

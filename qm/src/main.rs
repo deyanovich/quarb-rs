@@ -220,8 +220,10 @@ fn main() -> std::process::ExitCode {
     let Err(e) = run() else {
         return std::process::ExitCode::SUCCESS;
     };
-    match e.downcast_ref::<quarb::QuarbError>() {
-        Some(q) => eprintln!("{}", q.diagnostic().line()),
+    // (the one teller: an engine error under a context, "opening
+    // mailbox", is its line too, the context in front of the message)
+    match quarb::diagnostic::told(e.as_ref()) {
+        Some(line) => eprintln!("{line}"),
         None => eprintln!("Error: {e:?}"),
     }
     std::process::ExitCode::FAILURE

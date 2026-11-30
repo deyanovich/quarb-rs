@@ -210,6 +210,12 @@ impl SparqlAdapter {
         if url.is_empty() {
             return Err(SparqlError::Target(quarb::target::Quoted::of(target)));
         }
+        // an option the scheme does not take is refused, naming the
+        // ones it takes (ruling 2026-11-29, decision 10): it was read
+        // as absent, a misspelt option with it
+        if let Some(why) = quarb::target::unknown_option(frag, &["key", "lang", "limit"]) {
+            return Err(SparqlError::Target(quarb::target::Quoted::of(&why)));
+        }
         let param = |k: &str| {
             frag.and_then(|f| {
                 f.split('&')
@@ -270,6 +276,28 @@ impl SparqlAdapter {
         }
         parts.reverse();
         format!("/{}", parts.join("/"))
+    }
+
+    /// A listing's SELECT after the connect: its bindings, or `None`
+    /// where the request failed, the failure told as a refusal that
+    /// names what was asked, so the run is an error. (It was read as
+    /// an empty answer: a class with no member and an endpoint that
+    /// timed out looked the same, and the class then called itself
+    /// complete; lang's finding of 2026-11-29.) The endpoint's URL
+    /// is not printed, as the connect's failure does not print it:
+    /// it may carry a password.
+    fn listing(&self, what: &str, query: &str) -> Option<Vec<Json>> {
+        match self.select(query) {
+            Ok(rows) => Some(rows),
+            Err(e) => {
+                let reason = match &e {
+                    SparqlError::Api(reason) => reason.clone(),
+                    other => other.to_string(),
+                };
+                quarb::record_refusal(format!("sparql: {what}: {reason}"));
+                None
+            }
+        }
     }
 
     /// One SELECT, bindings back.
@@ -342,12 +370,16 @@ impl SparqlAdapter {
             }
             _ => return Facts::default(),
         };
-        let rows = self
-            .select(&format!(
+        // (a failed read is told and not kept: the next read asks again)
+        let Some(rows) = self.listing(
+            &format!("reading the facts of <{iri}>"),
+            &format!(
                 "SELECT ?p ?o WHERE {{ <{iri}> ?p ?o }} ORDER BY ?p LIMIT {}",
                 self.limit
-            ))
-            .unwrap_or_default();
+            ),
+        ) else {
+            return Facts::default();
+        };
         let mut facts = Facts::default();
         for b in &rows {
             let Some(p) = b.pointer("/p/value").and_then(|v| v.as_str()) else {
@@ -415,13 +447,34 @@ impl AstAdapter for SparqlAdapter {
             Kind::Resource { .. } => return Vec::new(),
             Kind::Class { iri, .. } => iri.clone(),
         };
-        let rows = self
-            .select(&format!(
+        // (a failed listing is told; the class keeps no members and
+        // no word on whether it is complete)
+        let Some(rows) = self.listing(
+            &format!("listing the members of <{class_iri}>"),
+            &format!(
                 "SELECT ?s WHERE {{ ?s a <{class_iri}> }} ORDER BY ?s LIMIT {}",
                 self.limit
-            ))
-            .unwrap_or_default();
+            ),
+        ) else {
+            return Vec::new();
+        };
         let complete = rows.len() < self.limit;
+        // A listing that filled its bound may be cut there, and is
+        // told (LISTING_BOUNDED; the user's ruling of 2026-11-29,
+        // decision 10): `:::complete` said so to whoever asked, and
+        // a count over the class answered the bound with no word.
+        if !complete {
+            quarb::record_warning(
+                quarb::diagnostic::LISTING_BOUNDED,
+                &format!("<{class_iri}>"),
+                format!(
+                    "the listing of the members of <{class_iri}> filled its bound of {} and \
+                     may be cut there: a count over it answers the bound; raise it with \
+                     '#limit=N' on the target",
+                    self.limit
+                ),
+            );
+        }
         let ids: Vec<NodeId> = rows
             .iter()
             .filter_map(|b| b.pointer("/s/value").and_then(|v| v.as_str()))
@@ -515,12 +568,15 @@ impl AstAdapter for SparqlAdapter {
             Kind::Resource { iri, .. } => iri.clone(),
             _ => return Vec::new(),
         };
-        let rows = self
-            .select(&format!(
+        let Some(rows) = self.listing(
+            &format!("listing what points at <{iri}>"),
+            &format!(
                 "SELECT ?p ?s WHERE {{ ?s ?p <{iri}> }} ORDER BY ?p ?s LIMIT {}",
                 self.limit
-            ))
-            .unwrap_or_default();
+            ),
+        ) else {
+            return Vec::new();
+        };
         rows.iter()
             .filter_map(|b| {
                 let p = b.pointer("/p/value").and_then(|v| v.as_str())?;

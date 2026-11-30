@@ -79,14 +79,32 @@ fn a_comparison_the_types_would_change_scans() {
     let (out, err) = qua(&dir, "/books/*[::pages = 300] @| count");
     assert_eq!(out, "3");
     assert!(err.contains("info TYPE_NOT_PUSHED (query): "), "{err}");
-    // numeric-looking text against anything
+    // numeric-looking text against anything: two texts are two
+    // texts to the scan (the user's ruling of 2026-11-29), so the
+    // answer is the one cell so spelled; the plan is still refused,
+    // for a column that holds numbers reads the literal as one
     let (out, err) = qua(&dir, "/authors/*[::code = '150']::name");
-    assert_eq!(out, "Homer\nAusten\nTwain");
+    assert_eq!(out, "Homer");
     assert!(
         err.contains(
             "info TYPE_NOT_PUSHED (query): a numeric-looking text literal compares \
              numerically in Quarb (value coercion); SQL compares it as text; scanning"
         ),
+        "{err}"
+    );
+    // a literal of a kind a database compares its own way, named
+    // with its article
+    let (_, err) = qua(&dir, "/authors/*[::born = 2017-01-07T00:00:00Z] @| count");
+    assert!(
+        err.contains(
+            "info TYPE_NOT_PUSHED (query): an instant literal against a column (a database \
+             compares it its own way); scanning"
+        ),
+        "{err}"
+    );
+    let (_, err) = qua(&dir, "/authors/*[::born = true] @| count");
+    assert!(
+        err.contains("info TYPE_NOT_PUSHED (query): a bool literal against a column"),
         "{err}"
     );
     // text against a numeric column; the unmet column alone is named
@@ -498,4 +516,54 @@ fn a_sum_sqlite_answers_null_is_the_scans() {
     let (out, err) = qua(&dir, "/depths/*::m @| sum");
     assert_eq!(out, "4.0");
     assert!(err.contains("pushdown: SELECT SUM(m) FROM depths"), "{err}");
+}
+
+/// A text literal that writes a quantity is a text, to the engine as
+/// to the database, and is pushed as written (the user's ruling of
+/// 2026-11-29: two texts compare as texts). For a day it was refused
+/// to the plan (lang's finding of 2026-11-28), when two texts that
+/// both wrote a span compared as the spans and the scan kept `60min`
+/// beside `1h`.
+#[test]
+fn a_text_literal_that_writes_a_quantity_is_pushed_as_a_text() {
+    let dir = fixture("quantity");
+    let db = rusqlite::Connection::open(dir.join("days.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE d (id INTEGER PRIMARY KEY, day TEXT, span TEXT);
+         INSERT INTO d VALUES (1, '2026-01-01', '1h'),
+           (2, '2026-01-01T00:00:00Z', '60min'), (3, '2026-01-02', '90min');",
+    )
+    .unwrap();
+    drop(db);
+    let run = |query: &str| -> (String, String) {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&dir)
+            .args(["--diagnostics=info", query, "days.db"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.success(), "{query}: {err}");
+        (
+            String::from_utf8(out.stdout).unwrap().trim().to_string(),
+            err,
+        )
+    };
+    let (out, err) = run("/d/*[::span = \"1h\"]::id");
+    assert_eq!(out, "1");
+    assert!(
+        err.contains("pushdown: SELECT id FROM d WHERE span = '1h'"),
+        "{err}"
+    );
+    // beside a span the query writes the column is read, by the scan
+    let (out, _) = run("/d/*[::span = 1_h]::id");
+    assert_eq!(out, "1\n2");
+    // a text that writes a date is a text to both, and is pushed
+    let (out, err) = run("/d/*[::day = \"2026-01-01\"]::id");
+    assert_eq!(out, "1");
+    assert!(
+        err.contains("pushdown: SELECT id FROM d WHERE day = '2026-01-01'"),
+        "{err}"
+    );
 }

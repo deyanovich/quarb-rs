@@ -106,9 +106,22 @@ fn a_list_among_quantities_is_skipped_and_said() {
             r.err
         );
     }
-    // a record among them is skipped as among numbers, without a word
-    assert_eq!(quiet("= @(5_km; 3_km; %(a = 1)) | ... @| sum"), ["8_km"]);
-    assert_eq!(quiet("= @(5; 3; %(a = 1)) | ... @| sum"), ["8"]);
+    // a record among them is left out as among numbers, and told by
+    // its own line (a11f330e: it was skipped without a word)
+    for (q, answer) in [
+        ("= @(5_km; 3_km; %(a = 1)) | ... @| sum", "8_km"),
+        ("= @(5; 3; %(a = 1)) | ... @| sum", "8"),
+    ] {
+        let r = qua(&[q]);
+        assert!(r.ok, "{q}: {}", r.err);
+        assert_eq!(r.out, [answer], "{q}");
+        assert_eq!(
+            r.err,
+            "warning NOT_NUMERIC (pipeline): sum reads numbers and quantities: 1 value is of \
+             another kind (a record %(a = 1)) and was left out\n",
+            "{q}"
+        );
+    }
     // without the list nothing is said
     assert_eq!(quiet(r#"= @("5 km"; "3 km") | ... @| sum"#), ["8_km"]);
 }
@@ -415,9 +428,11 @@ fn a_malformed_target_is_quoted_without_its_secret() {
             "imaps:///INBOX?password=SECRETPW",
             "imap target: imaps:///INBOX?password=*** (",
         ),
+        // (BigQuery takes no option that carries a secret: the one it
+        // is handed is refused by its name, bf7ae073, the value unsaid)
         (
             "bigquery://?access_token=SECRETTOK",
-            "bigquery target: bigquery://?access_token=*** (",
+            "bigquery target: unknown option 'access_token=': the target takes account= (",
         ),
         (
             "athena://?token=SECRETTOK",
@@ -706,7 +721,7 @@ fn a_bare_number_picks_as_its_comparison_does() {
             answer(&format!("/rows/*/v/* @| [$THREAD = {n}] | ::")),
             "@| [{n}]"
         );
-        // under the iteration pipe: the items, a list either way
+        // under the map pipe: the items, a list either way
         assert_eq!(
             answer(&format!("/rows/* | ::v $| [{n}]")),
             answer(&format!("/rows/* | ::v $| [$ord = {n}]")),

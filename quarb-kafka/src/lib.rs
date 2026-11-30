@@ -171,6 +171,15 @@ impl KafkaAdapter {
         if brokers.is_empty() {
             return Err(KafkaError::Target(quarb::target::Quoted::of(target)));
         }
+        // an option the scheme does not take is refused, naming the
+        // ones it takes (ruling 2026-11-29, decision 10): it was read
+        // as absent, a misspelt option with it
+        if let Some(why) = quarb::target::unknown_option(
+            query,
+            &["from", "internal", "sasl", "tls", "topics", "until"],
+        ) {
+            return Err(KafkaError::Target(quarb::target::Quoted::of(&why)));
+        }
         let param = |k: &str| {
             query.and_then(|q| {
                 q.split('&')
@@ -635,6 +644,25 @@ impl AstAdapter for KafkaAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An option the scheme does not take is refused before any
+    /// broker is asked, by its name and with the ones it takes
+    /// (decision 10 of 2026-11-29): `kafka://localhost:19092?bogus=1`
+    /// went on to connect with no word.
+    #[test]
+    fn an_unknown_option_is_refused_before_the_connect() {
+        let e = match KafkaAdapter::connect("kafka://localhost:1?from=2026-01-01&bogus=1") {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("connected"),
+        };
+        assert!(
+            e.contains(
+                "unknown option 'bogus=': the target takes from=, internal=, sasl=, tls=, \
+                 topics=, until="
+            ),
+            "{e}"
+        );
+    }
 
     #[test]
     fn bounds_parse() {

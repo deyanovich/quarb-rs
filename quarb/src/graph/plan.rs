@@ -88,9 +88,30 @@ impl Budget {
 
     fn exceeded(&self, plan: &Plan, deferring: bool) -> Option<String> {
         let Some(e) = plan.estimate() else {
-            return (self.strict && !deferring).then(|| {
-                "the plan's cost is unknown (no estimator answers) and the budget is strict"
-                    .to_string()
+            // A step with no estimate leaves the whole unknown, and
+            // what the other steps read is still read: their bytes
+            // are a floor, and a budget under the floor is exceeded
+            // whatever the unpriced step adds. (The budget passed in
+            // silence: `--budget bytes=10` over a path whose first
+            // step alone reads 37 bytes; and the strict refusal said
+            // "no estimator answers" where one had. The articles'
+            // review of 2026-11-26, A9.)
+            let floor = plan.bytes_floor();
+            if let (Some(max), Some(floor)) = (self.bytes, floor)
+                && floor > max
+            {
+                return Some(format!(
+                    "the plan reaches at least {floor} bytes; the budget allows {max}"
+                ));
+            }
+            return (self.strict && !deferring).then(|| match floor {
+                Some(floor) => format!(
+                    "the plan's cost is unknown (a step has no estimate; the steps that have \
+                     one reach at least {floor} bytes) and the budget is strict"
+                ),
+                None => "the plan's cost is unknown (no estimator answers) and the budget is \
+                         strict"
+                    .to_string(),
             });
         };
         if let Some(max) = self.nodes {
@@ -242,6 +263,18 @@ impl BranchPlan {
         }
         acc
     }
+
+    /// What the steps that have an estimate read at least: a floor
+    /// of the branch's bytes where a step has none (the bytes add
+    /// along a branch, [`Estimate::then`]). `None` where no step
+    /// prices its bytes.
+    pub fn bytes_floor(&self) -> Option<u64> {
+        self.steps
+            .iter()
+            .filter_map(|s| s.estimate.as_ref().and_then(|e| e.bytes))
+            .map(|(least, _)| least)
+            .reduce(u64::saturating_add)
+    }
 }
 
 /// The plan of a query: its correlations (each a query of its own),
@@ -271,6 +304,16 @@ impl Plan {
             });
         }
         acc
+    }
+
+    /// The floor of the query's bytes: its correlations' and its
+    /// branches' ([`BranchPlan::bytes_floor`]), side by side.
+    pub fn bytes_floor(&self) -> Option<u64> {
+        self.correlations
+            .iter()
+            .filter_map(Plan::bytes_floor)
+            .chain(self.branches.iter().filter_map(BranchPlan::bytes_floor))
+            .reduce(u64::saturating_add)
     }
 
     /// The plan as a kaiv document (contract `quarb/plan`), one

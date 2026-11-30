@@ -111,6 +111,17 @@ pub struct SourceCtx {
     crosslinks_taken: std::cell::Cell<bool>,
     csv: std::cell::RefCell<quarb_csv::CsvOptions>,
     references: std::cell::RefCell<Option<String>>,
+    /// The `?notes=mounted` or `?notes=hidden` of a text reading: the
+    /// notes in the tree, under a node of their family at the root.
+    notes: std::cell::RefCell<Option<String>>,
+    /// The `?scheme=` and `?milestones=inline` of a text reading:
+    /// what the mount asks of the milestones its source declares.
+    citing: std::cell::RefCell<quarb_text_koine::Citing>,
+    /// Where the text last read ([`read_prose`]) starts in its file,
+    /// in bytes: 0, or 3 past a byte-order mark; `None` where the
+    /// text is not the file's bytes (another encoding, a sequence
+    /// replaced) or no file was read. What `:::offset` counts from.
+    source_base: std::cell::Cell<Option<u32>>,
     record: std::cell::RefCell<Option<(String, usize)>>,
 }
 
@@ -173,6 +184,30 @@ impl SourceCtx {
 
     fn set_references(&self, standard: Option<&str>) {
         *self.references.borrow_mut() = standard.map(str::to_string);
+    }
+
+    fn notes(&self) -> Option<String> {
+        self.notes.borrow().clone()
+    }
+
+    fn set_notes(&self, how: Option<&str>) {
+        *self.notes.borrow_mut() = how.map(str::to_string);
+    }
+
+    fn set_scheme(&self, scheme: Option<&str>) {
+        self.citing.borrow_mut().scheme = scheme.map(str::to_string);
+    }
+
+    fn set_milestones_inline(&self, inline: bool) {
+        self.citing.borrow_mut().inline = inline;
+    }
+
+    /// Run a read of one source under the mount's `?scheme=` and
+    /// `?milestones=`: atrep's importers and the lowering read them
+    /// there, whatever the reading.
+    fn cited<R>(&self, read: impl FnOnce() -> R) -> R {
+        let citing = self.citing.borrow().clone();
+        quarb_text_koine::with_citing(citing, read)
     }
 
     fn set_record(&self, encoding: String, replaced: usize) {
@@ -327,6 +362,34 @@ pub fn is_atrep(text: &str) -> bool {
     decl.starts_with("@@@!") || decl.starts_with("\\\\\\!")
 }
 
+/// The refusal of a USFM file mounted with no reading named: the
+/// file, and the mounts that read it (each one run on a gospel
+/// before it was written here). `file` is the target as written.
+pub fn usfm_wants_a_reading(file: &str) -> String {
+    format!(
+        "{file}: a USFM file reads under a reading: text:{file}, lit:{file}, koine:{file} or \
+         corpus:{file}"
+    )
+}
+
+/// The refusal of USFM on standard input under `--format usfm`
+/// (`notation` as written, `usfm` or `sfm`): the two mounts that
+/// read it there.
+pub fn usfm_stdin_wants_a_reading(notation: &str) -> String {
+    format!(
+        "--format {notation}: USFM on standard input reads under a reading: \
+         lit:-?format=usfm or koine:-?format=usfm"
+    )
+}
+
+/// The atrep adapter over the text of the document at `path`: an
+/// error names that file, as the readings' own (`text:essay.atd`)
+/// do, and not the parser's `<memory>.atd`.
+fn atrep_text_of(text: &str, path: &Path) -> anyhow::Result<AtrepAdapter> {
+    AtrepAdapter::parse_text_of(text, path)
+        .with_context(|| format!("reading {} as an atrep document", path.display()))
+}
+
 /// Whether the file's head is plain XML for the stream: no declared
 /// encoding but UTF-8, and no vocabulary the koine route reads at the
 /// text level.
@@ -446,6 +509,21 @@ pub fn binary_text_level(
     path: &Path,
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
+    // (the mount's `?references=` and `?notes=`, as a document read
+    // from text takes them: `text:article.docx?references=gost`, the
+    // Readings' own example of the option, lowered no reference, on
+    // 0.74.0 too, and `text:book.docx?notes=mounted` mounted no note)
+    apply_references(binary_text_read(kind, bytes, path, ctx)?, ctx)
+}
+
+/// [`binary_text_level`] before the mount's options: the document as
+/// its reader reads it.
+fn binary_text_read(
+    kind: &str,
+    bytes: &[u8],
+    path: &Path,
+    ctx: &SourceCtx,
+) -> anyhow::Result<quarb_text::TextModel> {
     match kind {
         "dsl" => quarb_text_koine::parse_dsl_file(path)
             .map_err(|e| anyhow::anyhow!("as a Lingvo DSL dictionary: {e}")),
@@ -509,36 +587,128 @@ pub fn mail_decoding(ctx: &SourceCtx) -> anyhow::Result<quarb::source::SourceDec
 /// A reader prefix with no options of its own (`text:`, `lines:`,
 /// `json2:`, `code:`) still takes `?encoding=LABEL`; a path as
 /// written is taken as is.
-pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<String> {
-    // Each mount states its own options: a `?references=` from an
-    // earlier mount does not carry over.
-    ctx.set_references(None);
-    *ctx.format.borrow_mut() = None;
-    if Path::new(rest).exists() || !rest.contains('?') {
-        return Ok(rest.to_string());
+/// A target's options (the review of 2026-11-23, front ends R4: the
+/// rule was written out at every place that reads one option, a
+/// dozen of them here, in `qua` and in `quai`, each deciding again
+/// whether a `?` belongs to a file's name): the target's path and
+/// the text after its LAST `?`. A target that is a file on disk as
+/// written is taken whole, a `?` in its name being its name's; so
+/// `None` for such a target and for one with no `?`. (A database's
+/// URL is another thing: its query starts at the first `?`, see
+/// [`split_database_url`].)
+pub fn target_options(target: &str) -> Option<(&str, &str)> {
+    if Path::new(target).exists() {
+        return None;
     }
-    let (path, query) = rest.rsplit_once('?').unwrap();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
+    target.rsplit_once('?')
+}
+
+/// The pairs of a target's options, `decimal=comma&sci`, the empty
+/// ones left out.
+pub fn option_pairs(query: &str) -> impl Iterator<Item = &str> {
+    query.split('&').filter(|pair| !pair.is_empty())
+}
+
+/// Each mount states its own options: a `?references=`, a `?notes=`
+/// or a `?scheme=` from an earlier mount does not carry over. Where
+/// a reading's mount begins, and nowhere inside it: a reading that
+/// hands a file on to another's reader hands its options on too
+/// (`text:edition.atd?notes=mounted` reads through the koine route,
+/// which cleared them and mounted no note; `?references=` was lost
+/// there the same way).
+fn reset_reading_options(ctx: &SourceCtx) {
+    ctx.set_references(None);
+    ctx.set_notes(None);
+    ctx.set_scheme(None);
+    ctx.set_milestones_inline(false);
+}
+
+pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<String> {
+    reset_reading_options(ctx);
+    *ctx.format.borrow_mut() = None;
+    let Some((path, query)) = target_options(rest) else {
+        return Ok(rest.to_string());
+    };
+    for pair in option_pairs(query) {
         match pair.split_once('=') {
             Some(("encoding", label)) => set_encoding_option(label, ctx)?,
             Some(("references", standard)) => set_references_option(standard, ctx)?,
+            Some(("notes", how)) => set_notes_option(how, ctx)?,
+            Some(("scheme", scheme)) => ctx.set_scheme(Some(scheme)),
+            Some(("milestones", how)) => set_milestones_option(how, ctx)?,
             // `?format=NOTATION` names what the bytes are when
             // nothing else does (spec: Grafting): conllu for a
-            // treebank on a pipe, else one of the notations
+            // treebank on a pipe, usfm for scripture under a name
+            // that does not say so (as `lit:` and `koine:` take
+            // it), else one of the notations
             Some(("format", notation)) => {
                 anyhow::ensure!(
-                    notation == "conllu" || quarb_compose::is_notation(notation),
-                    "format={notation} on {path} names no notation (conllu, or one of {})",
+                    matches!(notation, "conllu" | "usfm" | "sfm")
+                        || quarb_compose::is_notation(notation),
+                    "format={notation} on {path} names no notation (conllu, usfm, or one of {})",
                     quarb_compose::NOTATIONS.join(", ")
                 );
                 *ctx.format.borrow_mut() = Some(notation.to_string());
             }
             _ => anyhow::bail!(
-                "unknown option {pair:?} on {path} — this reader takes encoding=, references=, format="
+                "unknown option {pair:?} on {path} — this reader takes encoding=, references=, \
+                 notes=, scheme=, milestones=, format="
             ),
         }
     }
     Ok(path.to_string())
+}
+
+/// `?notes=mounted` / `?notes=hidden` on a text reading (the user's
+/// words of 2026-11-27: "?notes=mounted and ?notes=hidden (for
+/// mounted but hidden tokens as we have it now with ?notes=omit)").
+/// A note stands outside the tree by default; mounted, each family's
+/// notes stand in it under `footnotes` or `endnotes` at the root;
+/// hidden, they stand there and hold no tokens. `omit`, the name the
+/// second bore through 0.74, is taken as it.
+pub const NOTES_OPTIONS: &[&str] = &["mounted", "hidden"];
+
+pub fn set_notes_option(how: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
+    notes_option(how, None)?;
+    ctx.set_notes(Some(how));
+    Ok(())
+}
+
+/// The option's value held to its two words (and the old third);
+/// the refusal names the reading where the corpus and literary
+/// readings' always did.
+fn notes_option(how: &str, level: Option<&str>) -> anyhow::Result<()> {
+    let level = level.map(|l| format!("{l}: ")).unwrap_or_default();
+    anyhow::ensure!(
+        NOTES_OPTIONS.contains(&how) || how == "omit",
+        "{level}notes={how} — notes= takes mounted or hidden (a note stands outside the tree \
+         by default)"
+    );
+    Ok(())
+}
+
+/// Apply `?notes=` to a model just built, before it is tokenized.
+fn mount_notes_as(model: &mut quarb_text::TextModel, how: &str) {
+    model.mount_notes();
+    if how != "mounted" {
+        model.omit_notes(true);
+    }
+}
+
+/// `?milestones=inline` on a text reading (the user's words of
+/// 2026-11-27: "Let's add a ?milestones=inline mount option that
+/// simply inserts them into the plain text as "[jhn.3.16]" - that way
+/// users can use simple pattern matching to find them"). A milestone
+/// stands outside the tree and the prose holds no mark of it by
+/// default.
+pub fn set_milestones_option(how: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        how == "inline",
+        "milestones={how} — milestones= takes inline (each milestone written into the prose as \
+         its value in square brackets; the prose holds no mark by default)"
+    );
+    ctx.set_milestones_inline(true);
+    Ok(())
 }
 
 pub fn set_references_option(standard: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
@@ -561,6 +731,9 @@ pub fn set_references_option(standard: &str, ctx: &SourceCtx) -> anyhow::Result<
 /// not read from a string.
 pub fn string_reader(ctx: &SourceCtx) -> quarb_compose::StringReader {
     let ctx = ctx.clone();
+    // (a string is no file: what is read from it knows no place in
+    // one)
+    ctx.source_base.set(None);
     Rc::new(move |reading: &str, notation: &str, text: &str| {
         let ctx = &ctx;
         let err = |e: anyhow::Error| format!("{e:#}");
@@ -610,28 +783,31 @@ pub fn string_reader(ctx: &SourceCtx) -> quarb_compose::StringReader {
                 let k = |r: Result<quarb_text::TextModel, quarb_text_koine::KoineError>| {
                     r.map_err(anyhow::Error::from)
                 };
-                let imported: anyhow::Result<quarb_text::TextModel> = match notation {
-                    "md" | "markdown" => k(quarb_text_koine::parse_markdown(text)),
-                    "html" => k(quarb_text_koine::parse_html(text)),
-                    "rst" => k(quarb_text_koine::parse_rst(text)),
-                    "org" => k(quarb_text_koine::parse_org(text)),
-                    "dj" | "djot" => k(quarb_text_koine::parse_djot(text)),
-                    "tei" | "docbook" | "jats" | "usx" | "osis" | "fb2" | "rnc" | "opencorpora"
-                    | "proiel" => k(quarb_text_koine::parse_xml_as(text, notation)),
-                    "usfm" | "sfm" => k(quarb_text_koine::parse_xml_as(text, "usfm")),
-                    "xml" => match quarb_text_koine::detect_xml_kind(text) {
-                        Some(kind) => k(quarb_text_koine::parse_xml_as(text, kind)),
-                        None => Err(anyhow::anyhow!(
-                            "the string declares no XML identity the koine route knows (no \
+                let imported: anyhow::Result<quarb_text::TextModel> =
+                    ctx.cited(|| match notation {
+                        "md" | "markdown" => k(quarb_text_koine::parse_markdown(text)),
+                        "html" => k(quarb_text_koine::parse_html(text)),
+                        "rst" => k(quarb_text_koine::parse_rst(text)),
+                        "org" => k(quarb_text_koine::parse_org(text)),
+                        "dj" | "djot" => k(quarb_text_koine::parse_djot(text)),
+                        "tei" | "docbook" | "jats" | "usx" | "osis" | "fb2" | "rnc"
+                        | "opencorpora" | "proiel" => {
+                            k(quarb_text_koine::parse_xml_as(text, notation))
+                        }
+                        "usfm" | "sfm" => k(quarb_text_koine::parse_xml_as(text, "usfm")),
+                        "xml" => match quarb_text_koine::detect_xml_kind(text) {
+                            Some(kind) => k(quarb_text_koine::parse_xml_as(text, kind)),
+                            None => Err(anyhow::anyhow!(
+                                "the string declares no XML identity the koine route knows (no \
                              namespace, DOCTYPE, or unambiguous root); name the vocabulary, \
                              graft(koine:tei)"
-                        )),
-                    },
-                    other => Err(anyhow::anyhow!(
-                        "no atrep import for {other}; the koine reading takes md, html, rst, \
+                            )),
+                        },
+                        other => Err(anyhow::anyhow!(
+                            "no atrep import for {other}; the koine reading takes md, html, rst, \
                          org, djot, tei, docbook, jats, usx, osis, fb2, usfm"
-                    )),
-                };
+                        )),
+                    });
                 imported.and_then(|m| apply_references(m, ctx)).map_err(err)
             }
             "lit" => {
@@ -649,7 +825,7 @@ pub fn string_reader(ctx: &SourceCtx) -> quarb_compose::StringReader {
                          OpenCorpora and PROIEL, not {notation}"
                     )));
                 };
-                quarb_text_koine::parse_lit_xml_as_with(text, &kind, None)
+                ctx.cited(|| quarb_text_koine::parse_lit_xml_as_with(text, &kind, None))
                     .map_err(anyhow::Error::from)
                     .and_then(|m| finish(m, "lit"))
                     .map_err(err)
@@ -665,10 +841,22 @@ pub fn apply_references(
     mut model: quarb_text::TextModel,
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
+    // (where the text read starts in its file: `:::offset` counts
+    // the file's bytes, and answers null where the reader was not
+    // shown them)
+    match ctx.source_base.get() {
+        Some(0) => {}
+        Some(base) => model.set_source_base(base),
+        None => model.forget_source_offsets(),
+    }
     if let Some(standard) = ctx.references() {
         model
             .lower_references(&standard)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
+    // (and its `?notes=`, where the reading took it on the mount)
+    if let Some(how) = ctx.notes() {
+        mount_notes_as(&mut model, &how);
     }
     Ok(model)
 }
@@ -738,7 +926,8 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
     // The house ?param syntax: `koine:records.xml?format=jats`
     // forces a format — the third dispatch tier, for stdin-ish,
     // extensionless, or undeclared inputs.
-    ctx.set_references(None);
+    // (the options are cleared where the `koine:` mount begins: a
+    // reading that hands a file on here hands its own on with it)
     let (path_part, format) = match spec.split_once('?') {
         Some((p, q)) => {
             let mut fmt = None;
@@ -747,8 +936,12 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
                     Some(("format", v)) => fmt = Some(v.to_string()),
                     Some(("encoding", v)) => set_encoding_option(v, ctx)?,
                     Some(("references", v)) => set_references_option(v, ctx)?,
+                    Some(("notes", v)) => set_notes_option(v, ctx)?,
+                    Some(("scheme", v)) => ctx.set_scheme(Some(v)),
+                    Some(("milestones", v)) => set_milestones_option(v, ctx)?,
                     _ => anyhow::bail!(
-                        "unknown koine option {pair:?} — supported: format=, encoding=, references="
+                        "unknown koine option {pair:?} — supported: format=, encoding=, \
+                         references=, notes=, scheme=, milestones="
                     ),
                 }
             }
@@ -756,6 +949,16 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
         }
         None => (spec, None),
     };
+    ctx.cited(|| koine_read(path_part, format, ctx))
+}
+
+/// [`koine_level_inner`] past its options: the file read through
+/// atrep, by its forced format or its extension.
+fn koine_read(
+    path_part: &str,
+    format: Option<String>,
+    ctx: &SourceCtx,
+) -> anyhow::Result<quarb_text::TextModel> {
     let target = Path::new(path_part);
     let ext = target
         .extension()
@@ -956,13 +1159,19 @@ pub fn corpus_level(
                         Some(("places", v)) => places = Some(v.to_string()),
                         Some(("modernize", v)) => modernize = Some(v.to_string()),
                         Some(("notes", v)) => notes = Some(v.to_string()),
+                        Some(("scheme", v)) => ctx.set_scheme(Some(v)),
+                        Some(("milestones", v)) => set_milestones_option(v, ctx)?,
                         Some(("encoding", v)) => set_encoding_option(v, ctx)?,
                         Some(("format", "conllu")) => format = Some("conllu"),
+                        // (scripture under a name that does not say
+                        // so, as `lit:` and `koine:` take it)
+                        Some(("format", "usfm" | "sfm")) => format = Some("usfm"),
                         Some(("format", v)) => anyhow::bail!(
-                            "corpus: format={v} is not a treebank format — format= takes conllu"
+                            "corpus: format={v} names nothing this reading takes — format= takes \
+                             conllu or usfm"
                         ),
                         _ => anyhow::bail!(
-                            "unknown corpus option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, modernize=, notes=, format=, encoding="
+                            "unknown corpus option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, modernize=, notes=, scheme=, milestones=, format=, encoding="
                         ),
                     }
                 }
@@ -1066,6 +1275,14 @@ pub fn corpus_level(
         let text = read_prose(target, ctx)?;
         if is_xml(Some(target), &text) {
             koine_level(rest, ctx)?
+        } else if format == Some("usfm") {
+            let mut m = apply_references(
+                ctx.cited(|| quarb_text_koine::parse_xml_as(&text, "usfm"))
+                    .map_err(|e| anyhow::anyhow!("reading {rest} as USFM: {e}"))?,
+                ctx,
+            )?;
+            m.set_document_path(&target.display().to_string());
+            m
         } else if ext.is_none() && format == Some("conllu") {
             // A pipe or an extensionless file carrying CoNLL-U reads
             // as the treebank when `?format=conllu` says so; nothing
@@ -1114,12 +1331,9 @@ pub fn finish_corpus(
     level: &str,
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
-    match notes.as_deref() {
-        None => {}
-        Some("omit") => model.omit_notes(true),
-        Some(v) => anyhow::bail!(
-            "{level}: notes={v} — notes= takes omit (a note is part of the text by default)"
-        ),
+    if let Some(how) = notes.as_deref() {
+        notes_option(how, Some(level))?;
+        mount_notes_as(&mut model, how);
     }
     if let Some(table) = &modernize {
         model
@@ -1254,12 +1468,16 @@ pub fn lit_level(
                         Some(("cast", v)) => cast = Some(v.to_string()),
                         Some(("places", v)) => places = Some(v.to_string()),
                         Some(("format", v)) => format = Some(v.to_string()),
-                        Some(("scheme", v)) => scheme = Some(v.to_string()),
+                        Some(("scheme", v)) => {
+                            ctx.set_scheme(Some(v));
+                            scheme = Some(v.to_string());
+                        }
+                        Some(("milestones", v)) => set_milestones_option(v, ctx)?,
                         Some(("modernize", v)) => modernize = Some(v.to_string()),
                         Some(("notes", v)) => notes = Some(v.to_string()),
                         Some(("encoding", v)) => set_encoding_option(v, ctx)?,
                         _ => anyhow::bail!(
-                            "unknown lit option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, format=, scheme=, modernize=, notes=, encoding="
+                            "unknown lit option {pair:?} — supported: conllu=, sentences=, annotate=, desm=, cast=, places=, format=, scheme=, milestones=, modernize=, notes=, encoding="
                         ),
                     }
                 }
@@ -1337,15 +1555,15 @@ pub fn lit_level(
         },
     };
     let mut model = match kind.as_str() {
-        "atd" | "atk" => quarb_text_koine::parse_lit_file_with(target, scheme.as_deref())
+        "atd" | "atk" => ctx
+            .cited(|| quarb_text_koine::parse_lit_file_with(target, scheme.as_deref()))
             .with_context(|| format!("reading {} as an atrep document", target.display()))?,
         "tei" | "usx" | "osis" | "fb2" | "usfm" | "rnc" | "opencorpora" | "proiel" => {
-            quarb_text_koine::parse_lit_xml_as_with(
-                &read_prose(target, ctx)?,
-                &kind,
-                scheme.as_deref(),
-            )
-            .with_context(|| format!("reading {} as {}", target.display(), kind.to_uppercase()))?
+            let text = read_prose(target, ctx)?;
+            ctx.cited(|| quarb_text_koine::parse_lit_xml_as_with(&text, &kind, scheme.as_deref()))
+                .with_context(|| {
+                    format!("reading {} as {}", target.display(), kind.to_uppercase())
+                })?
         }
         other => anyhow::bail!(
             "{LIT_READS} — not {other} (koine:{rest} reads the other XML vocabularies)"
@@ -1406,20 +1624,33 @@ pub fn annotate_with(cmd: &str, text: &str) -> anyhow::Result<String> {
 /// the decoding waits for `run` / `open_mount` to put it on the
 /// root. Standard input (`-`) is a source like any other.
 pub fn read_prose(target: &Path, ctx: &SourceCtx) -> anyhow::Result<String> {
+    const BOM: &[u8] = b"\xEF\xBB\xBF";
     let explicit = ctx.encoding();
-    let decoded = if target == Path::new("-") {
+    let (decoded, marked) = if target == Path::new("-") {
         let mut bytes = Vec::new();
         std::io::stdin()
             .read_to_end(&mut bytes)
             .context("reading standard input")?;
-        quarb_compose::source_decoding(explicit.as_deref())
+        let decoded = quarb_compose::source_decoding(explicit.as_deref())
             .and_then(|d| d.decode("-", &bytes))
-            .map_err(|e| anyhow::anyhow!("reading standard input: {e}"))?
+            .map_err(|e| anyhow::anyhow!("reading standard input: {e}"))?;
+        (decoded, bytes.starts_with(BOM))
     } else {
-        quarb_compose::read_source(target, explicit.as_deref())
+        let decoded = quarb_compose::read_source(target, explicit.as_deref())
             .with_context(|| format!("reading {}", target.display()))?
-            .map_err(|e| anyhow::anyhow!("reading {}: {e}", target.display()))?
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", target.display()))?;
+        let mut head = [0u8; 3];
+        let marked = std::fs::File::open(target)
+            .and_then(|mut f| f.read_exact(&mut head))
+            .is_ok_and(|_| head == BOM);
+        (decoded, marked)
     };
+    // The text is the file's own bytes where it is UTF-8 and nothing
+    // was replaced, past a byte-order mark where one stands: a
+    // reader's positions in it are positions in the file.
+    let own_bytes = decoded.encoding.eq_ignore_ascii_case("UTF-8") && decoded.replaced == 0;
+    ctx.source_base
+        .set(own_bytes.then_some(if marked { 3 } else { 0 }));
     ctx.set_record(decoded.encoding, decoded.replaced);
     Ok(decoded.text)
 }
@@ -1568,11 +1799,10 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
     });
-    if p.exists() || !s.contains('?') || prefixed {
+    let Some((path, query)) = target_options(s).filter(|_| !prefixed) else {
         return Ok(p.to_path_buf());
-    }
-    let (path, query) = s.rsplit_once('?').unwrap();
-    for pair in query.split('&').filter(|p| !p.is_empty()) {
+    };
+    for pair in option_pairs(query) {
         match pair.split_once('=') {
             Some(("encoding", label)) => {
                 quarb::source::encoding_for_label(label).ok_or_else(|| {
@@ -1587,7 +1817,7 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
                     anyhow::bail!(
                         "{}: format={notation:?} names no notation (one of {})",
                         p.display(),
-                        quarb_compose::NOTATIONS.join(", ")
+                        quarb_compose::vocabulary_listed()
                     );
                 }
                 *ctx.format.borrow_mut() = Some(notation.to_string());
@@ -1812,7 +2042,24 @@ pub fn folder_reader(
                             .map_err(anyhow::Error::from)
                             .and_then(|bytes| binary_text_level(kind, &bytes, path, ctx)),
                     )
-                } else if matches!(ext.as_str(), "tex" | "rst" | "org" | "rtf" | "xml") {
+                } else if matches!(
+                    ext.as_str(),
+                    // (Markdown, HTML and plain text too, which the
+                    // composed view reads by itself: read there they
+                    // took none of the mount's options, and
+                    // `text:DIR?notes=mounted` or `?references=`
+                    // passed them by, on 0.74.0 too)
+                    "tex"
+                        | "rst"
+                        | "org"
+                        | "rtf"
+                        | "xml"
+                        | "md"
+                        | "markdown"
+                        | "html"
+                        | "htm"
+                        | "txt"
+                ) {
                     Some(
                         read_prose(path, ctx)
                             .and_then(|text| text_level(&text, Some(path), ctx))
@@ -1864,7 +2111,7 @@ pub fn text_level(
     path: Option<&Path>,
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
-    apply_references(text_level_inner(text, path)?, ctx)
+    apply_references(ctx.cited(|| text_level_inner(text, path))?, ctx)
 }
 
 pub fn text_level_inner(text: &str, path: Option<&Path>) -> anyhow::Result<quarb_text::TextModel> {
@@ -2267,6 +2514,29 @@ fn catalog_with(
             }
             count += 1;
             bytes += size;
+        } else if ft.is_symlink() {
+            // A link is read as what it names, and is priced so: a
+            // file at its target's size. (The walk does not follow
+            // links and the entry was passed over, so a directory of
+            // links was priced at nothing and passed any budget:
+            // `--budget bytes=10` over a link to a file of 37 bytes.
+            // The articles' review of 2026-11-26, A8.) A link to a
+            // directory lends a subtree this walk does not enter: it
+            // is counted, and the bytes are a floor from there on.
+            match std::fs::metadata(e.path()) {
+                Ok(md) if md.is_file() => {
+                    if !sieve.keeps(true, md.len()) {
+                        continue;
+                    }
+                    count += 1;
+                    bytes += md.len();
+                }
+                Ok(md) if md.is_dir() => {
+                    count += 1;
+                    cut = true;
+                }
+                _ => continue,
+            }
         } else {
             continue;
         }
@@ -2592,12 +2862,11 @@ fn take_units_option(
     let Some(s) = p.to_str() else {
         return Ok((p.to_path_buf(), None, None, Vec::new()));
     };
-    if p.exists() || !s.contains('?') {
+    let Some((path, query)) = target_options(s) else {
         return Ok((p.to_path_buf(), None, None, Vec::new()));
-    }
-    let (path, query) = s.rsplit_once('?').unwrap();
+    };
     let (suffixes, slugs, units, rest) =
-        quarb::autounits::take_options_with_units(query.split('&').filter(|x| !x.is_empty()))
+        quarb::autounits::take_options_with_units(option_pairs(query))
             .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
     if suffixes.is_none() && slugs.is_none() && units.is_empty() {
         return Ok((p.to_path_buf(), None, None, Vec::new()));
@@ -2617,13 +2886,12 @@ fn take_sci_option(p: &Path) -> anyhow::Result<(PathBuf, bool)> {
     let Some(s) = p.to_str() else {
         return Ok((p.to_path_buf(), false));
     };
-    if p.exists() || !s.contains('?') {
+    let Some((path, query)) = target_options(s) else {
         return Ok((p.to_path_buf(), false));
-    }
-    let (path, query) = s.rsplit_once('?').unwrap();
+    };
     let mut sci = false;
     let mut rest = Vec::new();
-    for pair in query.split('&').filter(|x| !x.is_empty()) {
+    for pair in option_pairs(query) {
         match pair.split_once('=') {
             None if pair == "sci" => sci = true,
             Some(("sci", v)) => {
@@ -2650,9 +2918,9 @@ fn take_sci_option(p: &Path) -> anyhow::Result<(PathBuf, bool)> {
 /// names a mount by.
 fn target_text(p: &Path) -> String {
     let s = p.to_string_lossy();
-    match (p.exists(), s.rsplit_once('?')) {
-        (false, Some((path, _))) => path.to_string(),
-        _ => s.into_owned(),
+    match target_options(&s) {
+        Some((path, _)) => path.to_string(),
+        None => s.into_owned(),
     }
 }
 
@@ -2663,13 +2931,12 @@ fn take_root_option(p: &Path) -> (PathBuf, Option<String>) {
     let Some(s) = p.to_str() else {
         return (p.to_path_buf(), None);
     };
-    if p.exists() || !s.contains('?') {
+    let Some((path, query)) = target_options(s) else {
         return (p.to_path_buf(), None);
-    }
-    let (path, query) = s.rsplit_once('?').unwrap();
+    };
     let mut root = None;
     let mut rest = Vec::new();
-    for pair in query.split('&').filter(|x| !x.is_empty()) {
+    for pair in option_pairs(query) {
         match pair.split_once('=') {
             Some(("root", v)) => root = Some(v.to_string()),
             _ => rest.push(pair),
@@ -2862,7 +3129,13 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             hidden: cli.hidden,
             respect_ignore: !cli.no_ignore,
         };
-        if cli.graft {
+        // `--graft` opens the files by what they declare; so does a
+        // `?format=NOTATION` on the mount, which declares them all
+        // (the user's ruling of 2026-11-29, relayed by lang: the
+        // option opens the leaves it covers with or without the
+        // flag; without it the option was accepted and the files
+        // stayed leaves, in silence)
+        if cli.graft || ctx.format().is_some() {
             let a = Rc::new(
                 ComposeAdapter::with_source_paths(FsAdapter::with_options(p, opts)?, |fs, n| {
                     Some(fs.path(n))
@@ -2924,6 +3197,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && let Some(rest) = s.strip_prefix("koine:")
         && !rest.is_empty()
     {
+        reset_reading_options(ctx);
         let a = Rc::new(koine_level(rest, ctx)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
@@ -2955,6 +3229,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && let Some(rest) = s.strip_prefix("lit:")
         && !rest.is_empty()
     {
+        reset_reading_options(ctx);
         if let Some(m) = documents_at("lit", rest, cli, ctx) {
             return m;
         }
@@ -3003,6 +3278,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && let Some(rest) = s.strip_prefix("corpus:")
         && !rest.is_empty()
     {
+        reset_reading_options(ctx);
         if let Some(m) = documents_at("corpus", rest, cli, ctx) {
             return m;
         }
@@ -3162,6 +3438,17 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 quarb_text::TextModel::parse_conllu_text(&text)
                     .map_err(|e| anyhow::anyhow!("reading {rest} as CoNLL-U: {e}"))?,
             );
+            let r = a.clone();
+            return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
+        }
+        // scripture in USFM under a name that does not say so,
+        // named by ?format=usfm
+        if matches!(ctx.format().as_deref(), Some("usfm" | "sfm")) {
+            let a = Rc::new(apply_references(
+                ctx.cited(|| quarb_text_koine::parse_xml_as(&text, "usfm"))
+                    .map_err(|e| anyhow::anyhow!("reading {rest} as USFM: {e}"))?,
+                ctx,
+            )?);
             let r = a.clone();
             return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
         }
@@ -3649,6 +3936,9 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             .with_decoding(current_decoding(ctx)?)
             .with_csv_options(ctx.csv())
             .with_data_graft(ctx.data_graft())
+            // (`?format=NOTATION` declares every member, as it
+            // declares every file of a directory)
+            .with_default_notation(ctx.format())
             .with_string_reader(string_reader(ctx)),
         );
         let r = a.clone();
@@ -3824,17 +4114,22 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             return Ok(Mounted::of(a, Box::new(move |n| r.pointer(n))));
         }
         if matches!(ext, "atd" | "atk" | "usfm" | "sfm") {
-            let dir = path.and_then(|p| p.parent()).unwrap_or(Path::new("."));
-            let a = Rc::new(AtrepAdapter::parse_str(&text, dir).context("parsing atrep document")?);
+            // USFM with no reading named: this door has the native
+            // atrep parser alone, which told a `.usfm` file of a
+            // missing dialektos declaration in `<memory>.atd`. The
+            // refusal stands (what a plain USFM mount opens as is
+            // not ruled); it names the file and the mounts that
+            // read it.
+            if matches!(ext, "usfm" | "sfm") && !is_atrep(&text) {
+                anyhow::bail!(usfm_wants_a_reading(&p.display().to_string()));
+            }
+            let a = Rc::new(atrep_text_of(&text, p)?);
             let r = a.clone();
             return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
         }
     }
     if is_atrep(&text) {
-        let dir = path
-            .and_then(|p| p.parent())
-            .unwrap_or_else(|| Path::new("."));
-        let a = Rc::new(AtrepAdapter::parse_str(&text, dir).context("parsing atrep document")?);
+        let a = Rc::new(atrep_text_of(&text, p)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
@@ -3869,8 +4164,8 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
 /// A file's text under the notation its mount declares
 /// (`?format=NOTATION`): the reader the notation's own extension
 /// would have chosen.
-fn open_text_as(notation: &str, text: &str, ctx: &SourceCtx) -> anyhow::Result<Mounted> {
-    let notation = quarb_compose::canonical_notation(notation);
+fn open_text_as(written: &str, text: &str, ctx: &SourceCtx) -> anyhow::Result<Mounted> {
+    let notation = quarb_compose::canonical_notation(written);
     match notation.as_str() {
         "json" => {
             let a = Rc::new(JsonAdapter::parse(text).context("parsing JSON")?);
@@ -3927,8 +4222,10 @@ fn open_text_as(notation: &str, text: &str, ctx: &SourceCtx) -> anyhow::Result<M
             Ok(Mounted::of(a, Box::new(move |n| r.locator(n))))
         }
         // a source language: its reader goes by the file's name
-        other => anyhow::bail!(
-            "format={other} names a source language, which a file is read as by its \
+        // (the word as it was written: a long name was told back as
+        // its extension)
+        _ => anyhow::bail!(
+            "format={written} names a source language, which a file is read as by its \
              extension; format= on a file takes one of {}",
             quarb_compose::NOTATIONS.join(", ")
         ),

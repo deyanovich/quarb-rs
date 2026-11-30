@@ -35,9 +35,114 @@ fn answers(query: &str, want: &str) {
     assert_eq!(out, want, "{query}");
 }
 
+/// A comment glued to the name of a push, of a command or of a
+/// fragment, where its argument list would open, is refused (the
+/// user's ruling of 2026-11-28: "Agreed, refuse at parse time").
+/// The reader wrote a double negation as the argument; the
+/// parentheses held a comment, the push filed its topic and the
+/// command ran on its default, in silence: `= 5 | .x(!!0) | $.x`
+/// answered 5 and `= 5.7 | round(!!0)` answered 6.
+#[test]
+fn a_comment_glued_to_a_callees_name_is_refused() {
+    for (query, name) in [
+        ("= 5 | .x(!!0) | $.x", ".x"),
+        ("= 5.7 | round(!!0)", "round"),
+        ("= 5 | count(!! the rows )", "count"),
+        ("= upper(trim(!!\"x\"))", "trim"),
+    ] {
+        refused(
+            query,
+            &format!("'(!!' opens a comment, so the parentheses after '{name}' hold no argument"),
+        );
+        refused(query, "a double negation there is written '(!(!x))'");
+        refused(query, "a comment after the name takes a space before it");
+    }
+    // the two spellings the refusal names
+    answers("= 5 | .x(!(!0)) | $.x", "false");
+    answers("= 5 | .x (!! the topic ) | $.x", "5");
+    answers("= 5.7 | round (!! to a whole ) ", "6");
+    // a comment glued to what takes no argument list is a comment
+    answers("= 2(!! two ) + 1", "3");
+    answers("= \"x\"(!! a text )", "x");
+}
+
+/// A lone `+` or `-` as a step's name is refused (the user's ruling
+/// of 2026-11-28, relayed by lang: "agreed"). `/books/+` is "one or
+/// more steps" to a reader of regular expressions; it named a child
+/// called "+" and answered no node, exit 0. Glued to a name either
+/// is part of it, and the quoted name is a node so called.
+#[test]
+fn a_lone_plus_or_minus_names_no_step() {
+    let dir = scratch("plus");
+    std::fs::write(
+        dir.join("k.json"),
+        r#"{"books": [{"title": "Emma", "chapters": [1, 2]},
+                      {"title": "Persuasion", "chapters": [1]}],
+            "+": 5, "-": 6, "a-b": 1, "c++": 2, "a+b": 3}"#,
+    )
+    .unwrap();
+    let said = |q: &str| -> (Option<i32>, String, String) { qua_in(&dir, &[q, "k.json"]) };
+    for q in [
+        "/books/+ @| count",
+        "//+ @| count",
+        "/books/*/+ @| count",
+        "/books->+ @| count",
+        "/books/*[/+]::title",
+    ] {
+        let (code, _, err) = said(q);
+        assert_eq!(code, Some(1), "{q}: {err}");
+        assert!(
+            err.contains(
+                "'+' alone names no node here: one or more steps is the quantifier after a \
+                 group ('(/*)+'), and a node called \"+\" is the quoted name ('/\"+\"')"
+            ),
+            "{q}: {err}"
+        );
+    }
+    let (code, _, err) = said("/books/- @| count");
+    assert_eq!(code, Some(1), "{err}");
+    assert!(
+        err.contains("'-' alone names no node here: a node called \"-\" is the quoted name"),
+        "{err}"
+    );
+    // what the writer meant, and the names that hold the characters
+    for (q, want) in [
+        ("/books(/*)+ @| count", "9"),
+        ("/\"+\"::", "5"),
+        ("/\"-\"::", "6"),
+        ("/a-b::", "1"),
+        ("/c++::", "2"),
+        ("/a+b::", "3"),
+        // a property so named is another matter, and reads
+        ("^::+", "5"),
+        // and the operators are operators
+        ("= 3 + 2", "5"),
+        ("= 3 - 2", "1"),
+    ] {
+        let (code, out, err) = said(q);
+        assert_eq!(code, Some(0), "{q}: {err}");
+        assert_eq!(out, want, "{q}");
+    }
+}
+
 #[test]
 fn a_malformed_node_id_anchor() {
     refused("= ((!1)", "to close the node-id anchor");
+    // a group that opens with a negated group reads as the anchor's
+    // opener: the refusal says what to write (lang's finding of
+    // 2026-11-28: the reader "has never heard of the anchor")
+    for q in [
+        "/books/*[((!::lent) && ::pages > 300)]::title",
+        "= ((!true) || true)",
+        "= %(a = ((!true) || true))",
+    ] {
+        refused(
+            q,
+            "a group that opens with a negated group takes a space after its first \
+             parenthesis, '( (!x) && … )'",
+        );
+    }
+    answers("= ( (!true) || true)", "true");
     for q in ["= ((!", "/a[((!))]", "= 1 + ((!"] {
         let (code, _, err) = qua(q);
         assert_eq!(code, Some(1), "{q}: {err}");

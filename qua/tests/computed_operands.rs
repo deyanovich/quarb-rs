@@ -44,11 +44,20 @@ fn qua(q: &str, file: &str) -> (bool, String, String) {
     )
 }
 
-/// The answer of a query that answers with nothing said beside it.
+/// The answer of a query that answers with nothing said beside it,
+/// but that the command leaves, where it is `shift` or `window`:
+/// both are deprecated from 0.75 and say so.
 fn answer(q: &str, file: &str) -> String {
     let (ok, out, err) = qua(q, file);
     assert!(ok, "{q}: {err}");
-    assert_eq!(err, "", "{q}");
+    let said: Vec<&str> = err
+        .lines()
+        .filter(|l| {
+            !l.starts_with("warning SHIFT_DEPRECATED")
+                && !l.starts_with("warning WINDOW_DEPRECATED")
+        })
+        .collect();
+    assert!(said.is_empty(), "{q}: {err}");
     out
 }
 
@@ -114,8 +123,8 @@ fn a_computed_value_answers_as_the_written_number() {
     );
     // what stands on the whole context alone
     assert_eq!(
-        answer("/rows/*::n @| window(1 + 1) | $_", f),
-        answer("/rows/*::n @| window(2) | $_", f)
+        answer("/rows/*::n @| shift(0 + 1)", f),
+        answer("/rows/*::n @| shift(1)", f)
     );
     assert_eq!(
         answer("= #(@(a; b); %(1; 2); %(3; 4)) | cell(1 + 1; 0 + 1)", f),
@@ -205,6 +214,160 @@ fn a_computed_value_of_the_wrong_kind_is_refused_as_its_literal() {
     assert!(e.contains("top takes a count or a rank range first"), "{e}");
 }
 
+/// A bound of a range operand is written as an expression too, in
+/// parentheses as a bound of a range in brackets is (`v[..(n)]`,
+/// `v[(n)..]`): `substr(..($.n))`, `first(2..($.k))`. Until then the
+/// parse stopped at the parenthesis ("expected ')' to close the
+/// command's operands"), and a range that opened with a parenthesized
+/// start was taken for the list the range value yields and read by
+/// its first number: `substr(($.n)..5)` answered the one character at
+/// `$.n` (lang's finding of 2026-11-27, an offset read from a note's
+/// callout that could not be handed to `substr`).
+#[test]
+fn a_range_operand_takes_a_computed_bound() {
+    let f = fixture("ranges");
+    let f = f.to_str().unwrap();
+    // the text commands' range, each thread reading its own
+    for (computed, written) in [
+        ("substr(..($.n))", "substr(..3)"),
+        ("substr(1..($.n))", "substr(1..3)"),
+        ("substr(2..($.n + 1))", "substr(2..4)"),
+        ("substr(($.n)..)", "substr(3..)"),
+        ("substr(($.n)..5)", "substr(3..5)"),
+        ("substr(($.n)..($.n + 2))", "substr(3..5)"),
+        ("substr(($.n - 5)..)", "substr(-2..)"),
+        ("substr(..(0 - $.n))", "substr(..-3)"),
+        ("substr(..(6 div 2))", "substr(..3)"),
+    ] {
+        assert_eq!(
+            answer(&format!("= \"abcdef\" | .n(3) | $_ | {computed}"), f),
+            answer(&format!("= \"abcdef\" | {written}"), f),
+            "{computed}"
+        );
+    }
+    assert_eq!(
+        answer("= \"abcdef\" | .n(3) | $_ | substr(($.n)..5)", f),
+        "cde\n"
+    );
+    // inside an expression the call takes its input first
+    assert_eq!(
+        answer("= \"abcdef\" | .n(3) | (substr($_; ..($.n)))", f),
+        "abc\n"
+    );
+    assert_eq!(
+        answer("/rows/*::n | (substr(\"abcdef\"; ..($_)))", f),
+        "a\nab\nabc\nabcd\nabcde\n"
+    );
+    // the rank ranges and the window's span, over the threads
+    for (computed, written) in [
+        ("first(2..(1 + 2))", "first(2..3)"),
+        ("first((1 + 1)..(1 + 2))", "first(2..3)"),
+        ("first((1 + 1)..)", "first(2..)"),
+        ("first(..(1 + 1))", "first(..2)"),
+        ("last(2..(1 + 2))", "last(2..3)"),
+        ("last((0 - 2)..)", "last(-2..)"),
+        ("top(2..(1 + 2); $_)", "top(2..3; $_)"),
+        ("bottom((1 + 1)..(1 + 2); $_)", "bottom(2..3; $_)"),
+        ("frequencies(1..(1 + 1))", "frequencies(1..2)"),
+        // a range that lists nothing, written or computed
+        ("first((1 + 2)..(1 + 1))", "first(3..2)"),
+    ] {
+        assert_eq!(
+            answer(&format!("/rows/*::n @| {computed}"), f),
+            answer(&format!("/rows/*::n @| {written}"), f),
+            "{computed}"
+        );
+    }
+    // the range `rnd` draws of, under one seed
+    let seeded = |q: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .args(["--seed", "7", q, f])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{q}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        seeded("/rows/*::n | rnd(1..(3 + 3))"),
+        seeded("/rows/*::n | rnd(1..6)")
+    );
+    // (each thread its own range: a range of one number draws it)
+    assert_eq!(
+        seeded("/rows/*::n | .k($_) | rnd(($.k)..($.k + 0))"),
+        "1\n2\n3\n4\n5\n"
+    );
+    // a range that ENDS at 0 holds nothing, the text before the first
+    // character (ruling 2026-11-27: "OK, return empty text instead of
+    // refusing"): written, or computed from a place that opens its
+    // block
+    for q in [
+        "= \"abcdef\" | substr(..0)",
+        "= \"abcdef\" | substr(1..0)",
+        "= \"abcdef\" | .n(0) | $_ | substr(..($.n))",
+    ] {
+        assert_eq!(answer(q, f), "\n", "{q}");
+    }
+    // a bound is read as a range's in brackets: a whole float its
+    // integer, anything else refused, the command named
+    assert_eq!(
+        answer("/rows/*::n @| first(1..(4 div 2))", f),
+        answer("/rows/*::n @| first(1..2)", f)
+    );
+    for (q, what) in [
+        (
+            "/rows/*::n @| first(1..(2.5))",
+            "first: a range's end is a whole number, and 2.5 is not",
+        ),
+        (
+            "= \"abcdef\" | substr(..(\"x\" ++ \"y\"))",
+            "substr: a range's end is an integer, not text",
+        ),
+        (
+            "= \"abcdef\" | substr((\"x\" ++ \"y\")..)",
+            "substr: a range's start is an integer, not text",
+        ),
+        // after the aggregation pipe one range serves the context
+        (
+            "/rows/*::n | .k($_) @| first(1..($.k))",
+            "first: '$.k' is read on each thread, and the threads disagree: 1 on the first, 2 \
+             on thread 2",
+        ),
+        // the bound stands in parentheses
+        (
+            "= \"abcdef\" | .n(3) | $_ | substr(..$.n)",
+            "a range's computed bound stands in parentheses: '..($.n)', '1..($.n)', '($.n)..'",
+        ),
+        // a zero is no position, and no start of a range
+        (
+            "= \"abcdef\" | .n(0) | $_ | substr(($.n)..3)",
+            "substr(0): positions are 1-based",
+        ),
+        (
+            "= \"abcdef\" | substr(0)",
+            "substr(0): positions are 1-based",
+        ),
+        // a command that takes no range takes none computed
+        (
+            "/rows/*::n @| sum(1..(1 + 1))",
+            "expected ')' to close the command's operands",
+        ),
+        // and a range value still needs its end outside brackets
+        (
+            "= ((1 + 1)..)",
+            "a range's bound is an integer or a parenthesized expression",
+        ),
+    ] {
+        let e = refused(q, f);
+        assert!(e.contains(what), "{q}: {e}");
+    }
+}
+
 /// An option that holds a number takes an expression as an operand
 /// does, and one that holds a count is held to a count: a value of
 /// another kind was taken for no option (`threads(--depth="x")`
@@ -263,6 +426,34 @@ fn a_numeric_option_takes_an_expression() {
     }
 }
 
+/// The answer of a query that must come within `secs` seconds: the
+/// run is killed and the test fails where it does not.
+fn within(secs: u64, q: &str, file: &str) -> String {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .args([q, file])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("{q}: the operand is read for each thread: no answer in {secs} s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{q}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
 /// A pipe tail on a path from the root reads nothing of a thread, so
 /// after the aggregation pipe it is read once for the context (spec:
 /// "read once where it reads nothing of a thread"). It was taken to
@@ -281,32 +472,24 @@ fn a_tail_on_a_root_path_is_read_once() {
         .map(|i| format!(r#"{{"w": "w{}"}}"#, i % 500))
         .collect();
     std::fs::write(&file, format!(r#"{{"rows": [{}]}}"#, rows.join(","))).unwrap();
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
-        .env("QUARB_LOCALE", "C")
-        .args([
-            "/rows/*::w @| jaccard((^/rows/*::w @| unique))",
-            file.to_str().unwrap(),
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("the operand is read for each thread: no answer in 30 s");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    let file = file.to_str().unwrap();
+    assert_eq!(
+        within(30, "/rows/*::w @| jaccard((^/rows/*::w @| unique))", file),
+        "1.0\n"
     );
-    assert_eq!(String::from_utf8(out.stdout).unwrap(), "1.0\n");
+    // After the plain pipe too (the user, 2026-11-24: "OK for reading
+    // root sub-query once only"): each thread read the sub-query for
+    // itself, four thousand times over four thousand rows. There are
+    // 500 distinct words, so each thread takes the first one of its
+    // own value.
+    assert_eq!(
+        within(
+            30,
+            "/rows/*::w | first((^/rows/*::w @| unique @| count) - 499) @| count",
+            file
+        ),
+        "4000\n"
+    );
 
     // read once, it answers as the number written: the greatest `n`
     // is 5, two rows have an `n` under 3

@@ -79,23 +79,30 @@ fn the_shape_after_the_colon_reads_on_the_value() {
 
 #[test]
 fn a_register_or_an_expression_supplies_the_structure() {
-    // a structure built where its projections had nothing to read
-    // keeps them as projectors, read at the operator
-    assert_eq!(one("= %(:A; :B)"), "%(A = :A; B = :B)");
-    assert_eq!(one("= @(:A; :B)"), "@(:A; :B)");
-    // a bare read at the head has nothing to project from (ruling 2026-11-06)
-    assert!(
-        run("= :name")
-            .unwrap_err()
-            .to_string()
-            .contains("nothing to project from")
-    );
+    // a structure of projectors is kept by a quarq, which is the
+    // structure itself, read at the operator
+    assert_eq!(one("= q(%(:A; :B))"), "%(A = :A; B = :B)");
+    assert_eq!(one("= q(@(:A; :B))"), "@(:A; :B)");
+    // a bare read at the head has nothing to project from (ruling
+    // 2026-11-06), alone or as an item or a field of a constructor
+    // (the user's ruling of 2026-11-28: "no projectors unless you
+    // construct a record or a table then project it downstream a
+    // pipe")
+    for q in ["= :name", "= %(:A; :B)", "= @(:A; :B)"] {
+        assert!(
+            run(q)
+                .unwrap_err()
+                .to_string()
+                .contains("nothing to project from"),
+            "{q}"
+        );
+    }
     assert_eq!(
-        one("= %(:A; :B) | .p | %(A = 1; B = 2) | $_:$.p"),
+        one("= q(%(:A; :B)) | .p | %(A = 1; B = 2) | $_:$.p"),
         "%(A = 1; B = 2)"
     );
     assert_eq!(
-        one("= %(:A; :B) | .p | %(A = 1; B = 2) | $_:($.p)"),
+        one("= q(%(:A; :B)) | .p | %(A = 1; B = 2) | $_:($.p)"),
         "%(A = 1; B = 2)"
     );
     assert_eq!(
@@ -103,17 +110,23 @@ fn a_register_or_an_expression_supplies_the_structure() {
         "%(A = 1; B = 2)"
     );
     assert_eq!(
-        one(&format!("= %(:A; :B) | .p | {} | .t | $.t[2]:$.p", &T[2..])),
+        one(&format!(
+            "= q(%(:A; :B)) | .p | {} | .t | $.t[2]:$.p",
+            &T[2..]
+        )),
         "%(A = 3; B = 4)"
     );
-    // every rung survives at the head (it has no cursor)
-    assert_eq!(one("= @(:index; ::name; :::k)"), "@(:index; ::name; :::k)");
+    // every rung survives in a quarq (it has no cursor)
     assert_eq!(
-        one("= @(:index; ::name) | .cols | /rows/*:$.cols @| #"),
+        one("= q(@(:index; ::name; :::k))"),
+        "@(:index; ::name; :::k)"
+    );
+    assert_eq!(
+        one("= q(@(:index; ::name)) | .cols | /rows/*:$.cols @| #"),
         "#(@(1; \"Iliad\");\n  @(2; \"Emma\"))"
     );
     assert_eq!(
-        one("= %(::name; ::pages) | .cols | /rows/*:$.cols @| #"),
+        one("= q(%(::name; ::pages)) | .cols | /rows/*:$.cols @| #"),
         "#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Emma\"; 474))"
     );
     // a null read later in a pipeline stays null (the survival is
@@ -201,7 +214,7 @@ fn a_table_shape_nests_in_a_record_or_a_list() {
     );
     assert_eq!(one("/rows/*[1]:@(#(::name))[1] | type"), "text");
     assert_eq!(
-        one("= %(t = #(::name; p = ::pages)) | .p | /rows/*[1]:$.p | :t | :p"),
+        one("/rows/*[1]:%(t = #(::name; p = ::pages)) | :t | :p"),
         "@(683)"
     );
 }
@@ -344,4 +357,55 @@ fn the_record_of_a_list_of_nodes_is_their_column_view() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("no field names"), "{e}");
+}
+
+/// A table shape in a quarq is a projector (spec: Quarqs, "a
+/// structured projector is a quarq shaped as a list, a record or a
+/// table"). It was left a quarq, and a record that held one with it:
+/// pushed and projected, "the colon projects; to run the quarq write
+/// v | &$.f". The head built that value before 2026-11-28, and a
+/// quarq is where a projector is kept since.
+#[test]
+fn a_table_shape_in_a_quarq_is_a_projector() {
+    // the table of one row its columns spell
+    assert_eq!(
+        one("= q(#(::name; ::pages))"),
+        "#(@(name; pages);\n  %(::name; ::pages))"
+    );
+    assert_eq!(
+        one("= q(#(::name; p = ::pages))"),
+        "#(@(name; p);\n  %(::name; ::pages))"
+    );
+    // `type` answers the shape's word: the table's, and the outer
+    // shape's where the table is held in one
+    assert_eq!(one("= q(#(::name; ::pages)) | type"), "table");
+    assert_eq!(one("= q(%(t = #(::name; p = ::pages))) | type"), "record");
+    assert_eq!(one("= q(@(#(::name))) | type"), "list");
+    // pushed and projected, as the direct form projects
+    assert_eq!(
+        one("= q(#(::name; p = ::pages)) | .s | /rows/*[1]:$.s"),
+        "#(@(name; p);\n  %(\"Iliad\"; 683))"
+    );
+    assert_eq!(
+        one("= q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
+        one("/rows/*[1]:%(t = #(::name; p = ::pages)) | :t | :p")
+    );
+    assert_eq!(
+        one("= q(%(t = #(::name; p = ::pages))) | .p | /rows/*[1]:$.p | :t | :p"),
+        "@(683)"
+    );
+    // what holds more than projectors, or a command's option, is a
+    // quarq still
+    for q in [
+        "= q(#(::name; 1 + 1)) | type",
+        "= q(#(::name; -i=::name)) | type",
+        "= q(#(@(a; b); %(::x; ::y))) | type",
+    ] {
+        assert_eq!(one(q), "quarq", "{q}");
+    }
+    // a table of data answers its columns' types, as it did
+    assert_eq!(
+        one(r#"= #(@(a; b); %(1; "x")) | type"#),
+        r#"@("int"; "text")"#
+    );
 }

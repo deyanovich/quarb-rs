@@ -213,11 +213,11 @@ fn the_binary_container_reads_into_the_same_model() {
         ]
     );
     assert_eq!(
-        values("//footnote<note>::", &m),
+        values("*//footnote<note>::", &m),
         ["A large and populous village."]
     );
     assert_eq!(
-        values("/section/section/paragraph[2]/*<deixis> @| count", &m),
+        values("/section/section/paragraph[2]->footnote @| count", &m),
         ["1"]
     );
     // The first ordered list is the numbering; the table's rows are

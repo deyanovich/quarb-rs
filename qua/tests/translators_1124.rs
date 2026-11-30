@@ -211,3 +211,41 @@ fn xpath_positions_text_and_sum() {
         "{err}"
     );
 }
+
+/// Four books of one shelf: the last has an empty `id` and an empty
+/// `shelf`, and the page counts are written three ways.
+const FOUR: &str = r#"<shelf><book id="b1" pages="512" shelf="alpha"><title>Iliad</title></book><book id="b2" pages="0512" shelf="mu"><title>Odyssey</title></book><book id="b3" pages="512.0" shelf="omega"><title>Aeneid</title></book><book id="" pages="320" shelf=""><title>Inferno</title></book></shelf>"#;
+
+/// Three forms the XPath bridge wrote inexactly or could not run
+/// (lang's review of the guides, 2026-11-28), each now xmllint's
+/// answer over the four books:
+/// - an attribute alone holds for an empty one (`[@id]` was written
+///   as the bare read, which asks for a truthy value);
+/// - an order against a literal that writes a number compares the
+///   numbers, and answers nothing for a text that writes none (the
+///   quoted literal ordered such a text as text);
+/// - `starts-with` under a position: the query the bridge writes
+///   opens with a group and holds a regex literal, which the lexer
+///   read as one regex from the group's parenthesis on.
+#[test]
+fn xpath_presence_numeric_order_and_a_group_before_a_regex() {
+    let d = fixture("xpath-exact");
+    std::fs::write(d.join("four.xml"), FOUR).unwrap();
+    for (xpath, pages) in [
+        ("//book[@id]/@pages", &["512", "0512", "512.0", "320"][..]),
+        ("//book[@shelf]/@pages", &["512", "0512", "512.0", "320"]),
+        ("//book[not(@id)]/@pages", &[]),
+        ("//book[@pages > \"400\"]/@pages", &["512", "0512", "512.0"]),
+        ("//book[@pages <= \"400\"]/@pages", &["320"]),
+        ("//book[@shelf > \"400\"]/@pages", &[]),
+        ("//book[starts-with(@id, \"b\")][1]/@pages", &["512"]),
+    ] {
+        let (ok, out, err) = qua(&d, &["--xpath", xpath, "four.xml"]);
+        assert!(ok, "{xpath}: {err}");
+        assert_eq!(out, pages, "{xpath}");
+    }
+    // the form the bridge writes for the last, run as a query
+    let (ok, out, err) = qua(&d, &["(/*)*/book[::id == (/^b/)][1]::pages", "four.xml"]);
+    assert!(ok, "{err}");
+    assert_eq!(out, ["512"]);
+}

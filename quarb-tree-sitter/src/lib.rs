@@ -83,6 +83,29 @@ pub struct TreeSitterAdapter {
     nodes: Vec<Node>,
 }
 
+/// Every extension that has a grammar, the arms of [`language`]: the
+/// source languages' words in the notations' vocabulary (`<rs>` at a
+/// step, `?format=py`). The model's parser holds the same words,
+/// under which no model declares a trait, and a test of `qua` holds
+/// the two lists together: a language added here is added there.
+pub const EXTENSIONS: &[&str] = &["rs", "py", "js", "mjs", "cjs", "jsx", "c", "h"];
+
+/// A language's long name beside the word of [`EXTENSIONS`] it is a
+/// synonym of wherever a notation is named as an operand or an
+/// option (`graft(rust)`, `?format=python`, `--format javascript`;
+/// the user's ruling of 2026-11-29). C's name is its word. They are
+/// the names the code level's `:::lang` answers and the traits the
+/// filesystem gives a source file by its extension.
+pub const LONG_NAMES: &[(&str, &str)] = &[("rust", "rs"), ("python", "py"), ("javascript", "js")];
+
+/// The word a long name is a synonym of; any other text as it is.
+pub fn extension_of(word: &str) -> &str {
+    LONG_NAMES
+        .iter()
+        .find(|(long, _)| *long == word)
+        .map_or(word, |(_, ext)| ext)
+}
+
 /// The grammar for a file extension.
 fn language(ext: &str) -> Option<tree_sitter::Language> {
     match ext {

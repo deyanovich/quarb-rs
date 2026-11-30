@@ -36,12 +36,17 @@
 //!
 //! The conditions of `select(...)` are written in the forms that
 //! answer as jq does on null and on a missing key (its truthiness,
-//! `!=`, `<` and `<=`, a comparison with `null`, two paths compared);
-//! jq's order across kinds, a string above every number, is not
-//! reproduced.
+//! `!=`, `<` and `<=`, a comparison with `null`, two paths compared).
+//! A comparison with `null` is exact, written by the node's kind. A
+//! comparison of a read with any other literal, or with another
+//! read, agrees with jq where both sides are of one scalar kind and
+//! is told in a note ([`KINDS_NOTE`]): jq tells the kinds of JSON
+//! apart, ranks them, a string above every number, and compares two
+//! containers part by part; Quarb compares the values, and a
+//! container's is null.
 
 mod export;
-pub use export::export;
+pub use export::{export, export_lenient};
 
 use quarb::diagnostic as d;
 use std::fmt::Write as _;
@@ -220,6 +225,46 @@ fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// The record a jq object construction of plain paths is in Quarb:
+/// `{who: .actor.user, id}`'s like, `| %(who = /actor::user; ::id)`.
+/// `None` where a value is more than a path of plain names.
+fn record_form(body: &str) -> Option<String> {
+    let plain =
+        |name: &str| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_');
+    let read = |path: &str| -> Option<String> {
+        let names: Vec<&str> = path.strip_prefix('.')?.split('.').collect();
+        let (last, before) = names.split_last()?;
+        if !names.iter().all(|n| plain(n)) {
+            return None;
+        }
+        Some(match before {
+            [] => format!("::{last}"),
+            before => format!("/{}::{last}", before.join("/")),
+        })
+    };
+    let mut fields = Vec::new();
+    for pair in body.split(',') {
+        fields.push(match pair.split_once(':') {
+            Some((key, value)) => {
+                let key = key.trim().trim_matches('"');
+                if !plain(key) {
+                    return None;
+                }
+                format!("{key} = {}", read(value.trim())?)
+            }
+            // `{id}` and `{.id}`: the field under its own name
+            None => {
+                let name = pair.trim().trim_start_matches('.');
+                if !plain(name) {
+                    return None;
+                }
+                format!("::{name}")
+            }
+        });
+    }
+    Some(format!("| %({})", fields.join("; ")))
+}
+
 fn lex(input: &str) -> Result<Vec<(Tok, usize)>, JqError> {
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
@@ -259,9 +304,21 @@ fn lex(input: &str) -> Result<Vec<(Tok, usize)>, JqError> {
                 i += 1;
             }
             '{' => {
+                // The message shows the Quarb form, as the code's
+                // page says it does (the articles' review of
+                // 2026-11-26, 02 X3: it said "Write it in Quarb" and
+                // showed nothing): the record of the same fields
+                // where each is a plain path, the record in general
+                // otherwise.
+                let body: String = chars[i + 1..].iter().take_while(|c| **c != '}').collect();
+                let form =
+                    record_form(&body).unwrap_or_else(|| "| %(name = /path::key)".to_string());
                 return Err(JqError::NotTranslated(
                     d::CONSTRUCT_NOT_TRANSLATED,
-                    "object construction {...}".into(),
+                    format!(
+                        "object construction {{...}}: in a hand-written query it is a record \
+                         after a pipe, '{form}'"
+                    ),
                 ));
             }
             ':' => {
@@ -575,6 +632,14 @@ struct Parser {
     boxed: bool,
 }
 
+/// A condition as written, with no `((!` in it: two opening
+/// parentheses glued to a `!` are Quarb's node-id anchor, `((!ID))`,
+/// and a group around a negation would be read as one (`((!(a >
+/// 9)))` answers null). A space parts them.
+fn apart(cond: String) -> String {
+    cond.replace("((!", "( (!")
+}
+
 impl Parser {
     fn peek(&self) -> Option<&Tok> {
         self.tokens.get(self.pos).map(|(t, _)| t)
@@ -732,12 +797,9 @@ impl Parser {
                 }
                 self.pos += 1;
                 self.expect(Tok::LParen, "'(' after select")?;
-                let cond = self.cond_or()?;
-                if self.peek() == Some(&Tok::Pipe) {
-                    return Err(JqError::NotTranslated(
-                        d::CONSTRUCT_NOT_TRANSLATED,
-                        "a pipe inside select's condition".into(),
-                    ));
+                let mut cond = self.cond_or()?;
+                while self.peek() == Some(&Tok::Pipe) {
+                    cond = self.negated(cond)?;
                 }
                 self.expect(Tok::RParen, "')' to close select")?;
                 // A `select` on the root itself: brackets with no
@@ -1150,26 +1212,83 @@ impl Parser {
     /// - `<` and `<=` hold for null and a missing key too, which jq
     ///   sorts below every other value;
     /// - a comparison with the literal `null` asks whether the key
-    ///   is null or missing (it was refused);
+    ///   is null or missing, by the node's kind (it was refused, and
+    ///   then written by the value, which took an array and an
+    ///   object for null);
     /// - two paths are each read as null where the key is missing.
     ///
     /// jq's order ACROSS kinds (a string above every number) is not
-    /// reproduced: Quarb answers no for a text against a number.
+    /// reproduced, nor its equality: Quarb answers no for a text
+    /// against a number in an order, and a text that writes a number
+    /// meets the number. So a read compared with a literal that is
+    /// no null, no `true` and no `false` is told in [`KINDS_NOTE`],
+    /// once a query (the user's ruling of 2026-11-26: the fifth
+    /// tolerated difference). Two reads compared are told the same
+    /// (his ruling of the same day, "agreed, 1": the difference
+    /// reaches a key compared with another key): each side's value is
+    /// read, a container's is null, and so two unlike arrays answered
+    /// equal in silence.
     fn cond_cmp(&mut self) -> Result<String, JqError> {
+        let literal =
+            |t: Option<&Tok>| matches!(t, Some(Tok::Str(_) | Tok::Number(_) | Tok::Minus));
+        // a key's value, or the candidate's own (`.`)
+        let read = |text: &str, kind: Side| kind == Side::Path || text == "::";
+        let left_literal = literal(self.peek());
         let (left, lk) = self.cond_primary()?;
         if let Some(Tok::Cmp(op)) = self.peek() {
             let op = *op;
             self.pos += 1;
+            let right_literal = literal(self.peek());
             let (right, rk) = self.cond_primary()?;
+            if ((right_literal && read(&left, lk))
+                || (left_literal && read(&right, rk))
+                || (read(&left, lk) && read(&right, rk)))
+                && !self.notes.iter().any(|n| n == KINDS_NOTE)
+            {
+                self.notes.push(KINDS_NOTE.into());
+            }
             return compared(&left, lk, op, &right, rk);
         }
         match lk {
-            Side::Path => Ok(format!("({left}:: != null && {left}:: != false)")),
+            // A path alone: the node is there, is no null and is not
+            // false. An array and an object are truthy to jq, and
+            // their value is null here, so the test is of the node
+            // and its kind, not of its value alone. (It was written
+            // `(P:: != null && P:: != false)`, which dropped a field
+            // that holds `[]` or `{}`: found holding `select(.ok |
+            // not)` against jq, 2026-11-26.)
+            Side::Path if left.is_empty() => Ok(r#"(:kind != "null" && :: != false)"#.to_string()),
+            Side::Path => Ok(format!(r#"{left}[:kind != "null" && :: != false]"#)),
             Side::Null => Err(JqError::NotTranslated(
                 d::FUNCTION_NOT_TRANSLATED,
                 "the literal null alone in a condition".into(),
             )),
+            Side::Bool => Err(JqError::NotTranslated(
+                d::FUNCTION_NOT_TRANSLATED,
+                format!("the literal {left} alone in a condition"),
+            )),
             Side::Other => Ok(left),
+        }
+    }
+
+    /// `COND | not`, the parser standing at the pipe: jq's negation of
+    /// a condition's truth. The condition as translated holds exactly
+    /// where jq's is truthy (a path alone is everything but null and
+    /// false, a missing key among them), so its negation is the
+    /// exact form. Any other pipe inside a condition is not
+    /// translated. (The articles' review of 2026-11-26, 02 X3: a
+    /// test of a boolean field could not be brought across in any
+    /// spelling.)
+    fn negated(&mut self, cond: String) -> Result<String, JqError> {
+        match self.tokens.get(self.pos + 1) {
+            Some((Tok::Not, _)) => {
+                self.pos += 2;
+                Ok(apart(format!("!({cond})")))
+            }
+            _ => Err(JqError::NotTranslated(
+                d::CONSTRUCT_NOT_TRANSLATED,
+                "a pipe inside select's condition".into(),
+            )),
         }
     }
 
@@ -1180,9 +1299,15 @@ impl Parser {
         match self.peek() {
             Some(Tok::LParen) => {
                 self.pos += 1;
-                let inner = self.cond_or()?;
+                let mut inner = self.cond_or()?;
+                // (`(.payload.ok | not)`: valid jq, and it was told
+                // as "jq syntax error …: expected ')' to close the
+                // group", with no code)
+                while self.peek() == Some(&Tok::Pipe) {
+                    inner = self.negated(inner)?;
+                }
                 self.expect(Tok::RParen, "')' to close the group")?;
-                Ok((format!("({inner})"), Side::Other))
+                Ok((apart(format!("({inner})")), Side::Other))
             }
             Some(Tok::Ident(f, true)) if f == "has" => {
                 self.pos += 1;
@@ -1204,11 +1329,13 @@ impl Parser {
             }
             // (`true` and `false` are literals: the refusal of a
             // comparison with one called it "the true function")
+            // (alone in a condition it is refused where the
+            // comparison is read, `cond_cmp`; in a comparison with a
+            // path it has an exact form)
             Some(Tok::Ident(f, _)) if matches!(f.as_str(), "true" | "false") => {
-                Err(JqError::NotTranslated(
-                    d::FUNCTION_NOT_TRANSLATED,
-                    format!("the literal {f} alone in a condition"),
-                ))
+                let literal = f.clone();
+                self.pos += 1;
+                Ok((literal, Side::Bool))
             }
             Some(Tok::Ident(f, _)) => Err(JqError::NotTranslated(
                 d::FUNCTION_NOT_TRANSLATED,
@@ -1570,24 +1697,98 @@ enum Side {
     /// A literal, a group, `has(...)`, the candidate's own value:
     /// written as it stands.
     Other,
+    /// The literal `true` or `false`.
+    Bool,
 }
+
+/// The note of a read compared with a literal or with another read:
+/// the fifth tolerated difference (spec: Bridges). Told once a query.
+pub const KINDS_NOTE: &str = "comparison: jq tells the kinds of JSON apart, ranks them (null, \
+     false, true, numbers, strings, arrays, objects) and compares two containers part by part; \
+     Quarb compares the values, so a text that writes a number meets the number, unlike kinds \
+     answer no and a container reads as null. The two agree where both sides are of one scalar \
+     kind";
 
 /// A comparison of `select(...)` as the Quarb condition that answers
 /// what jq answers ([`Parser::cond_cmp`]).
 fn compared(left: &str, lk: Side, op: &str, right: &str, rk: Side) -> Result<String, JqError> {
-    // null or missing, and its negation
+    // The key is null or missing, and its negation, EXACTLY: by the
+    // node's kind, as the truth test is written. An array and an
+    // object are no null to jq, and their value is null here, so a
+    // test of the value took both for null: `.v == null` kept a key
+    // that holds `[3]`, and `.v != null` dropped it (the user's
+    // ruling of 2026-11-26 on lang's table of eight kinds).
+    let is_null = |p: &str| match p {
+        "" => r#":kind = "null""#.to_string(),
+        p => format!(r#"!{p}[:kind != "null"]"#),
+    };
+    let no_null = |p: &str| match p {
+        "" => r#":kind != "null""#.to_string(),
+        p => format!(r#"{p}[:kind != "null"]"#),
+    };
+    // The same of the key's VALUE, where two paths are compared,
+    // which is written as it was: a container's value is null, so
+    // it counts as one (with the user, 2026-11-26).
     let absent = |p: &str| format!("!({p}:: != null)");
     let present = |p: &str| format!("{p}:: != null");
     // a path read as null where its key is missing
     let read = |p: &str| format!("({p}:: ?? null)");
     let qop = if op == "==" { "=" } else { op };
     Ok(match (lk, rk) {
+        // A path against the literal true or false: the node is a
+        // boolean and holds it. To jq no number and no text equals a
+        // boolean, and the node's kind says which the value is. (It
+        // was refused, "the literal true alone in a condition", of a
+        // literal that stood in a comparison: the articles' review of
+        // 2026-11-26, 02 X3.)
+        (Side::Path, Side::Bool) | (Side::Bool, Side::Path) => {
+            let (p, b) = if lk == Side::Path {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let holds = if p.is_empty() {
+                format!(r#"(:kind = "boolean" && :: = {b})"#)
+            } else {
+                format!(r#"{p}[:kind = "boolean" && :: = {b}]"#)
+            };
+            match op {
+                "==" => holds,
+                "!=" => format!("!{holds}"),
+                _ => {
+                    return Err(JqError::NotTranslated(
+                        d::FUNCTION_NOT_TRANSLATED,
+                        format!("an order comparison with the literal {b}"),
+                    ));
+                }
+            }
+        }
+        (Side::Bool, _) | (_, Side::Bool) => {
+            return Err(JqError::NotTranslated(
+                d::FUNCTION_NOT_TRANSLATED,
+                "the literal true or false against a value that is no path".into(),
+            ));
+        }
         (Side::Null, Side::Null) => format!("null {qop} null"),
-        // a path against the literal null
-        (Side::Path, Side::Null) | (Side::Null, Side::Path) => {
-            let (p, flipped) = match lk {
-                Side::Path => (left, false),
-                _ => (right, true),
+        // A path against the literal null; and the candidate's own
+        // value against it, `select(. == null)`, which is the
+        // candidate's kind (it was refused, "the literal null
+        // against a value that is no path").
+        (Side::Path | Side::Other, Side::Null) | (Side::Null, Side::Path | Side::Other) => {
+            let (p, pk, flipped) = match lk {
+                Side::Null => (right, rk, true),
+                _ => (left, lk, false),
+            };
+            // the candidate itself is the empty path
+            let p = match (pk, p) {
+                (Side::Path, p) => p,
+                (_, "::") => "",
+                _ => {
+                    return Err(JqError::NotTranslated(
+                        d::FUNCTION_NOT_TRANSLATED,
+                        "the literal null against a value that is no path".into(),
+                    ));
+                }
             };
             // (`p < null` as written; flipped, `null < p` is `p > null`)
             let op = match (op, flipped) {
@@ -1598,28 +1799,25 @@ fn compared(left: &str, lk: Side, op: &str, right: &str, rk: Side) -> Result<Str
                 (op, _) => op,
             };
             match op {
-                "==" | "<=" => absent(p),
-                "!=" | ">" => present(p),
+                "==" | "<=" => is_null(p),
+                "!=" | ">" => no_null(p),
                 // nothing is below null, and everything is at least it
                 "<" => "false".to_string(),
                 _ => "true".to_string(),
             }
         }
-        (Side::Null, Side::Other) | (Side::Other, Side::Null) => {
-            return Err(JqError::NotTranslated(
-                d::FUNCTION_NOT_TRANSLATED,
-                "the literal null against a value that is no path".into(),
-            ));
-        }
-        // a path against a value written out
+        // A path against a value written out. Below a value is null
+        // too, jq's lowest, and that half is a comparison with null:
+        // by the node's kind (it tested the value, and so kept an
+        // array and an object below every number and text).
         (Side::Path, Side::Other) => match op {
             "!=" => format!("!({left}:: = {right})"),
-            "<" | "<=" => format!("({left}:: {op} {right} || {})", absent(left)),
+            "<" | "<=" => format!("({left}:: {op} {right} || {})", is_null(left)),
             _ => format!("{left}:: {qop} {right}"),
         },
         (Side::Other, Side::Path) => match op {
             "!=" => format!("!({left} = {right}::)"),
-            ">" | ">=" => format!("({left} {op} {right}:: || {})", absent(right)),
+            ">" | ">=" => format!("({left} {op} {right}:: || {})", is_null(right)),
             _ => format!("{left} {qop} {right}::"),
         },
         // two paths: each null where its key is missing, and null
@@ -1769,7 +1967,12 @@ mod tests {
         // below every number
         assert_eq!(
             t(".users[] | select(.age >= 18 and .age < 65)"),
-            "/users/*[/age:: >= 18 && (/age:: < 65 || !(/age:: != null))]::"
+            r#"/users/*[/age:: >= 18 && (/age:: < 65 || !/age[:kind != "null"])]::"#
+        );
+        // the literal on the left: `65 > .age` is `.age < 65`
+        assert_eq!(
+            t(".users[] | select(65 >= .age)"),
+            r#"/users/*[(65 >= /age:: || !/age[:kind != "null"])]::"#
         );
         assert_eq!(
             t(r#".users[] | select(has("email"))"#),
@@ -1778,7 +1981,30 @@ mod tests {
         // jq's truthiness: everything but null and false
         assert_eq!(
             t(".users[] | select(.active)"),
-            "/users/*[(/active:: != null && /active:: != false)]::"
+            r#"/users/*[/active[:kind != "null" && :: != false]]::"#
+        );
+        // `| not` negates a condition's truth; a group around a
+        // negation never writes `((!`, the node-id anchor
+        assert_eq!(
+            t(".users[] | select(.active | not)"),
+            r#"/users/*[!(/active[:kind != "null" && :: != false])]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(.age >= 18 and (.active | not))"),
+            r#"/users/*[/age:: >= 18 && (!(/active[:kind != "null" && :: != false]))]::"#
+        );
+        assert_eq!(
+            t(".users[] | select((.active | not) | not)"),
+            r#"/users/*[!( (!(/active[:kind != "null" && :: != false])))]::"#
+        );
+        // a comparison with the literal true or false
+        assert_eq!(
+            t(".users[] | select(.active == true)"),
+            r#"/users/*[/active[:kind = "boolean" && :: = true]]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(.active != true)"),
+            r#"/users/*[!/active[:kind = "boolean" && :: = true]]::"#
         );
         // `!=` holds for a missing key, as the negated equality does
         assert_eq!(
@@ -1786,15 +2012,70 @@ mod tests {
             "/users/*[!(/age:: = 30)]::"
         );
         // a comparison with null asks whether the key is null or
-        // missing (it was refused)
+        // missing, by the node's kind: an array and an object are no
+        // null to jq (it was refused; then written by the value,
+        // `!(/email:: != null)`, which took both for null)
         assert_eq!(
             t(".users[] | select(.email == null)"),
-            "/users/*[!(/email:: != null)]::"
+            r#"/users/*[!/email[:kind != "null"]]::"#
         );
         assert_eq!(
             t(".users[] | select(.email != null)"),
-            "/users/*[/email:: != null]::"
+            r#"/users/*[/email[:kind != "null"]]::"#
         );
+        // null is jq's lowest value: at most it is it, above it is
+        // everything else, nothing is below it; and the literal on
+        // the left turns the order around
+        assert_eq!(
+            t(".users[] | select(.email <= null)"),
+            r#"/users/*[!/email[:kind != "null"]]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(.email > null)"),
+            r#"/users/*[/email[:kind != "null"]]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(null < .email)"),
+            r#"/users/*[/email[:kind != "null"]]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(null == .email)"),
+            r#"/users/*[!/email[:kind != "null"]]::"#
+        );
+        assert_eq!(t(".users[] | select(.email < null)"), "/users/*[false]::");
+        assert_eq!(t(".users[] | select(.email >= null)"), "/users/*[true]::");
+        // among other conditions, in a group and negated: never `((!`
+        assert_eq!(
+            t(".users[] | select(.age > 30 and .email == null)"),
+            r#"/users/*[/age:: > 30 && !/email[:kind != "null"]]::"#
+        );
+        assert_eq!(
+            t(".users[] | select((.email == null) | not)"),
+            r#"/users/*[!( (!/email[:kind != "null"]))]::"#
+        );
+        assert_eq!(
+            t(".users[] | select(.address.city != null)"),
+            r#"/users/*[/address/city[:kind != "null"]]::"#
+        );
+        // the candidate's own value against null is its kind (it was
+        // refused, "the literal null against a value that is no
+        // path"); null against anything else that is no path still is
+        assert_eq!(
+            t(".users[].email | select(. == null)"),
+            r#"/users/*/email[:kind = "null"]::"#
+        );
+        assert_eq!(
+            t(".users[].email | select(. != null)"),
+            r#"/users/*/email[:kind != "null"]::"#
+        );
+        assert_eq!(
+            t(".users[].email | select(null < .)"),
+            r#"/users/*/email[:kind != "null"]::"#
+        );
+        assert!(matches!(
+            translate(r#".users[] | select(has("email") == null)"#),
+            Err(JqError::NotTranslated(code, _)) if code == d::FUNCTION_NOT_TRANSLATED
+        ));
         // two paths: each read as null where its key is missing
         assert_eq!(
             t(".users[] | select(.age == .limit)"),
@@ -1850,6 +2131,12 @@ mod tests {
         assert!(unsupported("..").contains("recursive descent"));
         assert!(unsupported(".x = 1").contains("assignment"));
         assert!(unsupported("{a: .b}").contains("object construction"));
+        // the message shows the record to write
+        assert!(unsupported(".events[] | {who: .actor.user, id}").contains(
+            "in a hand-written query it is a record after a pipe, \
+                 '| %(who = /actor::user; ::id)'"
+        ));
+        assert!(unsupported("{n: (.a | length)}").contains("'| %(name = /path::key)'"));
         assert!(unsupported(".users | to_entries").contains("to_entries"));
         assert!(unsupported("reduce .[] as $x (0; .+$x)").contains("reduce"));
         assert!(unsupported(".a | map(length)").contains("non-path"));
@@ -2125,6 +2412,47 @@ mod tests {
                 .notes
                 .is_empty()
         );
+        // nor does a comparison with null, true or false, each exact
+        // by the node's kind
+        for exact in [
+            ".users[] | select(.email == null)",
+            ".users[] | select(.email != null)",
+            ".users[] | select(null < .email)",
+            ".users[].email | select(. == null)",
+            ".users[] | select(.active == true)",
+            ".users[] | select(.active != false)",
+            r#".users[] | select(has("email"))"#,
+        ] {
+            let notes = translate_nodes(exact).unwrap().notes;
+            assert!(notes.is_empty(), "{exact}: {notes:?}");
+        }
+        // A read compared with any other literal, an equality or an
+        // order, the literal on either side, a key's value or the
+        // candidate's own: jq tells the kinds apart and ranks them,
+        // and the translation compares the values. The fifth
+        // tolerated difference, told once a query.
+        for told in [
+            ".users[] | select(.age == 30)",
+            ".users[] | select(.age != 30)",
+            r#".users[] | select(.name == "Ada")"#,
+            ".users[] | select(.age > 30)",
+            ".users[] | select(.age <= -1)",
+            r#".users[] | select("b" > .name)"#,
+            ".users[] | select(30 == .age)",
+            ".users[].age | select(. > 30)",
+            ".users[] | select(.age >= 18 and .age < 65)",
+            ".users[] | select(.age > 30) | select(.age < 65)",
+            ".users[] | select((.age > 30) | not)",
+            ".users[] | select(.email != null and .age > 30)",
+            // two reads compared: the same difference, the same note
+            ".users[] | select(.age == .limit)",
+            ".users[] | select(.age < .limit)",
+            ".users[].age | select(. != .limit)",
+            ".users[] | select(.age == .limit and .age > 30)",
+        ] {
+            let notes = translate_nodes(told).unwrap().notes;
+            assert_eq!(notes, [KINDS_NOTE], "{told}");
+        }
         // node mode adds no projection note
         assert!(translate_nodes(".users").unwrap().notes.is_empty());
     }

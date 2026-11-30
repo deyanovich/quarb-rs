@@ -223,6 +223,7 @@ impl OutputLocale {
                 value,
                 base,
                 written: None,
+                ..
             } if base == "s" => match crate::durnames::names(self.tag) {
                 Some(names) => {
                     crate::value::quantity::duration_text_with(*value, names, &|n| self.number(n))
@@ -297,6 +298,7 @@ mod tests {
             value,
             base: "x".into(),
             written: Some((value, unit.into())),
+            glued: false,
         };
         let ru = for_tag("ru-RU").unwrap();
         assert_eq!(ru.scalar(&q(1.5, "kg")), "1,5_кг");
@@ -310,12 +312,14 @@ mod tests {
             value: 6600.0,
             base: "s".into(),
             written: None,
+            glued: false,
         };
         assert_eq!(ru.scalar(&span), "1 ч 50 мин");
         let half = Value::Quantity {
             value: 1.5,
             base: "s".into(),
             written: None,
+            glued: false,
         };
         assert_eq!(ru.scalar(&half), "1 с 500 мс");
         let de = for_tag("de").unwrap();

@@ -49,6 +49,10 @@ impl CommandLibrary for Pandas {
         quarb_pyvalue::importable(&["pandas"], "pandas")
     }
 
+    fn wraps(&self) -> Option<&str> {
+        Some("pandas")
+    }
+
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {
         REFLECT.resolve(name)
     }

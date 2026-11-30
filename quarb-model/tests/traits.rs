@@ -84,7 +84,7 @@ fn order_settles_references() {
 fn declared_traits_reach_derived_nodes_and_aliases() {
     let a = model(
         r#"
-        node /kinds/kind: /items/*::kind | unique;
+        node /kinds/kind: /items/*::kind @| unique;
         trait <k>: <kind>;
         alias <kk> <k>;
         "#,
@@ -112,7 +112,7 @@ fn refusals() {
     assert!(m.check_declared_traits().is_err());
     let m = ModelAdapter::new(
         JsonAdapter::parse(DOC).unwrap(),
-        parse_model("node /kinds/kind: /items/*::kind | unique;\ntrait <kind>: [::pages];")
+        parse_model("node /kinds/kind: /items/*::kind @| unique;\ntrait <kind>: [::pages];")
             .unwrap(),
     );
     assert!(m.check_declared_traits().is_err());

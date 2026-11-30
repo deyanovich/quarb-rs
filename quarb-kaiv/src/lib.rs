@@ -430,7 +430,8 @@ impl KaivAdapter {
                         Some(Value::Quantity {
                             value: n * factor,
                             base,
-                            written: Some((n, unit.to_string())),
+                            written: Some((n, unit.to_string().into())),
+                            glued: false,
                         })
                     });
                     let (v, ty_meta) = match minted {

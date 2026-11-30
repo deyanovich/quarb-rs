@@ -120,10 +120,15 @@ fn numbers_keep_their_order_under_a_locale() {
         values(&format!(r#"{list} | ... @| sort("de"; -d)"#)),
         [r#""z""#, r#""b""#, r#""ä""#, r#""a""#, "10", "9"]
     );
-    // text that reads whole as a number counts as the number, with
-    // or without a locale
+    // a text that writes a number is a text, with or without a
+    // locale (the user's ruling of 2026-11-29), and the number it
+    // writes under `--as=number`
     assert_eq!(
         one(r#"= @("10"; "9"; "x") | sort("en")"#),
+        r#"@("10"; "9"; "x")"#
+    );
+    assert_eq!(
+        one(r#"= @("10"; "9"; "x") | sort("en"; --as=number)"#),
         r#"@("9"; "10"; "x")"#
     );
     // a number that is only part of a text is never read: the texts

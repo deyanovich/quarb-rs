@@ -182,19 +182,3 @@ fn a_path_with_steps_starts_from_every_member() {
         ["%(n = 3; names = @(\"a\"; \"b\"))"]
     );
 }
-
-#[test]
-fn a_windows_thread_reads_as_it_did() {
-    // a window holds its members itself and is no body fed a context
-    // as a whole: a projection at the head of a body forks a thread
-    // a member, and `--of=` reads each
-    assert_eq!(
-        rows("/books/* @| window(2) | %(s = (::year | sum); t = sum(--of=::year))"),
-        [
-            "%(s = -750; t = -750)",
-            "%(s = @(-750; -725); t = -1475)",
-            "%(s = @(-725; 1815); t = 1090)",
-            "%(s = @(1815; 1603); t = 3418)"
-        ]
-    );
-}

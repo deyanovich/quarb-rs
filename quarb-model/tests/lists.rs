@@ -19,8 +19,8 @@ fn marks() -> ModelAdapter<JsonAdapter> {
     let model = parse_model(
         r#"
         node /entries/entry: /rows/*;
-        node /words/word:    /rows/*::w | unique;
-        node /marks/mark:    /rows/*::marks | ... | unique;
+        node /words/word:    /rows/*::w @| unique;
+        node /marks/mark:    /rows/*::marks | ... @| unique;
         ref /rows/*::w     --> words;
         ref /rows/*::marks --> marks;
         edge /rows/*: ::w -- ::marks;

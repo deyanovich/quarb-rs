@@ -14,6 +14,7 @@ pub(crate) mod memo;
 pub mod names;
 pub(crate) mod navigate;
 pub(crate) mod operand;
+pub(crate) mod place;
 pub mod plan;
 pub mod reflect;
 pub mod rooted;

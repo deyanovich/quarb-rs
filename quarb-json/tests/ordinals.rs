@@ -11,7 +11,7 @@
 //! `$thread` is the ordinal among the threads that parentheses have
 //! in flight, counted from one for each thread that entered. `$ord`
 //! is the ordinal within a condition in brackets asked inside one
-//! thread (a step's nodes, a value's items) or within an iteration
+//! thread (a step's nodes, a value's items) or within a map
 //! pipe. Each of the two is refused when the query is parsed where
 //! nothing of its kind stands around it.
 //!
@@ -305,7 +305,7 @@ fn the_counted_walk_leaves_the_ordinals_to_the_ordinary_one() {
     assert_eq!(rows("/shelves/*/books/*[$THREAD = 1] @| count"), ["3"]);
 }
 
-/// On a value and under the iteration pipe `$ord` is the item's
+/// On a value and under the map pipe `$ord` is the item's
 /// number and `$THREAD` the ordinal of the thread that holds the
 /// list.
 #[test]
@@ -340,7 +340,7 @@ fn a_values_items_are_numbered_by_the_local_word() {
 /// chooses among threads.
 #[test]
 fn the_local_ordinal_is_refused_with_nothing_around_it() {
-    const NONE: &str = "'$ord' reads a bracket's condition or an iteration pipe around it, and \
+    const NONE: &str = "'$ord' reads a bracket's condition or a map pipe around it, and \
                         none encloses it here; the thread's ordinal is '$THREAD'";
     for q in [
         "/shelves/* | $ord",
@@ -490,7 +490,7 @@ fn a_number_of_another_ordinal_picks_by_the_brackets_own() {
 /// After a pipe the bracket chooses threads. Inside parentheses its
 /// own ordinal is `$thread`, so `$THREAD` there is a number to pick
 /// by: `@| [$THREAD]` is `[$thread = $THREAD]`, after either pipe.
-/// In an iteration pipe's bracket the own ordinal is the items'
+/// In a map pipe's bracket the own ordinal is the items'
 /// `$ord`, and `$THREAD` picks the item.
 #[test]
 fn after_a_pipe_the_number_picks_among_the_threads() {
@@ -669,7 +669,7 @@ fn a_commands_argument_reads_the_ordinals() {
         rows("/shelves/* | ::missing | default($THREAD)"),
         ["1", "2"]
     );
-    // under the iteration pipe the item's number is `$ord`
+    // under the map pipe the item's number is `$ord`
     assert_eq!(
         rows(r#"= @(5; 6; 7) $| lpad($ord + 1; "*")"#),
         [r#"@("*5"; "**6"; "***7")"#]

@@ -400,10 +400,14 @@ pub fn column_catalog(
     path: &std::path::Path,
     tables: &[&str],
 ) -> Result<Vec<(String, bool, bool, bool)>, DuckdbError> {
-    let conn = Connection::open_with_flags(
-        path,
-        duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
-    )?;
+    PlanDoor::open(path)?.column_catalog(tables)
+}
+
+/// [`column_catalog`], over a connection that is open.
+fn column_catalog_on(
+    conn: &Connection,
+    tables: &[&str],
+) -> Result<Vec<(String, bool, bool, bool)>, DuckdbError> {
     let mut catalog = Vec::new();
     for table in tables {
         let mut stmt = conn.prepare(
@@ -456,11 +460,16 @@ pub fn float_sum_forms(
     path: &std::path::Path,
     sums: &[quarb_relational::FloatSum<'_>],
 ) -> Result<Vec<Option<String>>, DuckdbError> {
-    let conn = Connection::open_with_flags(
-        path,
-        duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
-    )?;
-    let specs = introspect(&conn)?;
+    PlanDoor::open(path)?.float_sum_forms(sums)
+}
+
+/// [`float_sum_forms`], over a connection that is open and the
+/// tables' specs as its door read them.
+fn float_sum_forms_on(
+    conn: &Connection,
+    specs: &[TableSpec],
+    sums: &[quarb_relational::FloatSum<'_>],
+) -> Result<Vec<Option<String>>, DuckdbError> {
     let mut forms = Vec::new();
     for s in sums {
         let data_type: Option<String> = conn
@@ -506,10 +515,18 @@ pub fn raw_query(
     order: &quarb_relational::PlanOrder<'_>,
     join_left: Option<(&str, &[String])>,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), DuckdbError> {
-    let conn = Connection::open_with_flags(
-        path,
-        duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
-    )?;
+    PlanDoor::open(path)?.raw_query(sql, order, join_left)
+}
+
+/// [`raw_query`], over a door that is open: its connection, and
+/// the tables' specs where the plan's order asks for a key.
+fn raw_query_on(
+    door: &PlanDoor,
+    sql: &str,
+    order: &quarb_relational::PlanOrder<'_>,
+    join_left: Option<(&str, &[String])>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), DuckdbError> {
+    let conn = &door.conn;
     // A first-witness JOIN is the engine's only where the ON binds
     // the joined table by a unique key (0.72: the catalog is asked;
     // every such plan was declined before). The keys: the primary
@@ -538,7 +555,7 @@ pub fn raw_query(
     // declines.
     let sql = match order.table {
         Some(_) => {
-            let specs = introspect(&conn)?;
+            let specs = door.specs()?;
             let key_of = |name: &str| {
                 specs
                     .iter()
@@ -570,6 +587,68 @@ pub fn raw_query(
     drop(rows);
     let cols: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
     Ok((cols, out))
+}
+
+/// One connection for the length of a plan (the review of
+/// 2026-11-23, adapters R4): the catalog its column types are held
+/// against, the forms of its float sums and the statement itself are
+/// asked over it, and the tables' specs are read once. (Each
+/// question opened the file again, and a plan with a sum read the
+/// whole catalog twice: [`column_catalog`], [`float_sum_forms`] and
+/// [`raw_query`] are this door opened for one question.)
+pub struct PlanDoor {
+    conn: Connection,
+    specs: std::cell::OnceCell<Vec<TableSpec>>,
+}
+
+impl PlanDoor {
+    /// Open the database, read-only.
+    pub fn open(path: &std::path::Path) -> Result<Self, DuckdbError> {
+        Ok(PlanDoor {
+            conn: Connection::open_with_flags(
+                path,
+                duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
+            )?,
+            specs: std::cell::OnceCell::new(),
+        })
+    }
+
+    /// The tables' specs, read at the first question that needs a
+    /// key and kept.
+    fn specs(&self) -> Result<&[TableSpec], DuckdbError> {
+        if self.specs.get().is_none() {
+            let read = introspect(&self.conn)?;
+            let _ = self.specs.set(read);
+        }
+        Ok(self.specs.get().expect("the specs were just read"))
+    }
+
+    /// The catalog for a plan's column types: see [`column_catalog`].
+    pub fn column_catalog(
+        &self,
+        tables: &[&str],
+    ) -> Result<Vec<(String, bool, bool, bool)>, DuckdbError> {
+        column_catalog_on(&self.conn, tables)
+    }
+
+    /// A plan's float sums in the form that adds in key order: see
+    /// [`float_sum_forms`].
+    pub fn float_sum_forms(
+        &self,
+        sums: &[quarb_relational::FloatSum<'_>],
+    ) -> Result<Vec<Option<String>>, DuckdbError> {
+        float_sum_forms_on(&self.conn, self.specs()?, sums)
+    }
+
+    /// Run a plan's statement: see [`raw_query`].
+    pub fn raw_query(
+        &self,
+        sql: &str,
+        order: &quarb_relational::PlanOrder<'_>,
+        join_left: Option<(&str, &[String])>,
+    ) -> Result<(Vec<String>, Vec<Vec<Value>>), DuckdbError> {
+        raw_query_on(self, sql, order, join_left)
+    }
 }
 
 impl AstAdapter for DuckdbAdapter {

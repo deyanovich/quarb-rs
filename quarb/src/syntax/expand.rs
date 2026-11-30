@@ -472,6 +472,17 @@ impl Form {
             }
         };
         let unknown = |prop: &str| -> Result<(), String> {
+            // `private` is read off a private binder (`.&t`) and is
+            // no property a constructor or an overwrite sets (the
+            // user's ruling of 2026-11-25): the binder's fresh name
+            // is given where it is written
+            if prop == "private" {
+                return Err(
+                    "a private binder takes its name where it is written, in a 'q(…)' or a \
+                     definition: 'private' is read, not set"
+                        .to_string(),
+                );
+            }
             Err(format!("a {kind} node has no property '{prop}'"))
         };
         for (name, value) in fields {
@@ -762,6 +773,7 @@ fn axis_from_spelling(s: &str) -> Result<Axis, String> {
         "//?" => Axis::Descendant(Reach::Proximal),
         "//!" => Axis::Descendant(Reach::Distal),
         "*//" => Axis::Universal,
+        "^\\" => Axis::Metadata,
         "\\" => Axis::Parent,
         "\\\\" => Axis::Ancestor(Reach::All),
         "\\\\?" => Axis::Ancestor(Reach::Proximal),

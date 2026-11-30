@@ -89,6 +89,55 @@ thread_local! {
     static UNIT_SCALE: RefCell<Option<*const UnitScale>> = const { RefCell::new(None) };
 }
 
+/// The place resolver of the run in progress: where a node stands
+/// in the document, the ordinals from the root down to it
+/// (`graph::place`). The value comparison orders node references by
+/// it, and the value layer cannot reach an adapter: the run hands it
+/// one resolver, as it hands the unit resolver.
+type NodePlace = dyn Fn(u64) -> Option<Rc<[u32]>>;
+
+thread_local! {
+    static NODE_PLACE: RefCell<Option<*const NodePlace>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `place` as the place resolver, as
+/// [`with_unit_scale`] installs the unit resolver: a scoped
+/// thread-local, the pointer present for the duration of `f` alone.
+pub(crate) fn with_node_place<R>(
+    place: &(dyn Fn(u64) -> Option<Rc<[u32]>> + '_),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const NodePlace>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NODE_PLACE.with(|s| *s.borrow_mut() = self.0);
+        }
+    }
+    // SAFETY: as in `with_unit_scale`: the raw pointer outlives
+    // neither `place` nor this call, `Restore` puts the previous
+    // value back when `f` returns or unwinds, and `node_place` only
+    // dereferences the pointer while it is installed.
+    let erased: *const NodePlace = unsafe {
+        std::mem::transmute::<*const (dyn Fn(u64) -> Option<Rc<[u32]>> + '_), *const NodePlace>(
+            place,
+        )
+    };
+    let previous = NODE_PLACE.with(|s| s.replace(Some(erased)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The place of the node `id` names, as the run in progress reads
+/// it: `None` where no run installed a resolver (the calculator, a
+/// comparison made after the run) and for an id the run's arbor
+/// never minted.
+pub(crate) fn node_place(id: u64) -> Option<Rc<[u32]>> {
+    let ptr = NODE_PLACE.with(|s| *s.borrow());
+    // SAFETY: a pointer is present only inside `with_node_place`,
+    // whose resolver is alive for exactly that span.
+    ptr.and_then(|p| unsafe { (*p)(id) })
+}
+
 /// Run `f` with `scale` as the unit resolver. A scoped thread-local
 /// in the manner of `scoped_tls`: the pointer is installed for the
 /// duration of `f` and removed before `scale` can go out of scope,
@@ -173,6 +222,57 @@ pub(crate) struct Ambient {
     /// The values that are no quantity a unit trait on a held value
     /// met, per spelling: one warning each when the run ends.
     pub(crate) unconverted: Vec<Unconverted>,
+    /// The values that did not read under a type on a read, per
+    /// spelling: one warning each when the run ends.
+    pub(crate) uncast: Vec<Uncast>,
+    /// The values that write numbers a keyed command compared as
+    /// texts, per command: one warning each when the run ends.
+    pub(crate) as_texts: Vec<AsTexts>,
+    /// The pairs of texts each comparison has read and found no
+    /// trap in, by the comparison's place in the query; `u32::MAX`
+    /// once it has met one, after which it reads every pair (the
+    /// count it tells is exact). A comparison that reads a thousand
+    /// to no purpose stops reading.
+    pub(crate) fruitless: std::collections::HashMap<usize, u32>,
+    /// Where each comparison's line stands in `as_texts`, by the
+    /// comparison's place in the query: a comparison that tells of
+    /// a pair on every row finds its line without spelling itself
+    /// out again.
+    pub(crate) texts_at: std::collections::HashMap<usize, usize>,
+    /// The places of the query a run has looked at once already, by
+    /// address: what is told once for a place is built once
+    /// ([`first_look`]).
+    pub(crate) looked_at: std::collections::HashSet<usize>,
+    /// What the unit texts a comparison's tally has read wrote, by
+    /// the text's hash: a column of unit texts repeats a few
+    /// spellings, and reading one costs a hundred times a look-up.
+    /// It holds up to [`WRITTEN_MEMO`] texts and reads the rest
+    /// each time.
+    pub(crate) written: std::collections::HashMap<u64, Option<(f64, crate::value::Written)>>,
+    /// The pairs of texts a `+` stood between where a joining may
+    /// have been meant, per spelling: one warning each.
+    pub(crate) texts_added: Vec<TextsAdded>,
+    /// The texts a notation was asked to read and does not, per step
+    /// or command as written: one warning each when the run ends.
+    pub(crate) not_in_notation: Vec<NotInNotation>,
+    /// The pairs a comparison met that the rule of dimensions
+    /// decided, per comparison as written: one warning each when
+    /// the run ends.
+    pub(crate) unlike: Vec<UnlikeDimensions>,
+    /// Where each comparison's line is in `unlike`, by the
+    /// comparison's place in the query: a pair after the first adds
+    /// to the count and formats nothing.
+    pub(crate) unlike_at: std::collections::HashMap<usize, usize>,
+    /// The scalars a read by name met, per name: one warning each
+    /// when the run ends.
+    pub(crate) no_record: Vec<NotARecord>,
+    /// The values a node-id anchor read that are of a kind never an
+    /// id, per anchor as written: one warning each when the run
+    /// ends.
+    pub(crate) no_id: Vec<NotAnId>,
+    /// What the legs each budget weighed showed, per budget as
+    /// written: a warning when the run ends for one no leg paid.
+    pub(crate) budgets: Vec<BudgetWalked>,
     /// The threads standing on a node with nothing projected that
     /// each command reading a value met; warned once per command.
     pub(crate) unprojected: Vec<Unprojected>,
@@ -184,16 +284,52 @@ pub(crate) struct Ambient {
     /// thread inside a parenthesized pipeline, per command: one
     /// warning each when the run ends, counting the times.
     pub(crate) lone_lists: Vec<LoneList>,
+    /// The lone values and nodes a command whose input is a list met
+    /// after the plain pipe, per command, and the call forms whose
+    /// first operand is a lone literal: one warning each when the
+    /// run ends.
+    pub(crate) not_lists: Vec<NotAList>,
+    /// A call form's lone first operand was just told of: the
+    /// command it is piped into is not told of the same value again
+    /// ([`call_form_told`], [`take_call_form_told`]).
+    pub(crate) call_form_told: bool,
+    /// The named regula the value the next list command meets was
+    /// read from (`($.c | last)`), for its warning's remedy
+    /// ([`lone_from_regula`]).
+    pub(crate) lone_from: Option<String>,
     /// The names already put to a declared surface this run, by the
     /// container asked and the name (a label apart from a property):
     /// such a source is asked once per name, and told of once. A
     /// source that declares nothing is not recorded, its containers
     /// being as many as its nodes.
     pub(crate) surfaced: std::collections::HashMap<u64, Vec<(String, bool)>>,
+    /// The link steps that walked an edge under the label they name,
+    /// each by its place in the query and the way it goes (`->` 1,
+    /// `<-` 2): what settles [`Ambient::label_other_way`]. The last
+    /// one is kept beside the set, a step being taken from node
+    /// after node.
+    pub(crate) label_hits: std::collections::HashSet<(usize, u8)>,
+    pub(crate) last_label_hit: (usize, u8),
+    /// The containers a step asked for the way of its label, by the
+    /// container, the step and the way: asked once each.
+    pub(crate) label_ways_asked: std::collections::HashSet<(u64, usize, u8)>,
+    /// A label a container bears only the other way than a step
+    /// asked: told at the run's end, unless the step walked an edge
+    /// from another node (a union of two tables, a repetition's last
+    /// round). By the step and the way.
+    pub(crate) label_other_way: Vec<((usize, u8), Diagnostic)>,
     /// How deep the run stands in a flag predicate (`[::name]`,
     /// `[!::name]`): a name a surface lacks is the answer there, and
     /// a mistake only when nothing asked has it.
     pub(crate) presence: u32,
+    /// How deep the run stands in a read whose absence the query
+    /// answers for itself: the left of `??`, an interpolation's
+    /// defaulted hole ([`with_default`]).
+    pub(crate) defaulted: u32,
+    /// The names of the regulae a reduction of this run left behind:
+    /// held by its threads and not shared by them, so the one thread
+    /// after it does not hold them ([`regulae_unshared`]).
+    pub(crate) unshared: Vec<String>,
     /// What the run's flag predicates met, by name, in the order
     /// first tested: the verdict falls when the run ends.
     pub(crate) tested: Vec<Tested>,
@@ -201,7 +337,58 @@ pub(crate) struct Ambient {
     /// read: a name no record read under it has is told of when the
     /// run ends ([`read_field`]).
     pub(crate) fields: Vec<FieldRead>,
+    /// The property names the run read on nodes, in the order first
+    /// read: a name that a node of a source that declares nothing
+    /// lacked, and no node read under it has, is told of when the
+    /// run ends ([`property_missed`]).
+    pub(crate) properties: Vec<PropertyRead>,
+    /// The names the run read under the triple colon on a record, a
+    /// table or a list of records that are no descriptor of the
+    /// value, in the order first read: each is told of when the run
+    /// ends ([`descriptor_missed`]).
+    pub(crate) descriptors: Vec<DescriptorRead>,
+    /// The digits a closing `@| pretty` that a tool draws was asked
+    /// for, as the run read them ([`note_closing_precision`]).
+    pub(crate) closing_precision: Option<usize>,
 }
+
+/// One name read under the triple colon on a value that has no such
+/// descriptor (the user's ruling of 2026-11-26). On a record or a
+/// table the triple colon reads the VALUE's descriptors, so the
+/// node's own metadata, `:::size` after `| %(:name)`, answered null
+/// in silence; the warning names what the value has and the read
+/// that reaches the node, `$$_:::size`.
+#[derive(Default)]
+pub(crate) struct DescriptorRead {
+    name: String,
+    /// What it was read on, each kind once, in the order met: "a
+    /// record", "a table", "a list of records".
+    on: Vec<&'static str>,
+}
+
+impl DescriptorRead {
+    fn warning(&self) -> Diagnostic {
+        let name = &self.name;
+        Diagnostic::warning(
+            crate::diagnostic::UNKNOWN_DESCRIPTOR,
+            format!(":::{name}"),
+            format!(
+                "'{name}' is no descriptor of {}; {} descriptors: {}; the node's own is \
+                 '$$_:::{name}'",
+                self.on.join(" or "),
+                if self.on.len() == 1 { "its" } else { "their" },
+                DESCRIPTORS.join(", ")
+            ),
+        )
+    }
+}
+
+/// The descriptors of a record, a table and a list of records (spec:
+/// Field Projections): what `:::key` answers on one, `index` and
+/// `name` null where the value carries none.
+pub(crate) const DESCRIPTORS: [&str; 9] = [
+    "fields", "keys", "header", "index", "name", "type", "dim", "nrows", "ncols",
+];
 
 /// One field name the run read on records.
 #[derive(Default)]
@@ -232,6 +419,76 @@ impl FieldRead {
                 "no record read here has the field '{name}'; the fields there: {}",
                 crate::graph::steps::surface_names(&self.there, name)
             ),
+        )
+    }
+}
+
+/// One property name the run read on nodes: the evidence of the run
+/// for a source that declares no properties (a JSON document, a
+/// YAML one), where no surface can say a name is none of them (the
+/// user, 2026-11-25: a mistyped property there is warned of "when no
+/// node read in the run has the property"; `/books/*::titel` printed
+/// five nulls and nothing else, where a CSV names its columns).
+#[derive(Default)]
+pub(crate) struct PropertyRead {
+    name: String,
+    /// Whether a node read under the name has the property, on any
+    /// source.
+    found: bool,
+    /// The nodes of a source that declares nothing that lacked it,
+    /// counted while nothing read has it: what the verdict is for (a
+    /// declared surface that lacks a name is told of at once, by its
+    /// container). A node counts once, however often it is read
+    /// (`seen`).
+    missed: u64,
+    /// The nodes counted in `missed`, by their ids: "the number of
+    /// the nodes read" (spec: Names that are not there) is of nodes.
+    /// (It was of reads: four books read under a misspelled name in
+    /// two fields of a record were "8 nodes", and under
+    /// `sum(@@_::pricee)` on each of the four threads, "16 nodes".)
+    /// Emptied once a node has the property, the verdict being
+    /// settled.
+    seen: std::collections::HashSet<u64>,
+    /// The properties of the first nodes that lack it, in the order
+    /// met: what the warning names.
+    there: Vec<String>,
+    /// How many nodes gave their properties to `there`.
+    sampled: u8,
+}
+
+impl PropertyRead {
+    /// As [`FieldRead`]'s: the nodes a warning draws on and the
+    /// names it holds at most.
+    const SAMPLED: u8 = 32;
+    const HELD: usize = 64;
+
+    /// The warning carries its evidence, the count of the nodes
+    /// read, as NOT_NUMERIC carries its own.
+    ///
+    /// The names it lists are the nodes' listings, and the sentence
+    /// stops before an empty one (finding 2026-11-25): a reading
+    /// that answers a property from the node and lists none (a
+    /// reference entry's `::url` on the text level) was told "its
+    /// properties: none" of a node three properties had just been
+    /// read off.
+    fn warning(&self) -> Diagnostic {
+        let name = &self.name;
+        let mut told = match self.missed {
+            1 => format!("the one node read has no property '{name}'"),
+            n => format!("none of the {n} nodes read has the property '{name}'"),
+        };
+        if !self.there.is_empty() {
+            let there = crate::graph::steps::surface_names(&self.there, name);
+            told.push_str(match self.missed {
+                1 => "; its properties: ",
+                _ => "; their properties: ",
+            });
+            told.push_str(&there);
+        }
+        Diagnostic::warning(
+            crate::diagnostic::UNKNOWN_PROPERTY,
+            format!("::{name}"),
+            told,
         )
     }
 }
@@ -274,6 +531,12 @@ pub(crate) struct Untaken {
     /// (`-1 | factorial`), counted apart from the values of another
     /// kind and said in their own words.
     outside: bool,
+    /// Values a REDUCER left out as no number (`sum` over 10,
+    /// "unknown", 9): the answer is of the rest, and the run says how
+    /// many it left (the user's ruling of 2026-11-29 on arithmetic,
+    /// "OK for arithmetic where operators or commands implicitly
+    /// assume number", and lang's telling of what they leave out).
+    left_out: bool,
     count: usize,
     /// The first of them, kind and value, as the warning shows it.
     first: String,
@@ -285,13 +548,23 @@ impl Untaken {
             command,
             takes,
             outside,
+            left_out,
             count,
             first,
         } = self;
         Diagnostic::warning(
             crate::diagnostic::NOT_NUMERIC,
             "pipeline",
-            if *outside && *count == 1 {
+            if *left_out && *count == 1 {
+                format!(
+                    "{command} reads {takes}: 1 value is of another kind ({first}) and was left out"
+                )
+            } else if *left_out {
+                format!(
+                    "{command} reads {takes}: {count} values are of another kind (the first: \
+                     {first}) and were left out"
+                )
+            } else if *outside && *count == 1 {
                 format!(
                     "{command} takes {takes}: 1 value is outside that ({first}) and answers null"
                 )
@@ -312,6 +585,296 @@ impl Untaken {
                 )
             },
         )
+    }
+}
+
+/// Pairs of texts one `+` stood between where a joining may have
+/// been meant (TEXTS_ADDED; the user's rulings of 2026-11-29: "I
+/// would add a warning here that for string concatenation ++ should
+/// be used", and of its trigger "only in cases where it might be
+/// legitimate confusion"): one of the two a text literal the query
+/// wrote, or one that writes nothing arithmetic reads. The answer is
+/// what it is, the sum of what they write or null.
+pub(crate) struct TextsAdded {
+    /// The sum as written, the warning's site.
+    spelling: String,
+    count: usize,
+    /// The first pair, as the warning shows them.
+    first: (String, String),
+}
+
+impl TextsAdded {
+    fn warning(&self) -> Diagnostic {
+        let TextsAdded {
+            spelling,
+            count,
+            first: (a, b),
+        } = self;
+        let met = match count {
+            1 => format!("'+' stood between two texts ({a} and {b})"),
+            _ => format!("'+' stood between two texts {count} times (the first: {a} and {b})"),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::TEXTS_ADDED,
+            spelling.clone(),
+            format!(
+                "{met}: it adds what they write, a number, a span or a quantity, and is null \
+                 where one writes none; two texts are joined with '++'"
+            ),
+        )
+    }
+}
+
+/// The values that write numbers one command ordered or told apart
+/// as the texts they are (NUMBERS_AS_TEXT; the user's rulings of
+/// 2026-11-29: "I'm fine with the warning", and of a mixed column "I
+/// would add a warning when sorting mixed items with a pointer to
+/// the --as= option"). The answer is what it is: `"10"` before
+/// `"9"`, a `5` and a `"5"` two values.
+pub(crate) struct AsTexts {
+    /// The command, or the comparison, as written: the warning's
+    /// site.
+    command: String,
+    /// Whether the command orders; else it tells apart.
+    ordered: bool,
+    count: usize,
+    /// The first pair, as the warning shows them.
+    first: (String, String),
+    /// What the texts wrote: numbers, quantities, spans.
+    wrote: crate::value::Wrote,
+    /// For a COMPARISON (the user's ruling of 2026-11-29: "The
+    /// warning should state that comparisons are done at text level,
+    /// and point to ::cooling<int> or ::cooling<_kW> forms to compare
+    /// parsed quantities"): the read on its left as written, where
+    /// it is one, for the pointer to show the type on. `None` for a
+    /// command.
+    compared: Option<Option<String>>,
+}
+
+impl AsTexts {
+    fn warning(&self) -> Diagnostic {
+        use crate::value::Wrote;
+        let AsTexts {
+            command,
+            ordered,
+            count,
+            first: (a, b),
+            wrote,
+            compared,
+        } = self;
+        // what the texts wrote, one and several, and what reads them
+        let (one, many) = match wrote {
+            Wrote::Quantities => ("a quantity", "quantities"),
+            Wrote::Spans => ("a span", "spans"),
+            Wrote::Several => (
+                "a number, a quantity or a span",
+                "numbers, quantities or spans",
+            ),
+            Wrote::Numbers | Wrote::Nothing => ("a number", "numbers"),
+        };
+        let of = match wrote {
+            Wrote::Quantities => "quantity",
+            Wrote::Spans => "span",
+            Wrote::Several => "value",
+            Wrote::Numbers | Wrote::Nothing => "number",
+        };
+        if let Some(read) = compared {
+            // a comparison: made between the two texts, and the
+            // pointer at the type or the unit on the read
+            let met = match (ordered, count) {
+                (true, 1) => {
+                    format!("1 pair of texts that write {many} was ordered as texts ({a} and {b})")
+                }
+                (true, _) => format!(
+                    "{count} pairs of texts that write {many} were ordered as texts (the \
+                     first: {a} and {b})"
+                ),
+                (false, 1) => {
+                    format!(
+                        "1 pair of texts writes one {of} and was compared as two texts ({a} and {b})"
+                    )
+                }
+                (false, _) => format!(
+                    "{count} pairs of texts write one {of} each and were compared as two texts \
+                     (the first: {a} and {b})"
+                ),
+            };
+            // one typed side is enough: the text beside it is read
+            // as its kind. Where neither side is a read, the query
+            // wrote the two texts itself.
+            let on = match read {
+                Some(read) => format!("on the read, '{read}"),
+                None => "on a read, '::x".to_string(),
+            };
+            let pointer = match wrote {
+                Wrote::Quantities => format!(
+                    "read them as quantities with the unit {on}<_*>' (a unit that is known \
+                     by its name, '<_kW>')"
+                ),
+                Wrote::Spans => format!("read them as spans with the type {on}<duration>'"),
+                Wrote::Several => format!(
+                    "read them by their kind with a type or a unit {on}<int>', '<_*>', \
+                     '<duration>'"
+                ),
+                Wrote::Numbers | Wrote::Nothing => {
+                    format!("read them as numbers with the type {on}<int>' or '<float>'")
+                }
+            };
+            let pointer = match read {
+                Some(_) => pointer,
+                None => format!("{pointer}; a value the query writes is written bare"),
+            };
+            return Diagnostic::warning(
+                crate::diagnostic::NUMBERS_AS_TEXT,
+                command.clone(),
+                format!("{met}: a comparison of two texts is made on the texts; {pointer}"),
+            );
+        }
+        let met = match (ordered, count) {
+            (true, 1) => {
+                format!("1 text that writes {one} was ordered as a text ({a} beside {b})")
+            }
+            (true, _) => format!(
+                "{count} texts that write {many} were ordered as texts (the first: {a} and {b})"
+            ),
+            (false, 1) => {
+                format!("1 value was told apart from another writing of its {of} ({a} and {b})")
+            }
+            (false, _) => format!(
+                "{count} values were told apart from another writing of their {of} (the \
+                 first: {a} and {b})"
+            ),
+        };
+        let pointer = match wrote {
+            Wrote::Quantities => {
+                "read them as quantities with the unit on the read, '::draw<_*>', or with \
+                 '--as=auto'"
+            }
+            Wrote::Spans => {
+                "read them as spans with a type on the read, '::took<duration>', or with \
+                 '--as=auto'"
+            }
+            Wrote::Several => {
+                "read them by their kind with a type or a unit on the read, or with '--as=auto'"
+            }
+            Wrote::Numbers | Wrote::Nothing => {
+                "read them as numbers with a type on the read, '::age<int>', or with \
+                 '--as=number'"
+            }
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NUMBERS_AS_TEXT,
+            command.clone(),
+            format!(
+                "{met}: a text is a text to a command that orders or tells apart; {pointer}; \
+                 '--as=text' says that the texts are meant as they are written"
+            ),
+        )
+    }
+}
+
+/// The values that did not read under one type on a read
+/// (`::age<int>` over "unknown"), or under a model's typed property:
+/// each answered null (NOT_OF_TYPE; the user's ruling of 2026-11-29:
+/// "OK for null instead of NaN").
+pub(crate) struct Uncast {
+    /// The read as written, or the model's property: the warning's
+    /// site.
+    spelling: String,
+    /// The type's word, `int`.
+    word: String,
+    count: usize,
+    /// The first of them, as the warning shows it.
+    first: String,
+}
+
+impl Uncast {
+    fn warning(&self) -> Diagnostic {
+        let Uncast {
+            spelling,
+            word,
+            count,
+            first,
+        } = self;
+        // (a model's unit property is told under the same code: the
+        // word is then the unit's, `_km`)
+        let reads = match word.strip_prefix('_') {
+            // the open unit: the quantity the value writes
+            Some("*") => "a quantity".to_string(),
+            Some(unit) => format!("a quantity in {unit}"),
+            None => word.clone(),
+        };
+        let met = match count {
+            1 => format!("1 value does not read as {reads} ({first}) and answers null"),
+            _ => format!(
+                "{count} values do not read as {reads} (the first: {first}) and answer null"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_OF_TYPE,
+            spelling.clone(),
+            format!("'<{word}>' reads a value as {reads}: {met}"),
+        )
+    }
+}
+
+/// The texts one spelling asked a notation to read that are not
+/// written in it (NOT_IN_NOTATION; spec: Grafting): a named step
+/// that carries the notation trait alone, which matched nothing
+/// there, or `graft`, which answered null.
+pub(crate) struct NotInNotation {
+    /// The step or the command as written: the warning's site.
+    spelling: String,
+    /// The notation's name, as the query wrote it.
+    notation: String,
+    /// Whether a step asked, or the command.
+    step: bool,
+    /// The leaves a step counted, each once: a step is tested on a
+    /// leaf more than once where a plan looks before the walk.
+    seen: std::collections::HashSet<u64>,
+    count: usize,
+    /// The first of them, as the warning shows it.
+    first: String,
+}
+
+impl NotInNotation {
+    fn warning(&self) -> Diagnostic {
+        let NotInNotation {
+            spelling,
+            notation,
+            step,
+            count,
+            first,
+            ..
+        } = self;
+        let met = match count {
+            1 => format!("1 text is not written in it ({first})"),
+            _ => format!("{count} texts are not written in it (the first: {first})"),
+        };
+        let (asked, fate) = match (step, count) {
+            (true, _) => (format!("'<{notation}>'"), "the step matches nothing there"),
+            (false, 1) => (format!("'{spelling}'"), "the command answers null"),
+            (false, _) => (format!("'{spelling}'"), "the command answers null for each"),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_IN_NOTATION,
+            spelling.clone(),
+            format!("{asked} reads a text as {notation}: {met}, and {fate}"),
+        )
+    }
+}
+
+/// A text as a warning shows it: quoted, on one line, cut at forty
+/// characters.
+fn text_shown(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = line.trim();
+    match line.char_indices().nth(40) {
+        Some((cut, _)) => format!("\"{}…\"", &line[..cut]),
+        None => format!("\"{line}\""),
     }
 }
 
@@ -355,6 +918,300 @@ impl Unconverted {
                      unit: {met}"
                 ),
             },
+        )
+    }
+}
+
+/// What the legs one budget, as written, weighed over the run
+/// (NO_WEIGHT; the user's ruling of 2026-11-28: "Agreed, warning,
+/// NO_WEIGHT"). Where none of them carried a weight of the budget's
+/// dimension the walk crossed no edge, and the run is told: a slip
+/// of a letter (`kg` for `km`), or a model whose `weights(...)`
+/// lacks the dimension. Where some carried it and others did not,
+/// that is the data's, and nothing is told.
+pub(crate) struct BudgetWalked {
+    /// The brace as written (`{;10_kg}`).
+    brace: String,
+    /// The budget's own unit.
+    unit: String,
+    tried: usize,
+    paid: bool,
+    /// The units of the weights the legs do carry, in the order met.
+    carried: Vec<String>,
+}
+
+impl BudgetWalked {
+    fn warning(&self) -> Option<Diagnostic> {
+        let BudgetWalked {
+            brace,
+            unit,
+            tried,
+            paid,
+            carried,
+        } = self;
+        if *paid || *tried == 0 {
+            return None;
+        }
+        let edges = match tried {
+            1 => "the 1 edge it tried carries".to_string(),
+            _ => format!("none of the {tried} edges it tried carries"),
+        };
+        let carry = match carried.as_slice() {
+            [] => "no weight at all".to_string(),
+            [one] => format!("a weight in {one}"),
+            [most @ .., last] => format!("weights in {} and {last}", most.join(", ")),
+        };
+        Some(Diagnostic::warning(
+            crate::diagnostic::NO_WEIGHT,
+            brace.clone(),
+            match tried {
+                1 => format!(
+                    "the budget is in {unit}, and {edges} no weight of that dimension, so the \
+                     walk crossed none; it carries {carry}"
+                ),
+                _ => format!(
+                    "the budget is in {unit}, and {edges} a weight of that dimension, so the \
+                     walk crossed none; they carry {carry}"
+                ),
+            },
+        ))
+    }
+}
+
+/// One walk under the budget written `brace` ended: its legs join
+/// the run's tally for the budget (NO_WEIGHT).
+pub(crate) fn budget_walked(brace: &str, unit: &str, tried: usize, paid: bool, carried: &[String]) {
+    with_ambient(|a| match a.budgets.iter_mut().find(|b| b.brace == brace) {
+        Some(b) => {
+            b.tried += tried;
+            b.paid |= paid;
+            for unit in carried {
+                if !b.carried.contains(unit) {
+                    b.carried.push(unit.clone());
+                }
+            }
+        }
+        None => a.budgets.push(BudgetWalked {
+            brace: brace.to_string(),
+            unit: unit.to_string(),
+            tried,
+            paid,
+            carried: carried.to_vec(),
+        }),
+    });
+}
+
+/// The values one node-id anchor, as written, read that are of a
+/// kind never an id (NOT_AN_ID; the user's ruling of 2026-11-28, of
+/// the eighth item of his sitting: "Agreed, warning, NOT_AN_ID"). An
+/// id is an integer, or a coordinate record's; the anchor stood on
+/// no node for these, as it did.
+pub(crate) struct NotAnId {
+    /// The anchor's expression as written.
+    expression: String,
+    count: usize,
+    /// The first of them, kind and value.
+    first: String,
+    /// What the first most likely meant, where its kind says.
+    meant: Meant,
+}
+
+/// What a value that is no id most likely meant.
+enum Meant {
+    /// A boolean: a negation in a group, doubled.
+    Negation,
+    Other,
+}
+
+impl NotAnId {
+    fn warning(&self) -> Diagnostic {
+        let NotAnId {
+            expression,
+            count,
+            first,
+            meant,
+        } = self;
+        let met = match count {
+            1 => format!(
+                "1 value it read is of a kind that is never an id ({first}), which names no \
+                 node"
+            ),
+            _ => format!(
+                "{count} values it read are of a kind that is never an id (the first: \
+                 {first}), which name no node"
+            ),
+        };
+        let meant = match meant {
+            Meant::Negation => {
+                "; a negation in a group is written '(!x)', and a group around it takes a \
+                 space after its first parenthesis, '( (!x) )'"
+            }
+            Meant::Other => "",
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_AN_ID,
+            format!("((!{expression}))"),
+            format!(
+                "'((!…))' is the node-id anchor, and {met}. An id is an integer or a \
+                 coordinate record{meant}"
+            ),
+        )
+    }
+}
+
+/// Values the anchor over `expression` read that are of a kind never
+/// an id (NOT_AN_ID): the run warns once for the anchor when it
+/// ends, counting them and showing the first.
+pub(crate) fn not_an_id(expression: &str, count: usize, first: &crate::value::Value) {
+    use crate::value::Value;
+    with_ambient(
+        |a| match a.no_id.iter_mut().find(|n| n.expression == expression) {
+            Some(n) => n.count += count,
+            None => a.no_id.push(NotAnId {
+                expression: expression.to_string(),
+                count,
+                first: crate::stdlib::functions::shown(first),
+                meant: match first {
+                    Value::Bool(_) => Meant::Negation,
+                    _ => Meant::Other,
+                },
+            }),
+        },
+    );
+}
+
+/// The values one read by name met that hold no field (NOT_A_RECORD;
+/// the user's ruling of 2026-11-28, of the fourth silent answer of
+/// his sitting: "OK."): a number, a text, a boolean, an instant, a
+/// period or a quantity, an item of a list among them. Each answers
+/// null, as it did. A null asks nothing and is not counted.
+pub(crate) struct NotARecord {
+    name: String,
+    count: usize,
+    /// The first of them, kind and value, as the warning shows it.
+    first: String,
+}
+
+impl NotARecord {
+    fn warning(&self) -> Diagnostic {
+        let NotARecord { name, count, first } = self;
+        let met = match count {
+            1 => format!("1 value read for the field is no record ({first}) and answers null"),
+            _ => format!(
+                "{count} values read for the field are no record (the first: {first}) and \
+                 answer null"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_RECORD,
+            format!(":{name}"),
+            format!(
+                "{met}; a record still serialized as text is decoded before the read ('| \
+                 decode(json) | :{name}')"
+            ),
+        )
+    }
+}
+
+/// A read by `name` of a value that is no record (NOT_A_RECORD): a
+/// scalar is tallied for the run's one line under the name; a null
+/// and any other kind ask nothing.
+pub(crate) fn field_of_no_record(name: &str, v: &crate::value::Value) {
+    use crate::value::Value;
+    if !matches!(
+        v,
+        Value::Int(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Bool(_)
+            | Value::Instant { .. }
+            | Value::Period { .. }
+            | Value::Quantity { .. }
+    ) {
+        return;
+    }
+    with_ambient(|a| match a.no_record.iter_mut().find(|r| r.name == name) {
+        Some(r) => r.count += 1,
+        None => a.no_record.push(NotARecord {
+            name: name.to_string(),
+            count: 1,
+            first: crate::stdlib::functions::shown(v),
+        }),
+    });
+}
+
+/// The pairs one comparison, as written, met that the rule of
+/// dimensions decided whatever the magnitudes (UNLIKE_DIMENSIONS; the
+/// user's ruling of 2026-11-28, to keep the answer and end its
+/// silence): a quantity against a quantity of another dimension, or
+/// against a bare number. No such pair is equal or ordered.
+pub(crate) struct UnlikeDimensions {
+    /// The comparison as written, the warning's site; or the
+    /// `correlate` command with its key.
+    spelling: String,
+    /// Whether these are a command's keys that found no label of
+    /// their dimension, where they are no comparison's pairs.
+    keys: bool,
+    /// Whether these are the cells a scalar's operation over a
+    /// structure left as they were (ruling 2026-11-29): the first
+    /// is then the cell and the scalar.
+    carried: bool,
+    count: usize,
+    /// The first pair: its two values as they print, and what each
+    /// is of, as the arithmetic refusal names it.
+    first: [String; 4],
+}
+
+impl UnlikeDimensions {
+    fn warning(&self) -> Diagnostic {
+        let UnlikeDimensions {
+            spelling,
+            keys,
+            carried,
+            count,
+            first: [a, b, of_a, of_b],
+        } = self;
+        if *carried {
+            let met = match count {
+                1 => format!(
+                    "1 cell is of another dimension than the scalar and was left as it is ({a} \
+                     beside {b}"
+                ),
+                _ => format!(
+                    "{count} cells are of another dimension than the scalar and were left as \
+                     they are (the first: {a} beside {b}"
+                ),
+            };
+            return Diagnostic::warning(
+                crate::diagnostic::UNLIKE_DIMENSIONS,
+                spelling.clone(),
+                format!("{met}, {of_a} and {of_b}); a sum or a difference meets one dimension"),
+            );
+        }
+        if *keys {
+            let met = match count {
+                1 => format!("1 key found no label of its dimension ({a} beside {b}"),
+                _ => format!(
+                    "{count} keys found no label of their dimension (the first: {a} beside {b}"
+                ),
+            };
+            return Diagnostic::warning(
+                crate::diagnostic::UNLIKE_DIMENSIONS,
+                spelling.clone(),
+                format!("{met}, {of_a} and {of_b}); no such pair is equal"),
+            );
+        }
+        let met = match count {
+            1 => format!("1 pair compared quantities of unlike dimensions ({a} against {b}"),
+            _ => format!(
+                "{count} pairs compared quantities of unlike dimensions (the first: {a} \
+                 against {b}"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::UNLIKE_DIMENSIONS,
+            spelling.clone(),
+            format!("{met}, {of_a} and {of_b}); no such pair is equal or ordered"),
         )
     }
 }
@@ -443,8 +1300,9 @@ pub(crate) struct LoneList {
     /// The command as `--expand` prints it, its pipe before it:
     /// `@| count`, `@| [1..2]`.
     command: String,
-    /// Whether it selects threads (a bracket) or is a command.
-    selects: bool,
+    /// What it is: a command, a bracket that selects threads, or a
+    /// command with no plain-pipe form.
+    read: LoneRead,
     /// How many times it was handed such a thread.
     count: usize,
     /// The first list's length and its opening, as the warning
@@ -453,11 +1311,26 @@ pub(crate) struct LoneList {
     first: String,
 }
 
+/// What was handed a lone list (LONE_LIST): the warning names the
+/// forms that read the list, and a command of a library that rides
+/// the aggregation pipe alone has no plain-pipe form to name. (The
+/// warning recommended `| sp:spearmanr`, which the engine refuses.
+/// The articles' review of 2026-11-26, A31.)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoneRead {
+    /// A command: `| f` reads the list.
+    Command,
+    /// A bracket: the bracket on the value reads the list.
+    Selection,
+    /// A command with no plain-pipe form: the spread alone.
+    SpreadOnly,
+}
+
 impl LoneList {
     fn warning(&self) -> Diagnostic {
         let LoneList {
             command,
-            selects,
+            read,
             count,
             items,
             first,
@@ -474,13 +1347,17 @@ impl LoneList {
         Diagnostic::warning(
             crate::diagnostic::LONE_LIST,
             "pipeline",
-            match *selects {
-                false => format!(
+            match *read {
+                LoneRead::Command => format!(
                     "'{command}' inside parentheses was handed {met} and read the thread, not \
                      the list's items; '| {bare}' reads the list, '| ... {command}' opens it \
                      into threads first"
                 ),
-                true => format!(
+                LoneRead::SpreadOnly => format!(
+                    "'{command}' inside parentheses was handed {met} and read the thread, not \
+                     the list's items; '| ... {command}' opens it into threads first"
+                ),
+                LoneRead::Selection => format!(
                     "'{command}' inside parentheses was handed {met} and selected among the \
                      threads, not the list's items; the bracket on the value reads the list \
                      ('v{bare}'), '| ... {command}' opens it into threads first"
@@ -493,13 +1370,150 @@ impl LoneList {
 /// How many items of a lone list its warning shows.
 const LONE_LIST_SHOWN: usize = 3;
 
+/// What a command whose input is a list met in place of one
+/// (NOT_A_LIST, the user's ruling of 2026-11-26): after the plain
+/// pipe, lone values or nodes, each read as a list of one (`= 5 |
+/// count` is 1, `/books/* | sort` sorts nothing); or, in the call
+/// form, a lone literal as its first operand, which the form takes
+/// for the input (`join("+")` is `("+" | join)`).
+pub(crate) struct NotAList {
+    /// The command as written: `count`, `join("+")`.
+    command: String,
+    /// The call form's spelling with the input first, where the
+    /// warning is the call form's: `join($_; "+")`.
+    input_first: Option<String>,
+    /// The named regula the lone values were read from, where they
+    /// were: `c` of `($.c | last)`.
+    regula: Option<String>,
+    count: usize,
+    /// The first of them: a value as written, a node's path.
+    first: String,
+}
+
+impl NotAList {
+    /// The call form's slip in one clause, for the refusal a run
+    /// ended with: the refusal names what the command lacked, and
+    /// the clause says where its operand went.
+    fn slip(&self) -> Option<String> {
+        self.input_first.as_ref().map(|spelled| {
+            format!(
+                "'{}' takes its first operand for its input: the input stands first, '{spelled}'",
+                self.command
+            )
+        })
+    }
+
+    fn warning(&self) -> Diagnostic {
+        let NotAList {
+            command,
+            input_first,
+            regula,
+            count,
+            first,
+        } = self;
+        let message = match (input_first, regula) {
+            (Some(spelled), _) => format!(
+                "'{command}' takes its first operand for its input, and {first} is no list: it \
+                 was read as a list of one; the input stands first, '{spelled}'"
+            ),
+            // The value was read from a regula: a push of one result
+            // holds the value itself and of several a list, so the
+            // command meets a list or not by the data's count. The
+            // cure is the list view where it is pushed, `@| @`, and
+            // neither of the two below (lang's finding of
+            // 2026-11-28).
+            (None, Some(name)) => {
+                let met = match count {
+                    1 => format!("one lone value ({first})"),
+                    _ => format!("{count} lone values (the first: {first})"),
+                };
+                format!(
+                    "'{command}' takes a list: read from '$.{name}' it met {met} and read each \
+                     as a list of one; a push of one result holds the value itself, and the \
+                     list view where it is pushed makes it a list whatever the count, \
+                     '.{name}(… @| @)'"
+                )
+            }
+            (None, None) => {
+                let met = match count {
+                    1 => format!("one lone value ({first})"),
+                    _ => format!("{count} lone values (the first: {first})"),
+                };
+                format!(
+                    "'{command}' takes a list: after the plain pipe it met {met} and read each \
+                     as a list of one; the threads together are read after the aggregation \
+                     pipe, '@| {command}', and a list is handed to it as the topic, '::tags | \
+                     {command}'"
+                )
+            }
+        };
+        Diagnostic::warning(crate::diagnostic::NOT_A_LIST, "pipeline", message)
+    }
+}
+
+/// A command whose input is a list met `first` in place of one: the
+/// run warns once for the command when it ends, counting the times.
+/// `input_first` is the call form's spelling with the input first,
+/// where the lone value is the call form's first operand; `regula`
+/// the named regula the value was read from, where it was.
+pub(crate) fn record_not_a_list(
+    command: impl FnOnce() -> String,
+    input_first: Option<String>,
+    regula: Option<String>,
+    first: impl FnOnce() -> String,
+) {
+    let command = command();
+    with_ambient(|a| {
+        match a
+            .not_lists
+            .iter_mut()
+            .find(|l| l.command == command && l.input_first == input_first && l.regula == regula)
+        {
+            Some(l) => l.count += 1,
+            None => a.not_lists.push(NotAList {
+                command,
+                input_first,
+                regula,
+                count: 1,
+                first: first(),
+            }),
+        }
+    });
+}
+
+/// The value the next list command meets was read from the regula
+/// `name` (`($.c | last)`, `last($.c)`): where it is a lone value,
+/// the command's warning names the list view at the push.
+pub(crate) fn lone_from_regula(name: &str) {
+    with_ambient(|a| a.lone_from = Some(name.to_string()));
+}
+
+/// The regula the value the next list command meets was read from,
+/// if it was read from one; asked once.
+pub(crate) fn take_lone_from() -> Option<String> {
+    with_ambient(|a| a.lone_from.take())
+}
+
+/// A call form's lone first operand was told of
+/// ([`record_not_a_list`] with its spelling): the command the form
+/// pipes it into meets that value next and says nothing more of it.
+pub(crate) fn call_form_told() {
+    with_ambient(|a| a.call_form_told = true);
+}
+
+/// Whether the value the next list command meets was told of by its
+/// call form; asked once.
+pub(crate) fn take_call_form_told() -> bool {
+    with_ambient(|a| std::mem::take(&mut a.call_form_told))
+}
+
 /// The command `command` (as `--expand` prints it) was handed one
 /// thread holding `list` inside a parenthesized pipeline: the run
 /// warns once for the command when it ends, counting the times and
 /// showing the first list's opening.
 pub(crate) fn record_lone_list(
     command: impl FnOnce() -> String,
-    selects: bool,
+    read: LoneRead,
     list: &[crate::value::Value],
 ) {
     let command = command();
@@ -524,7 +1538,7 @@ pub(crate) fn record_lone_list(
                 }
                 a.lone_lists.push(LoneList {
                     command,
-                    selects,
+                    read,
                     count: 1,
                     items: list.len(),
                     first: format!("@({})", first.join("; ")),
@@ -639,6 +1653,46 @@ impl Drop for AmbientGuard {
             let unconverted: Vec<Diagnostic> =
                 done.unconverted.iter().map(Unconverted::warning).collect();
             done.diagnostics.extend(unconverted);
+            // and one per type on a read for what did not read
+            let uncast: Vec<Diagnostic> = done.uncast.iter().map(Uncast::warning).collect();
+            done.diagnostics.extend(uncast);
+            // and one per sum of two texts that may have meant to
+            // join them
+            let texts_added: Vec<Diagnostic> =
+                done.texts_added.iter().map(TextsAdded::warning).collect();
+            done.diagnostics.extend(texts_added);
+            // and one per step or `graft` for the texts its notation
+            // does not read
+            let unread: Vec<Diagnostic> = done
+                .not_in_notation
+                .iter()
+                .map(NotInNotation::warning)
+                .collect();
+            done.diagnostics.extend(unread);
+            // and one per keyed command for the numbers it took as
+            // texts
+            let as_texts: Vec<Diagnostic> = done.as_texts.iter().map(AsTexts::warning).collect();
+            done.diagnostics.extend(as_texts);
+            // and one per comparison for the pairs the rule of
+            // dimensions decided
+            let unlike: Vec<Diagnostic> =
+                done.unlike.iter().map(UnlikeDimensions::warning).collect();
+            done.diagnostics.extend(unlike);
+            // and one per name for the scalars read for a field
+            let no_record: Vec<Diagnostic> =
+                done.no_record.iter().map(NotARecord::warning).collect();
+            done.diagnostics.extend(no_record);
+            // and one per anchor for the values that are no id
+            let no_id: Vec<Diagnostic> = done.no_id.iter().map(NotAnId::warning).collect();
+            done.diagnostics.extend(no_id);
+            // and one per budget none of whose legs carried a weight
+            // of its dimension
+            let no_weight: Vec<Diagnostic> = done
+                .budgets
+                .iter()
+                .filter_map(BudgetWalked::warning)
+                .collect();
+            done.diagnostics.extend(no_weight);
             let unprojected: Vec<Diagnostic> =
                 done.unprojected.iter().map(Unprojected::warning).collect();
             done.diagnostics.extend(unprojected);
@@ -648,6 +1702,18 @@ impl Drop for AmbientGuard {
                 .map(SkippedLists::warning)
                 .collect();
             done.diagnostics.extend(skipped);
+            // a label that goes the other way than a step asked,
+            // where that step walked no edge in the whole run
+            for (step, line) in std::mem::take(&mut done.label_other_way) {
+                if !done.label_hits.contains(&step)
+                    && !done
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == line.code && d.message == line.message)
+                {
+                    done.diagnostics.push(line);
+                }
+            }
             // the verdict of the flag predicates: a name nothing
             // asked has is told of, container by container; one that
             // something has was the question the test put
@@ -672,6 +1738,25 @@ impl Drop for AmbientGuard {
                 let lone: Vec<Diagnostic> = done.lone_lists.iter().map(LoneList::warning).collect();
                 done.diagnostics.extend(lone);
             }
+            // the lone values a list command met, where the run
+            // answered. Where it refused, a call form's slip goes
+            // with the refusal: the command was refused for what it
+            // was left with (`percentile(50)`: "percentile takes a
+            // number from 0 to 100"), and the clause says where its
+            // operand went.
+            match done.refusal.as_mut() {
+                None => {
+                    let not_lists: Vec<Diagnostic> =
+                        done.not_lists.iter().map(NotAList::warning).collect();
+                    done.diagnostics.extend(not_lists);
+                }
+                Some(refusal) => {
+                    if let Some(slip) = done.not_lists.iter().find_map(NotAList::slip) {
+                        refusal.message.push_str("; ");
+                        refusal.message.push_str(&slip);
+                    }
+                }
+            }
             // the verdict of the field reads: a name no record read
             // under it has, one warning each, after the answers; a
             // run that refused has its error to tell
@@ -682,6 +1767,27 @@ impl Drop for AmbientGuard {
                     .filter(|f| !f.found)
                     .map(FieldRead::warning)
                     .collect();
+                done.diagnostics.extend(unknown);
+            }
+            // the verdict of the property reads on sources that
+            // declare nothing: a name no node read under it has, one
+            // warning each; a run that refused has its error to tell
+            let properties = std::mem::take(&mut done.properties);
+            if done.refusal.is_none() {
+                let unknown: Vec<Diagnostic> = properties
+                    .iter()
+                    .filter(|p| p.missed > 0 && !p.found)
+                    .map(PropertyRead::warning)
+                    .collect();
+                done.diagnostics.extend(unknown);
+            }
+            // the names read under the triple colon that are no
+            // descriptor of the value they were read on, one warning
+            // each; a run that refused has its error to tell
+            let descriptors = std::mem::take(&mut done.descriptors);
+            if done.refusal.is_none() {
+                let unknown: Vec<Diagnostic> =
+                    descriptors.iter().map(DescriptorRead::warning).collect();
                 done.diagnostics.extend(unknown);
             }
             FINISHED.with(|f| *f.borrow_mut() = done);
@@ -780,6 +1886,46 @@ pub(crate) fn with_presence<R>(f: impl FnOnce() -> R) -> R {
     with_ambient(|a| a.presence = a.presence.saturating_sub(1));
     out
 }
+/// Run `f` as a read whose absence the query answers for itself
+/// (ruling 2026-11-25): the left of `a ?? b`, the hole of
+/// `${a:-b}`. On a source that declares nothing a node that lacks
+/// a property read there is no evidence of a slip, an optional key
+/// being one that every node read may lack: `::mentor ?? "none"`
+/// over members none of whom has a mentor is quiet (it warned, and
+/// under `--fail-on-warning` had no quiet spelling). A declared
+/// surface still tells of a name it lacks, and a flag predicate,
+/// `[::name]`, is evidence as any other read is.
+pub(crate) fn with_default<R>(f: impl FnOnce() -> R) -> R {
+    with_ambient(|a| a.defaulted += 1);
+    let out = f();
+    with_ambient(|a| a.defaulted = a.defaulted.saturating_sub(1));
+    out
+}
+/// Whether the run stands in a read the query gives a default for.
+pub(crate) fn under_default() -> bool {
+    with_ambient(|a| a.defaulted > 0)
+}
+/// A reduction left regulae behind: its threads held them under
+/// `names` and did not share them (a name with one value on every
+/// thread goes on, spec: the aggregation pipe), so the one thread
+/// after it does not hold them. Kept for the reason a read of one
+/// gives ([`regula_unshared`]); bounded, a run names few regulae.
+pub(crate) fn regulae_unshared(names: impl Iterator<Item = String>) {
+    with_ambient(|a| {
+        for n in names {
+            if a.unshared.len() >= 64 {
+                break;
+            }
+            if !a.unshared.contains(&n) {
+                a.unshared.push(n);
+            }
+        }
+    });
+}
+/// Whether a reduction of this run left a regula under `name` behind.
+pub(crate) fn regula_unshared(name: &str) -> bool {
+    with_ambient(|a| a.unshared.iter().any(|n| n == name))
+}
 /// Whether the run stands in a flag predicate.
 pub(crate) fn in_presence() -> bool {
     with_ambient(|a| a.presence > 0)
@@ -813,6 +1959,107 @@ pub(crate) fn presence_found(name: &str) {
         match a.tested.iter_mut().find(|t| t.name == name) {
             Some(t) => t.found = true,
             None => a.tested(name).found = true,
+        }
+    });
+}
+/// A node read under `name` has the property: whatever lacks it in
+/// this run, the name is no mistake ([`PropertyRead`]).
+pub(crate) fn property_found(name: &str) {
+    with_ambient(|a| {
+        // the common case first: the name already found, which
+        // has nothing left to do (it made a new set of the nodes
+        // seen and dropped the old one on every read that found a
+        // value: the release candidate's timings, 2026-11-30)
+        match a.properties.iter_mut().find(|p| p.name == name) {
+            Some(p) if p.found => {}
+            Some(p) => {
+                p.found = true;
+                p.seen = Default::default();
+            }
+            None => a.properties.push(PropertyRead {
+                name: name.to_string(),
+                found: true,
+                ..PropertyRead::default()
+            }),
+        }
+    });
+}
+/// Whether the run has yet to meet a node that has `name`: asked
+/// where a node of a source that declares nothing reads it absent,
+/// before the node is looked at more closely.
+pub(crate) fn property_undecided(name: &str) -> bool {
+    with_ambient(|a| !a.properties.iter().any(|p| p.name == name && p.found))
+}
+/// The node `node` of a source that declares nothing lacks `name`
+/// ([`PropertyRead`]): counted the first time it is read so, and
+/// not again. Whether the warning still wants the names this node
+/// does have: the first few nodes give theirs ([`property_sample`];
+/// asked apart, since listing them is the adapter's and may raise a
+/// diagnostic of its own).
+pub(crate) fn property_missed(name: &str, node: u64) -> bool {
+    with_ambient(|a| {
+        let i = match a.properties.iter().position(|p| p.name == name) {
+            Some(i) => i,
+            None => {
+                a.properties.push(PropertyRead {
+                    name: name.to_string(),
+                    ..PropertyRead::default()
+                });
+                a.properties.len() - 1
+            }
+        };
+        let p = &mut a.properties[i];
+        if p.found || !p.seen.insert(node) {
+            return false;
+        }
+        p.missed += 1;
+        let wanted = p.sampled < PropertyRead::SAMPLED;
+        if wanted {
+            p.sampled += 1;
+        }
+        wanted
+    })
+}
+/// The properties of a node that lacks `name`, for the warning.
+pub(crate) fn property_sample(name: &str, there: Vec<String>) {
+    with_ambient(|a| {
+        let Some(p) = a.properties.iter_mut().find(|p| p.name == name) else {
+            return;
+        };
+        for k in there {
+            if p.there.len() >= PropertyRead::HELD {
+                break;
+            }
+            if !p.there.contains(&k) {
+                p.there.push(k);
+            }
+        }
+    });
+}
+/// Tally a triple-colon read of `name` on a value of `kind` ("a
+/// record", "a table", "a list of records") that has no such
+/// descriptor: the answer is null, and the run tells of the name once
+/// when it ends ([`DescriptorRead`]). Quiet where the query answers
+/// for the absence itself, `:::size ?? 0`, as a property read under
+/// a default is.
+pub(crate) fn descriptor_missed(name: &str, kind: &'static str) {
+    if under_default() {
+        return;
+    }
+    with_ambient(|a| {
+        let i = match a.descriptors.iter().position(|d| d.name == name) {
+            Some(i) => i,
+            None => {
+                a.descriptors.push(DescriptorRead {
+                    name: name.to_string(),
+                    ..DescriptorRead::default()
+                });
+                a.descriptors.len() - 1
+            }
+        };
+        let d = &mut a.descriptors[i];
+        if !d.on.contains(&kind) {
+            d.on.push(kind);
         }
     });
 }
@@ -877,6 +2124,23 @@ pub fn record_diagnostic(d: Diagnostic) {
     with_ambient(|a| a.diagnostics.push(d));
 }
 
+/// Raise a warning that is told once however many times its command
+/// runs (a command inside parentheses runs once a thread): a
+/// diagnostic of the same code and the same message is already
+/// there. The message names the command as written, so two commands
+/// are two messages.
+pub(crate) fn record_diagnostic_once(d: Diagnostic) {
+    with_ambient(|a| {
+        if !a
+            .diagnostics
+            .iter()
+            .any(|k| k.code == d.code && k.message == d.message)
+        {
+            a.diagnostics.push(d);
+        }
+    });
+}
+
 /// Mark the run of commands started next as standing on a cell of a
 /// structure (`map`'s body on a cell of a table, an item of a list,
 /// a field of a record) or, with `false`, on a lone value (its body
@@ -918,7 +2182,14 @@ pub(crate) fn in_cells() -> bool {
 /// answer is null, and the run warns once for the command when it
 /// ends, counting them and showing the first.
 pub(crate) fn record_untaken(command: &str, takes: &'static str, first: impl FnOnce() -> String) {
-    record_not_taken(command, takes, false, first);
+    record_not_taken(command, takes, false, false, first);
+}
+
+/// A value the reducer `command` left out as no number: the answer
+/// is of the rest, and the run warns once for the command when it
+/// ends, counting them and showing the first.
+pub(crate) fn record_left_out(command: &str, takes: &'static str, first: impl FnOnce() -> String) {
+    record_not_taken(command, takes, false, true, first);
 }
 
 /// A number the numeric command `command` takes the kind of and not
@@ -926,28 +2197,352 @@ pub(crate) fn record_untaken(command: &str, takes: &'static str, first: impl FnO
 /// and the run warns once for the command, in the words of a value
 /// outside what it takes, counting them and showing the first.
 pub(crate) fn record_outside(command: &str, takes: &'static str, first: impl FnOnce() -> String) {
-    record_not_taken(command, takes, true, first);
+    record_not_taken(command, takes, true, false, first);
 }
 
 fn record_not_taken(
     command: &str,
     takes: &'static str,
     outside: bool,
+    left_out: bool,
     first: impl FnOnce() -> String,
 ) {
     with_ambient(|a| {
         match a
             .untaken
             .iter_mut()
-            .find(|u| u.command == command && u.outside == outside)
+            .find(|u| u.command == command && u.outside == outside && u.left_out == left_out)
         {
             Some(u) => u.count += 1,
             None => a.untaken.push(Untaken {
                 command: command.to_string(),
                 takes,
                 outside,
+                left_out,
                 count: 1,
                 first: first(),
+            }),
+        }
+    });
+}
+
+/// Pairs the comparison written `spelling` met that the rule of
+/// dimensions decided (UNLIKE_DIMENSIONS): the answer is what it
+/// was, and the run warns once for the spelling when it ends,
+/// counting them and showing the first.
+/// Whether the comparison at `site` has its line already: its first
+/// pair is in hand, and the pairs after it are only counted.
+pub(crate) fn unlike_told_at(site: usize) -> bool {
+    site != 0 && with_ambient(|a| a.unlike_at.contains_key(&site))
+}
+
+/// [`record_unlike`] for the comparison at `site`: the line is
+/// written once, and every later telling adds its count. (The
+/// comparison was printed back and looked up by its text for every
+/// pair, and the pair's two values with it: a column of 300k pairs
+/// told took half as long again as one that told nothing.)
+pub(crate) fn record_unlike_at(
+    site: usize,
+    written: impl FnOnce() -> String,
+    count: usize,
+    first: Option<[String; 4]>,
+) {
+    let known = with_ambient(|a| match a.unlike_at.get(&site) {
+        Some(&at) if site != 0 => {
+            a.unlike[at].count += count;
+            true
+        }
+        _ => false,
+    });
+    if known {
+        return;
+    }
+    let Some(first) = first else {
+        return;
+    };
+    let written = written();
+    record_unlike(&written, count, first);
+    if site != 0 {
+        with_ambient(|a| {
+            if let Some(at) = a
+                .unlike
+                .iter()
+                .position(|u| !u.keys && !u.carried && u.spelling == written)
+            {
+                a.unlike_at.insert(site, at);
+            }
+        });
+    }
+}
+
+pub(crate) fn record_unlike(spelling: &str, count: usize, first: [String; 4]) {
+    with_ambient(|a| {
+        match a
+            .unlike
+            .iter_mut()
+            .find(|u| !u.keys && !u.carried && u.spelling == spelling)
+        {
+            Some(u) => u.count += count,
+            None => a.unlike.push(UnlikeDimensions {
+                spelling: spelling.to_string(),
+                keys: false,
+                carried: false,
+                count,
+                first,
+            }),
+        }
+    });
+}
+
+/// Cells that one scalar's operation over a structure left as they
+/// were for their dimension (UNLIKE_DIMENSIONS; the user's ruling of
+/// 2026-11-29: "Just make sure that warnings are issued whenever
+/// there is such a carry-over"): the answer holds them unchanged, and
+/// the run warns once for the operation as written.
+pub(crate) fn record_carried(spelling: &str, count: usize, first: [String; 4]) {
+    with_ambient(|a| {
+        match a
+            .unlike
+            .iter_mut()
+            .find(|u| u.carried && u.spelling == spelling)
+        {
+            Some(u) => u.count += count,
+            None => a.unlike.push(UnlikeDimensions {
+                spelling: spelling.to_string(),
+                keys: false,
+                carried: true,
+                count,
+                first,
+            }),
+        }
+    });
+}
+
+/// Keys of the `correlate` command written `command` that matched
+/// nothing because no label is of their dimension
+/// (UNLIKE_DIMENSIONS): the answer is what it was, and the run warns
+/// once for the command when it ends, counting them and showing the
+/// first beside a label.
+pub(crate) fn record_unlike_keys(command: &str, count: usize, first: [String; 4]) {
+    with_ambient(|a| {
+        match a
+            .unlike
+            .iter_mut()
+            .find(|u| u.keys && u.spelling == command)
+        {
+            Some(u) => u.count += count,
+            None => a.unlike.push(UnlikeDimensions {
+                spelling: command.to_string(),
+                keys: true,
+                carried: false,
+                count,
+                first,
+            }),
+        }
+    });
+}
+
+/// Two texts the sum written `spelling` stood between where a
+/// joining may have been meant (TEXTS_ADDED): the run warns once for
+/// the spelling when it ends, counting them and showing the first.
+pub(crate) fn record_texts_added(
+    spelling: impl FnOnce() -> String,
+    first: impl FnOnce() -> (String, String),
+) {
+    with_ambient(|a| {
+        let spelling = spelling();
+        match a.texts_added.iter_mut().find(|t| t.spelling == spelling) {
+            Some(t) => t.count += 1,
+            None => a.texts_added.push(TextsAdded {
+                spelling,
+                count: 1,
+                first: first(),
+            }),
+        }
+    });
+}
+
+/// Texts that write numbers the command written `command` compared
+/// as texts (NUMBERS_AS_TEXT): `count` of them, the first pair shown.
+/// The run warns once for the command when it ends.
+///
+/// `compared` is set for a COMPARISON, which tells of pairs: the read
+/// on its left as written, where it is one.
+///
+/// (Below: the count of the pairs a comparison at `site` read to no
+/// purpose in this run, and the two notes that keep it.)
+///
+/// `None` once the comparison has met a trap: it reads every pair
+/// from then on and keeps no count of the others.
+/// Whether this is the run's first look at `site`, a place of the
+/// query by its address: a telling made once for a place asks
+/// before it builds its words, so a row costs it one lookup.
+pub(crate) fn first_look(site: usize) -> bool {
+    with_ambient(|a| a.looked_at.insert(site))
+}
+
+pub(crate) fn fruitless_looks(site: usize) -> Option<u32> {
+    with_ambient(|a| match a.fruitless.get(&site) {
+        Some(&u32::MAX) => None,
+        Some(&n) => Some(n),
+        None => Some(0),
+    })
+}
+
+/// How many unit texts the tally remembers the reading of.
+const WRITTEN_MEMO: usize = 8192;
+
+/// What a text of a known shape writes ([`crate::value::written_as`]),
+/// remembered for a unit text or a span: the tally of a comparison
+/// reads the same few spellings on row after row.
+pub(crate) fn written_remembered(
+    s: &str,
+    shape: crate::value::Shape,
+) -> Option<(f64, crate::value::Written)> {
+    use std::hash::{Hash, Hasher};
+    if matches!(shape, crate::value::Shape::Number | crate::value::Shape::No) {
+        return crate::value::written_as(s, shape);
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut hasher);
+    let key = hasher.finish();
+    if let Some(known) = with_ambient(|a| a.written.get(&key).cloned()) {
+        return known;
+    }
+    let read = crate::value::written_as(s, shape);
+    with_ambient(|a| {
+        if a.written.len() < WRITTEN_MEMO {
+            a.written.insert(key, read.clone());
+        }
+    });
+    read
+}
+
+/// The pairs one comparison at `site` judged as texts
+/// ([`record_as_texts`]), found by its place where it has told
+/// before: the comparison is spelled out once, for its first pair,
+/// and not on every row after it.
+pub(crate) fn record_texts_compared(
+    site: usize,
+    written: impl FnOnce() -> String,
+    ordered: bool,
+    count: usize,
+    first: (String, String),
+    wrote: crate::value::Wrote,
+    read: impl FnOnce() -> Option<String>,
+) {
+    let known = with_ambient(|a| match a.texts_at.get(&site) {
+        Some(&at) if site != 0 => {
+            let t = &mut a.as_texts[at];
+            t.count += count;
+            t.wrote = t.wrote.and(wrote);
+            true
+        }
+        _ => false,
+    });
+    if known {
+        return;
+    }
+    let written = written();
+    record_as_texts(&written, ordered, count, first, wrote, Some(read()));
+    if site != 0 {
+        with_ambient(|a| {
+            if let Some(at) = a.as_texts.iter().position(|t| t.command == written) {
+                a.texts_at.insert(site, at);
+            }
+        });
+    }
+}
+
+/// A pair read at `site` held no trap.
+pub(crate) fn looked_fruitlessly(site: usize) {
+    with_ambient(|a| {
+        let n = a.fruitless.entry(site).or_insert(0);
+        if *n != u32::MAX {
+            *n += 1;
+        }
+    });
+}
+
+/// A pair read at `site` was the trap: every pair is read from here
+/// on, so that the count told is the count.
+pub(crate) fn looked_fruitfully(site: usize) {
+    with_ambient(|a| {
+        a.fruitless.insert(site, u32::MAX);
+    });
+}
+
+/// The values that write numbers one command ordered or told apart
+/// as texts, or the pairs one comparison did (NUMBERS_AS_TEXT).
+pub(crate) fn record_as_texts(
+    command: &str,
+    ordered: bool,
+    count: usize,
+    first: (String, String),
+    wrote: crate::value::Wrote,
+    compared: Option<Option<String>>,
+) {
+    with_ambient(
+        |a| match a.as_texts.iter_mut().find(|t| t.command == command) {
+            Some(t) => {
+                t.count += count;
+                t.wrote = t.wrote.and(wrote);
+            }
+            None => a.as_texts.push(AsTexts {
+                command: command.to_string(),
+                ordered,
+                count,
+                first,
+                wrote,
+                compared,
+            }),
+        },
+    );
+}
+
+/// A value that did not read under the type `word` on the read (or
+/// the model's property) written `spelling` (NOT_OF_TYPE): the
+/// answer is null, and the run warns once for the spelling when it
+/// ends, counting them and showing the first.
+pub fn record_uncast(spelling: &str, word: &str, first: impl FnOnce() -> String) {
+    with_ambient(
+        |a| match a.uncast.iter_mut().find(|u| u.spelling == spelling) {
+            Some(u) => u.count += 1,
+            None => a.uncast.push(Uncast {
+                spelling: spelling.to_string(),
+                word: word.to_string(),
+                count: 1,
+                first: first(),
+            }),
+        },
+    );
+}
+
+/// A text that is not written in the notation `notation`, asked of
+/// it by the step or the command written `spelling`
+/// (NOT_IN_NOTATION): the step matches nothing there and the command
+/// answers null, and the run warns once for the spelling when it
+/// ends, counting such texts and showing the first. A step names
+/// the leaf, `at`, so that one leaf is counted once.
+pub(crate) fn record_not_in_notation(spelling: &str, notation: &str, at: Option<u64>, text: &str) {
+    with_ambient(|a| {
+        match a
+            .not_in_notation
+            .iter_mut()
+            .find(|u| u.spelling == spelling)
+        {
+            Some(u) => {
+                if at.is_none_or(|n| u.seen.insert(n)) {
+                    u.count += 1;
+                }
+            }
+            None => a.not_in_notation.push(NotInNotation {
+                spelling: spelling.to_string(),
+                notation: notation.to_string(),
+                step: at.is_some(),
+                seen: at.into_iter().collect(),
+                count: 1,
+                first: text_shown(text),
             }),
         }
     });
@@ -1030,6 +2625,44 @@ pub(crate) fn surface_ask(container: u64, name: &str, label: bool) {
     });
 }
 
+/// A link step walked an edge under the label it names: the step
+/// by its place and its way. One comparison where the step is taken
+/// from node after node.
+pub(crate) fn label_hit(step: usize, way: u8) {
+    with_ambient(|a| {
+        if a.last_label_hit != (step, way) {
+            a.last_label_hit = (step, way);
+            a.label_hits.insert((step, way));
+        }
+    });
+}
+
+/// Whether `step` already asked `container` which way its label
+/// goes; and the record that it did.
+pub(crate) fn label_way_asked(container: u64, step: usize, way: u8) -> bool {
+    with_ambient(|a| a.label_ways_asked.contains(&(container, step, way)))
+}
+
+pub(crate) fn label_way_ask(container: u64, step: usize, way: u8) {
+    with_ambient(|a| {
+        a.label_ways_asked.insert((container, step, way));
+    });
+}
+
+/// A label a container bears only the other way than `step` asked:
+/// kept for the run's end ([`Ambient::label_other_way`]).
+pub(crate) fn label_other_way(step: usize, way: u8, line: Diagnostic) {
+    with_ambient(|a| {
+        if !a
+            .label_other_way
+            .iter()
+            .any(|(k, d)| *k == (step, way) && d.message == line.message)
+        {
+            a.label_other_way.push(((step, way), line));
+        }
+    });
+}
+
 /// Raise a warning beside the answer from an adapter, once per run
 /// for one text: what a read could not answer the way it was asked,
 /// where the run goes on (a refusal ends it: [`record_refusal`]).
@@ -1099,6 +2732,28 @@ pub fn record_debug(code: &str, site: impl Into<String>, message: impl FnOnce() 
 /// feature is off): nothing is raised.
 #[cfg(not(feature = "debug-diagnostics"))]
 pub fn record_debug(_code: &str, _site: impl Into<String>, _message: impl FnOnce() -> String) {}
+
+/// The digits of a closing `@| pretty` a tool draws, read where the
+/// command ran: an option written as an expression has its value
+/// only there.
+pub(crate) fn note_closing_precision(digits: usize) {
+    with_ambient(|a| a.closing_precision = Some(digits));
+}
+
+/// Take what [`note_closing_precision`] left in the last run.
+pub(crate) fn take_closing_precision() -> Option<usize> {
+    FINISHED.with(|f| f.borrow_mut().closing_precision.take())
+}
+
+/// Run `f`, a walk beside the run that has just ended (the probe
+/// of a note about it), and keep the ended run's record as it was:
+/// what `f` raises, warns of or refuses is its own and is dropped.
+pub(crate) fn beside_the_finished_run<R>(f: impl FnOnce() -> R) -> R {
+    let kept = FINISHED.with(|fin| std::mem::take(&mut *fin.borrow_mut()));
+    let result = f();
+    FINISHED.with(|fin| *fin.borrow_mut() = kept);
+    result
+}
 
 /// Take the warnings and infos the last run raised.
 pub fn take_diagnostics() -> Vec<Diagnostic> {

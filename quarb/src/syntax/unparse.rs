@@ -37,6 +37,25 @@ pub fn unparse(query: &Query) -> String {
         }
         return out;
     }
+    // A body that is one read from the node it stands on, with the
+    // commands after it: `.a(::age<int>)`, `.a(::age<int> | abs)`.
+    // The trait glued to a projection is parsed to the read of the
+    // projection over the pipe, on a path that walks nowhere; the
+    // read's own pipe is then the body's opening and is not written
+    // (it printed `.a( | ::age<int>)`, which is no body).
+    if let [branch] = query.branches.as_slice()
+        && branch.steps.is_empty()
+        && branch.projection.is_none()
+        && branch.fields.is_empty()
+        && matches!(branch.anchor, crate::syntax::ast::Anchor::Current)
+        && query.correlations.is_empty()
+        && matches!(
+            query.pipeline.first(),
+            Some(Command::Expr(Operand::Typed { .. }))
+        )
+    {
+        return headless(&query.pipeline);
+    }
     // `session(--pretty=always) | …` — the session command heads the
     // query on the root (draft 166), its words bare
     if let [branch] = query.branches.as_slice()
@@ -128,7 +147,7 @@ pub(crate) fn branch(b: &Branch) -> String {
         out.push_str(&anchor(&b.anchor));
     }
     for e in &b.steps {
-        out.push_str(&elem(e));
+        glue(&mut out, &elem(e));
     }
     if let Some(p) = &b.projection {
         out.push_str(&projection(p));
@@ -211,15 +230,39 @@ fn anchor(a: &crate::syntax::ast::Anchor) -> String {
         // Double parentheses are the node side.
         // `$$.name` / `$$.N` / `$$.` — the marks, node-side; the
         // rounded spellings are the double-paren anchors.
-        Anchor::Mark(m) => format!("$$.{m}"),
+        // (the name as its binder prints it: a fresh one as `m·1`,
+        // a private one awaiting its fresh name with its sigil)
+        Anchor::Mark(m) => format!("$$.{}", push_name(m)),
         Anchor::MarkIndex(n) => format!("$$.{n}"),
         Anchor::MarkTop => "$$.".to_string(),
         Anchor::MarkBack(n) => format!("$$.-{n}"),
         Anchor::MarksAll => "((@))".to_string(),
-        Anchor::MarksNamed(m) => format!("((@{m}))"),
+        Anchor::MarksNamed(m) => format!("((@{}))", push_name(m)),
         Anchor::EdgeEnd(end) => format!("$-:{}", end.name()),
         Anchor::Id(op) => format!("((!{}))", operand(op)),
     }
+}
+
+/// Append a path element's text to the run before it. A step up
+/// with no name before another step up keeps its wildcard, `\*\`:
+/// glued, two parent steps read back as the ancestor axis, another
+/// query (`/../..` and `\*\*` printed `\\`, which answers every
+/// ancestor: lang's finding of 2026-11-28). A lone one stays the
+/// bare axis, the canonical spelling.
+pub(crate) fn glue(out: &mut String, text: &str) {
+    if out.ends_with('\\') && text.starts_with('\\') {
+        out.push('*');
+    }
+    out.push_str(text);
+}
+
+/// A run of path elements as written ([`glue`]).
+pub(crate) fn elems(es: &[PathElem]) -> String {
+    let mut out = String::new();
+    for e in es {
+        glue(&mut out, &elem(e));
+    }
+    out
 }
 
 pub(crate) fn elem(e: &PathElem) -> String {
@@ -250,11 +293,7 @@ pub(crate) fn elem(e: &PathElem) -> String {
 /// alternative spells its nav-ops, `{2,2}` reprints as `{2}`, and
 /// the open-ended forms reprint as `+` / `*`.
 pub(crate) fn group(g: &Group) -> String {
-    let alts: Vec<String> = g
-        .alts
-        .iter()
-        .map(|alt| alt.iter().map(elem).collect())
-        .collect();
+    let alts: Vec<String> = g.alts.iter().map(|alt| elems(alt)).collect();
     // A count before a further brace prints as its brace: `{1}`
     // printed as nothing and `{1;}` as `+`, so `(->x){1}{;5_km}`,
     // one step within five kilometres, came back as any number of
@@ -338,6 +377,8 @@ pub(crate) fn step(s: &Step) -> String {
         Axis::Descendant(Reach::Proximal) => out.push_str("//?"),
         Axis::Descendant(Reach::Distal) => out.push_str("//!"),
         Axis::Universal => out.push_str("*//"),
+        // (`^\`: the anchor before it prints the `^`)
+        Axis::Metadata => out.push('\\'),
         Axis::Parent => out.push('\\'),
         Axis::Ancestor(Reach::All) => out.push_str("\\\\"),
         Axis::Ancestor(Reach::Proximal) => out.push_str("\\\\?"),
@@ -379,7 +420,7 @@ pub(crate) fn step(s: &Step) -> String {
                 out.push('(');
                 if let Some(sp) = scope {
                     for e in &sp.0 {
-                        out.push_str(&elem(e));
+                        glue(&mut out, &elem(e));
                     }
                 }
                 match property {
@@ -404,7 +445,7 @@ pub(crate) fn step(s: &Step) -> String {
             out.push_str("=>(");
             if let Some(sp) = scope {
                 for e in &sp.0 {
-                    out.push_str(&elem(e));
+                    glue(&mut out, &elem(e));
                 }
             }
             out.push_str("::");
@@ -698,10 +739,15 @@ pub(crate) fn pred_expr(e: &PredExpr) -> String {
             };
             format!("{left} && {}", pred_term(b))
         }
-        // `!` binds tightest: a negated comparison or connective
-        // prints with its parentheses so the text re-parses as
-        // written (`.not. ::x > 1` is `!(::x > 1)`).
+        // `!` binds tightest, to the atom after it: a negated
+        // comparison or connective prints with its parentheses so
+        // the text re-parses as written, and so does negated
+        // arithmetic (`!(::n + 1)`: printed bare, `!::n + 1` reads
+        // as the negation of `::n`, with one added).
         PredExpr::Not(a) => match a.as_ref() {
+            PredExpr::Truthy(Operand::Arith { .. } | Operand::Concat { .. }) => {
+                format!("!{}", parens(&pred_expr(a)))
+            }
             PredExpr::Truthy(_) | PredExpr::Not(_) => format!("!{}", pred_expr(a)),
             _ => format!("!{}", parens(&pred_expr(a))),
         },
@@ -792,6 +838,10 @@ fn parens(inner: &str) -> String {
 fn needs_gap(inner: &str) -> bool {
     (inner.starts_with(':') && !inner.starts_with("::"))
         || (inner.starts_with(';') && !inner.starts_with(";;"))
+        // a group that opens with a negated group: `((!` opens the
+        // node-id anchor (`[( (!::x) ?? true)]` printed without the
+        // space did not read back)
+        || inner.starts_with("(!")
 }
 
 /// `#(--width=3)` / `#(--header=@(a; b; c))` — the reshape's
@@ -906,7 +956,9 @@ fn operand_in(o: &Operand) -> String {
             if !universal_head(a, steps) {
                 out.push_str(&anchor(a));
             }
-            out.extend(steps.iter().map(elem));
+            for e in steps {
+                glue(&mut out, &elem(e));
+            }
             if let Some(p) = p {
                 out.push_str(&projection(p));
             }
@@ -957,11 +1009,11 @@ fn operand_in(o: &Operand) -> String {
             projection: read,
         } => format!("{}{}", held(base, POSTFIX), projection(read)),
         Operand::Spread(inner) => format!("{}...", held(inner, POSTFIX)),
-        // `v&$.f`, `v&$.f!`, `v&$.f#` — the glued recall
+        // `v&$.f`, `v&$.f!`, `v&$.f!!` — the glued recall
         Operand::Apply { base, reg: r, shot } => {
             let b = held(base, POSTFIX);
             let suffix = match shot {
-                Some(true) => "#",
+                Some(true) => "!!",
                 Some(false) => "!",
                 None => "",
             };
@@ -970,6 +1022,18 @@ fn operand_in(o: &Operand) -> String {
         Operand::Projected { base, shape } => {
             let b = held(base, POSTFIX);
             match shape {
+                // a key held after two or three colons: a regula and
+                // an interpolated name stand as written, anything
+                // else in its parentheses
+                crate::syntax::ast::ProjShape::Key { level, key } => {
+                    let colons = if *level == 2 { "::" } else { ":::" };
+                    match &**key {
+                        Operand::Recall(_) | Operand::Interp(_) => {
+                            format!("{b}{colons}{}", operand(key))
+                        }
+                        other => format!("{b}{colons}({})", operand(other)),
+                    }
+                }
                 crate::syntax::ast::ProjShape::Value(v) => match &**v {
                     Operand::List(_) | Operand::Recall(_) => format!("{b}:{}", operand(v)),
                     // the record shape prints as the constructor it
@@ -1019,7 +1083,13 @@ fn operand_in(o: &Operand) -> String {
             }
         }
         Operand::Neg(inner) => format!("- {}", held(inner, UNARY)),
+        // a deprecated doubled form is written as the operand it
+        // reads; the braces around it choose the form
+        Operand::Doubled { inner, .. } => operand(inner),
+        // the bare negation before an operator, as it was written
+        Operand::Not(inner, _) => format!("!{}", held(inner, UNARY)),
         Operand::Gathered(inner) => operand(inner),
+        Operand::Deref(inner) => format!("&{}", operand(inner)),
         Operand::Group(e) => parens(&pred_expr(e)),
         Operand::Recall(r) => reg(r),
         Operand::Topic => "$_".to_string(),
@@ -1031,13 +1101,20 @@ fn operand_in(o: &Operand) -> String {
         // `:"Draught, m"`)
         Operand::Field { base, name, bare } => match **base {
             Operand::Topic if *bare => format!(":{}", name_text(name)),
-            _ => format!("{}:{}", held(base, POSTFIX), name_text(name)),
+            _ => format!(
+                "{}:{}",
+                read_base(base, held(base, POSTFIX)),
+                name_text(name)
+            ),
         },
-        Operand::LabelIndex { base, labels } => format!(
-            "{}[[{}]]",
-            held_body(spread_item(base).unwrap_or(base), POSTFIX),
-            labels.iter().map(body_text).collect::<Vec<_>>().join("; ")
-        ),
+        Operand::LabelIndex { base, labels } => {
+            let base = spread_item(base).unwrap_or(base);
+            format!(
+                "{}[[{}]]",
+                read_base(base, held_body(base, POSTFIX)),
+                labels.iter().map(body_text).collect::<Vec<_>>().join("; ")
+            )
+        }
         // `:A<int>`; the bare trait body of `map` is the brackets alone
         // (a trait and a value's own field glue to what stands
         // before them, as the other postfixes do: `(1 ??
@@ -1053,7 +1130,12 @@ fn operand_in(o: &Operand) -> String {
             held(inner, POSTFIX),
             crate::value::offset_spelling(*minutes)
         ),
-        Operand::ValueMeta { base, key } => format!("{}:{key}", held(base, POSTFIX)),
+        Operand::InType { inner, ty, .. } => {
+            format!("{}<{}>", held(inner, POSTFIX), ty.trait_word())
+        }
+        Operand::ValueMeta { base, key } => {
+            format!("{}:{key}", read_base(base, held(base, POSTFIX)))
+        }
         Operand::PeerReg { at, reg: r } => match at {
             Some(at) => format!("{}:{}", operand(at), reg(r).trim_start_matches('$')),
             None => format!(":{}", reg(r).trim_start_matches('$')),
@@ -1086,9 +1168,10 @@ fn operand_in(o: &Operand) -> String {
             // (a spread answer the parser stood in a list prints as
             // the command it was written on, `words[1]`)
             let base = spread_item(base).unwrap_or(base);
+            let read = read_base(base, held_body(base, POSTFIX));
             match cols {
-                Some(c) => format!("{}[{}; {}]", held_body(base, POSTFIX), spec(rows), spec(c)),
-                None => format!("{}[{}]", held_body(base, POSTFIX), spec(rows)),
+                Some(c) => format!("{read}[{}; {}]", spec(rows), spec(c)),
+                None => format!("{read}[{}]", spec(rows)),
             }
         }
         Operand::Range { from, to, step } => {
@@ -1180,7 +1263,7 @@ fn operand_in(o: &Operand) -> String {
                             crate::value::header_spelling(n, *levels)
                         };
                         match declared.get(j) {
-                            Some(Some(t)) => format!("{n}<{}>", t.word()),
+                            Some(Some(t)) => format!("{n}<{}>", t.trait_word()),
                             _ => n,
                         }
                     })
@@ -1258,13 +1341,56 @@ fn operand_in(o: &Operand) -> String {
         {
             format!("{}:::{key}", operand(expr))
         }
+        // the path, and each read glued to it as it was written:
+        // the read's own text is a command on the topic (`$_[2]`,
+        // `:year`), and the glued spelling leaves the topic out
+        Operand::RelRead { rel, reads } => {
+            let mut text = operand(rel);
+            for read in reads {
+                let read = command(read);
+                let read = read.strip_prefix("| ").unwrap_or(&read);
+                text.push_str(read.strip_prefix("$_").unwrap_or(read));
+            }
+            text
+        }
+        // A reducer's call, `count(/rows/*)`, `join(::tags; "+")`:
+        // the call it was written as. Its first operand is gathered
+        // into one list for the command, which the pipe form does
+        // not say of a path: printed `(/rows/* | count)` it read
+        // back as a count on each node, 1 for every thread where the
+        // call answers their number.
+        Operand::Piped { expr, commands }
+            if let Operand::Gathered(first) = expr.as_ref()
+                && let [Command::Func(call)] = commands.as_slice() =>
+        {
+            let half = fn_call(call);
+            let rest = half
+                .strip_prefix(call.name.as_str())
+                .and_then(|r| r.strip_prefix('('))
+                .and_then(|r| r.strip_suffix(')'))
+                .unwrap_or("");
+            match rest {
+                "" => format!("{}({})", call.name, operand(first)),
+                rest => format!("{}({}; {rest})", call.name, operand(first)),
+            }
+        }
         Operand::Piped { expr, commands } => {
             // (a thread filter right after a written list kept the
             // plain pipe it was written with here, since its
             // canonical form was refused there and the plain one was
             // not; both are refused now, ruling 2026-11-24)
             let tail: Vec<String> = commands.iter().map(command).collect();
-            format!("({} {})", operand(expr), tail.join(" "))
+            let head = operand(expr);
+            // a path that opens the parentheses and holds a regex
+            // would lex as one regex literal from `(/` to the regex's
+            // own `/)`: a space after the parenthesis keeps the path
+            // a path
+            let open = if head.starts_with('/') && head.contains("/)") {
+                "( "
+            } else {
+                "("
+            };
+            format!("{open}{head} {})", tail.join(" "))
         }
         Operand::Cond { cond, then, other } => format!(
             "({} ? {} : {})",
@@ -1294,8 +1420,40 @@ fn operand_in(o: &Operand) -> String {
         // An interpolated string reprints double-quoted, with its
         // escapes restored and each hole's expression unparsed.
         Operand::Interp(segs) => {
+            // what the braces hold where the body is one name: a
+            // regula in the dot form, by name or by ordinal
+            // (`${.n:-none}`, `${.2}`), a parameter and an accessor's
+            // word without their dollar (`${col}`, `${THREAD}`);
+            // anything else as it is. A deprecated doubled form is
+            // the name it reads.
+            fn named(e: &Operand) -> &Operand {
+                match e {
+                    Operand::Doubled { inner, .. } => inner,
+                    other => other,
+                }
+            }
+            fn in_braces(e: &Operand) -> Option<String> {
+                let written = operand(e);
+                let lone = match e {
+                    Operand::Recall(RegRef::Named(_) | RegRef::Index(_) | RegRef::Top) => {
+                        written.starts_with("$.")
+                    }
+                    Operand::Param(_)
+                    | Operand::ThreadOrdinal
+                    | Operand::GroupOrdinal
+                    | Operand::LocalOrdinal
+                    | Operand::StepsTaken
+                    | Operand::WalkFact { .. } => written.starts_with('$'),
+                    _ => false,
+                };
+                lone.then(|| written[1..].to_string())
+            }
+            let braced = |e: &Operand| {
+                let e = named(e);
+                in_braces(e).unwrap_or_else(|| operand(e))
+            };
             let mut out = String::from("\"");
-            for seg in segs {
+            for (at, seg) in segs.iter().enumerate() {
                 match seg {
                     InterpSeg::Text(t) => {
                         for c in t.chars() {
@@ -1305,14 +1463,46 @@ fn operand_in(o: &Operand) -> String {
                             out.push(c);
                         }
                     }
+                    // A regula, the topic and an accessor are written
+                    // without braces where the text after them does
+                    // not run into the name (the lexer says where the
+                    // name ends); a regula that needs its braces takes
+                    // the dot form inside them. The deprecated doubled
+                    // form, `${$.n}`, is the regula it reads: one
+                    // expansion has one canonical spelling, and the
+                    // lens shows its writer the form that replaces
+                    // theirs. (It printed as it was written, so two
+                    // quarqs that differed in that alone were two
+                    // sources; lang's remark on pin 53.)
                     InterpSeg::Expr(e) => {
-                        out.push_str("${");
-                        out.push_str(&operand(e));
-                        out.push('}');
+                        let e = named(e);
+                        let written = operand(e);
+                        let after: String = match segs.get(at + 1) {
+                            Some(InterpSeg::Text(t)) => t.chars().take(2).collect(),
+                            _ => String::new(),
+                        };
+                        let chars: Vec<char> = written.chars().chain(after.chars()).collect();
+                        let whole = written.chars().count();
+                        let bare = matches!(
+                            crate::syntax::lexer::bare_expansion(&chars, 0),
+                            Some((hole, end))
+                                if end == whole && (hole == written || hole == written[1..])
+                        );
+                        if bare {
+                            out.push_str(&written);
+                        } else {
+                            // (a parameter is written in its braces:
+                            // the printer does not know a
+                            // definition's scope, and the braces
+                            // read the same in every one)
+                            out.push_str("${");
+                            out.push_str(&in_braces(e).unwrap_or(written));
+                            out.push('}');
+                        }
                     }
                     InterpSeg::Strict(e, msg) => {
                         out.push_str("${");
-                        out.push_str(&operand(e));
+                        out.push_str(&braced(e));
                         out.push_str(":?");
                         if let Some(m) = msg {
                             out.push_str(m);
@@ -1321,7 +1511,7 @@ fn operand_in(o: &Operand) -> String {
                     }
                     InterpSeg::Default(e, f) => {
                         out.push_str("${");
-                        out.push_str(&operand(e));
+                        out.push_str(&braced(e));
                         out.push_str(":-");
                         out.push_str(&operand(f));
                         out.push('}');
@@ -1343,7 +1533,7 @@ fn operand_in(o: &Operand) -> String {
                 None => "$$_".to_string(),
             };
             for e in steps {
-                out.push_str(&elem(e));
+                glue(&mut out, &elem(e));
             }
             if let Some(p) = p {
                 out.push_str(&projection(p));
@@ -1383,7 +1573,8 @@ fn strength(o: &Operand) -> u8 {
         Operand::Coalesce { .. } => COALESCE,
         Operand::Arith { op, .. } => ARITH + arith_precedence(*op),
         Operand::Concat { .. } => ARITH + arith_precedence(ArithOp::Add),
-        Operand::Neg(_) | Operand::Desc(_) => UNARY,
+        Operand::Neg(_) | Operand::Not(..) | Operand::Desc(_) => UNARY,
+        Operand::Doubled { inner, .. } => strength(inner),
         _ => PRIMARY,
     }
 }
@@ -1401,6 +1592,18 @@ const PRIMARY: u8 = 9;
 
 /// `o` as it stands in a context that binds at `min`: parenthesized
 /// where it holds together more loosely.
+/// The text of a read's base, the read written glued after it. A
+/// path that walks and projects keeps its parenthesis there,
+/// `(//speech::cite)[3]`: glued to the projection the read would be
+/// each node's own ([`Operand::RelRead`]), and the text must read
+/// back as what it was.
+fn read_base(base: &Operand, text: String) -> String {
+    match base.reads_each_node() {
+        true => parens(&operand(base)),
+        false => text,
+    }
+}
+
 fn held(o: &Operand, min: u8) -> String {
     if strength(o) < min {
         parens(&operand(o))
@@ -1592,7 +1795,7 @@ pub(crate) fn command(st: &Command) -> String {
             };
             format!("{}{quant}", command(inner))
         }
-        Command::Iterate(inner) => {
+        Command::MapPipe(inner) => {
             let body = command(inner);
             let body = body
                 .strip_prefix("@| ")
@@ -1666,13 +1869,24 @@ pub(crate) fn command(st: &Command) -> String {
             None => format!("@| .({})", body_text(body)),
         },
         Command::AggPush {
-            name, body, regs, ..
+            name,
+            body,
+            regs,
+            window,
+            ..
         } => {
-            let sel = if regs.is_empty() {
+            let mut sel = if regs.is_empty() {
                 String::new()
             } else {
                 format!("{{{}}}", fold_selector(regs))
             };
+            // `| .name@{sel}[span][cond](body)` — the windowed push
+            if let Some(w) = window {
+                sel.push_str(&format!("[{}]", w.span.spelling()));
+                if let Some(cond) = &w.cond {
+                    sel.push_str(&format!("[{}]", pred_expr(cond)));
+                }
+            }
             match name {
                 Some(n) => format!("| .{}@{sel}({})", push_name(n), body_text(body)),
                 None => format!("| .@{sel}({})", body_text(body)),
@@ -1714,7 +1928,7 @@ pub(crate) fn command(st: &Command) -> String {
         }
         Command::Splice(r) => format!("| &{}", reg(r)),
         Command::SpliceAs { reg: r, shot } => {
-            format!("| &{}{}", reg(r), if *shot { "#" } else { "!" })
+            format!("| &{}{}", reg(r), if *shot { "!!" } else { "!" })
         }
         Command::Param { name, agg } => format!("{}${name}", if *agg { "@| " } else { "" }),
         Command::Hole { hole, agg } => {
@@ -1735,14 +1949,21 @@ fn push_name(n: &str) -> String {
         return format!("${{{t}}}");
     }
     let shown = crate::syntax::ast::display_name(n);
+    // a private binder is written with its sigil until it has its
+    // fresh name (a template shown unexpanded: `.&t`, `$.&t`)
+    let sigil = if crate::syntax::ast::awaits_fresh_name(n) {
+        "&"
+    } else {
+        ""
+    };
     let n = shown.as_str();
     if n.chars().next().is_some_and(|c| c.is_alphabetic())
         && n.chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '·')
     {
-        n.to_string()
+        format!("{sigil}{n}")
     } else {
-        crate::value::quarb_string(n)
+        format!("{sigil}{}", crate::value::quarb_string(n))
     }
 }
 
@@ -1807,6 +2028,16 @@ fn grouped(text: String) -> String {
 
 /// A quarq's canonical spelling: its body headless in `q(…)`.
 pub(crate) fn quarq_source(commands: &[crate::syntax::ast::Command]) -> String {
+    // the view at the head with a command after it keeps the body's
+    // own pipe, `q(| @ | count)`: without it `@` before a pipe is the
+    // aggregation pipe, and the text would read back as another body
+    if let [Command::Func(view), _, ..] = commands
+        && view.name == "@"
+        && view.args.is_empty()
+    {
+        let tail: Vec<String> = commands.iter().map(command).collect();
+        return format!("q({})", tail.join(" "));
+    }
     format!("q({})", headless(commands))
 }
 
@@ -1871,6 +2102,33 @@ pub(crate) fn arg_text(a: &Arg) -> String {
 /// the call it refuses.
 pub(crate) fn fn_call_text(call: &crate::syntax::ast::FnCall) -> String {
     fn_call(call)
+}
+
+/// The call form whose first operand `first` was taken for the
+/// command's input, as it was written, and as it is written with the
+/// input first: `join("+")` and `join($_; "+")`; `join(" "; --of=$.t)`
+/// and `join($_; " "; --of=$.t)`. `call` is the command the call
+/// form left, its first operand gone.
+pub(crate) fn call_form_spellings(
+    call: &crate::syntax::ast::FnCall,
+    first: &Value,
+) -> (String, String) {
+    let half = fn_call(call);
+    let rest = half
+        .strip_prefix(call.name.as_str())
+        .and_then(|r| r.strip_prefix('('))
+        .and_then(|r| r.strip_suffix(')'))
+        .unwrap_or("");
+    let first = first.to_quarb();
+    let tail = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("; {rest}")
+    };
+    (
+        format!("{}({first}{tail})", call.name),
+        format!("{}($_; {first}{tail})", call.name),
+    )
 }
 
 fn fn_call(call: &crate::syntax::ast::FnCall) -> String {

@@ -110,6 +110,7 @@ fn value_to_json(v: &Value, typed: bool) -> Json {
             value,
             base,
             written,
+            ..
         } if typed => {
             let written = written
                 .as_ref()
@@ -173,9 +174,10 @@ fn value_from_json(j: &Json) -> Value {
             written: v.pointer("/written").and_then(|w| {
                 Some((
                     w.pointer("/value")?.as_f64()?,
-                    w.pointer("/unit")?.as_str()?.to_string(),
+                    w.pointer("/unit")?.as_str()?.into(),
                 ))
             }),
+            glued: false,
         },
         _ => Value::Null,
     }
@@ -936,11 +938,13 @@ mod tests {
                 value: 14.0,
                 base: "B".into(),
                 written: None,
+                glued: false,
             },
             Value::Quantity {
                 value: 42_000.0,
                 base: "m".into(),
                 written: Some((42.0, "km".into())),
+                glued: false,
             },
             Value::list(vec![sample_instant(), Value::Int(1)]),
         ] {
@@ -960,6 +964,7 @@ mod tests {
                 value: 14.0,
                 base: "B".into(),
                 written: None,
+                glued: false,
             },
         ] {
             let back = daiv_roundtrip(value_to_json(&v, true));

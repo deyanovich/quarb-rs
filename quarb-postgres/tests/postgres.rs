@@ -307,3 +307,67 @@ fn a_first_witness_join_is_run_where_a_unique_key_binds() {
         "{refusal}"
     );
 }
+
+/// One door answers a plan's questions over one connection (the
+/// review of 2026-11-23, adapters R4): the catalog, the forms of
+/// the plan's float sums and the
+/// statement, asked of the same door in the order the reference tool
+/// asks them and plan after plan, are what the functions answer,
+/// each of which connects for itself.
+#[test]
+#[ignore = "needs QUARB_PG pointing at a music-store database"]
+fn one_door_answers_a_plans_questions() {
+    let config = std::env::var("QUARB_PG").expect("QUARB_PG");
+    let door = quarb_postgres::PlanDoor::connect(&config).unwrap();
+    for q in [
+        "/tracks/*::price @| sum",
+        "/tracks/*[::secs > 200]::title",
+        "/tracks/* | .k(::album_id) @|{.k} count | .n | %.",
+        "/tracks/* <=> /albums/*[::id = $$0::album_id] | %(t = ::title; a = $$1::title)",
+        "/tracks/* @| count",
+    ] {
+        let plan = quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Postgres))
+            .unwrap_or_else(|| panic!("{q} is not pushed"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        assert_eq!(
+            door.column_catalog(&tables).unwrap(),
+            quarb_postgres::column_catalog(&config, &tables).unwrap(),
+            "{q}"
+        );
+        let sums: Vec<_> = plan
+            .sums
+            .iter()
+            .map(|s| quarb_relational::FloatSum {
+                mean: s.mean,
+                table: &s.table,
+                column: &s.column,
+                column_sql: &s.column_sql,
+                order: s
+                    .order
+                    .iter()
+                    .map(|(t, n)| (t.as_str(), n.as_str()))
+                    .collect(),
+            })
+            .collect();
+        let forms = door.float_sum_forms(&sums).unwrap();
+        assert_eq!(
+            forms,
+            quarb_postgres::float_sum_forms(&config, &sums).unwrap(),
+            "{q}"
+        );
+        let mut sql = plan.sql.clone();
+        for (s, form) in plan.sums.iter().zip(forms) {
+            if let Some(form) = form {
+                sql = sql.replace(&s.text, &form);
+            }
+        }
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let asked = door.raw_query(&sql, &order_of(&plan), join).unwrap();
+        let alone = quarb_postgres::raw_query(&config, &sql, &order_of(&plan), join).unwrap();
+        assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}: {sql}");
+        assert!(!asked.1.is_empty(), "{q}");
+    }
+}

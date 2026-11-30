@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::graph::adapter::{Conjunct, PlanAxis, StepPlan};
+use crate::pipeline::operand::NullKeys;
 
 /// Evaluate `query` starting navigation from `start`, with `base`
 /// correlation contexts already in scope. Prior `<=>` expressions are
@@ -137,7 +138,7 @@ impl Drop for PrefixClear {
 /// `@| first(n)` as the pipeline's first command, over a branch of
 /// plain steps whose last carries no test of its own (a predicate, a
 /// trait or a label would thin what the adapter cut).
-fn prefix_limit(query: &Query) -> Option<usize> {
+pub(crate) fn prefix_limit(query: &Query) -> Option<usize> {
     if !query.correlations.is_empty() || query.branches.len() != 1 {
         return None;
     }
@@ -194,23 +195,93 @@ fn streamed_count(
     if call.name != "count" || !call.args.is_empty() {
         return None;
     }
-    let projected = query
-        .branches
-        .first()
-        .is_some_and(|b| b.projection.is_some());
+    let projection = query.branches.first().and_then(|b| b.projection.as_ref());
+    let mut named = projection.map(NameAsked::of);
     let command = command_now();
     let mut count = 0usize;
     let mut origins = Origins::default();
     streamed_nodes(query, adapter, start, trace, outer, &mut |n| {
         count += 1;
-        if projected {
+        if let Some(named) = &mut named {
             origins.insert(Origin {
                 position: n.into(),
                 command,
             });
+            named.at(adapter, n);
         }
     })?;
     Some((count, origins))
+}
+
+/// The projection of a counted walk, asked for its NAME and no more
+/// (finding 2026-11-25): the count reads no node's value, and what a
+/// read tells of a name it told only where the value was made.
+/// `/books/*::titel @| count` answered 5 in silence where `/books/*
+/// | ::titel @| count` warned, `/employees/*::nosuch @| count` 7
+/// where the piped form named the table's columns, and `/books/*
+/// :nosuch @| count` 5 where the piped form is refused.
+///
+/// The cost the counted walk was built for stays: a core field is
+/// asked once; a container that declares its members' properties
+/// once (its surface answers for every member); a source that
+/// declares nothing only until a node has the name, so a name that
+/// is right costs one read, and one that no node has costs the
+/// reads the piped form makes.
+struct NameAsked<'p> {
+    projection: &'p Projection,
+    /// The container whose members the walk is at, and whether it
+    /// declares their properties.
+    container: Option<NodeId>,
+    declared: bool,
+    /// The container at hand was asked (a declared one), the core
+    /// field was.
+    asked: bool,
+    /// A node of a source that declares nothing has the name: no
+    /// other such node is evidence.
+    found: bool,
+}
+
+impl<'p> NameAsked<'p> {
+    fn of(projection: &'p Projection) -> Self {
+        NameAsked {
+            projection,
+            container: None,
+            declared: false,
+            asked: false,
+            found: false,
+        }
+    }
+
+    fn at(&mut self, adapter: &impl AstAdapter, node: NodeId) {
+        match self.projection {
+            Projection::Property(Some(name)) => {
+                let container = adapter.parent(node).unwrap_or(node);
+                if self.container != Some(container) {
+                    self.container = Some(container);
+                    self.declared = adapter
+                        .surface(node)
+                        .is_some_and(|s| s.properties.is_some());
+                    self.asked = false;
+                }
+                if self.declared {
+                    if !self.asked {
+                        self.asked = true;
+                        crate::graph::steps::tell_of_name(adapter, node, self.projection);
+                    }
+                } else if !self.found {
+                    crate::graph::steps::tell_of_name(adapter, node, self.projection);
+                    self.found = !crate::value::ambient::property_undecided(name);
+                }
+            }
+            Projection::CoreMeta(_) => {
+                if !self.asked {
+                    self.asked = true;
+                    crate::graph::steps::tell_of_name(adapter, node, self.projection);
+                }
+            }
+            Projection::Property(None) | Projection::AdapterMeta(_) => {}
+        }
+    }
 }
 
 /// `@| #` over a plain path (ruling 2026-11-06, the columnar round):
@@ -993,6 +1064,8 @@ pub(crate) fn correlate_gate(
     // per entry: the drivers for which a plain `<=>` chose among
     // several candidates
     let mut chosen = vec![0usize; on_preds.len()];
+    // per entry: the pairs a `!=` on a null key left out
+    let mut null_keys = vec![NullKeyed::default(); on_preds.len()];
     let mut out = Vec::with_capacity(caps.len());
     for (k, c) in caps.into_iter().enumerate() {
         let tuples = {
@@ -1042,6 +1115,7 @@ pub(crate) fn correlate_gate(
                 first_new,
                 &mut bound,
                 &mut tuples,
+                &mut null_keys,
             );
             // a second candidate under a plain entry whose witness
             // the query reads: looked for only then, and only as
@@ -1080,8 +1154,15 @@ pub(crate) fn correlate_gate(
                             let mut probe = before.to_vec();
                             probe.push(Some(cand));
                             let scope = candidate_scope(&driver);
-                            on.iter().all(|e| {
-                                eval_join_condition_at(adapter, cand, e, trace, &probe, scope)
+                            // (a look for a second witness: what it
+                            // meets of a null key is not counted)
+                            let nulls = NullKeys::default();
+                            crate::stdlib::compare::untold(|| {
+                                on.iter().all(|e| {
+                                    eval_join_condition_at(
+                                        adapter, cand, e, trace, &probe, scope, &nulls,
+                                    )
+                                })
                             })
                         });
                     if another {
@@ -1140,6 +1221,55 @@ pub(crate) fn correlate_gate(
                 ),
             );
         }
+    }
+    // A `!=` on a null key (spec: Null keys; the user's ruling of
+    // 2026-11-28): the rule stands and the answer with it, and the
+    // entry is told, once, with the pairs it left out and the two
+    // ways to ask for them.
+    for (i, told) in null_keys.iter().enumerate() {
+        let Some(first) = told.first else { continue };
+        let ctx_idx = first_new + i;
+        let form = format!(
+            "<=>{}{}",
+            if trace.every.get(ctx_idx).copied().unwrap_or(false) {
+                "*"
+            } else {
+                ""
+            },
+            if trace.outer.get(ctx_idx).copied().unwrap_or(false) {
+                "?"
+            } else {
+                ""
+            },
+        );
+        // the entry as the query names it: by the mark it stands
+        // under, or by its number
+        let witness = match marks[i].iter().flatten().next() {
+            Some(name) => format!("$$.{}", crate::syntax::ast::display_name(name)),
+            None => format!("$${}", i + 1),
+        };
+        let (own, theirs, op, own_first) = plain_key_pair(first)
+            .unwrap_or_else(|| ("::p".to_string(), "::p".to_string(), "!=", true));
+        // the same test after the correlation, its sides in the
+        // order they were written
+        let after = if own_first {
+            format!("{witness}{own} {op} {theirs}")
+        } else {
+            format!("{theirs} {op} {witness}{own}")
+        };
+        let n = told.pairs;
+        crate::value::ambient::record_warning_once(
+            crate::diagnostic::NULL_KEY,
+            &witness,
+            format!(
+                "'{form}' left out {n} pair{} because '{}' was unknown, a side holding no \
+                 value: test after the correlation ('@| [{after}]'), or add a test of \
+                 presence to the condition ('|| {own} = null' for the candidate, '|| \
+                 $$0{theirs} = null' for the driver)",
+                if n == 1 { "" } else { "s" },
+                crate::syntax::unparse::pred_expr(first),
+            ),
+        );
     }
     out
 }
@@ -1301,15 +1431,19 @@ pub(crate) fn join_candidates(
 /// leads to one ends that entry's search, under a starred entry
 /// (`<=>*`) every candidate is followed. Answers whether a tuple
 /// was kept below this point.
-pub(crate) fn bind_entries(
+///
+/// `null_keys` counts, per entry, the pairs judged here that a `!=`
+/// on a null key left out ([`NullKeyed`]).
+pub(crate) fn bind_entries<'a>(
     adapter: &impl AstAdapter,
     driver: &Scope<'_, GraphExt>,
-    on_preds: &[Vec<PredExpr>],
+    on_preds: &'a [Vec<PredExpr>],
     marks: &[Vec<Option<String>>],
     trace: &Trace,
     first_new: usize,
     bound: &mut Vec<Option<NodeId>>,
     tuples: &mut Vec<Vec<Option<NodeId>>>,
+    null_keys: &mut [NullKeyed<'a>],
 ) -> bool {
     let i = bound.len() - first_new;
     if i == on_preds.len() {
@@ -1327,12 +1461,36 @@ pub(crate) fn bind_entries(
         // register, marks and captures with the candidate as the
         // current node; `_` is the driver.
         let scope = candidate_scope(driver);
-        let ok = on_preds[i]
+        let nulls = NullKeys::default();
+        let admitted = on_preds[i]
             .iter()
-            .all(|e| eval_join_condition_at(adapter, cand, e, trace, bound, scope))
+            .all(|e| eval_join_condition_at(adapter, cand, e, trace, bound, scope, &nulls));
+        // A pair the condition left out, a `!=` in it unknown for a
+        // side with no value (spec: Null keys): judged once more
+        // with that comparison read as it is anywhere else, and
+        // counted where that reading admits it. Only such a pair is
+        // read twice.
+        if !admitted {
+            if let Some(first) = nulls.met.get() {
+                let ordinary = NullKeys {
+                    ordinary: true,
+                    ..NullKeys::default()
+                };
+                // (a second reading: what else it meets was told)
+                if crate::stdlib::compare::untold(|| {
+                    on_preds[i].iter().all(|e| {
+                        eval_join_condition_at(adapter, cand, e, trace, bound, scope, &ordinary)
+                    })
+                }) {
+                    null_keys[i].pairs += 1;
+                    null_keys[i].first.get_or_insert(first);
+                }
+            }
+        }
+        let ok = admitted
             && if marks[i].is_empty() {
                 bind_entries(
-                    adapter, driver, on_preds, marks, trace, first_new, bound, tuples,
+                    adapter, driver, on_preds, marks, trace, first_new, bound, tuples, null_keys,
                 )
             } else {
                 // the candidate under its marks, for the conditions
@@ -1345,7 +1503,7 @@ pub(crate) fn bind_entries(
                     ..*driver
                 };
                 bind_entries(
-                    adapter, &marked, on_preds, marks, trace, first_new, bound, tuples,
+                    adapter, &marked, on_preds, marks, trace, first_new, bound, tuples, null_keys,
                 )
             };
         bound.pop();
@@ -1359,11 +1517,79 @@ pub(crate) fn bind_entries(
     if !found && trace.outer.get(ctx_idx).copied().unwrap_or(false) {
         bound.push(None);
         found = bind_entries(
-            adapter, driver, on_preds, marks, trace, first_new, bound, tuples,
+            adapter, driver, on_preds, marks, trace, first_new, bound, tuples, null_keys,
         );
         bound.pop();
     }
     found
+}
+
+/// The pairs one entry's condition left out because a `!=` in it was
+/// unknown for a side with no value, among the pairs the search
+/// judged (`NULL_KEY`): how many, and the first such comparison, as
+/// the message prints it. A search that has its witness judges no
+/// more, so a plain entry counts nothing after it.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct NullKeyed<'a> {
+    pairs: usize,
+    first: Option<&'a PredExpr>,
+}
+
+/// A negative comparison of a key, or a negated equality, as its
+/// remedies spell it: the candidate's own read (`::owner`), what is
+/// read of the driver (`::owner` of `$$0::owner`), the operator of
+/// the test after the correlation, and whether the candidate's read
+/// stands first; where the comparison is that plain pair, either
+/// way round. Any other shape is answered by the general form, the
+/// property written `p`.
+fn plain_key_pair(e: &PredExpr) -> Option<(String, String, &'static str, bool)> {
+    // `!(a = b)`: the equality inside, a parenthesis apart
+    fn inner(e: &PredExpr) -> &PredExpr {
+        match e {
+            PredExpr::Not(a) => inner(a),
+            PredExpr::Truthy(Operand::Group(a)) => inner(a),
+            other => other,
+        }
+    }
+    let PredExpr::Compare(l, op, r) = inner(e) else {
+        return None;
+    };
+    let op = match op {
+        // (an equality is here only negated)
+        CmpOp::Ne
+        | CmpOp::NotMatch
+        | CmpOp::NotContains
+        | CmpOp::NotLt
+        | CmpOp::NotLe
+        | CmpOp::NotGt
+        | CmpOp::NotGe
+        | CmpOp::NotWithin
+        | CmpOp::NotEncloses => op.symbol(),
+        // (a positive test is here only negated: the test after the
+        // correlation is written with the operator that holds where
+        // it does not, `!=` for an equality, `!<` for `<`)
+        positive => positive.negative().symbol(),
+    };
+    // `::p`, read of the node the operand stands on
+    fn read(o: &Operand) -> Option<String> {
+        match o {
+            Operand::Rel {
+                steps,
+                projection: Some(Projection::Property(Some(_))),
+                anchor: Anchor::Current,
+            } if steps.is_empty() => Some(crate::syntax::unparse::operand(o)),
+            _ => None,
+        }
+    }
+    let of_driver = |o: &Operand| match o {
+        Operand::Driver(inner) => read(inner),
+        _ => None,
+    };
+    match (read(l), of_driver(r), read(r), of_driver(l)) {
+        (Some(own), Some(theirs), _, _) => Some((own, theirs, op, true)),
+        (_, _, Some(own), Some(theirs)) => Some((own, theirs, op, false)),
+        _ => None,
+    }
 }
 
 /// Navigate every branch from `start`, projecting where asked, and
@@ -1415,6 +1641,32 @@ pub(crate) fn union_branches(
                 crate::graph::steps::StepOrdinals::Own,
             ) {
                 let walked = crate::pipeline::with_run(|s| s.walk_captures.get(&ext.node).cloned());
+                let topic = branch
+                    .projection
+                    .as_ref()
+                    .map(|p| project(adapter, ext.node, p));
+                // The branch's own projection is a level of the
+                // lineage after its last step (spec: threads, "a
+                // glued projection a level of its own"), at the head
+                // as after a pipe. A navigation command recorded it;
+                // the head's path did not, and `/books/*::title @|
+                // threads` drew no `::title` level and an empty
+                // topic at its leaves (lang's finding of 2026-11-28).
+                // Only where a lineage is kept: the level's text was
+                // written out for every thread of every run, a
+                // string made and dropped a row, and a push with a
+                // body (`.s(::status)`) is a branch a thread (the
+                // release candidate's timings, 2026-11-30).
+                let trail = match &branch.projection {
+                    Some(p) if crate::graph::threads::recording() => crate::graph::threads::step(
+                        &ext.trail,
+                        &crate::syntax::unparse::projection(p),
+                        false,
+                        Some(ext.node),
+                        topic.as_ref(),
+                    ),
+                    _ => ext.trail.clone(),
+                };
                 own.push(GraphThread {
                     prov: if branch.projection.is_some() {
                         Prov::at(ext.node.into(), command_now())
@@ -1422,10 +1674,7 @@ pub(crate) fn union_branches(
                         Prov::default()
                     },
                     register,
-                    topic: branch
-                        .projection
-                        .as_ref()
-                        .map(|p| project(adapter, ext.node, p)),
+                    topic,
                     members: Vec::new(),
                     captures: match &walked {
                         Some((numbered, _)) => numbered.clone(),
@@ -1442,6 +1691,7 @@ pub(crate) fn union_branches(
                             .get(&ext.node.0)
                             .cloned()
                             .unwrap_or_default(),
+                        trail,
                         ..ext
                     },
                 });
@@ -1509,6 +1759,14 @@ pub(crate) fn arrival_key(ext: &GraphExt) -> ArrivalKey {
 /// merging a dropped duplicate's origins into the survivor: the
 /// same value reached the same way was read there too.
 pub(crate) fn dedup_merge(caps: Vec<GraphThread>) -> Vec<GraphThread> {
+    // one thread has nothing to be folded with. (A push with a body
+    // runs its body once a thread, and each run made the table, the
+    // thread's key, its register's key and a copy of its bindings
+    // for the one thread it answered: the release candidate's
+    // timings, 2026-11-30.)
+    if caps.len() < 2 {
+        return caps;
+    }
     let mut kept: Vec<GraphThread> = Vec::new();
     // threads at one node, by arrival and register; among them, one
     // per topic — a union's node and the value another branch reads

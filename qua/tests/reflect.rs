@@ -438,3 +438,31 @@ fn a_parameter_is_reachable_as_an_operand_and_by_name() {
         "{e}"
     );
 }
+
+/// A null in a stream of numbers is refused by an array, naming the
+/// item (spec: the libraries: a null crosses "never as NaN", "an
+/// array refuses it"). It crossed as NaN in silence, and a mean over
+/// a column with one null answered `nan` (lang's finding of
+/// 2026-11-28); the matrix refused a null field already.
+#[test]
+fn an_array_refuses_a_null_among_numbers() {
+    if !installed() {
+        return;
+    }
+    let e = refuse("= @(1; null; 3) | ... @| np:mean");
+    assert!(
+        e.contains("np:mean: item 2 is null (a hole in the array)"),
+        "{e}"
+    );
+    // the values present answer, and a frame keeps the null as its
+    // own missing value
+    assert_eq!(
+        run("= @(1; null; 3) | ... @| [$_ != null] @| np:mean").unwrap(),
+        vec!["2.0"]
+    );
+    assert_eq!(run("= @(1; 2; 3) | ... @| np:mean").unwrap(), vec!["2.0"]);
+    assert_eq!(
+        run("= @(1; null; 3) | ... @| pd:mean").unwrap(),
+        vec!["2.0"]
+    );
+}

@@ -80,7 +80,7 @@ fn lists_tables_notes_links_bookmarks_and_the_accepted_view() {
     );
     assert_eq!(values("//*<tabula>//*<cell> | ::body", &m), ["Emma", "25"]);
     assert_eq!(
-        values("//footnote<note>::", &m),
+        values("*//footnote<note>::", &m),
         ["A large and populous village."]
     );
     assert_eq!(
@@ -124,4 +124,29 @@ fn the_metadata_is_the_identity_and_a_package_reads_too() {
         Ok(_) => panic!("a non-UOF root parsed"),
     };
     assert!(err.contains("not uof:UOF"), "{err}");
+}
+
+/// A callout's place counts characters of the paragraph's prose as it
+/// reads, its white space folded.
+/// (the user's words of 2026-11-27 on a callout's place: "make sure it
+/// is the same offset that substr uses")
+#[test]
+fn a_callouts_place_counts_characters_after_folding() {
+    let body = p(
+        "",
+        "<字:句><字:文本串> Μῆνιν  ἄειδε</字:文本串><字:脚注 字:引文体=\"1\"><字:段落><字:句><字:文本串>On the wrath.</字:文本串></字:句></字:段落></字:脚注><字:文本串> θεὰ.</字:文本串></字:句>",
+    );
+    let doc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><uof:UOF {NS} uof:language="el" uof:version="1.0" uof:mimetype="vnd.uof.text"><uof:文字处理><字:公用处理规则/><字:主体>{body}</字:主体></uof:文字处理></uof:UOF>"#
+    );
+    let m = quarb_text_uof::parse(doc.as_bytes()).unwrap();
+    assert_eq!(values("//paragraph[1]::", &m), ["Μῆνιν ἄειδε θεὰ."]);
+    assert_eq!(values("//*<noteref>->footnote | $-::at", &m), ["11"]);
+    assert_eq!(
+        values(
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))",
+            &m
+        ),
+        ["Μῆνιν ἄειδε"]
+    );
 }

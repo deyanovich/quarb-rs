@@ -71,7 +71,14 @@ fn a_period_holds_what_its_span_covers() {
     assert_eq!(ids("::when <<= 2025-10"), "1 2");
     assert_eq!(ids("2025-10 >>= ::when"), "1 2");
     assert_eq!(ids("::when <<= (2025 | period)"), "1 2 3");
-    assert_eq!(ids("::when <<= \"2025\""), "1 2 3");
+    // the year written bare, with its dash, is the period; a quoted
+    // text is a text, and a text holds itself alone (the rule of
+    // 2026-11-29: two texts compare as texts). The quoted year held
+    // the three, read as a period beside another text.
+    assert_eq!(ids("::when <<= 2025-"), "1 2 3");
+    assert_eq!(ids("::when <<= \"2025\""), "");
+    assert_eq!(ids("::when <<= \"2025-10-31\""), "2");
+    assert_eq!(ids("::when<instant> <<= \"2025\""), "1 2 3");
     assert_eq!(ids("(::when | period) <<= 2025-10"), "1 2");
     assert_eq!(one("= (2025-10-06 <<= ('2025-10' | period))"), "true");
     assert_eq!(

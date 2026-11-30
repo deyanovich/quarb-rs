@@ -111,7 +111,7 @@ fn the_plain_filter_gets_the_canonical_filters_checks() {
 
 /// The leaf anchor is refused with the test that says the same, at
 /// the end of a path and inside a group; the test answers what the
-/// anchor answered; `$|` after a step is the iteration pipe as ever;
+/// anchor answered; `$|` after a step is the map pipe as ever;
 /// and the step constructor takes no third operand.
 #[test]
 fn the_leaf_anchor_is_retired_for_the_leaf_test() {
@@ -165,4 +165,216 @@ fn the_leaf_anchor_is_retired_for_the_leaf_test() {
         ),
         "{out}"
     );
+}
+
+/// `map`'s `--to` on a part the structure lacks (ruling 2026-11-24:
+/// "1. map shoud refuse reading inexistant fields/columns, but
+/// writing is fine. 2. Same for records."). A body that computes from
+/// the row, or from nothing of the structure, writes the column or
+/// the field, appended last. A body that reads the cell it names (a
+/// command, an operator-first form, the topic written out) has none
+/// to read there and is refused, the message naming the header or
+/// the fields. (A reading body mapped a column of nulls into a table,
+/// and a record passed over a name it lacked without a word.)
+#[test]
+fn map_writes_a_part_that_is_not_there_and_refuses_to_read_it() {
+    let table = r#"= #(@(name; age); %("Ada"; 36); %("Bo"; 17))"#;
+    let record = r#"= %(name = "walk"; t = 90)"#;
+    for (q, answer) in [
+        (
+            format!("{table} | map((:age > 30); --to=:senior)"),
+            "#(@(name; age; senior);\n  %(\"Ada\"; 36; true);\n  %(\"Bo\"; 17; false))\n",
+        ),
+        (
+            format!("{table} | map(0; --to=:n)"),
+            "#(@(name; age; n);\n  %(\"Ada\"; 36; 0);\n  %(\"Bo\"; 17; 0))\n",
+        ),
+        (
+            format!("{record} | map((:t * 2); --to=:double)"),
+            "%(name = \"walk\"; t = 90; double = 180)\n",
+        ),
+        (
+            format!("{record} | map(7; --to=:k)"),
+            "%(name = \"walk\"; t = 90; k = 7)\n",
+        ),
+        // a part that is there is mapped as before, by a body of
+        // either kind
+        (
+            format!("{record} | map(upper; --to=:name)"),
+            "%(name = \"WALK\"; t = 90)\n",
+        ),
+        (
+            format!("{table} | map(+ 1; --to=:age)"),
+            "#(@(name; age);\n  %(\"Ada\"; 37);\n  %(\"Bo\"; 18))\n",
+        ),
+    ] {
+        let (ok, out, err) = qua(&[&q]);
+        assert!(ok, "{q}: {err}");
+        assert_eq!((out.as_str(), err.as_str()), (answer, ""), "{q}");
+    }
+    for (q, told) in [
+        (
+            format!("{table} | map(upper; --to=:nothing)"),
+            "map: no column 'nothing' (the header: name, age)",
+        ),
+        (
+            format!("{table} | map(?? 0; --to=:nothing)"),
+            "map: no column 'nothing' (the header: name, age)",
+        ),
+        (
+            format!("{table} | map(($_ ?? 1); --to=:nothing)"),
+            "map: no column 'nothing' (the header: name, age)",
+        ),
+        (
+            format!("{record} | map(upper; --to=:nothing)"),
+            "map: no field 'nothing' (the fields: name, t)",
+        ),
+        (
+            format!("{record} | map(+ 1; --to=:nothing)"),
+            "map: no field 'nothing' (the fields: name, t)",
+        ),
+    ] {
+        let (ok, out, err) = qua(&[&q]);
+        assert!(!ok, "{q}: expected a refusal, got {out:?}");
+        assert!(err.contains(told), "{q}: {err}");
+        assert!(
+            err.contains("the body reads the cell it names"),
+            "{q}: {err}"
+        );
+    }
+}
+
+/// `v[&::n]`, the dereferenced projection (the user, 2026-11-24: "we
+/// could make it work with an explicit syntax by dereferencing the
+/// projector: ::tags[&::n]"): the projection after `&` is read once,
+/// on the thread that holds the value, and its number is the ordinal
+/// the brackets pick by; a list of numbers is an ordinal list; it
+/// stands in arithmetic, negated, and as a range's bound, and a value
+/// that is no number is refused there. In a condition of the brackets
+/// the form is refused ("Yes, withdraw the condition case"): written
+/// bare there, a projection reads the thread's node already, each
+/// item or row judged against it. At a step and after a pipe the form
+/// is refused too ("Step's &: leave step form refused for now").
+/// Alone in the brackets, `::options[::answer]`, the bare projection
+/// is a flag asked of each item.
+#[test]
+fn a_dereferenced_projection_gives_the_brackets_their_ordinal() {
+    let dir = std::env::temp_dir().join(format!("quarb-rulings1124-{}-deref", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("quiz.json");
+    std::fs::write(
+        &file,
+        r#"{"quiz": [
+ {"q": "capital of Greece", "options": ["Rome", "Athens", "Sparta"], "answer": 2, "pair": [1, 3], "label": "x", "keep": "Athens", "limit": 15},
+ {"q": "author of Emma", "options": ["Austen", "Dante"], "answer": 1, "pair": [2, 1], "label": "y", "keep": "Dante", "limit": 30}]}"#,
+    )
+    .unwrap();
+    let f = file.to_str().unwrap();
+    for (q, answer) in [
+        ("/quiz/*::options[&::answer]", "Athens\nAusten\n"),
+        ("/quiz/* | ::options[&::answer]", "Athens\nAusten\n"),
+        ("/quiz/* | ::options[&::answer + 1]", "Sparta\nDante\n"),
+        ("/quiz/* | ::options[-&::answer]", "Athens\nDante\n"),
+        (
+            "/quiz/* | ::options[..(&::answer)]",
+            "@(\"Rome\"; \"Athens\")\n@(\"Austen\")\n",
+        ),
+        // a list of numbers is an ordinal list, in its order
+        (
+            "/quiz/* | ::options[&::pair]",
+            "@(\"Rome\"; \"Sparta\")\n@(\"Dante\"; \"Austen\")\n",
+        ),
+        (
+            "/quiz/* | %(::q; pick = ::options[&::answer])",
+            "%(q = \"capital of Greece\"; pick = \"Athens\")\n%(q = \"author of Emma\"; pick = \"Austen\")\n",
+        ),
+        // the bare projection is a flag asked of each item: the items
+        // are texts and read nothing, the brackets hold for the list
+        (
+            "/quiz/* | ::options[::answer]",
+            "@(\"Rome\"; \"Athens\"; \"Sparta\")\n@(\"Austen\"; \"Dante\")\n",
+        ),
+        // in a condition the projection is written bare and reads the
+        // thread's node: each item is judged against it
+        (
+            "/quiz/* | ::options[$_ = ::keep]",
+            "@(\"Athens\")\n@(\"Dante\")\n",
+        ),
+        (
+            "/quiz/* | ::options[$_ != ::keep]",
+            "@(\"Rome\"; \"Sparta\")\n@(\"Austen\")\n",
+        ),
+        (
+            "/quiz/* | ::options[$ord <= ::answer]",
+            "@(\"Rome\"; \"Athens\")\n@(\"Austen\")\n",
+        ),
+        // and each row of a table, the node's property beside the
+        // row's cell
+        (
+            "/quiz/* | .t(#(@(name; price); %(\"a\"; 10); %(\"b\"; 20); %(\"c\"; 40))) \
+             | $.t[:price > ::limit] | $_:name",
+            "@(\"b\"; \"c\")\n@(\"c\")\n",
+        ),
+    ] {
+        let (ok, out, err) = qua(&[q, f]);
+        assert!(ok, "{q}: {err}");
+        assert_eq!((out.as_str(), err.as_str()), (answer, ""), "{q}");
+    }
+    let (ok, out, _) = qua(&["--expand", "/quiz/* | ::options[&::answer + 1]", f]);
+    assert!(ok);
+    assert_eq!(
+        out.lines().next(),
+        Some("/quiz/* | ::options[&::answer + 1]")
+    );
+    for (q, told) in [
+        (
+            "/quiz/* | ::options[&::label]",
+            "'[&::label]': the dereferenced projection reads \"x\", and the brackets take an \
+             ordinal from it, a number or a list of numbers",
+        ),
+        (
+            "/quiz/* | ::options[&::missing]",
+            "'[&::missing]': the dereferenced projection reads null",
+        ),
+        (
+            "/quiz/*/options/*[&::answer]",
+            "'&::answer' is read once for a value's brackets, where an ordinal stands",
+        ),
+        (
+            "/quiz/* @| [&::answer]",
+            "At a step and after a pipe the form is not read",
+        ),
+        // in a condition of a value's brackets: refused, the line
+        // naming the bare projection that reads the same there
+        (
+            "/quiz/* | ::options[$_ = &::keep]",
+            "In a condition of such brackets the projection written bare reads the thread's \
+             node already, 'v[$_ = ::keep]'",
+        ),
+        (
+            "/quiz/* | ::options[$_ = &::keep]",
+            "error SYNTAX (query): parse error: '&::keep' is read once for a value's brackets",
+        ),
+        // a step's bracket written inside a value's brackets is a step's
+        (
+            "/quiz/* | ::options[(/x[&::answer])]",
+            "error SYNTAX (query): parse error: '&::answer' is read once for a value's brackets",
+        ),
+    ] {
+        let (ok, out, err) = qua(&[q, f]);
+        assert!(!ok, "{q}: expected a refusal, got {out:?}");
+        assert!(err.contains(told), "{q}: {err}");
+    }
+    // Found on the way: a negated register in a value's brackets is
+    // the ordinal counted from the end, as `v[0 - $.k]` is. It was
+    // judged once for its truth and answered the value whole.
+    for (q, answer) in [
+        ("= @(10; 20; 30) | .k(1) | $_[-$.k]", "30\n"),
+        ("= @(10; 20; 30) | .k(1) | $_[0 - $.k]", "30\n"),
+    ] {
+        let (ok, out, err) = qua(&[q]);
+        assert!(ok, "{q}: {err}");
+        assert_eq!(out, answer, "{q}");
+    }
 }

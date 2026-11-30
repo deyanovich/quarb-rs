@@ -49,9 +49,9 @@ const READINGS: [&str; 4] = ["text", "corpus", "lit", "koine"];
 /// The options every source takes, as [`OPTIONS`] lists them in a
 /// refusal.
 const OPTIONS: &str = "format=, graft=, delimiter=, decimal=, null=, autounits, autounit=, units=, \
-                       slugs, sci, root=, base=; a corpus: or lit: reading takes conllu=, \
-                       sentences=, cast=, places=, desm=, modernize=, notes= as well, lit: \
-                       scheme= too";
+                       slugs, sci, root=, base=; a text reading takes notes=, scheme=, \
+                       milestones= as well, a corpus: or lit: reading conllu=, sentences=, \
+                       cast=, places=, desm=, modernize= too";
 
 /// The options of the corpus and literary readings (the native
 /// opener's `corpus_level` and `lit_level` take the same): the
@@ -64,10 +64,17 @@ struct Reading<'a> {
     cast: Option<&'a str>,
     places: Option<&'a str>,
     modernize: Option<&'a str>,
-    notes: Option<&'a str>,
-    scheme: Option<&'a str>,
-    /// The first of them a query named, for the refusal on a source
-    /// under another reading.
+    /// `notes=mounted` / `notes=hidden`: every text reading's, the
+    /// text and koine levels' too (the pair as written, for the
+    /// refusal on a source that is no text, and its value).
+    notes: Option<(&'a str, &'a str)>,
+    /// `scheme=` and `milestones=inline`: every text reading's too,
+    /// what the mount asks of the milestones its source declares
+    /// (each the pair as written and its value).
+    scheme: Option<(&'a str, &'a str)>,
+    milestones: Option<(&'a str, &'a str)>,
+    /// The first of the corpus and literary readings' own a query
+    /// named, for the refusal on a source under another reading.
     named: Option<&'a str>,
 }
 
@@ -137,7 +144,7 @@ impl<'a> Options<'a> {
                 Some(("base", v)) => o.base = Some(v),
                 Some((
                     key @ ("conllu" | "sentences" | "desm" | "cast" | "places" | "modernize"
-                    | "notes" | "scheme"),
+                    | "notes" | "scheme" | "milestones"),
                     v,
                 )) => {
                     let r = &mut o.reading;
@@ -148,10 +155,23 @@ impl<'a> Options<'a> {
                         "cast" => r.cast = Some(v),
                         "places" => r.places = Some(v),
                         "modernize" => r.modernize = Some(v),
-                        "notes" => r.notes = Some(v),
-                        _ => r.scheme = Some(v),
+                        "notes" => r.notes = Some((pair, v)),
+                        "scheme" => r.scheme = Some((pair, v)),
+                        _ => {
+                            // (the native opener's
+                            // `set_milestones_option`, word for word)
+                            anyhow::ensure!(
+                                v == "inline",
+                                "milestones={v} — milestones= takes inline (each milestone \
+                                 written into the prose as its value in square brackets; the \
+                                 prose holds no mark by default)"
+                            );
+                            r.milestones = Some((pair, v));
+                        }
                     }
-                    r.named.get_or_insert(pair);
+                    if !matches!(key, "notes" | "scheme" | "milestones") {
+                        r.named.get_or_insert(pair);
+                    }
                 }
                 // the native opener runs it under the shell gate
                 Some(("annotate", _)) => bail!(
@@ -250,81 +270,123 @@ impl Doc {
                  read as {format}"
             );
         }
-        let mut doc = match (format, src.bytes, src.text) {
-            // a reading under its options: the files they name were
-            // handed over beside the source
-            _ if reading.is_some() && opts.reading.named.is_some() => {
-                let (level, notation) = reading.unwrap_or_default();
-                Doc::Text(reading_with(level, notation, src, &opts.reading)?)
+        // (the source is read under the mount's `scheme=` and
+        // `milestones=`, as the native opener reads one)
+        let citing = (
+            opts.reading.scheme.map(|(_, scheme)| scheme),
+            opts.reading.milestones.is_some(),
+        );
+        let mut doc = cited(citing, || -> Result<Doc> {
+            Ok(match (format, src.bytes, src.text) {
+                // a reading under its options: the files they name were
+                // handed over beside the source
+                // (`notes=` too: it is set before the text is tokenized;
+                // and `scheme=`, which the literary reader is handed)
+                _ if reading.is_some()
+                    && (opts.reading.named.is_some()
+                        || opts.reading.notes.is_some()
+                        || opts.reading.scheme.is_some()) =>
+                {
+                    let (level, notation) = reading.unwrap_or_default();
+                    Doc::Text(reading_with(level, notation, src, &opts.reading)?)
+                }
+                ("sqlite" | "db", Some(bytes), _) => Doc::sqlite_bytes(bytes)?,
+                // a workbook, every sheet a table: calamine tells xlsx,
+                // xls and ods by the bytes
+                #[cfg(feature = "xlsx")]
+                ("xlsx" | "xls" | "ods", Some(bytes), _) => {
+                    let a = Rc::new(
+                        quarb_xlsx::XlsxAdapter::from_bytes(bytes)
+                            .map_err(|e| anyhow::anyhow!("reading the workbook: {e}"))?,
+                    );
+                    let r = a.clone();
+                    Doc::Boxed(
+                        Dyn(Box::new(quarb_mount::Shared(a))),
+                        Box::new(move |n| r.locator(n)),
+                        "xlsx",
+                    )
+                }
+                ("xlsx" | "xls" | "ods", _, _) => binary_source(format, "a workbook", "xlsx")?,
+                // an archive, a zip or a tar (plain or compressed) by its
+                // first bytes
+                #[cfg(feature = "archives")]
+                ("zip" | "tar" | "archive", Some(bytes), _) => {
+                    let archive = quarb_archive::ArchiveAdapter::from_bytes(bytes)
+                        .map_err(|e| anyhow::anyhow!("reading the archive: {e}"))?;
+                    // the whole composing layer, as the opener mounts an
+                    // archive: a member that names a notation grafts on
+                    // entry, and an archive inside it opens from its
+                    // bytes and composes in turn
+                    let a = Rc::new(
+                        quarb_compose::ComposeAdapter::new(archive)
+                            .with_source_bytes(quarb_compose::archive_member_bytes)
+                            .with_data_graft(data_graft)
+                            .with_string_reader(string_reader()),
+                    );
+                    let r = a.clone();
+                    Doc::Boxed(
+                        Dyn(Box::new(quarb_mount::Shared(a))),
+                        Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
+                        "archive",
+                    )
+                }
+                ("zip" | "tar" | "archive", _, _) => {
+                    binary_source(format, "an archive", "archives")?
+                }
+                // a word processor's file at the text level, and its
+                // prose as a corpus
+                ("text-docx" | "text-odt", _, _) => {
+                    Doc::Text(document_text(&format[5..], src.bytes)?)
+                }
+                ("corpus-docx" | "corpus-odt", _, _) => {
+                    let mut m = document_text(&format[7..], src.bytes)?;
+                    m.tokenize();
+                    Doc::Text(m)
+                }
+                ("lit-docx" | "lit-odt" | "koine-docx" | "koine-odt", _, _) => {
+                    let (level, kind) = format.split_once('-').unwrap_or_default();
+                    return Err(no_such_reading(level, kind));
+                }
+                ("sqlite" | "db", None, _) => bail!("a database is handed over as bytes"),
+                // the base is the option's alone, as `web:site.tgz` is
+                // read natively: the pages link by the paths they sit at
+                ("site-tar" | "web", Some(bytes), _) => {
+                    site_tarball(bytes, opts.base.unwrap_or(""))?
+                }
+                ("site-tar" | "web", None, _) => bail!("a site archive is handed over as bytes"),
+                ("csv" | "tsv", _, Some(text)) => {
+                    let by_extension = if format == "tsv" { b'\t' } else { b',' };
+                    quarb_csv::CsvAdapter::parse_declared(text, by_extension, opts.csv.clone())
+                        .map(Doc::Csv)
+                        .with_context(|| format!("parsing {}", format.to_uppercase()))?
+                }
+                (_, _, Some(text)) => Doc::parse(text, format)?,
+                (_, Some(_), None) => bail!("{format} is a text format: hand its text over"),
+                (_, None, None) => bail!("a source needs text or bytes"),
+            })
+        })?;
+        // (the options of the text readings, on a source that is none)
+        if let Some((named, _)) = opts.reading.scheme.or(opts.reading.milestones)
+            && !matches!(doc, Doc::Text(_))
+        {
+            bail!(
+                "{named:?} is an option of the text readings (text:, corpus:, lit:, koine:), \
+                 and this source is read as {format}"
+            );
+        }
+        // `notes=` at the text and koine levels, where nothing is
+        // tokenized: the notes in the tree
+        if let Some((named, how)) = opts.reading.notes
+            && reading.is_none()
+        {
+            match &mut doc {
+                Doc::Text(model) => mount_notes_as(model, how, None)?,
+                _ => bail!(
+                    "{named:?} is an option of the text readings (text:, corpus:, lit:, \
+                     koine:), and this source is read as {format}"
+                ),
             }
-            ("sqlite" | "db", Some(bytes), _) => Doc::sqlite_bytes(bytes)?,
-            // a workbook, every sheet a table: calamine tells xlsx,
-            // xls and ods by the bytes
-            #[cfg(feature = "xlsx")]
-            ("xlsx" | "xls" | "ods", Some(bytes), _) => {
-                let a = Rc::new(
-                    quarb_xlsx::XlsxAdapter::from_bytes(bytes)
-                        .map_err(|e| anyhow::anyhow!("reading the workbook: {e}"))?,
-                );
-                let r = a.clone();
-                Doc::Boxed(
-                    Dyn(Box::new(quarb_mount::Shared(a))),
-                    Box::new(move |n| r.locator(n)),
-                    "xlsx",
-                )
-            }
-            ("xlsx" | "xls" | "ods", _, _) => binary_source(format, "a workbook", "xlsx")?,
-            // an archive, a zip or a tar (plain or compressed) by its
-            // first bytes
-            #[cfg(feature = "archives")]
-            ("zip" | "tar" | "archive", Some(bytes), _) => {
-                let archive = quarb_archive::ArchiveAdapter::from_bytes(bytes)
-                    .map_err(|e| anyhow::anyhow!("reading the archive: {e}"))?;
-                // the whole composing layer, as the opener mounts an
-                // archive: a member that names a notation grafts on
-                // entry, and an archive inside it opens from its
-                // bytes and composes in turn
-                let a = Rc::new(
-                    quarb_compose::ComposeAdapter::new(archive)
-                        .with_source_bytes(quarb_compose::archive_member_bytes)
-                        .with_data_graft(data_graft)
-                        .with_string_reader(string_reader()),
-                );
-                let r = a.clone();
-                Doc::Boxed(
-                    Dyn(Box::new(quarb_mount::Shared(a))),
-                    Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
-                    "archive",
-                )
-            }
-            ("zip" | "tar" | "archive", _, _) => binary_source(format, "an archive", "archives")?,
-            // a word processor's file at the text level, and its
-            // prose as a corpus
-            ("text-docx" | "text-odt", _, _) => Doc::Text(document_text(&format[5..], src.bytes)?),
-            ("corpus-docx" | "corpus-odt", _, _) => {
-                let mut m = document_text(&format[7..], src.bytes)?;
-                m.tokenize();
-                Doc::Text(m)
-            }
-            ("lit-docx" | "lit-odt" | "koine-docx" | "koine-odt", _, _) => {
-                let (level, kind) = format.split_once('-').unwrap_or_default();
-                return Err(no_such_reading(level, kind));
-            }
-            ("sqlite" | "db", None, _) => bail!("a database is handed over as bytes"),
-            // the base is the option's alone, as `web:site.tgz` is
-            // read natively: the pages link by the paths they sit at
-            ("site-tar" | "web", Some(bytes), _) => site_tarball(bytes, opts.base.unwrap_or(""))?,
-            ("site-tar" | "web", None, _) => bail!("a site archive is handed over as bytes"),
-            ("csv" | "tsv", _, Some(text)) => {
-                let by_extension = if format == "tsv" { b'\t' } else { b',' };
-                quarb_csv::CsvAdapter::parse_declared(text, by_extension, opts.csv.clone())
-                    .map(Doc::Csv)
-                    .with_context(|| format!("parsing {}", format.to_uppercase()))?
-            }
-            (_, _, Some(text)) => Doc::parse(text, format)?,
-            (_, Some(_), None) => bail!("{format} is a text format: hand its text over"),
-            (_, None, None) => bail!("a source needs text or bytes"),
-        };
+        }
         if let Some(url) = src.url {
             doc.attach_url(url);
         }
@@ -557,10 +619,6 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
     };
     let notation = notation.to_ascii_lowercase();
     let notation = notation.as_str();
-    anyhow::ensure!(
-        o.scheme.is_none() || level == "lit",
-        "{level}: scheme= is the literary reading's option (lit:)"
-    );
     let mut model = match (level, notation) {
         // A treebank is its own annotation and its own tokens: the
         // spelling table and the two tables still apply.
@@ -586,14 +644,10 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
         ("corpus", "docx" | "odt") => document_text(notation, src.bytes)?,
         ("corpus", _) => text_level(notation, text()?)?,
         (_, "docx" | "odt") => return Err(no_such_reading(level, notation)),
-        _ => lit_level(notation, text()?, o.scheme)?,
+        _ => lit_level(notation, text()?, o.scheme.map(|(_, scheme)| scheme))?,
     };
-    match o.notes {
-        None => {}
-        Some("omit") => model.omit_notes(true),
-        Some(v) => {
-            bail!("{level}: notes={v} — notes= takes omit (a note is part of the text by default)")
-        }
+    if let Some((_, how)) = o.notes {
+        mount_notes_as(&mut model, how, Some(level))?;
     }
     if let Some(t) = o.modernize {
         model
@@ -637,6 +691,47 @@ fn reading_with(level: &str, notation: &str, src: &Source, o: &Reading) -> Resul
         model.apply_places(&rows);
     }
     Ok(model)
+}
+
+/// Run the read of one source under the mount's `scheme=` and
+/// `milestones=inline` (the native opener's `SourceCtx::cited`):
+/// atrep's importers and the lowering read them there, whatever the
+/// reading. A build without those importers has no milestone to
+/// write.
+#[cfg(feature = "koine")]
+fn cited<R>((scheme, inline): (Option<&str>, bool), read: impl FnOnce() -> R) -> R {
+    quarb_text_koine::with_citing(
+        quarb_text_koine::Citing {
+            scheme: scheme.map(str::to_string),
+            inline,
+        },
+        read,
+    )
+}
+
+#[cfg(not(feature = "koine"))]
+fn cited<R>(_: (Option<&str>, bool), read: impl FnOnce() -> R) -> R {
+    read()
+}
+
+/// `notes=mounted` / `notes=hidden` on a model just built, before it
+/// is tokenized: the native opener's `notes_option` and
+/// `mount_notes_as`, word for word. A note stands outside the tree
+/// by default; mounted, each family's notes stand in it under
+/// `footnotes` or `endnotes` at the root; hidden, they stand there
+/// and hold no tokens (`omit`, its name through 0.74, is taken as it).
+fn mount_notes_as(model: &mut TextModel, how: &str, level: Option<&str>) -> Result<()> {
+    let level = level.map(|l| format!("{l}: ")).unwrap_or_default();
+    anyhow::ensure!(
+        matches!(how, "mounted" | "hidden" | "omit"),
+        "{level}notes={how} — notes= takes mounted or hidden (a note stands outside the tree \
+         by default)"
+    );
+    model.mount_notes();
+    if how != "mounted" {
+        model.omit_notes(true);
+    }
+    Ok(())
 }
 
 /// A text under a reading, by its notation: what `text:`, `corpus:`,

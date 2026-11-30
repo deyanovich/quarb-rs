@@ -3,7 +3,7 @@
 //!
 //! One [`QuaiSession`] object wraps a [`quarb_session::Session`] over a
 //! single pasted text document (the text-format adapter subset). It
-//! carries the full `&N` / `&N!` / `&N#` fragment history, exactly as the
+//! carries the full `&N` / `&N!` / `&N=` fragment history, exactly as the
 //! native `quai` REPL, and hands each line's result back to JS as
 //! JSON. Persistence is the JS layer's job (an optional localStorage
 //! checkbox): [`QuaiSession::state`] serializes the history and
@@ -310,40 +310,6 @@ fn site_doc(text: &str) -> Result<Doc, String> {
         Box::new(move |n| r.locator(n)),
         "web",
     ))
-}
-
-/// Match a bare capture ref `&<digits><suffix>` (the whole line).
-fn numeric_ref_with(line: &str, suffix: char) -> Option<usize> {
-    line.strip_suffix(suffix)?
-        .strip_prefix('&')?
-        .parse::<usize>()
-        .ok()
-}
-
-/// Whether a frozen reference `&N#` stands inside a longer line —
-/// `&3# | count`, `(&3#)` — where it has no meaning: the frozen
-/// footprint replays only as the whole line. Every other `#` is the
-/// query's (`| #`, `#(--null=…)`, a `#` comment).
-fn embedded_frozen_ref(line: &str) -> bool {
-    let b = line.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'&' {
-            let mut j = i + 1;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j > i + 1 && j < b.len() && b[j] == b'#' {
-                let before_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-                let after_ok = j + 1 >= b.len() || !b[j + 1].is_ascii_alphanumeric();
-                if before_ok && after_ok {
-                    return true;
-                }
-            }
-        }
-        i += 1;
-    }
-    false
 }
 
 /// One diagnostic as the page reads it: `{severity, code, site,
@@ -786,52 +752,45 @@ impl QuaiSession {
         if let Some(page) = manual(t) {
             return page;
         }
-        // `mount NAME: ?options`: a re-read under options
-        if let Some(reply) = self.remount(t, true) {
-            return reply;
-        }
-        // A notebook names its cell: the previous-line forms are the
-        // interactive line's (ruling 2026-11-11).
-        if let Some(why) = quarb::previous_line_in_a_file(t) {
-            return envelope("", vec![], None, Some(why));
-        }
+        // What the cell is, as every host of a session reads one
+        // (`Session::read`): the previous-line forms refused (a
+        // notebook names its cell, ruling 2026-11-11), definitions
+        // alone, a model cell, a line's stored result or its live
+        // reading (they went to the engine here, which has no such
+        // suffixes, while `quai --run` read them), a query.
         let label = format!("&{}", self.session.line_no());
-        // A definition cell takes its ordinal and answers nothing.
-        if (t.starts_with("def ") || t.starts_with("macro ")) && quarb::parse_defs(t).is_ok() {
-            return match self.session.add_def(t) {
+        match self.session.read(t, quarb_session::Reader::Cell) {
+            quarb_session::Read::Manual(page) => match page {
+                Ok(text) => envelope("", text.lines().map(String::from).collect(), None, None),
+                Err(e) => envelope("", vec![], None, Some(e)),
+            },
+            quarb_session::Read::Refused(why) => envelope("", vec![], None, Some(why)),
+            // A definition cell takes its ordinal and answers nothing.
+            quarb_session::Read::Definitions(text) => match self.session.add_def(&text) {
                 Ok(()) => envelope(&label, vec![], Some("definitions added".into()), None),
                 Err(e) => envelope("", vec![], None, Some(format!("{e:#}"))),
-            };
-        }
-        // A model cell (spec: .quai, Kinds): the page applied its
-        // mounts and declarations when it opened the session
-        // (`mountWithModel`); here it takes its ordinal, so the
-        // labels match the file's, and answers nothing.
-        let first = t.split_whitespace().next().unwrap_or_default();
-        // the model crate's one list of statement keywords (`def` and
-        // `macro` are cells of their own above)
-        if quarb_model::STATEMENTS.contains(&first) && !matches!(first, "def" | "macro") {
-            self.session.commit(t, Vec::new());
-            return envelope(
-                &label,
-                vec![],
-                Some("model cell — applied when the session opened".into()),
-                None,
-            );
-        }
-        match self.session.eval_rich(t) {
-            Ok((cells, html)) => {
-                let refs = self.session.refs();
-                let lines = cells.iter().map(|c| c.display()).collect();
-                let note = if self.session.commit(t, cells) {
-                    None
-                } else {
-                    Some(format!("{label} is not referenceable"))
-                };
-                let diagnostics = self.session.diagnostics();
-                envelope_full(&label, lines, note, None, refs, html, diagnostics)
+            },
+            // A model cell (spec: .quai, Kinds): `mount NAME:
+            // ?options` in it is a re-read under options; the rest
+            // the page applied when it opened the session
+            // (`mountWithModel`). Here it takes its ordinal, so the
+            // labels match the file's, and answers nothing.
+            quarb_session::Read::Model(_)
+            | quarb_session::Read::Remount(_)
+            | quarb_session::Read::MountTarget => {
+                if let Some(reply) = self.remount(t, true) {
+                    return reply;
+                }
+                self.session.commit(t, Vec::new());
+                envelope(
+                    &label,
+                    vec![],
+                    Some("model cell — applied when the session opened".into()),
+                    None,
+                )
             }
-            Err(e) => error_envelope("", &e),
+            quarb_session::Read::Stored(n) => self.replay_stored(&label, n),
+            quarb_session::Read::Query { text, fresh } => self.run_query(&label, &text, fresh),
         }
     }
 
@@ -861,7 +820,7 @@ impl QuaiSession {
 
     /// Run one input line, returning a JSON envelope (label, lines,
     /// note, error). Mirrors the native REPL's dispatch: `def`/`macro`
-    /// definitions, `&N#` frozen recall, `&N!` live re-read, and
+    /// definitions, `&N=` stored result, `&N!` live re-read, and
     /// ordinary queries.
     pub fn run(&mut self, line: &str) -> String {
         let line = line.trim();
@@ -874,109 +833,83 @@ impl QuaiSession {
         if let Some(page) = manual(line) {
             return page;
         }
-        // `mount NAME: ?options`: re-read a mounted source under
-        // options (ruling 2026-11-12). It takes its ordinal, as a
-        // notebook's model cell does, and answers nothing.
-        if let Some(reply) = self.remount(line, false) {
-            return reply;
-        }
-        // `&_` — the line before this one, `&-N` the line N back
-        // (ruling 2026-11-11): resolved to the label it names before
-        // anything reads the line, so the history and a saved
-        // notebook carry the `&N` line it is.
-        let last = self.session.line_no().saturating_sub(1);
-        let resolved = match quarb::resolve_previous_line(line, last) {
-            Ok(resolved) => resolved,
-            Err(e) => return envelope("", vec![], None, Some(e)),
-        };
-        let line = resolved.as_deref().unwrap_or(line);
-
+        // What the line is, as every host of a session reads it
+        // (`Session::read`): a re-read of a mounted source, `&_` and
+        // `&-N` resolved to their labels, a definition, a line's
+        // stored result or its live reading, a query.
         let label = format!("&{}", self.session.line_no());
-
-        // A definition extends the table but is not run; it takes
-        // its ordinal all the same.
-        if line.starts_with("def ")
-            || line == "def"
-            || line.starts_with("macro ")
-            || line == "macro"
-        {
-            return match self.session.add_def(line) {
+        match self.session.read(line, quarb_session::Reader::Line) {
+            // (taken above, where the build is told to the manual)
+            quarb_session::Read::Manual(page) => match page {
+                Ok(text) => envelope("", text.lines().map(String::from).collect(), None, None),
+                Err(e) => envelope("", vec![], None, Some(e)),
+            },
+            // `mount NAME: ?options`: re-read a mounted source under
+            // options (ruling 2026-11-12). It takes its ordinal, as a
+            // notebook's model cell does, and answers nothing. A
+            // mount line that names a target is told what the line
+            // is for.
+            quarb_session::Read::Remount(_) | quarb_session::Read::MountTarget => self
+                .remount(line, false)
+                .unwrap_or_else(|| envelope("", vec![], None, None)),
+            quarb_session::Read::Refused(e) => envelope("", vec![], None, Some(e)),
+            // A definition extends the table but is not run; it takes
+            // its ordinal all the same.
+            quarb_session::Read::Definitions(text) => match self.session.add_def(&text) {
                 Ok(()) => envelope(&label, vec![], Some("definition added".into()), None),
                 Err(e) => envelope("", vec![], None, Some(format!("{e:#}"))),
-            };
-        }
-
-        // A standalone `&N#` — replay the frozen footprint (its rich
-        // form under the session's setting, as any line's).
-        if let Some(n) = numeric_ref_with(line, '#') {
-            return match self.session.frozen(n).cloned() {
-                Some(cells) => {
-                    let lines = cells.iter().map(|c| c.display()).collect();
-                    let html = self.session.rich_of(&cells);
-                    self.session.record_frozen(cells);
-                    envelope_html(&label, lines, None, None, Vec::new(), html)
-                }
-                None => envelope(
-                    "",
-                    vec![],
-                    None,
-                    Some(format!(
-                        "&{n}# has no captured result (line {n} hasn't run)"
-                    )),
-                ),
-            };
-        }
-
-        // `&N!` live, ordinary query, or a misplaced frozen reference.
-        // A `#` elsewhere is the query's own — the table constructor
-        // `| #`, `#(--null=…)`, a line comment — never the suffix
-        // (the extension could reach no table before, 2026-11-09).
-        // Either recall may head a pipeline (`&4! | count`, `&4# |
-        // ,df`), by the session's own reading, the terminal's too; a
-        // frozen reference anywhere else in a line has no meaning.
-        let (query, fresh) = match quarb_session::history_head(line) {
-            Some((n, '!', tail)) => (format!("&{n} {tail}").trim_end().to_string(), true),
-            Some((n, '#', tail)) => match self.session.frozen_head_query(n, tail) {
-                Ok(headed) => (headed, false),
-                Err(e) => return envelope("", vec![], None, Some(e)),
             },
-            _ if embedded_frozen_ref(line) => {
-                return envelope(
-                    "",
-                    vec![],
-                    None,
-                    Some(
-                        "'&N#' recalls a frozen result: alone on a line, or at its head \
-                         before a pipe ('&N# | count')"
-                            .into(),
-                    ),
-                );
-            }
-            _ => (line.to_string(), false),
-        };
+            quarb_session::Read::Stored(n) => self.replay_stored(&label, n),
+            quarb_session::Read::Query { text, fresh } => self.run_query(&label, &text, fresh),
+            // (a model cell is a file's: no line reads as one)
+            quarb_session::Read::Model(_) => envelope("", vec![], None, None),
+        }
+    }
 
-        // every line through the rendering rule (2026-11-09): the
-        // rich form beside the lines where the session's setting
-        // draws one
+    /// A line's stored result, replayed (its rich form under the
+    /// session's setting, as any line's); it takes the next ordinal.
+    fn replay_stored(&mut self, label: &str, n: usize) -> String {
+        match self.session.frozen(n).cloned() {
+            Some(cells) => {
+                let lines = cells.iter().map(|c| c.display()).collect();
+                let html = self.session.rich_of(&cells);
+                self.session.record_frozen(n, cells);
+                envelope_html(label, lines, None, None, Vec::new(), html)
+            }
+            None => envelope(
+                "",
+                vec![],
+                None,
+                Some(format!(
+                    "&{n}= has no captured result (line {n} hasn't run)"
+                )),
+            ),
+        }
+    }
+
+    /// A query run and committed under its text. Every line goes
+    /// through the rendering rule (2026-11-09): the rich form beside
+    /// the lines where the session's setting draws one.
+    fn run_query(&mut self, label: &str, query: &str, fresh: bool) -> String {
         let result = if fresh {
-            self.session.eval_fresh(&query).map(|cells| {
+            self.session.eval_fresh(query).map(|cells| {
                 let html = self.session.rich_of(&cells);
                 (cells, html)
             })
         } else {
-            self.session.eval_rich(&query)
+            self.session.eval_rich(query)
         };
         match result {
             Ok((cells, html)) => {
                 let refs = self.session.refs();
                 let lines = cells.iter().map(|c| c.display()).collect();
-                let note = if self.session.commit(&query, cells) {
+                let note = if self.session.commit(query, cells) {
                     None
                 } else {
                     Some(format!("{label} is not referenceable"))
                 };
                 let diagnostics = self.session.diagnostics();
-                envelope_full(&label, lines, note, None, refs, html, diagnostics)
+                envelope_full(label, lines, note, None, refs, html, diagnostics)
             }
             Err(e) => error_envelope("", &e),
         }
@@ -1003,7 +936,7 @@ mod tests {
         assert!(r["lines"][0].as_str().unwrap().starts_with("#(@("), "{r}");
         // the frozen replay keeps the form; a line sets the setting
         let label = r["label"].as_str().unwrap().to_string();
-        let r: serde_json::Value = serde_json::from_str(&s.run(&format!("{label}#"))).unwrap();
+        let r: serde_json::Value = serde_json::from_str(&s.run(&format!("{label}="))).unwrap();
         assert!(r["html"].as_str().is_some(), "{r}");
         s.run("session(--pretty=off)");
         assert_eq!(s.pretty(), "off");
@@ -1093,7 +1026,7 @@ mod tests {
         let r = run(&mut s, "&-2 | upper");
         assert_eq!(r["label"], "&3", "{r}");
         assert_eq!(r["lines"][0], "PIRAEUS", "{r}");
-        let r = run(&mut s, "&_#");
+        let r = run(&mut s, "&_=");
         assert_eq!(r["lines"][1], "KOPER", "{r}");
         // what a saved notebook is written from
         let history = s.history();
@@ -1197,7 +1130,7 @@ mod tests {
     }
 
     /// A recall may head a pipeline in the browser's session as in
-    /// the terminal's (the review of 2026-11-23): `&1# | …` runs over
+    /// the terminal's (the review of 2026-11-23): `&1= | …` runs over
     /// line 1's frozen answer, `&1! | …` over the line read afresh.
     /// The browser refused the first and handed the second to the
     /// engine, which has no such `!`.
@@ -1208,26 +1141,67 @@ mod tests {
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
         let r = read(s.run("/row | ::port"));
         assert_eq!(lines(&r), ["Piraeus", "Koper"], "{r}");
-        let r = read(s.run("&1# @| count"));
+        let r = read(s.run("&1= @| count"));
         assert!(r["error"].is_null(), "{r}");
         assert_eq!(lines(&r), ["2"], "{r}");
         let r = read(s.run("&1! @| count"));
         assert!(r["error"].is_null(), "{r}");
         assert_eq!(lines(&r), ["2"], "{r}");
         // a line that has not run has no frozen answer
-        let r = read(s.run("&9# @| count"));
+        let r = read(s.run("&9= @| count"));
         assert!(
             r["error"]
                 .as_str()
-                .is_some_and(|e| e.contains("&9# has no captured result")),
+                .is_some_and(|e| e.contains("&9= has no captured result")),
             "{r}"
         );
         // a frozen reference inside a line is told where it stands
-        let r = read(s.run("= (&1#) | dim"));
+        let r = read(s.run("= (&1=) | dim"));
         assert!(
             r["error"]
                 .as_str()
                 .is_some_and(|e| e.contains("or at its head")),
+            "{r}"
+        );
+        // the suffix of 0.74 is refused by name, wherever it stands
+        // (the user's ruling of 2026-11-25)
+        for line in ["&1#", "&1# @| count", "= (&1#) | dim"] {
+            let r = read(s.run(line));
+            assert_eq!(
+                r["error"], "'&1#' is retired: the stored result of line 1 is '&1='",
+                "{line}: {r}"
+            );
+        }
+        // and a table's sigil in a line is the query's own
+        let r = read(s.run("/row @| # | dim"));
+        assert!(r["error"].is_null(), "{r}");
+    }
+
+    /// A notebook's cell reads the history's suffixes as a line does
+    /// and as `quai --run` reads them (the session's one reading,
+    /// `Session::read`): the browser's cell sent `&1=` and `&1!` to
+    /// the engine, which has no such suffixes, so a notebook that
+    /// replayed in the terminal failed in the page.
+    #[test]
+    fn a_cell_reads_the_history_suffixes() {
+        let sources =
+            r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,7\nKoper,5\n"}]"#;
+        let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
+        let r = read(s.run_cell("/row | ::port"));
+        assert_eq!(lines(&r), ["Piraeus", "Koper"], "{r}");
+        let r = read(s.run_cell("&1="));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(r["label"], "&2", "{r}");
+        assert_eq!(lines(&r), ["Piraeus", "Koper"], "{r}");
+        let r = read(s.run_cell("&1! @| count"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(lines(&r), ["2"], "{r}");
+        let r = read(s.run_cell("(=1=) @| count"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(lines(&r), ["2"], "{r}");
+        let r = read(s.run_cell("&1#"));
+        assert_eq!(
+            r["error"], "'&1#' is retired: the stored result of line 1 is '&1='",
             "{r}"
         );
     }
@@ -1403,6 +1377,161 @@ mod tests {
             "files": files.iter().map(|(n, t)| serde_json::json!({"name": n, "text": t})).collect::<Vec<_>>(),
         }])
         .to_string()
+    }
+
+    /// `notes=mounted` and `notes=hidden` in the browser's session, as
+    /// the native opener takes them (the user's words of 2026-11-27:
+    /// "?notes=mounted and ?notes=hidden"): on every text reading, the
+    /// text and koine levels too.
+    #[test]
+    fn notes_mount_in_the_tree_by_the_option() {
+        let now = 1_753_500_000_000.0;
+        const WRATH: &str = "# The Wrath\n\nSing, goddess[^1], the wrath of Achilles.[^2]\n\n\
+                             [^1]: The Muse is meant.\n[^2]: Its cause is told later.\n";
+        let page = |format: &str, options: &str, text: &str| {
+            serde_json::json!([{
+                "name": "book", "format": format, "text": text, "named": true,
+                "options": options, "files": [],
+            }])
+            .to_string()
+        };
+        let said = |format: &str, options: &str, query: &str| {
+            let mut s = mount(&page(format, options, WRATH), now).unwrap();
+            lines(&read(s.run(query))).join(" ")
+        };
+        for format in ["text-md", "koine-md"] {
+            assert_eq!(said(format, "", "/book/* | :name"), "section", "{format}");
+            for how in ["mounted", "hidden", "omit"] {
+                let options = format!("notes={how}");
+                assert_eq!(
+                    said(format, &options, "/book/* | :name"),
+                    "section footnotes",
+                    "{format} {how}"
+                );
+                assert_eq!(
+                    said(format, &options, "/book//footnote @| count"),
+                    "2",
+                    "{format} {how}"
+                );
+            }
+        }
+        let tokens = "/book//token @| count";
+        assert_eq!(said("corpus-md", "", tokens), "11");
+        assert_eq!(said("corpus-md", "notes=mounted", tokens), "22");
+        assert_eq!(
+            said(
+                "corpus-md",
+                "notes=mounted",
+                "/book//footnote//token[1] | :::n"
+            ),
+            "12 17"
+        );
+        for how in ["hidden", "omit"] {
+            let options = format!("notes={how}");
+            assert_eq!(said("corpus-md", &options, tokens), "11", "{how}");
+            assert_eq!(
+                said("corpus-md", &options, "/book//footnote @| count"),
+                "2",
+                "{how}"
+            );
+        }
+        // another word, and a source that is no text
+        for (format, text, options, told) in [
+            (
+                "text-md",
+                WRATH,
+                "notes=all",
+                "notes=all — notes= takes mounted or hidden",
+            ),
+            (
+                "corpus-md",
+                WRATH,
+                "notes=all",
+                "corpus: notes=all — notes= takes mounted or hidden",
+            ),
+            (
+                "json",
+                "{}",
+                "notes=mounted",
+                "is an option of the text readings",
+            ),
+        ] {
+            let e = mount(&page(format, options, text), now).err().unwrap();
+            assert!(e.contains(told), "{format} {options}: {e}");
+        }
+    }
+
+    /// `scheme=` and `milestones=inline` in the browser's session, as
+    /// the native opener takes them: on every text reading (the
+    /// session held `scheme=` to the literary one).
+    #[test]
+    fn a_scheme_and_its_marks_under_every_reading() {
+        let now = 1_753_500_000_000.0;
+        const MARK: &str =
+            "\\id MRK\n\\c 1\n\\p\n\\v 1 The beginning of the Good News.\n\\p\n\\v 4 John came.\n";
+        let page = |format: &str, options: &str, text: &str| {
+            serde_json::json!([{
+                "name": "book", "format": format, "text": text, "named": true,
+                "options": options, "files": [],
+            }])
+            .to_string()
+        };
+        let said = |format: &str, options: &str, query: &str| {
+            let mut s = mount(&page(format, options, MARK), now).unwrap();
+            lines(&read(s.run(query))).join(" ")
+        };
+        for format in ["text-usfm", "koine-usfm", "corpus-usfm", "lit-usfm"] {
+            // (with no option: milestones under `usfm`)
+            assert_eq!(said(format, "", "*//*<scheme> | :name"), "usfm", "{format}");
+            assert_eq!(said(format, "", "*//usfm/* @| count"), "3", "{format}");
+            assert_eq!(
+                said(format, "scheme=web", "*//web/*::value"),
+                "mrk.1 mrk.1.1 mrk.1.4",
+                "{format}"
+            );
+            assert_eq!(
+                said(format, "scheme=web", "/book//paragraph[3]::"),
+                "John came.",
+                "{format}"
+            );
+            assert_eq!(
+                said(format, "scheme=web&milestones=inline", "/book//paragraph::"),
+                "mrk [mrk.1] [mrk.1.1] The beginning of the Good News. [mrk.1.4] John came.",
+                "{format}"
+            );
+        }
+        assert_eq!(
+            said(
+                "corpus-usfm",
+                "scheme=web",
+                r#"/book//token[:: = "John"] | %(::milestone; here = (<-milestone::value))"#
+            ),
+            r#"%(milestone = "mrk.1.4"; here = "mrk.1.4")"#
+        );
+        // another word, and a source that is no text
+        for (format, text, options, told) in [
+            (
+                "text-usfm",
+                MARK,
+                "milestones=brackets",
+                "milestones=brackets — milestones= takes inline",
+            ),
+            (
+                "json",
+                "{}",
+                "scheme=web",
+                "is an option of the text readings",
+            ),
+            (
+                "json",
+                "{}",
+                "milestones=inline",
+                "is an option of the text readings",
+            ),
+        ] {
+            let e = mount(&page(format, options, text), now).err().unwrap();
+            assert!(e.contains(told), "{format} {options}: {e}");
+        }
     }
 
     #[test]
@@ -1605,9 +1734,18 @@ mod tests {
             let corpus = format!("corpus-{kind}");
             let mut s = mount(&one("pinakes", &corpus, bytes, ""), now).unwrap();
             // the title the file's properties declare is no token
-            // (ruling 2026-11-15; its two words were counted: 60)
+            // (ruling 2026-11-15; its two words were counted: 60).
+            // And every word is a token once: the table's twelve
+            // stood under their cells and again under the two rows
+            // (58), and the quotation's fifteen had no token at all
+            // (46 without the rows' copies).
+            // A note stands outside the tree (ruling 2026-11-27):
+            // the footnote's nine are no part of the text's count,
+            // and the search of the whole arbor counts them.
             let r = read(s.run("/pinakes//token @| count"));
-            assert_eq!(lines(&r), ["58"], "{kind}: {r}");
+            assert_eq!(lines(&r), ["52"], "{kind}: {r}");
+            let r = read(s.run("*//token @| count"));
+            assert_eq!(lines(&r), ["61"], "{kind}: {r}");
             // the literary reading has no vocabulary to read there
             let lit = format!("lit-{kind}");
             for options in ["", "notes=omit"] {
@@ -1688,14 +1826,30 @@ mod tests {
 
     #[test]
     fn a_hash_in_a_query_is_the_querys_own() {
-        assert!(!embedded_frozen_ref("//table[1] | #"));
-        assert!(!embedded_frozen_ref("//table[1] | #(--null=@(\"—\"))"));
-        assert!(!embedded_frozen_ref("= @(%(a = 1)) | # | dim"));
-        assert!(!embedded_frozen_ref("# a comment"));
-        assert!(!embedded_frozen_ref("&3"));
-        assert!(embedded_frozen_ref("&3# | count"));
-        assert!(embedded_frozen_ref("(&12#) | dim"));
-        assert!(embedded_frozen_ref("&3#"));
-        assert_eq!(numeric_ref_with("&3#", '#'), Some(3));
+        for line in [
+            "//table[1] | #",
+            "//table[1] | #(--null=@(\"—\"))",
+            "= @(%(a = 1)) | # | dim",
+            "# a comment",
+            "&3",
+        ] {
+            assert_eq!(quarb_session::embedded_ref(line, '#'), None, "{line}");
+            assert_eq!(quarb_session::embedded_ref(line, '='), None, "{line}");
+        }
+        // the stored result's reference, and the one 0.74 wrote
+        assert_eq!(quarb_session::embedded_ref("&3= | count", '='), Some(3));
+        assert_eq!(quarb_session::embedded_ref("(&12=) | dim", '='), Some(12));
+        assert_eq!(quarb_session::embedded_ref("&3=", '='), Some(3));
+        assert_eq!(quarb_session::embedded_ref("&3 = 4", '='), None);
+        assert_eq!(quarb_session::embedded_ref("(&12#) | dim", '#'), Some(12));
+        // inside a text the characters are no reference
+        assert_eq!(
+            quarb_session::embedded_ref(r#"= "see &3# and &3= there""#, '#'),
+            None
+        );
+        assert_eq!(
+            quarb_session::embedded_ref(r#"= "see &3# and &3= there""#, '='),
+            None
+        );
     }
 }

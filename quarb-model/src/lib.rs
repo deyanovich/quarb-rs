@@ -583,8 +583,10 @@ impl<A: AstAdapter> ModelAdapter<A> {
     }
 
     /// The value of declaration `i` at `node`, typed by its trait;
-    /// `None` for a null, and for a value the trait refuses (the
-    /// refusal recorded, as a failed fetch is).
+    /// `None` for a null, for a value that does not read under the
+    /// trait (told when the run ends, NOT_OF_TYPE), and for a cycle
+    /// or several values (the refusal recorded, as a failed fetch
+    /// is).
     fn declared_value(&self, i: usize, node: NodeId) -> Option<Value> {
         let d = &self.props[i];
         {
@@ -626,22 +628,16 @@ impl<A: AstAdapter> ModelAdapter<A> {
             None => Some(v),
             Some(PropertyTyping::Unit(u)) => match self.weight_quantity(v.clone(), Some(u)) {
                 Some(q) => Some(q),
+                // a quantity of another dimension, a value that is no
+                // number: null, told when the run ends (NOT_OF_TYPE),
+                // and the model loads whatever its data holds (the
+                // user's ruling of 2026-11-29: "answer null for
+                // casting errors, with a runtime warning on data not
+                // fitting the cast"). Both were refusals, at load on
+                // the first node and at the read on a later one.
                 None => {
-                    quarb::record_refusal(if self.dimension_clash(&v, u) {
-                        format!(
-                            "{}: the expression yields {} at {} — a quantity of another \
-                             dimension",
-                            d.head,
-                            v.display_form(),
-                            self.where_is(node)
-                        )
-                    } else {
-                        format!(
-                            "{}: the expression yields {} at {}, which is no number",
-                            d.head,
-                            held(&v),
-                            self.where_is(node)
-                        )
+                    quarb::record_uncast(&d.head, &format!("_{u}"), || {
+                        format!("{} at {}", held(&v), self.where_is(node))
                     });
                     None
                 }
@@ -649,13 +645,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
             Some(PropertyTyping::Type(t)) => match quarb::cast_value(&v, t) {
                 Some(c) => Some(c),
                 None => {
-                    quarb::record_refusal(format!(
-                        "{}: the expression yields {} at {}, which does not cast to {}",
-                        d.head,
-                        held(&v),
-                        self.where_is(node),
-                        t.word()
-                    ));
+                    quarb::record_uncast(&d.head, &t.word(), || {
+                        format!("{} at {}", held(&v), self.where_is(node))
+                    });
                     None
                 }
             },
@@ -759,9 +751,10 @@ impl<A: AstAdapter> ModelAdapter<A> {
 
     /// The declared properties checked at load (spec: Model Files,
     /// the property statement): each unit known; on the first node
-    /// of the scope whose expression is not null, the trait applied —
-    /// a quantity of another dimension, a non-number, a value that
-    /// does not cast, several values and a cycle refuse by name.
+    /// of the scope whose expression is not null, the expression
+    /// read — several values and a cycle refuse by name. A value
+    /// that does not read under the trait is the data's, null and
+    /// told at the run; the model loads whatever its data holds.
     pub fn check_properties(&self) -> Result<(), String> {
         if self.props.is_empty() {
             return Ok(());
@@ -1076,6 +1069,21 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     decl.path
                 ));
             }
+            // The target is then its path over the base, a query the
+            // resolution runs: one that does not parse is refused
+            // here, as a statement's own path is (`check_queries`).
+            // (It was refused when a query first walked the
+            // reference, as that query's refusal, and a model whose
+            // references no query walked loaded in silence.)
+            if decl.path.starts_with('/') {
+                quarb::Query::parse_with(&decl.path, &defs, &self.base, &quarb::inherited())
+                    .map_err(|e| {
+                        format!(
+                            "ref {}::{} --> {}: the target '{}' is refused: {e}",
+                            decl.scope, decl.field, decl.path, decl.path
+                        )
+                    })?;
+            }
         }
         Ok(())
     }
@@ -1186,7 +1194,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
             let defs = self.seeded_defs();
             let mut built: Vec<Container> = Vec::new();
             for decl in &self.model.nodes {
-                let members = self.members(&decl.query, &defs, &built, decl.traits_before);
+                let members = self.members(decl, &defs, &built, decl.traits_before);
                 // A second statement naming an existing container
                 // fills it further under its own role.
                 let idx = match built.iter().position(|c| c.name == decl.name) {
@@ -1262,17 +1270,18 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// [`ModelAdapter`] over those.
     fn members(
         &self,
-        query: &str,
+        decl: &parse::NodeDecl,
         defs: &quarb::Defs,
         prior: &[Container],
         visible: usize,
     ) -> Vec<Member> {
+        let query = decl.query.as_str();
         // A constructor over the base alone is the common case; one
         // that reaches an earlier derived container runs against a
         // scratch enrichment holding just those.
         let visible = visible.min(self.model.traits.len());
         let result = if prior.is_empty() && visible == 0 {
-            quarb::run_with_defs(query, defs, &self.base)
+            quarb::run_told_with_defs(query, defs, &self.base)
         } else {
             let bodies = self.trait_bodies();
             let scratch = PriorView {
@@ -1281,8 +1290,31 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 traits: &self.model.traits[..visible],
                 bodies: &bodies[..visible],
             };
-            quarb::run_with_defs(query, defs, &scratch)
+            quarb::run_told_with_defs(query, defs, &scratch)
         };
+        // What the statement's query would be told as a query, the
+        // model is told as well (spec: Node Constructors; the user's
+        // ruling of 2026-11-29, relayed by lang: "yes, the model
+        // should warn too"): `| unique` over lone values raised
+        // NOT_A_LIST as a query and the model loaded in silence,
+        // since the run's diagnostics were dropped with its outcome.
+        // They go through the mount's channel, the statement's head
+        // before the site, and print in front of the run's own: a
+        // container is built once, at its first use, which may be
+        // before any run or in the middle of one.
+        let result = result.map(|(answer, told)| {
+            for d in told {
+                let head = format!("node /{}/{}", decl.name, decl.role);
+                // (a site that names no spelling of the query's, the
+                // run's own words for itself, gives way to the head)
+                let site = match d.site.as_str() {
+                    "pipeline" | "query" | "run" | "source" | "" => head,
+                    spelling => format!("{head}: {spelling}"),
+                };
+                quarb::raise_at_mount(quarb::Diagnostic::new(d.severity, d.code, site, d.message));
+            }
+            answer
+        });
         match result {
             Ok(QueryResult::Values(vs)) => {
                 let mut seen = std::collections::HashSet::new();
@@ -1293,9 +1325,31 @@ impl<A: AstAdapter> ModelAdapter<A> {
             }
             Ok(QueryResult::Nodes(ns)) => {
                 let mut seen = std::collections::HashSet::new();
+                let mut values = std::collections::HashSet::new();
                 ns.into_iter()
-                    .filter(|n| seen.insert(*n))
-                    .map(Member::Node)
+                    // A member of an earlier derived container is the
+                    // member it is there: the base node it aliases,
+                    // or the value it holds (spec: Node Constructors,
+                    // "Constructors may reference earlier derived
+                    // containers as well as the base"). The scratch
+                    // view's node went on as a node of the base: a
+                    // mount, asked for it, read past its mounts and
+                    // panicked (`node /culprits/culprit: /deploys/*;`
+                    // over two sources; lang's finding of
+                    // 2026-11-29), and a single source answered
+                    // nothing for it. The earlier container's own
+                    // node is no member.
+                    .filter_map(|n| {
+                        if n.0 & MODEL_TAG == 0 {
+                            return Some(Member::Node(n));
+                        }
+                        let c = ((n.0 & !MODEL_TAG) >> CIDX_SHIFT) as usize;
+                        prior.get(c)?.member((n.0 & VAL_MASK) as usize)
+                    })
+                    .filter(|m| match m {
+                        Member::Node(n) => seen.insert(*n),
+                        Member::Value(v) => values.insert(v.to_string()),
+                    })
                     .collect()
             }
             Err(e) => {
@@ -1958,7 +2012,14 @@ impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
     }
     fn properties(&self, node: NodeId) -> Vec<(String, Value)> {
         if node.0 & MODEL_TAG != 0 {
-            Vec::new()
+            // an aliased node holds everything its source holds, as
+            // it reads each by name ([`PriorView::property`])
+            let c = ((node.0 & !MODEL_TAG) >> CIDX_SHIFT) as usize;
+            let v = (node.0 & VAL_MASK) as usize;
+            match self.prior.get(c).and_then(|k| k.member(v)) {
+                Some(Member::Node(n)) => self.base.properties(n),
+                _ => Vec::new(),
+            }
         } else {
             self.base.properties(node)
         }
@@ -2004,6 +2065,12 @@ impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
         }
         out
     }
+    /// (the base answers a trait it does not list, a notation at a
+    /// step, of its own nodes)
+    fn has_trait(&self, node: NodeId, name: &str) -> bool {
+        self.traits(node).iter().any(|t| t == name)
+            || (node.0 & MODEL_TAG == 0 && self.base.has_trait(node, name))
+    }
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         if node.0 & MODEL_TAG != 0 {
             let c = ((node.0 & !MODEL_TAG) >> CIDX_SHIFT) as usize;
@@ -2017,8 +2084,41 @@ impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
         self.base.parent(node)
     }
     /// The base's graft, as the enriched adapter answers it.
-    fn graft_text(&self, text: &str, notation: Option<&str>) -> Option<Result<NodeId, String>> {
+    fn graft_text(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
         self.base.graft_text(text, notation)
+    }
+    /// The notation's other questions are the base's too, of the
+    /// base's own nodes.
+    fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.not_in_notation(node, name)
+    }
+    fn graft_node(
+        &self,
+        node: NodeId,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.graft_node(node, notation)
+    }
+    fn graft_property(
+        &self,
+        node: NodeId,
+        name: &str,
+        notation: &str,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.graft_property(node, name, notation)
     }
     fn grafts_on_demand(&self) -> bool {
         self.base.grafts_on_demand()
@@ -2346,9 +2446,19 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         at.dedup();
         Some(at.into_iter().map(|pos| ix.nodes[pos]).collect())
     }
+    /// An aliased node holds everything its source holds (spec:
+    /// Elevation and aliasing, "because it is the source under a
+    /// role, never a copy"): its properties are the source's, as
+    /// each read by name is. It listed none, so `| %` on an aliased
+    /// row answered the empty record where `::ip` read the cell
+    /// (lang's reading of the spec, 2026-11-29). An elevated value
+    /// and a container have no named properties.
     fn properties(&self, node: NodeId) -> Vec<(String, Value)> {
         if node.0 & MODEL_TAG != 0 {
-            Vec::new()
+            match self.aliased(node) {
+                Some(base) => self.base_properties(base),
+                None => Vec::new(),
+            }
         } else {
             self.base_properties(node)
         }
@@ -2399,8 +2509,41 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
 
     /// A graft is the base's: its composing layer answers, and the
     /// grafted root is a base node (spec: Grafting).
-    fn graft_text(&self, text: &str, notation: Option<&str>) -> Option<Result<NodeId, String>> {
+    fn graft_text(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
         self.base.graft_text(text, notation)
+    }
+    /// The notation's other questions are the base's too, of the
+    /// base's own nodes.
+    fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.not_in_notation(node, name)
+    }
+    fn graft_node(
+        &self,
+        node: NodeId,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.graft_node(node, notation)
+    }
+    fn graft_property(
+        &self,
+        node: NodeId,
+        name: &str,
+        notation: &str,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        if node.0 & MODEL_TAG != 0 {
+            return None;
+        }
+        self.base.graft_property(node, name, notation)
     }
     fn grafts_on_demand(&self) -> bool {
         self.base.grafts_on_demand()
@@ -2503,6 +2646,23 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         }
         surface.labels = None;
         Some(surface)
+    }
+
+    /// A name the model declares is no evidence wherever it is
+    /// absent, a property declared under a predicate being absent
+    /// outside it; any other name is the base's to say, for the
+    /// base's own nodes.
+    fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+        if self.props.iter().any(|p| p.name == name) {
+            return false;
+        }
+        match self.decode(node) {
+            Some((_, v)) if v > 0 => self
+                .aliased(node)
+                .is_none_or(|base| self.base.judged_by_the_run(base, name)),
+            Some(_) => true,
+            None => self.base.judged_by_the_run(node, name),
+        }
     }
 
     /// The rows' shape and a row's text come from the base for its
@@ -2679,10 +2839,50 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     fn may_hold_below(&self, node: NodeId, name: Option<&str>, traits: &[&str]) -> bool {
         // a model's own nodes keep the whole walk; a source's node
         // answers as the source does
-        match self.decode(node) {
-            Some(_) => true,
-            None => self.base.may_hold_below(node, name, traits),
+        if self.decode(node).is_some() {
+            return true;
         }
+        // A spelling the model declares as an alias is not the
+        // source's to prune by: the source knows the names and the
+        // traits it gave its own nodes, and the alias reaches them
+        // under another, which may be a word the source keeps for a
+        // kind that stands nowhere below (the text level's
+        // `milestone` over its paragraphs reached nothing beneath a
+        // section).
+        let declared = |kind: AliasKind, written: &str| {
+            self.model.aliases.iter().any(|a| {
+                a.kind == kind
+                    && matches!(&a.rule, AliasRule::Exact { alias, .. } if alias == written)
+            })
+        };
+        if name.is_some_and(|n| declared(AliasKind::Name, n))
+            || traits.iter().any(|t| declared(AliasKind::Trait, t))
+        {
+            return true;
+        }
+        self.base.may_hold_below(node, name, traits)
+    }
+
+    /// The positions of a text are its source's (`text:span`): a node
+    /// that stands for a source's node reads through to it, and a
+    /// model's own node marks none.
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        let base_of = |n: NodeId| match self.decode(n) {
+            None => Some(n),
+            Some(_) => self.aliased(n),
+        };
+        let to = match end {
+            Some(end) => Some(base_of(end)?),
+            None => None,
+        };
+        self.base
+            .prose_between(base_of(start)?, start_at, to, end_at)
     }
 
     fn has_trait(&self, node: NodeId, name: &str) -> bool {
@@ -2690,11 +2890,26 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         if traits.iter().any(|t| t == name) {
             return true;
         }
-        self.model
+        if self
+            .model
             .aliases
             .iter()
             .filter(|a| a.kind == AliasKind::Trait)
             .any(|a| traits.iter().any(|t| a.admits(name, t)))
+        {
+            return true;
+        }
+        // The base's own test, of the base's own node: a trait the
+        // base answers without listing it. A notation at a step is
+        // one (spec: Notation traits): the composing layer reads the
+        // leaf when it is asked, and the list above was taken before
+        // that. (Under a model the step matched nothing in silence,
+        // where it opens the leaf with no model.)
+        let base = match self.decode(node) {
+            Some(_) => self.aliased(node),
+            None => Some(node),
+        };
+        base.is_some_and(|b| self.base.has_trait(b, name))
     }
 
     fn resolve(&self, node: NodeId, property: &str, hint: Option<&str>) -> Option<NodeId> {
@@ -3177,7 +3392,8 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 Some(Value::Quantity {
                     value: bv,
                     base,
-                    written: Some((mag, unit)),
+                    written: Some((mag, unit.into())),
+                    glued: false,
                 })
             }
             _ => None,
@@ -3208,7 +3424,8 @@ impl<A: AstAdapter> ModelAdapter<A> {
             Some(n) => Some(Value::Quantity {
                 value: n * f,
                 base,
-                written: Some((n, unit.to_string())),
+                written: Some((n, unit.to_string().into())),
+                glued: false,
             }),
             None => match self.as_quantity(v)? {
                 Value::Quantity {
@@ -3216,7 +3433,11 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 } if held == base => Some(Value::Quantity {
                     value,
                     base,
-                    written: Some((quarb::quantity::unscale_by(value, f), unit.to_string())),
+                    written: Some((
+                        quarb::quantity::unscale_by(value, f),
+                        unit.to_string().into(),
+                    )),
+                    glued: false,
                 }),
                 _ => None,
             },
@@ -3438,6 +3659,7 @@ fn potential_difference(
             value: (s1 - s0) as f64 + (*n1 as f64 - *n0 as f64) / 1e9,
             base: "s".to_string(),
             written: None,
+            glued: false,
         }),
         _ => {
             let (
@@ -3445,11 +3667,13 @@ fn potential_difference(
                     value: a,
                     base: ba,
                     written: wa,
+                    ..
                 }),
                 Some(Value::Quantity {
                     value: b,
                     base: bb,
                     written: wb,
+                    ..
                 }),
             ) = (as_quantity(source.clone()), as_quantity(target.clone()))
             else {
@@ -3469,6 +3693,7 @@ fn potential_difference(
                     value: (s1 - s0) as f64 + (n1 as f64 - n0 as f64) / 1e9,
                     base: "s".to_string(),
                     written: None,
+                    glued: false,
                 });
             };
             if ba != bb {
@@ -3485,6 +3710,7 @@ fn potential_difference(
                 value: b - a,
                 base: ba,
                 written,
+                glued: false,
             })
         }
     }

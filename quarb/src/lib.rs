@@ -87,8 +87,8 @@ pub use diagnostic::{Diagnostic, Severity};
 pub use error::{Kind as ErrorKind, QuarbError, Result};
 pub use graph::adapter::{
     Ask, AstAdapter, Cap, Catalog, CatalogLookup, Cmp, Confidence, Conjunct, Estimate, ExternalRef,
-    InstantFrom, Latency, LinkBy, LinkDir, NodeId, PlanAxis, Provenance, ProvenanceList, Selection,
-    StepPlan, Surface, Unopened, item_index, item_name,
+    GraftRefusal, InstantFrom, Latency, LinkBy, LinkDir, NodeId, PlanAxis, Provenance,
+    ProvenanceList, Selection, StepPlan, Surface, Unopened, item_index, item_name,
 };
 
 pub use pipeline::env::{EnvKind, Environment};
@@ -103,8 +103,8 @@ pub use syntax::parser::{Defs, parse_scope_path, parse_value_expr};
 /// that never pins gets the old wall-clock behavior.
 pub use value::ambient::{
     SentenceBonds, fetched, fetched_opt, invocation_instant, now_secs, raise_at_mount, record_info,
-    record_refusal, record_warning, retract_diagnostics, sentence_bonds, set_invocation_instant,
-    set_sentence_bonds, take_at_mount, take_refusal_diagnostic,
+    record_refusal, record_uncast, record_warning, retract_diagnostics, sentence_bonds,
+    set_invocation_instant, set_sentence_bonds, take_at_mount, take_refusal_diagnostic,
 };
 pub use value::{
     ColumnType, Foreign, ForeignValue, NodeRef, Table, TableBuilder, Typing, Value,
@@ -275,7 +275,7 @@ impl ScopeSteps {
 
     /// The scope as query text.
     pub fn text(&self) -> String {
-        self.0.iter().map(unparse::elem).collect()
+        unparse::elems(&self.0)
     }
 }
 
@@ -377,6 +377,10 @@ pub struct Outcome {
 pub struct Query {
     ast: ast::Query,
     closing: Option<ClosingTable>,
+    /// What the parse has to tell beside the answer: a macro's
+    /// expansion runs there, and a deprecated spelling in its
+    /// template is told by every run of the query.
+    told: Vec<Diagnostic>,
 }
 
 /// Whether `text` is a query whose closing command is `@| pretty` —
@@ -439,6 +443,59 @@ pub struct PreviousLine {
     pub written: String,
 }
 
+/// The stored-result suffix at the head of a session's line (rulings
+/// 2026-11-25: `&N=`, with `&_=` and `&-N=`; rounded `(=N=)`, with
+/// `(=_=)` and `(=-N=)`, the suffix inside the parentheses): the
+/// character offset of the `=` that touches the reference the line
+/// opens with and is followed by the line's end or by its pipe tail
+/// (after the closing parenthesis, in the rounded spelling), and
+/// whether the spelling is the rounded one. `&1 = 3` is a comparison
+/// and `&1=3` no reference: neither has one.
+pub fn stored_suffix_at(line: &str) -> Option<(usize, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = chars.iter().position(|c| !c.is_whitespace())?;
+    let rounded = match (chars.get(i), chars.get(i + 1)) {
+        (Some('&'), _) => {
+            i += 1;
+            false
+        }
+        (Some('('), Some('=')) => {
+            i += 2;
+            true
+        }
+        _ => return None,
+    };
+    match chars.get(i)? {
+        '_' => i += 1,
+        c => {
+            if *c == '-' {
+                i += 1;
+            }
+            let digits = chars[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+            if digits == 0 {
+                return None;
+            }
+            i += digits;
+        }
+    }
+    if chars.get(i) != Some(&'=') {
+        return None;
+    }
+    let after = if rounded {
+        if chars.get(i + 1) != Some(&')') {
+            return None;
+        }
+        i + 2
+    } else {
+        i + 1
+    };
+    match chars.get(after) {
+        None => Some((i, rounded)),
+        Some(c) if c.is_whitespace() || matches!(c, '|' | '@' | '*') => Some((i, rounded)),
+        Some(_) => None,
+    }
+}
+
 /// The previous-line forms of a line, in order (ruling 2026-11-11):
 /// `&_`, the line before this one, and `&-N`, the line N back, with
 /// their rounded twins `(=_)` and `(=-N)`. They are the interactive
@@ -450,7 +507,21 @@ pub struct PreviousLine {
 /// query's own token, never inside a text or a comment. A line
 /// that does not lex holds none: the engine says why.
 pub fn previous_line_forms(line: &str) -> Vec<PreviousLine> {
-    let Ok((tokens, spans)) = lexer::lex_spanned(line) else {
+    // A session's stored-result suffix (`&_=`, `&-2= | upper`) is the
+    // host's and no token of the language: a glued `=` does not lex,
+    // and a line that does not lex holds no form. The line is lexed
+    // without it; the offsets stay what they are.
+    // (in the rounded spelling the suffix stands inside the
+    // parentheses, where the live marker `!` lexes: the line is lexed
+    // with that in its place)
+    let masked = stored_suffix_at(line).map(|(at, rounded)| {
+        let stand_in = if rounded { '!' } else { ' ' };
+        line.chars()
+            .enumerate()
+            .map(|(i, c)| if i == at { stand_in } else { c })
+            .collect::<String>()
+    });
+    let Ok((tokens, spans)) = lexer::lex_spanned(masked.as_deref().unwrap_or(line)) else {
         return Vec::new();
     };
     let chars: Vec<char> = line.chars().collect();
@@ -485,8 +556,13 @@ pub fn previous_line_forms(line: &str) -> Vec<PreviousLine> {
             continue;
         };
         let (closes, last) = if rounded {
-            // `(=_)`, and `(=_!)` with the live marker
-            let close = if at(end) == Some('!') { end + 1 } else { end };
+            // `(=_)`, and `(=_!)`, `(=_=)` with the live marker or
+            // the stored result's suffix
+            let close = if matches!(at(end), Some('!' | '=')) {
+                end + 1
+            } else {
+                end
+            };
             (at(close) == Some(')'), close + 1)
         } else {
             (
@@ -510,7 +586,7 @@ pub fn previous_line_forms(line: &str) -> Vec<PreviousLine> {
 /// name. `label` answers the label of the line `back` lines back
 /// among the session's labelled lines (1 the latest), `None` where
 /// there is none; `count` is how many labelled lines there are. A
-/// suffix (`&_#`, `&_!`) and a pipe tail stay as written, so the
+/// suffix (`&_=`, `&_!`) and a pipe tail stay as written, so the
 /// resolved line is read as the `&N` line it now is. `Ok(None)`
 /// when the line holds no such form; `Err` when one reaches before
 /// the first line.
@@ -589,15 +665,15 @@ impl Query {
     ) -> Result<Query> {
         let _scope = graph::run::enter(Some(run.clone()));
         let (tokens, spans) = lexer::lex_spanned(text)?;
+        let expander = graph::reflect::Reflector::new(Some(adapter));
         let ast = parser::with_head_topic(run.topic.is_some(), || {
-            parser::parse_with_data_spanned(
-                &tokens,
-                Some(&spans),
-                defs.clone(),
-                &graph::reflect::Reflector::new(Some(adapter)),
-            )
+            parser::parse_with_data_spanned(&tokens, Some(&spans), defs.clone(), &expander)
         })?;
-        Ok(Query { ast, closing: None })
+        Ok(Query {
+            ast,
+            closing: None,
+            told: expander.take_told(),
+        })
     }
 
     /// For a tool that renders under an output locale: when the
@@ -625,12 +701,18 @@ impl Query {
                 delimiter,
                 pretty: (call.name == "pretty").then(|| stdlib::pretty_precision(call)),
             });
-            // The rows, with a node standing for the record of the
-            // columns asked of it, exactly as the command would read
-            // them.
-            let columns: Vec<ast::Arg> = columns.to_vec();
-            call.name = stdlib::ROWS_FOR_RENDERING.to_string();
-            call.args = columns;
+            // The command stays the command it is, marked: it reads
+            // its rows and its options as ever (a node as the record
+            // of the columns asked of it, a precision written as an
+            // expression read where the command runs) and hands the
+            // rows back in place of the table. (It was replaced by a
+            // stand-in under a name of its own, which no rule of
+            // `pretty` knew: `@| pretty(--precision=0 + 1)` was drawn
+            // with six digits wherever a tool drew it.)
+            call.args.push(ast::Arg::Named {
+                name: stdlib::ROWS_FOR_RENDERING.to_string(),
+                value: Value::Null,
+            });
         }
         self
     }
@@ -698,19 +780,44 @@ impl Query {
         if adapter.nodes_withheld() {
             value::ambient::record_omitted_nodes();
         }
+        graph::reflect::kinds_renamed(&self.ast, adapter, run);
         Ok((result, plan))
     }
 
     /// A run's result with what the run hands beside it.
     fn outcome(&self, result: QueryResult, plan: Option<plan::Plan>) -> Outcome {
+        // (the digits of a closing `@| pretty` as the run read them,
+        // where the option is an expression)
+        let mut closing = self.closing.clone();
+        if let Some(c) = closing.as_mut()
+            && c.pretty.is_some()
+            && let Some(read) = value::ambient::take_closing_precision()
+        {
+            c.pretty = Some(read);
+        }
         Outcome {
             result,
-            closing: self.closing.clone(),
+            closing,
             refs: pipeline::take_refs(),
             plan,
             html: pipeline::take_drawing_html(),
-            diagnostics: value::ambient::take_diagnostics(),
+            diagnostics: self.take_told(),
         }
+    }
+
+    /// The lines of the run just ended, after those the parse left
+    /// for it (a macro's expansion), each told once.
+    fn take_told(&self) -> Vec<Diagnostic> {
+        let mut lines = self.told.clone();
+        for line in value::ambient::take_diagnostics() {
+            if !lines
+                .iter()
+                .any(|d| d.code == line.code && d.message == line.message)
+            {
+                lines.push(line);
+            }
+        }
+        lines
     }
 
     /// Run at the calculator: no arbor, the run's topic on the head,
@@ -786,17 +893,13 @@ impl Query {
         run: &Run,
     ) -> Result<(Vec<Traced>, Vec<String>, Vec<Diagnostic>)> {
         let rows = self.run_traced_prov(adapter, run)?;
-        Ok((
-            rows,
-            pipeline::take_refs(),
-            value::ambient::take_diagnostics(),
-        ))
+        Ok((rows, pipeline::take_refs(), self.take_told()))
     }
 
     /// The calculator's traced run, with its diagnostics.
     pub fn run_traced_told_calc(&self, run: &Run) -> Result<(Vec<Traced>, Vec<Diagnostic>)> {
         let rows = self.run_traced_prov_calc(run)?;
-        Ok((rows, value::ambient::take_diagnostics()))
+        Ok((rows, self.take_told()))
     }
 
     /// The static plan: what the query will touch, step by step,
@@ -906,6 +1009,21 @@ pub fn run_with_defs(query: &str, defs: &Defs, adapter: &impl AstAdapter) -> Res
         .result)
 }
 
+/// [`run_with_defs`], with what the run was told beside its answer:
+/// the warnings and infos [`run_with_defs`] drops. A model's
+/// statement runs its query so and tells them under its own head
+/// (the user's ruling of 2026-11-29, relayed by lang: "yes, the
+/// model should warn too").
+pub fn run_told_with_defs(
+    query: &str,
+    defs: &Defs,
+    adapter: &impl AstAdapter,
+) -> Result<(QueryResult, Vec<Diagnostic>)> {
+    let r = inherited();
+    let outcome = Query::parse_with(query, defs, adapter, &r)?.run(adapter, &r)?;
+    Ok((outcome.result, outcome.diagnostics))
+}
+
 /// Like [`run_traced`], with a pre-seeded fragment table.
 pub fn run_traced_with_defs(
     query: &str,
@@ -970,6 +1088,21 @@ pub fn is_calculator(query: &str) -> bool {
         && ast.branches.iter().all(|b| {
             matches!(b.anchor, ast::Anchor::Root) && b.steps.is_empty() && b.projection.is_none()
         })
+}
+
+/// The number of nodes a query keeps right after its one branch's
+/// last step, where its pipeline opens with a head of the context
+/// (`@| [..n]`, `@| [n]`, `@| [1..n]`, `@| first`, `@| first(n)`)
+/// over a branch of plain steps whose last carries no test: the
+/// prefix the engine hands to the source with that step (ruling
+/// 2026-11-05), so that a source which lists as it is asked reads no
+/// more. `None` for any other query, and for a text that does not
+/// parse on its own (one that calls a definition). A planner that
+/// hands no statement over tells by it what the run will ask for.
+pub fn kept_prefix(query: &str) -> Option<usize> {
+    let tokens = lexer::lex(query).ok()?;
+    let parsed = parser::parse(&tokens).ok()?;
+    graph::correlate::prefix_limit(&parsed)
 }
 
 /// Parse `query` (expanding defs) and render it back to canonical

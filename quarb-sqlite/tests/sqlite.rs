@@ -1082,3 +1082,205 @@ fn a_sum_is_the_engines_from_sqlite_3_43() {
     assert!(quarb_sqlite::adds_carefully(rusqlite::version_number()));
     assert!(quarb_sqlite::plain_sum_refusal().is_none());
 }
+
+/// Whether a numeric column holds a text is asked beside the plan's
+/// statement (0.75: asked first, it doubled a pushed statement over
+/// an unindexed column, a read of every row for each column). The
+/// catalog a plan is held against ahead takes each affinity at its
+/// word; the questions are asked on connections of their own; and
+/// the door's whole catalog, their answers in it, is what
+/// `column_catalog` answers alone, whether the questions were asked
+/// ahead, were only noted, or were never named.
+#[test]
+fn a_door_asks_of_a_columns_texts_beside_the_statement() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("loose.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE loose (id INTEGER PRIMARY KEY, qty INTEGER, price REAL, note TEXT);
+             INSERT INTO loose VALUES (1, 5, 1.5, 'a'), (2, 'many', 2.5, 'b'), (3, 1, 0.1, 'c');
+             CREATE TABLE tight (id INTEGER PRIMARY KEY, qty INTEGER, price REAL);
+             INSERT INTO tight VALUES (1, 5, 1.5), (2, 3, 2.5);",
+        )
+        .unwrap();
+    }
+    let tables = ["loose", "tight"];
+    let numeric: Vec<String> = ["qty", "price"].map(String::from).to_vec();
+    let alone = quarb_sqlite::column_catalog(&path, &tables, &numeric).unwrap();
+    // (name, holds numbers, json, exact text), table after table:
+    // `loose.qty` holds a text, every other numeric column none
+    let numbers = |catalog: &[(String, bool, bool, bool)]| -> Vec<bool> {
+        catalog.iter().map(|c| c.1).collect()
+    };
+    assert_eq!(
+        numbers(&alone),
+        [true, false, true, false, true, true, true]
+    );
+    // ahead: every affinity at its word
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    let ahead = door.column_catalog_ahead(&tables, &numeric).unwrap();
+    assert_eq!(numbers(&ahead), [true, true, true, false, true, true, true]);
+    // asked beside, and the whole catalog is the one asked alone
+    door.ask_ahead();
+    assert_eq!(door.column_catalog(&tables, &numeric).unwrap(), alone);
+    // answered once: asked again, the same
+    door.ask_ahead();
+    assert_eq!(door.column_catalog(&tables, &numeric).unwrap(), alone);
+    // noted and never asked ahead: asked when the answer is wanted
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    door.column_catalog_ahead(&tables, &numeric).unwrap();
+    assert_eq!(door.column_catalog(&tables, &numeric).unwrap(), alone);
+    // a door dropped while its questions are asked leaves them be
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    door.column_catalog_ahead(&tables, &numeric).unwrap();
+    door.ask_ahead();
+    drop(door);
+    // a connection beside that cannot be opened (the file's name is
+    // gone; the door holds the file still): the door asks for
+    // itself, as it did before any question was asked beside
+    let gone = dir.join("gone.db");
+    std::fs::copy(&path, &gone).unwrap();
+    let door = quarb_sqlite::PlanDoor::open(&gone).unwrap();
+    door.column_catalog_ahead(&tables, &numeric).unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    door.ask_ahead();
+    assert_eq!(door.column_catalog(&tables, &numeric).unwrap(), alone);
+}
+
+/// One door answers a plan's questions over one connection (the
+/// review of 2026-11-23, adapters R4): the catalog its column types
+/// are held against and the statement, asked of the same door one
+/// after the other and plan after plan, are what `column_catalog`
+/// and `raw_query` answer, each of which opens the file for itself.
+#[test]
+fn one_door_answers_a_plans_questions() {
+    let dir = std::env::temp_dir().join(format!("quarb-sqlite-door-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("music.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE albums (id INTEGER PRIMARY KEY, title TEXT);
+             CREATE TABLE tracks (id INTEGER PRIMARY KEY, title TEXT, secs INTEGER, price REAL,
+                                  album_id INTEGER REFERENCES albums(id));
+             INSERT INTO albums VALUES (1,'The Planets'), (2,'Suites');
+             INSERT INTO tracks VALUES (1,'Mars',430,1.29,1), (2,'Venus',480,0.99,1),
+               (3,'Jupiter',470,1.29,1), (4,'Bourree',95,0.99,2);",
+        )
+        .unwrap();
+    }
+    let door = quarb_sqlite::PlanDoor::open(&path).unwrap();
+    for q in [
+        "/tracks/*[::secs > 100]::title",
+        "/tracks/* | ::price @| sum",
+        "/tracks/* @| sort_by(::secs) @| [..2] | ::title",
+        "/tracks/* | .a(::album_id) @|{.a} count | .n | %.",
+        "/tracks/* <=> /albums/*[::id = $$0::album_id] | %(t = ::title; a = $$1::title)",
+    ] {
+        let plan = quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite))
+            .unwrap_or_else(|| panic!("{q} is not pushed"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        let numeric = &plan.column_types.numeric;
+        assert_eq!(
+            door.column_catalog(&tables, numeric).unwrap(),
+            quarb_sqlite::column_catalog(&path, &tables, numeric).unwrap(),
+            "{q}"
+        );
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let asked = door.raw_query(&plan.sql, &order_of(&plan), join).unwrap();
+        let alone = quarb_sqlite::raw_query(&path, &plan.sql, &order_of(&plan), join).unwrap();
+        assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}");
+        assert!(!asked.1.is_empty(), "{q}");
+    }
+    // a plan the catalog declines is declined by the door alike
+    let refused = quarb_sql::pushdown(
+        "/albums/* <=> /tracks/*[::album_id = $$0::id] | %(a = ::title)",
+        Some(quarb_sql::Dialect::Sqlite),
+    )
+    .unwrap();
+    let join = refused
+        .join_left
+        .as_ref()
+        .map(|(t, c)| (t.as_str(), c.as_slice()));
+    let told = |r: Result<_, quarb_sqlite::SqliteError>| match r {
+        Ok::<(Vec<String>, Vec<Vec<quarb::Value>>), _>(_) => panic!("the join was run"),
+        Err(e) => e.to_string(),
+    };
+    assert_eq!(
+        told(door.raw_query(&refused.sql, &order_of(&refused), join)),
+        told(quarb_sqlite::raw_query(
+            &path,
+            &refused.sql,
+            &order_of(&refused),
+            join
+        ))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A foreign key of several columns declares no reference (the
+/// user's ruling of 2026-11-29, relayed by lang: "R1 now"; spec: a
+/// table with foreign keys). No one column of it names the row the
+/// whole key names: each column was read as a reference of its own,
+/// so a note on seat (A, 2) resolved through `hall` to the first seat
+/// of hall A, another holder's, in silence.
+#[test]
+fn a_key_of_several_columns_declares_no_reference() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        r#"
+        CREATE TABLE halls (name TEXT PRIMARY KEY, city TEXT);
+        CREATE TABLE seats (
+          hall TEXT, n INTEGER, holder TEXT,
+          PRIMARY KEY (hall, n)
+        );
+        CREATE TABLE notes (
+          id INTEGER PRIMARY KEY,
+          hall TEXT, n INTEGER, body TEXT,
+          venue TEXT REFERENCES halls(name),
+          FOREIGN KEY (hall, n) REFERENCES seats(hall, n)
+        );
+        INSERT INTO halls VALUES ('A', 'Athens'), ('B', 'Rome');
+        INSERT INTO seats VALUES ('A', 1, 'Homer'), ('A', 2, 'Virgil'), ('B', 1, 'Dante');
+        INSERT INTO notes VALUES (1, 'A', 2, 'x', 'A'), (2, 'B', 1, 'y', 'B');
+        "#,
+    )
+    .unwrap();
+    let a = SqliteAdapter::load(&conn).unwrap();
+    let values = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.into_iter().map(|n| a.locator(n)).collect(),
+    };
+    // the key of one column beside it is the reference it was
+    assert_eq!(values("/notes/*::venue-->::city"), ["Athens", "Rome"]);
+    assert_eq!(values("/notes/*->venue::city"), ["Athens", "Rome"]);
+    // a column of the key of two declares no target: the resolution
+    // step is refused, as over any property that declares none
+    for column in ["hall", "n"] {
+        let said = quarb::run(&format!("/notes/*::{column}-->::holder"), &a)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            said.contains(&format!(
+                "'::{column}-->' needs a reference label here: the property declares no target"
+            )),
+            "{said}"
+        );
+    }
+    // and no edge is labelled by it: the one edge out of a note is
+    // its venue's, and nothing points at a seat
+    assert_eq!(values("/notes/*->*"), ["/halls/A", "/halls/B"]);
+    assert_eq!(values("/seats/*<-* @| count"), ["0"]);
+    // the row is read whole, the key's columns as the values they are
+    assert_eq!(
+        values("/notes/1 | %(::hall; ::n)"),
+        [r#"%(hall = "A"; n = 2)"#]
+    );
+}

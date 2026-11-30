@@ -95,22 +95,14 @@ pub(crate) fn eval_bare<H: Host>(
 }
 
 /// The query's static value-vs-node typing, folded over the pipeline.
-/// `@| group` and `@| window` set it (list topics); `@| ungroup`
-/// restores whatever held before the matching member-maker — its
-/// members carry the context as it was then. Other commands set it per
-/// [`command_projects`] and never clear it.
+/// The commands set it per [`command_projects`] and never clear it;
+/// a navigation command sets it by its own projection. (`@| window`
+/// set it and `@| ungroup` restored what held before; both are
+/// retired.)
 pub(crate) fn pipeline_projected(query: &Query) -> bool {
     let mut projected = query.branches.iter().any(|b| b.projection.is_some());
-    let mut before_group: Vec<bool> = Vec::new();
     for command in &query.pipeline {
         match command {
-            Command::Agg(call) if call.name == "window" => {
-                before_group.push(projected);
-                projected = true;
-            }
-            Command::Agg(call) if call.name == "ungroup" => {
-                projected = before_group.pop().unwrap_or(false);
-            }
             // `@| collapse` gathers node threads into node threads
             Command::Agg(call) if call.name == "collapse" => {}
             // A navigation command rebuilds the threads: without a
@@ -155,9 +147,7 @@ pub(crate) fn command_projects(command: &Command) -> bool {
         // handled in the [`pipeline_projected`] fold (it can also
         // RESET a projected pipeline back to nodes).
         Command::Nav(b) => b.projection.is_some(),
-        // `group` produces list topics (value-typed); the other keyed
-        // aggregates only reorder or filter. (`ungroup` is handled by
-        // the fold in [`pipeline_projected`].)
+        // The keyed aggregates only reorder or filter.
         // An ordering reduction (sort, unique, reverse, first, last)
         // acts on the nodes and yields node threads (spec: Lists,
         // draft 164); over values the runtime any-topic check types

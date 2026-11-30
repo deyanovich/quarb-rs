@@ -134,18 +134,7 @@ fn severity_rank(s: &str) -> i64 {
 /// A freshness duration in seconds, for resolving a relative
 /// window against the pinned invocation instant.
 fn freshness_secs(s: &str) -> Option<i64> {
-    if !is_duration(s) {
-        return None;
-    }
-    let (num, unit) = s.split_at(s.len() - 1);
-    let n: i64 = num.parse().ok()?;
-    Some(match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
-        _ => return None,
-    })
+    quarb_logs::duration_secs(s)
 }
 
 /// The parsed mount target.
@@ -174,6 +163,15 @@ fn parse_target(target: &str) -> Result<Target, GclError> {
     if project.is_empty() {
         return Err(GclError::Target(quarb::target::Quoted::of(target)));
     }
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(
+        query,
+        &["account", "filter", "limit", "order", "since", "until"],
+    ) {
+        return Err(GclError::Target(quarb::target::Quoted::of(&why)));
+    }
     let param = |k: &str| {
         query.and_then(|q| {
             q.split('&')
@@ -186,7 +184,7 @@ fn parse_target(target: &str) -> Result<Target, GclError> {
         && parse_iso(s).is_none()
     {
         return Err(GclError::Target(quarb::target::Quoted::of(&format!(
-            "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
+            "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
         ))));
     }
     let until = param("until");
@@ -349,7 +347,11 @@ impl GclAdapter {
             && is_duration(s)
             && quarb::invocation_instant().is_none()
         {
-            cmd.arg(format!("--freshness={s}"));
+            // (gcloud reads digits and one of s, m, h, d: a span
+            // written so goes as written, other span text in seconds)
+            if let Some(span) = quarb_logs::service_span(s) {
+                cmd.arg(format!("--freshness={span}"));
+            }
         }
         if let Some(l) = t.limit {
             cmd.arg(format!("--limit={l}"));
@@ -747,6 +749,23 @@ mod tests {
         assert!(matches!(parse_target("gcl:demo"), Err(GclError::Target(_))));
         assert!(parse_target("gcl:demo?since=1h").is_ok());
         assert!(parse_target("gcl:demo?limit=100").is_ok());
+        // an option the scheme does not take is refused by its name,
+        // with the ones it takes (decision 10 of 2026-11-29): it was
+        // read as absent, and `gcl:shop-prod?since=1h&bogus=1`
+        // answered as without it
+        for (target, name) in [
+            ("gcl:demo?since=1h&bogus=1", "bogus"),
+            ("gcl:demo?sinse=1h&limit=5", "sinse"),
+        ] {
+            let e = parse_target(target).err().map(|e| e.to_string());
+            assert!(
+                e.as_deref().is_some_and(|e| e.contains(&format!(
+                    "unknown option '{name}=': the target takes account=, filter=, limit=, \
+                     order=, since=, until="
+                ))),
+                "{target}: {e:?}"
+            );
+        }
         assert!(parse_target("gcplogs:demo?since=2026-07-25T00:00:00Z").is_ok());
         assert!(matches!(
             parse_target("gcl:demo?since=yesterday"),

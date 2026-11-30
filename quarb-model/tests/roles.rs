@@ -18,8 +18,8 @@ fn tables() -> ModelAdapter<JsonAdapter> {
     .unwrap();
     let model = parse_model(
         r#"
-        node /tables/class:  /rows/*::class  | unique;
-        node /tables/schema: /rows/*::schema | unique;
+        node /tables/class:  /rows/*::class @| unique;
+        node /tables/schema: /rows/*::schema @| unique;
         node /entries/entry: /rows/*;
         ref /rows/*::class  --> /tables/class[:: = $];
         ref /rows/*::schema --> /tables/schema[:: = $];
@@ -91,9 +91,9 @@ fn a_role_declared_twice_only_adds() {
     let base = JsonAdapter::parse(r#"{"rows": [{"c": "x"}, {"c": "y"}]}"#).unwrap();
     let model = parse_model(
         r#"
-        node /t/c: /rows/*::c | unique;
-        node /t/c: /rows/*::c | unique;
-        node /t/d: /rows/*::c | unique;
+        node /t/c: /rows/*::c @| unique;
+        node /t/c: /rows/*::c @| unique;
+        node /t/d: /rows/*::c @| unique;
         "#,
     )
     .unwrap();

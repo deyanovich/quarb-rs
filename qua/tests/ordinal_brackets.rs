@@ -72,7 +72,7 @@ fn refused(q: &str, file: &str) -> String {
 }
 
 /// The order written, and a repeat as often as written, on a value
-/// and under the iteration pipe. A list answered in the value's
+/// and under the map pipe. A list answered in the value's
 /// order, each ordinal once.
 #[test]
 fn a_list_answers_in_the_order_written_as_often_as_written() {

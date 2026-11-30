@@ -114,8 +114,8 @@ fn the_point_is_carried_from_capsa_to_capsa() {
         "text            kind      when        from\n\
          --------------  --------  ----------  ----\n\
          6 October 1899  date      1899-10-06\n\
-         The next day    relative  1899-10-07  1\n\
-         Two days later  relative  1899-10-09  2\n\
+         The next day    relative  1899-10-07     1\n\
+         Two days later  relative  1899-10-09     2\n\
          That evening    vague"
     );
     // an anchor cuts the context into runs: each entry starts at its

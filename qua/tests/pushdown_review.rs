@@ -1,5 +1,5 @@
 //! A plan answers what the scan answers (the review of 2026-11-23,
-//! the adapters' findings B1 to B6). Each query runs twice over one
+//! the adapters' findings B1 to B6 and R1). Each query runs twice over one
 //! SQLite file, planned and with `--no-pushdown`, and the two must
 //! agree; the queries are the review's, where the plan answered
 //! other rows, other values or another shape than the scan.
@@ -192,4 +192,77 @@ fn a_plans_order_is_the_whole_reads() {
     );
     assert_eq!(agreed(&d, "/ports/*::code").0, "TRS\nATH\nNAP\nALX");
     assert!(agreed(&d, "/ports/* @| [..2] | ::code").1);
+}
+
+/// A command is planned where the thread holds what it takes, and
+/// nowhere else (the review's adapters R1: the exporter's pipeline is
+/// a state machine over what stands in the thread). Each of these
+/// was written into the statement in a state it had no plan for, and
+/// the plan answered otherwise than the scan: a reducer after a
+/// record reduced the column read before the record; a fold by a key
+/// after a reducer grouped the rows again; a reducer on the plain
+/// pipe after a fold answered the fold's own value; and after `%.` a
+/// filter on `$_` compared the aggregate where the topic is the
+/// record, and a push renamed the aggregate where it holds the
+/// record. A second name pushed after a fold is a second field of the
+/// record, which the statement has no place for.
+#[test]
+fn a_command_is_planned_where_the_thread_holds_what_it_takes() {
+    let d = fixture("shapes");
+    let fold = "/items/* | .g(::owner_id) @|{.g} count";
+    for (q, answer) in [
+        // (the record of the sums, a column with no number null: the
+        // threads' records reduce column by column since the ruling
+        // of 2026-11-29; the reduction answered null)
+        (
+            "/items/* | ::qty | %(n = ::name) @| sum".to_string(),
+            "%(n = null)",
+        ),
+        (
+            "/items/* | ::qty | %(n = ::name) @| count(--values)".to_string(),
+            "8",
+        ),
+        (
+            "/items/* @| count | .g(::owner_id) @|{.g} count".to_string(),
+            "1",
+        ),
+        (
+            "/items/* | .g(::owner_id) @| count @|{.g} count".to_string(),
+            "1",
+        ),
+        (format!("{fold} | count"), "1\n1\n1\n1\n1"),
+        (format!("{fold} | .n | %. | [$_ > 1]"), ""),
+        (
+            format!("{fold} | .n | %. | .m | %."),
+            "%(g = 1; n = 2; m = %(g = 1; n = 2))\n\
+             %(g = 2; n = 3; m = %(g = 2; n = 3))\n\
+             %(g = null; n = 1; m = %(g = null; n = 1))\n\
+             %(g = 3; n = 1; m = %(g = 3; n = 1))\n\
+             %(g = 9; n = 1; m = %(g = 9; n = 1))",
+        ),
+        (
+            format!("{fold} | .n | .m | %."),
+            "%(g = 1; n = 2; m = 2)\n%(g = 2; n = 3; m = 3)\n%(g = null; n = 1; m = 1)\n\
+             %(g = 3; n = 1; m = 1)\n%(g = 9; n = 1; m = 1)",
+        ),
+    ] {
+        let (out, pushed) = agreed(&d, &q);
+        assert_eq!(out, answer, "{q}");
+        assert!(!pushed, "{q}");
+    }
+    // what the statement does say is still the database's: the fold
+    // and its record, a filter after the record on the name the
+    // aggregate was pushed under, the same name pushed again, and a
+    // push that nothing reads, after a reducer or after the record
+    for q in [
+        fold.to_string(),
+        format!("{fold} | .n | %."),
+        format!("{fold} | .n | %. | [$.n > 1]"),
+        format!("{fold} | .n | .n | %."),
+        format!("{fold} | .n | %. | .m"),
+        "/items/* @| count | .g(::owner_id)".to_string(),
+        "/items/* | %(n = ::name) @| count".to_string(),
+    ] {
+        assert!(agreed(&d, &q).1, "{q}");
+    }
 }

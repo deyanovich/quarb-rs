@@ -440,14 +440,15 @@ fn leaf_runs_collapse_sampling_and_the_record_part() {
         other => panic!("{q}: {other:?}"),
     };
     // leaves named by ordinal differ, and do not collapse; rows
-    // with children are not leaves
+    // with children are not leaves: they are nodes that draw alike
+    // at this depth, the first drawn and the rest its count
     assert_eq!(
         text("/flat @| tree(-d=1)"),
         "/\n└── flat\n    ├── 1\n    ├── 2\n    ├── 3\n    └── 4"
     );
     assert_eq!(
         text("/rows @| tree(-d=1)"),
-        "/\n└── rows\n    ├── 1\n    ├── 2\n    └── 3"
+        "/\n└── rows\n    ├── 1\n    └── … ×2"
     );
     // same-named leaves whose lines read alike collapse; a column
     // that differs keeps them apart
@@ -568,4 +569,80 @@ fn the_depth_is_an_option() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("depth is an option"), "{e}");
+}
+
+/// A run of sibling nodes whose subtrees draw alike is the first
+/// drawn whole and one line with the count of the rest (the user's
+/// ruling of 2026-11-26: the items of an array of like objects drew
+/// a line each, 200,002 lines for the first look at a file). Alike
+/// is what was drawn, to the depth drawn, with what the switches
+/// add; the labels are one name or successive ordinals, so no name
+/// is hidden.
+#[test]
+fn alike_subtrees_are_the_first_and_a_count() {
+    let d = quarb_json::JsonAdapter::parse(
+        r#"{"books":[{"title":"Emma","pages":474,"tags":["a","b"]},
+                     {"title":"Persuasion","pages":249,"tags":["a"]},
+                     {"title":"Ivanhoe","pages":552,"tags":["b","c","a"]},
+                     {"title":"Kim","pages":400,"tags":["z","y","x"]}],
+            "env":{"dev":{"host":"a"},"prod":{"host":"b"}},
+            "pair":[{"k":1},{"k":2}],
+            "triple":[{"k":1},{"k":2},{"k":3}]}"#,
+    )
+    .unwrap();
+    let text = |q: &str| text(q, &d);
+    // the first look: the items of the array are one line and a count
+    assert_eq!(
+        text("/books @| tree(-d=1)"),
+        "/\n└── books\n    ├── 1\n    └── … ×3"
+    );
+    // drawn whole, each run is of the subtrees that draw alike: the
+    // third and the fourth have three tags each, and a rest of one
+    // is drawn as itself
+    assert_eq!(
+        text("/books @| tree"),
+        "/\n└── books\n    ├── 1\n    │   ├── title\n    │   ├── pages\n    │   └── tags\n    \
+         │       ├── 1\n    │       └── 2\n    ├── 2\n    │   ├── title\n    │   ├── pages\n    \
+         │   └── tags\n    │       └── 1\n    ├── 3\n    │   ├── title\n    │   ├── pages\n    \
+         │   └── tags\n    │       ├── 1\n    │       ├── 2\n    │       └── 3\n    └── 4\n        \
+         ├── title\n        ├── pages\n        └── tags\n            ├── 1\n            ├── 2\n            \
+         └── 3"
+    );
+    // a switch that reads alike on every item keeps the run, one
+    // that differs from item to item keeps the lines apart
+    assert_eq!(
+        text("/books @| tree(-k -d=1)"),
+        "/ <object>\n└── books <array>\n    ├── 1 <object>\n    └── … ×3"
+    );
+    assert_eq!(
+        text("/books @| tree(-r -d=1)"),
+        "/\n└── books\n    ├── 1 %(title = \"Emma\"; pages = 474)\n    \
+         ├── 2 %(title = \"Persuasion\"; pages = 249)\n    \
+         ├── 3 %(title = \"Ivanhoe\"; pages = 552)\n    └── 4 %(title = \"Kim\"; pages = 400)"
+    );
+    // names are never a run: two fields that draw alike are two
+    assert_eq!(
+        text("/env @| tree"),
+        "/\n└── env\n    ├── dev\n    │   └── host\n    └── prod\n        └── host"
+    );
+    // a rest of one is drawn as itself, whatever lies under it: two
+    // alike siblings are a pair, and the count line earns its place
+    // from a rest of two
+    assert_eq!(
+        text("/pair @| tree(-d=1)"),
+        "/\n└── pair\n    ├── 1\n    └── 2"
+    );
+    assert_eq!(
+        text("/pair @| tree"),
+        "/\n└── pair\n    ├── 1\n    │   └── k\n    └── 2\n        └── k"
+    );
+    assert_eq!(
+        text("/triple @| tree"),
+        "/\n└── triple\n    ├── 1\n    │   └── k\n    └── … ×2"
+    );
+    // under a sample, the run is of what was drawn
+    assert_eq!(
+        text("/books @| tree(-d=1 --sample=3)"),
+        "/\n└── books\n    ├── 1\n    ├── … ×2\n    └── … and 1 more"
+    );
 }

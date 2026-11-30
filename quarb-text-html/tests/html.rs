@@ -117,6 +117,84 @@ fn verbatim() {
 
 /// The table denormalizes: `<table>`-traited ordered list, caption
 /// as lemma, `Header: value` cells, empty cell skipped.
+/// A callout is filed on the block it stands in, at its place: the
+/// number of characters of the block's prose before it, as a token's
+/// offsets and `substr` count (the user's words of 2026-11-27: "The
+/// offset is necessary to show the exact location within the line or
+/// paragraph, just make sure it is the same offset that substr
+/// uses"). The HTML reader kept no place. It also closed a run of
+/// bare text at a callout, so a `div` of text read as two paragraphs
+/// around its noteref, and it dropped a table cell's callout with the
+/// cell's markup, leaving the note cited by nothing. A cell's callout
+/// is the cell's; a header cell is no node, and its callout is the
+/// table's, with no place.
+#[test]
+fn a_callout_is_filed_on_its_own_block_at_its_place() {
+    let m = quarb_text_html::parse(
+        r##"<html><body>
+<p>Μῆνιν  ἄειδε<a role="doc-noteref" href="#n1">1</a> θεὰ
+ Πηληϊάδεω.</p>
+<div>οὐλομένην<a role="doc-noteref" href="#n2">2</a>, ἣ μυρί᾽ Ἀχαιοῖς</div>
+<ul><li>πολλὰς δ᾽ ἰφθίμους<a role="doc-noteref" href="#n3">3</a> ψυχὰς</li></ul>
+<table><tr><th>work<a role="doc-noteref" href="#n6">6</a></th><th>lines</th></tr>
+<tr><td>Илиада<a role="doc-noteref" href="#n4">4</a></td><td>15693</td></tr>
+<tr><th>Одиссея</th><td>12109<a role="doc-noteref" href="#n7">7</a></td></tr></table>
+<h2>Сон<a role="doc-noteref" href="#n5">5</a> в руку</h2>
+<p>After.</p>
+<aside role="doc-footnote" id="n1">On the wrath.</aside>
+<aside role="doc-footnote" id="n2">Accursed.</aside>
+<aside role="doc-footnote" id="n3">Many.</aside>
+<aside role="doc-footnote" id="n4">The Iliad.</aside>
+<aside role="doc-footnote" id="n5">A dream.</aside>
+<aside role="doc-footnote" id="n6">A header's.</aside>
+<aside role="doc-footnote" id="n7">The Odyssey.</aside>
+</body></html>"##,
+    );
+    let on = |q: &str| -> Vec<String> {
+        match quarb::run(q, &m).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
+            quarb::QueryResult::Nodes(_) => panic!("expected values"),
+        }
+    };
+    assert_eq!(
+        on("//*<deixis> | .from(:name) | ->* | %(::onym; at = $-::at; $.from)"),
+        [
+            r#"%(onym = "n1"; at = 11; from = "paragraph")"#,
+            r#"%(onym = "n2"; at = 9; from = "paragraph")"#,
+            r#"%(onym = "n3"; at = 18; from = "unordered-item")"#,
+            // (the table stands before its cells)
+            r#"%(onym = "n6"; at = null; from = "ordered-list")"#,
+            r#"%(onym = "n4"; at = 12; from = "unordered-item")"#,
+            r#"%(onym = "n7"; at = 14; from = "unordered-item")"#,
+            r#"%(onym = "n5"; at = 3; from = "section")"#,
+        ]
+    );
+    // the prose before each that has a place; a cell reads with its
+    // column's name or its row's label, and is counted so
+    assert_eq!(
+        on("//*<deixis> | .t(::) | ->* | .at($-::at) | [$.at != null] | $.t | substr(..($.at))"),
+        [
+            "Μῆνιν ἄειδε",
+            "οὐλομένην",
+            "πολλὰς δ᾽ ἰφθίμους",
+            "work: Илиада",
+            "Одиссея: 12109",
+            "Сон",
+        ]
+    );
+    // the `div` is one paragraph
+    assert_eq!(
+        on("//paragraph::"),
+        [
+            "Μῆνιν ἄειδε θεὰ Πηληϊάδεω.",
+            "οὐλομένην, ἣ μυρί᾽ Ἀχαιοῖς",
+            "After."
+        ]
+    );
+    assert_eq!(on("*//footnote<note> @| count"), ["7"]);
+    assert_eq!(on("//*<undef-ref> @| count"), ["0"]);
+}
+
 #[test]
 fn table_denormalizes() {
     assert_eq!(values("//*<tabula>::lemma"), vec!["Crew"]);
@@ -270,11 +348,12 @@ fn note_vocabularies_carry_their_families() {
         ["Filed with the ministry."]
     );
     assert_eq!(vals(&m, "//*<deixis>->footnote::"), ["At Campion."]);
-    assert_eq!(vals(&m, "//endnote @| count"), ["2"]);
-    assert_eq!(vals(&m, "//footnote @| count"), ["2"]);
+    // (one note of each family: a note is one node, its body)
+    assert_eq!(vals(&m, "*//endnote @| count"), ["1"]);
+    assert_eq!(vals(&m, "*//footnote @| count"), ["1"]);
     // <note> marks the two bodies, whichever family
-    assert_eq!(vals(&m, "//*<note> @| count"), ["2"]);
-    assert_eq!(vals(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(vals(&m, "*//*<note> @| count"), ["2"]);
+    assert_eq!(vals(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 /// EPUB's `marginalia` word (the one declared sidenote-like
@@ -298,15 +377,16 @@ fn marginalia_is_the_aside_family() {
     );
     // the id-less aside anchors where it stood
     assert_eq!(
-        vals(&m, r#"/aside[::onym = "m1"]<-aside\*::"#),
+        vals(&m, r#"/aside[::onym = "m1"]<-aside::"#),
         ["The advance stalled at the fence line."]
     );
     // the cited one resolves the noteref through the open family
     assert_eq!(vals(&m, r#"/aside[::onym = "mg"]<-aside @| count"#), ["2"]);
-    assert_eq!(vals(&m, "//*<note> @| count"), ["0"]);
+    assert_eq!(vals(&m, "*//*<note> @| count"), ["0"]);
     // the Tufte class is ordinary prose, not an aside
-    assert_eq!(vals(&m, "//aside @| count"), ["5"]);
-    assert_eq!(vals(&m, "//*<dangling> @| count"), ["0"]);
+    assert_eq!(vals(&m, "//aside @| count"), ["2"]);
+    assert_eq!(vals(&m, "//*<asideref>->aside @| count"), ["3"]);
+    assert_eq!(vals(&m, "//*<undef-ref> @| count"), ["0"]);
 }
 
 // ---------------------------------------------------------------
@@ -539,5 +619,105 @@ fn links_narrow_as_far_as_html_allows() {
             .map(|r| format!("{r:?}"))
             .unwrap(),
         "Values([Str(\"/notes/paper.pdf\")])"
+    );
+}
+
+/// A callout is never filed on a neighbouring block (the user's word
+/// of 2026-11-27, "Perhaps that should be a general rule"). A heading
+/// inside a quotation is a paragraph of it, and its callout stands
+/// there at its place (it was filed on the block before the
+/// quotation). A note marked in a table's caption is the table's, and
+/// one marked in a `pre` the code block's, each with no place: both
+/// were dropped with the markup, and the note read as cited by
+/// nothing.
+#[test]
+fn a_callout_is_never_filed_on_a_neighbouring_block() {
+    const EDGE: &str =
+        "//*<noteref> | .from(:name) | .text(::) | ->footnote | %($.from; $.text; at = $-::at)";
+    let on = |m: &TextModel, q: &str| -> Vec<String> {
+        match quarb::run(q, m).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
+            quarb::QueryResult::Nodes(ns) => ns
+                .iter()
+                .map(|n| quarb::AstAdapter::name(m, *n).unwrap_or_default())
+                .collect(),
+        }
+    };
+    let note = r##"<aside epub:type="footnote" id="n1"><p>A note.</p></aside>"##;
+    let mark = r##"<a epub:type="noteref" href="#n1">1</a>"##;
+    let page =
+        |body: &str| format!("<html><body><p>First paragraph.</p>{body}{note}</body></html>");
+    // a heading inside a quotation
+    let source = page(&format!(
+        "<blockquote><h3>Catalogue{mark}</h3><p>Quoted text.</p></blockquote>"
+    ));
+    let m = quarb_text_html::parse(&source);
+    assert_eq!(
+        on(&m, EDGE),
+        [r#"%(from = "paragraph"; text = "Catalogue"; at = 9)"#]
+    );
+    let mut m = quarb_text_html::parse(&source);
+    m.tokenize();
+    assert_eq!(
+        on(&m, EDGE),
+        [r#"%(from = "token"; text = "Catalogue"; at = 9)"#]
+    );
+    // a table's caption
+    let m = quarb_text_html::parse(&page(&format!(
+        "<table><caption>Ships{mark}</caption><tr><th>Who</th><th>Ships</th></tr>\
+         <tr><td>Ajax</td><td>12</td></tr></table><p>Last paragraph.</p>"
+    )));
+    assert_eq!(on(&m, "//*<tabula><noteref>::lemma"), ["Ships"]);
+    assert_eq!(
+        on(&m, "//*<tabula> | ->footnote | %(at = $-::at)"),
+        ["%(at = null)"]
+    );
+    assert_eq!(on(&m, "//paragraph<noteref> @| count"), ["0"]);
+    // a code block
+    let m = quarb_text_html::parse(&page(&format!(
+        "<pre>ships = 12{mark}</pre><p>Last paragraph.</p>"
+    )));
+    assert_eq!(
+        on(&m, EDGE),
+        [r#"%(from = "verbatim"; text = "ships = 12"; at = null)"#]
+    );
+}
+
+/// A callout that is a block by itself, a noteref between two
+/// paragraphs, closes the block before it (the user's ruling of
+/// 2026-11-27, the Readings: "its edge leaves that block's last
+/// token, or the block where the reading holds no tokens, and its at
+/// is the length of the block's prose"). It was filed on that block
+/// with no place. Alone in an item it is the item's, as before.
+#[test]
+fn a_callout_alone_closes_the_block_before_it() {
+    const EDGE: &str =
+        "//*<noteref> | .from(:name) | .text(::) | ->footnote | %($.from; $.text; at = $-::at)";
+    let on = |m: &TextModel, q: &str| -> Vec<String> {
+        match quarb::run(q, m).unwrap() {
+            quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
+            quarb::QueryResult::Nodes(ns) => ns
+                .iter()
+                .map(|n| quarb::AstAdapter::name(m, *n).unwrap_or_default())
+                .collect(),
+        }
+    };
+    let source = r##"<html><body><h1>Ships</h1><p>First paragraph ends here.</p><a epub:type="noteref" href="#n1">1</a><p>Second paragraph starts here.</p><ul><li><a epub:type="noteref" href="#n2">2</a></li><li>Ajax</li></ul><aside epub:type="footnote" id="n1"><p>A note between the blocks.</p></aside><aside epub:type="footnote" id="n2"><p>A note alone in an item.</p></aside></body></html>"##;
+    let m = quarb_text_html::parse(source);
+    assert_eq!(
+        on(&m, EDGE),
+        [
+            r#"%(from = "paragraph"; text = "First paragraph ends here."; at = 26)"#,
+            r#"%(from = "unordered-item"; text = ""; at = null)"#,
+        ]
+    );
+    let mut m = quarb_text_html::parse(source);
+    m.tokenize();
+    assert_eq!(
+        on(&m, EDGE),
+        [
+            r#"%(from = "token"; text = "."; at = 26)"#,
+            r#"%(from = "unordered-item"; text = ""; at = null)"#,
+        ]
     );
 }

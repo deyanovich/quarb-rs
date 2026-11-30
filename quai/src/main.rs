@@ -14,7 +14,8 @@
 use anyhow::{Context, Result};
 use clap::Parser;
 use quarb_session::{
-    DaemonExecutor, Doc, FileStore, LocalExecutor, MemStore, MountSpec, Options, Session, Store,
+    DaemonExecutor, Doc, FileStore, LocalExecutor, MemStore, MountSpec, Options, Read, Reader,
+    Session, Store,
 };
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -248,31 +249,24 @@ trait Refusal {
     }
 }
 
-/// The engine's line after its first word, a host's context in
-/// front of the message where there is one.
-fn told_engine(q: &quarb::QuarbError, context: &[String]) -> String {
-    let mut d = q.diagnostic();
-    if !context.is_empty() {
-        d.message = format!("{}: {}", context.join(": "), d.message);
-    }
-    let line = d.line();
+/// A told line after its first word, which the session prints
+/// itself.
+fn after_error(line: String) -> String {
     line.strip_prefix("error").unwrap_or(&line).to_string()
 }
 
 impl Refusal for quarb::QuarbError {
     fn told(&self) -> String {
-        told_engine(self, &[])
+        after_error(self.diagnostic().line())
     }
 }
 
 impl Refusal for anyhow::Error {
     fn told(&self) -> String {
-        let mut context = Vec::new();
-        for cause in self.chain() {
-            match cause.downcast_ref::<quarb::QuarbError>() {
-                Some(q) => return told_engine(q, &context),
-                None => context.push(cause.to_string()),
-            }
+        // the engine's line, a host's context in front of the
+        // message: the one teller every host tells by
+        if let Some(line) = quarb::diagnostic::told(self.as_ref()) {
+            return after_error(line);
         }
         // a line `qua` told already, code and all (the daemon's
         // executor hands it on): its first word is the session's
@@ -284,14 +278,8 @@ impl Refusal for anyhow::Error {
         }
     }
     fn told_top(&self) -> String {
-        match self.downcast_ref::<quarb::QuarbError>() {
-            Some(q) => told_engine(q, &[]),
-            None if self
-                .chain()
-                .any(|c| c.downcast_ref::<quarb::QuarbError>().is_some()) =>
-            {
-                self.told()
-            }
+        match quarb::diagnostic::told(self.as_ref()) {
+            Some(line) => after_error(line),
             None => format!(": {self}"),
         }
     }
@@ -424,7 +412,7 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
 fn main() -> Result<()> {
     let r = run();
     if let Err(e) = &r
-        && e.downcast_ref::<quarb::QuarbError>().is_some()
+        && quarb::diagnostic::told(e.as_ref()).is_some()
     {
         eprintln!("{}{}", error_prefix(), e.told_top());
         std::process::exit(1);
@@ -660,15 +648,23 @@ fn run() -> Result<()> {
     };
     let session = std::rc::Rc::new(std::cell::RefCell::new(session));
     // A model's own `def`/`macro` statements come first, then --defs.
-    if let Some(m) = &model
+    // (told as `qua` tells it: the file named in front of the
+    // engine's message)
+    if let (Some(m), Some(path)) = (&model, &cli.model)
         && !m.defs_text.trim().is_empty()
     {
-        session.borrow_mut().seed_defs(&m.defs_text)?;
+        session
+            .borrow_mut()
+            .seed_defs(&m.defs_text)
+            .with_context(|| format!("parsing definitions in {}", path.display()))?;
     }
     if let Some(p) = &cli.defs {
         let text =
             std::fs::read_to_string(p).with_context(|| format!("reading {}", p.display()))?;
-        session.borrow_mut().seed_defs(&text)?;
+        session
+            .borrow_mut()
+            .seed_defs(&text)
+            .with_context(|| format!("parsing definitions in {}", p.display()))?;
     }
     if let Some(spec) = &cli.budget {
         let b = quarb::plan::Budget::parse(spec).map_err(|e| anyhow::anyhow!("--{e}"))?;
@@ -751,10 +747,13 @@ fn run_file(
     let mut failed = false;
     for cell in cells {
         let mut q = cell.join("\n");
+        // What the cell is, as every host of a session reads one
+        // (`Session::read`).
+        let read = session.borrow().read(&q, Reader::Cell);
         // A manual cell (`man sort`): the page, as a session's line
         // answers it. It is no query: it takes no ordinal, so the
         // labels of the cells after it are the ones every host gives.
-        if let Some(page) = quarb::man::line(&q) {
+        if let Read::Manual(page) = &read {
             println!("    {}", cell[0]);
             match page {
                 Ok(text) => text.lines().for_each(|l| println!("    {l}")),
@@ -771,91 +770,50 @@ fn run_file(
         for l in &cell[1..] {
             println!("    {l}");
         }
-        // A file names its cell: `&_` and `&-N` are the interactive
-        // forms (ruling 2026-11-11), and "the previous cell" would
-        // break in silence when cells are reordered. The cell takes
-        // its number, so the labels still match the file's.
-        if let Some(why) = quarb::previous_line_in_a_file(&q) {
-            failed = true;
-            println!("    error: {why}");
-            session.borrow_mut().commit(&q, Vec::new());
-            println!();
-            continue;
-        }
-        // A model cell: mounts and declarations, no output.
-        let first = q.split_whitespace().next().unwrap_or_default();
-        // Definitions alone go to the table. A cell that holds a
-        // definition and its query is a query, run whole below as
-        // `qua` and the browser session run it (it was sent to the
-        // table and refused: "a definitions file holds only 'def'
-        // and 'macro' statements").
-        let defines = first == "def" || first == "macro";
-        let defs_alone = defines && quarb::parse_defs(&q).is_ok();
-        if defs_alone {
-            if let Err(e) = session.borrow_mut().add_def(&q) {
+        match read {
+            // A file names its cell: `&_` and `&-N` are the
+            // interactive forms (ruling 2026-11-11), and "the
+            // previous cell" would break in silence when cells are
+            // reordered. So is the stored result's suffix of 0.74
+            // refused, and a stored result of a line that has not
+            // run. The cell takes its number, so the labels still
+            // match the file's.
+            Read::Refused(why) => {
                 failed = true;
-                println!("    error{}", e.told());
-                // the cell takes its number, as every refused cell
-                // does: the next one was labelled with it again
+                println!("    error: {why}");
                 session.borrow_mut().commit(&q, Vec::new());
+                println!();
+                continue;
             }
-            println!();
-            continue;
-        }
-        // `mount: ?options` re-reads the one source; the bare
-        // `mount:` is no keyword to the splitter above.
-        // (a cell that opens with a definition and goes on to a
-        // query is no model cell either: `def` is a statement of a
-        // model too, and such a cell was sent there)
-        let re_read = remount_cell(&q);
-        if (quarb_model::STATEMENTS.contains(&first) && !(defines && !defs_alone))
-            || re_read.is_some()
-        {
-            let cell = re_read.as_deref().unwrap_or(&q);
-            if let Err(e) = apply_model_cell(session, remount, cell, base_dir) {
-                failed = true;
-                println!("    error{}", e.told());
-            }
-            session.borrow_mut().commit(&q, Vec::new());
-            println!();
-            continue;
-        }
-        // A capture reference, as the session reads it (spec: .quai;
-        // `:help`): `&N#` replays line N's frozen footprint and takes
-        // the next number, `&N!` re-runs line N against a freshly read
-        // source; the engine alone would refuse both spellings. Either
-        // may head a pipeline (`&4# | ,df`, `&4! | count`; finding
-        // 2026-11-05), as the bare `&4 | …` does through the macro
-        // table. Only a cell that starts so is a history reference;
-        // any other `#` (a table literal, `#.`, a string) is the
-        // query's own.
-        let reference = match quarb_session::history_head(q.trim()) {
-            Some((n, '#', "")) => Some(Prepared::Frozen(n)),
-            Some((n, '#', tail)) => {
-                // Bound first: matched in place, the session's borrow
-                // lived across the arms, and the error arm's
-                // `borrow_mut` panicked ("RefCell already borrowed"),
-                // losing the rest of the notebook. The REPL binds it
-                // the same way.
-                let headed = session.borrow().frozen_head_query(n, tail);
-                match headed {
-                    Ok(headed) => Some(Prepared::Eval(headed)),
-                    Err(e) => {
-                        failed = true;
-                        println!("    error{}", e.told_top());
-                        session.borrow_mut().commit(&q, Vec::new());
-                        println!();
-                        continue;
-                    }
+            // Definitions alone go to the table. (A cell that holds
+            // a definition and its query is a query, run whole below
+            // as `qua` and the browser session run it.)
+            Read::Definitions(text) => {
+                if let Err(e) = session.borrow_mut().add_def(&text) {
+                    failed = true;
+                    println!("    error{}", e.told());
+                    // the cell takes its number, as every refused
+                    // cell does: the next one was labelled with it
+                    // again
+                    session.borrow_mut().commit(&q, Vec::new());
                 }
+                println!();
+                continue;
             }
-            Some((n, '!', tail)) => Some(Prepared::Live(
-                format!("&{n} {tail}").trim_end().to_string(),
-            )),
-            _ => None,
-        };
-        match reference {
-            Some(Prepared::Frozen(n)) => {
+            // A model cell: mounts and declarations, no output;
+            // `mount: ?options` re-reads the one source.
+            Read::Model(cell) | Read::Remount(cell) => {
+                if let Err(e) = apply_model_cell(session, remount, &cell, base_dir) {
+                    failed = true;
+                    println!("    error{}", e.told());
+                }
+                session.borrow_mut().commit(&q, Vec::new());
+                println!();
+                continue;
+            }
+            // `&N=` replays line N's stored result and takes the next
+            // number (spec: .quai; `:help`).
+            Read::Stored(n) => {
                 let cells = session.borrow().frozen(n).cloned();
                 match cells {
                     Some(cells) => {
@@ -865,18 +823,22 @@ fn run_file(
                                 println!("    {l}");
                             }
                         }
-                        session.borrow_mut().record_frozen(cells);
+                        session.borrow_mut().record_frozen(n, cells);
                     }
                     None => {
                         failed = true;
-                        println!("    error: &{n}# has no captured result (line {n} hasn't run)");
+                        println!("    error: &{n}= has no captured result (line {n} hasn't run)");
                         session.borrow_mut().commit(&q, Vec::new());
                     }
                 }
                 println!();
                 continue;
             }
-            Some(Prepared::Live(live)) => {
+            // `&N!` re-runs line N against a freshly read source.
+            Read::Query {
+                text: live,
+                fresh: true,
+            } => {
                 let result = session.borrow().eval_fresh(&live);
                 match result {
                     Ok(cells) => {
@@ -898,8 +860,12 @@ fn run_file(
                 println!();
                 continue;
             }
-            Some(Prepared::Eval(headed)) => q = headed,
-            _ => {}
+            // (a stored result heading a pipeline is run as its
+            // literals and the tail)
+            Read::Query { text, fresh: false } => q = text,
+            // (taken above; a mount line that names a target is a
+            // model cell in a file)
+            Read::Manual(_) | Read::MountTarget => {}
         }
         // a session push and a `session(…)` that sets answer nothing:
         // no line after them (the engine yields no thread; the guard
@@ -1019,9 +985,9 @@ fn apply_model_cell(
                 })
             } else {
                 // a file whose name holds a `?` is taken as it is
-                let bare = match target.rsplit_once('?') {
-                    Some((path, _)) if !old.exists() => path.to_string(),
-                    _ => target.to_string(),
+                let bare = match qua::target_options(&target) {
+                    Some((path, _)) => path.to_string(),
+                    None => target.to_string(),
                 };
                 if options.is_empty() {
                     std::path::PathBuf::from(bare)
@@ -1092,7 +1058,10 @@ fn apply_model_cell(
         }
     }
     if !m.defs_text.trim().is_empty() {
-        session.borrow_mut().seed_defs(&m.defs_text)?;
+        session
+            .borrow_mut()
+            .seed_defs(&m.defs_text)
+            .context("parsing definitions in the model cell")?;
     }
     Ok(())
 }
@@ -1115,9 +1084,9 @@ fn mounted_name(spec: &MountSpec) -> String {
         return name.clone();
     }
     let target = spec.path.to_string_lossy();
-    let path = match target.rsplit_once('?') {
-        Some((path, _)) if !spec.path.exists() => path,
-        _ => &target,
+    let path = match qua::target_options(&target) {
+        Some((path, _)) => path,
+        None => &target,
     };
     let path = match path.split_once(':') {
         Some((scheme, rest)) if READING_SCHEMES.contains(&scheme) => rest,
@@ -1127,31 +1096,6 @@ fn mounted_name(spec: &MountSpec) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()
-}
-
-/// A line or a cell that re-reads mounted sources under options,
-/// as a model cell the parser reads: `mount NAME: ?options`, the
-/// name left out where one source is mounted (`mount: ?null=NA`),
-/// a closing `;` or none. `None` for any other text: a query, or a
-/// model cell whose mounts name targets.
-fn remount_cell(text: &str) -> Option<String> {
-    let mut out = String::new();
-    for stmt in text.split(';') {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let rest = stmt.strip_prefix("mount")?;
-        if !rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
-            return None;
-        }
-        let (name, target) = rest.split_once(':')?;
-        if !target.trim().starts_with('?') {
-            return None;
-        }
-        out.push_str(&format!("mount {}: {};\n", name.trim(), target.trim()));
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 fn bind_now(spec: Option<&str>) -> Result<(i64, u32)> {
@@ -1209,88 +1153,57 @@ fn repl(
             continue;
         }
         let _ = rl.add_history_entry(line); // Up/Down recalls prior lines
-        // The manual: `man sort`, the line every host of a session
-        // takes (a query never opens with a bare word).
-        if let Some(page) = quarb::man::line(line) {
-            match page {
-                Ok(text) => println!("{text}"),
-                // a word the manual does not know is an error, told as
-                // the runner tells it (it went to the output with no
-                // word before it)
-                Err(e) => eprintln!("{}{}", error_prefix(), e.told_top()),
-            }
-            continue;
-        }
-        // `mount NAME: ?options`: a mounted source read again under
-        // options (ruling 2026-11-12), the line every host of a
-        // session takes. It takes its ordinal, as a notebook's model
-        // cell does, and answers nothing; a refused re-read leaves
-        // the source as it was and takes none.
-        if let Some(cell) = remount_cell(line) {
-            match apply_model_cell(&session, remount, &cell, None) {
-                Ok(()) => {
-                    session.borrow_mut().commit(line, Vec::new());
-                }
-                Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
-            }
-            continue;
-        }
-        // A mount line that names a target is told what the line is
-        // for, as the browser's session tells it: it went to the
-        // parser and came back "expected a navigation operator
-        // before 'mount'".
-        if line
-            .strip_prefix("mount")
-            .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == ':'))
-        {
-            eprintln!(
-                "{}: a mount line re-reads a mounted source under options, \
-                 'mount NAME: ?null=NA&decimal=comma'; ':mount SPEC' adds a source",
-                error_prefix()
-            );
-            continue;
-        }
-        // A `:` command (a query cannot start with a lone `:`).
-        if line.starts_with(':') && !line.starts_with("::") {
+        // A `:` command (a query cannot start with a lone `:`); the
+        // manual's and the build's are lines of the session.
+        if line.starts_with(':') && !line.starts_with("::") && quarb::man::line(line).is_none() {
             if command(&mut session.borrow_mut(), remount, line) {
                 break;
             }
             continue;
         }
-        // `&_` — the line before this one, `&-N` the line N back
-        // (ruling 2026-11-11): resolved here to the label it names,
-        // so the line is read, recalled and saved as the `&N` line it
-        // is. A failed line takes no label, so the latest label is
-        // the last line that ran.
-        let last = session.borrow().line_no().saturating_sub(1);
-        let resolved = match quarb::resolve_previous_line(line, last) {
-            Ok(resolved) => resolved,
-            Err(e) => {
-                eprintln!("{}{}", error_prefix(), e.told_top());
-                continue;
+        // What the line is, as every host of a session reads it
+        // (`Session::read`): the manual, a re-read of a mounted
+        // source, `&_` and `&-N` resolved to their labels, a
+        // definition, a line's stored result or its live reading, a
+        // query.
+        let read = session.borrow().read(line, Reader::Line);
+        match read {
+            Read::Manual(Ok(text)) => println!("{text}"),
+            // a word the manual does not know is an error, told as
+            // the runner tells it (it went to the output with no
+            // word before it)
+            Read::Manual(Err(e)) => eprintln!("{}{}", error_prefix(), e.told_top()),
+            // `mount NAME: ?options` (ruling 2026-11-12): it takes
+            // its ordinal, as a notebook's model cell does, and
+            // answers nothing; a refused re-read leaves the source as
+            // it was and takes none.
+            Read::Remount(cell) => match apply_model_cell(&session, remount, &cell, None) {
+                Ok(()) => {
+                    session.borrow_mut().commit(line, Vec::new());
+                }
+                Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
+            },
+            // A mount line that names a target is told what the line
+            // is for, as the browser's session tells it: it went to
+            // the parser and came back "expected a navigation
+            // operator before 'mount'".
+            Read::MountTarget => eprintln!(
+                "{}: a mount line re-reads a mounted source under options, \
+                 'mount NAME: ?null=NA&decimal=comma'; ':mount SPEC' adds a source",
+                error_prefix()
+            ),
+            Read::Refused(e) => eprintln!("{}{}", error_prefix(), e.told_top()),
+            // A definition extends the fragment table but is not
+            // itself run.
+            Read::Definitions(text) => {
+                if let Err(e) = session.borrow_mut().add_def(&text) {
+                    eprintln!("{}{}", error_prefix(), e.told());
+                }
             }
-        };
-        let line = resolved.as_deref().unwrap_or(line);
-        // A definition extends the fragment table but is not itself run.
-        if line.starts_with("def ")
-            || line == "def"
-            || line.starts_with("macro ")
-            || line == "macro"
-        {
-            if let Err(e) = session.borrow_mut().add_def(line) {
-                eprintln!("{}{}", error_prefix(), e.told());
-            }
-            continue;
-        }
-        // A capture reference (`&N#` frozen, `&N!` live) is resolved
-        // by the session, not the engine — the engine's lexer has no
-        // `#`, and its `!` signage rejects a bang on a pure fragment.
-        match prepare(line) {
-            Err(e) => eprintln!("{}{}", error_prefix(), e.told_top()),
             // (the snapshot is cloned out before the session is
-            // borrowed again to record the replay: a borrow held across
-            // the match scrutinee poisoned every later line)
-            Ok(Prepared::Frozen(n)) => {
+            // borrowed again to record the replay: a borrow held
+            // across the match scrutinee poisoned every later line)
+            Read::Stored(n) => {
                 let cells = session.borrow().frozen(n).cloned();
                 match cells {
                     Some(cells) => {
@@ -1298,23 +1211,19 @@ fn repl(
                         for c in &cells {
                             println!("{}", c.display_in(memory.as_ref()));
                         }
-                        session.borrow_mut().record_frozen(cells);
+                        session.borrow_mut().record_frozen(n, cells);
                     }
                     None => eprintln!(
-                        "{}: &{n}# has no captured result (line {n} hasn't run)",
+                        "{}: &{n}= has no captured result (line {n} hasn't run)",
                         error_prefix()
                     ),
                 }
             }
-            Ok(Prepared::FrozenHead(n, tail)) => {
-                let headed = session.borrow().frozen_head_query(n, &tail);
-                match headed {
-                    Ok(q) => run_and_commit(&mut session.borrow_mut(), remount, &q, false),
-                    Err(e) => eprintln!("{}{}", error_prefix(), e.told_top()),
-                }
+            Read::Query { text, fresh } => {
+                run_and_commit(&mut session.borrow_mut(), remount, &text, fresh)
             }
-            Ok(Prepared::Live(q)) => run_and_commit(&mut session.borrow_mut(), remount, &q, true),
-            Ok(Prepared::Eval(q)) => run_and_commit(&mut session.borrow_mut(), remount, &q, false),
+            // (a model cell is a file's: no line reads as one)
+            Read::Model(_) => {}
         }
     }
     Ok(())
@@ -1588,30 +1497,6 @@ fn print_diagnostics(session: &Session, indent: &str) {
     }
 }
 
-/// How a line resolves once capture refs are handled.
-enum Prepared {
-    /// A standalone `&N#` — replay line N's frozen footprint.
-    Frozen(usize),
-    /// `&N# | …` — line N's frozen footprint heading a pipeline.
-    FrozenHead(usize, String),
-    /// A `&N!` live reading — re-run line N against a freshly
-    /// re-materialized source.
-    Live(String),
-    /// Ordinary query text, run against the standing arbor.
-    Eval(String),
-}
-
-fn prepare(line: &str) -> Result<Prepared> {
-    // `&N#` / `&N!` alone, or heading a pipeline (finding
-    // 2026-11-05); any other `#` is the query's own (`#.`, `#(…)`)
-    Ok(match quarb_session::history_head(line) {
-        Some((n, '#', "")) => Prepared::Frozen(n),
-        Some((n, '#', tail)) => Prepared::FrozenHead(n, tail.to_string()),
-        Some((n, '!', tail)) => Prepared::Live(format!("&{n} {tail}").trim_end().to_string()),
-        _ => Prepared::Eval(line.to_string()),
-    })
-}
-
 /// Handle a `:` command; returns true to exit the loop.
 fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> bool {
     if let Some(arg) = line.strip_prefix(":mount ").map(str::trim)
@@ -1719,9 +1604,9 @@ fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> 
             println!(
                 "  <query>       run a query; its result is labelled &N and reusable\n  \
                  &N            re-run line N (a labelled fragment); continue with a pipe: &N | /key::\n  \
-                 &N#           replay line N's frozen output (as it was when it ran)\n  \
-                 &N!           re-run line N live — re-reads the source; diverges from &N# under drift\n  \
-                 &_            the line before this one (the last that ran), as &N: &_ | count, &_#, &_!\n  \
+                 &N=           replay line N's stored output (as it was when it ran)\n  \
+                 &N!           re-run line N live — re-reads the source; diverges from &N= under drift\n  \
+                 &_            the line before this one (the last that ran), as &N: &_ | count, &_=, &_!\n  \
                  &-N           the line N back: &-1 is &_, &-2 the one before it\n  \
                  def &x: …;    add a named fragment to the session\n  \
                  :mount SPEC   add a source (PATH or NAME=TARGET) to the session\n  \

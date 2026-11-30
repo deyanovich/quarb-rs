@@ -414,19 +414,38 @@ fn graft_command_takes_the_property_readings() {
     let node = b.graft_text(json, Some("json")).unwrap();
     assert_eq!(b.children(node).len(), 2);
 
-    // refusals: the text that is not the notation; a word that names
-    // nothing, with spellings that answer (the hint once offered
+    // a text that is not written in the notation is told apart from
+    // a refusal (the command answers null there and tells it), under
+    // the word the operand wrote; a word that names nothing is the
+    // refusal, with spellings that answer (the hint once offered
     // `graft(text:json3)`, itself refused)
     let e = a.graft_text("not json", Some("json2")).unwrap_err();
-    assert_eq!(e, "graft(json2): the text does not parse as json");
-    let e = a.graft_text(json, Some("json3")).unwrap_err();
+    assert_eq!(
+        e,
+        quarb::GraftRefusal::NotWritten {
+            notation: "json2".to_string(),
+            text: "not json".to_string()
+        }
+    );
+    let e = a.graft_text("<a><b></a>", Some("xml")).unwrap_err();
+    assert_eq!(
+        e,
+        quarb::GraftRefusal::NotWritten {
+            notation: "xml".to_string(),
+            text: "<a><b></a>".to_string()
+        }
+    );
+    let quarb::GraftRefusal::Refused(e) = a.graft_text(json, Some("json3")).unwrap_err() else {
+        panic!("a word that names no notation is refused");
+    };
     assert!(
         e.starts_with("graft(json3): 'json3' names no notation; one of json, "),
         "{e}"
     );
     assert!(
         e.ends_with(
-            "a property reading, json2, yaml2, toml2, or a reading over a notation, \
+            "or a source language's word (rs or rust, py or python, js or javascript, mjs, cjs, \
+             jsx, c, h); a property reading, json2, yaml2, toml2; or a reading over a notation, \
              graft(text:markdown)"
         ),
         "{e}"

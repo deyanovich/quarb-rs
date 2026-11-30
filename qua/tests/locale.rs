@@ -250,6 +250,52 @@ fn a_closing_table_renders_and_the_value_never_changes() {
         "{table}"
     );
     assert!(!table.contains("1234567.5"), "{table}");
+    // ... and the numeric column on the mark the locale writes. (The
+    // grid split a cell on the point always: under a decimal comma
+    // the column stood right-aligned as text, `42` flush with
+    // `1234567,5`, and a point that groups the thousands was taken
+    // for the mark, `42` and `0` standing left under `1.234.567`.)
+    assert_eq!(
+        table,
+        "city               n\n\
+         ---------  ---------\n\
+         Ярославль  1234567,5\n\
+         Ёлкино          42\n\
+         Елец             0,5"
+    );
+    assert_eq!(
+        ok(
+            &dir,
+            &[],
+            &[
+                "--locale",
+                "de-DE",
+                "--grouping",
+                "/rows/* | %(::city; k = (::n | floor)) @| pretty",
+                "sales.json"
+            ]
+        ),
+        "city               k\n\
+         ---------  ---------\n\
+         Ярославль  1.234.567\n\
+         Ёлкино            42\n\
+         Елец               0"
+    );
+    // a table under the closing command is drawn as it is without a
+    // locale (it was refused, "rows: a frame 3×2 is a table": the
+    // stand-in the tool renders from did not take a table)
+    assert_eq!(
+        ok(
+            &dir,
+            &[],
+            &[ru[0], ru[1], &q("@| # @| pretty"), "sales.json"]
+        ),
+        "city               n\n\
+         ---------  ---------\n\
+         Ярославль  1234567,5\n\
+         Ёлкино          42,0\n\
+         Елец             0,5"
+    );
     let flag = ok(&dir, &[], &[ru[0], ru[1], "--pretty", &q(""), "sales.json"]);
     assert!(
         flag.contains("1234567,5") && !flag.contains("1234567.5"),

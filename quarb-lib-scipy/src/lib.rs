@@ -144,7 +144,7 @@ def _table(x, nan_policy=None):
             if x[i] is None and nan_policy == "omit":
                 vals[i] = float("nan")
             else:
-                raise Hole(f"item {i} ({x[i]!r}) has no numeric reading")
+                raise Hole(f"item {i + 1} ({x[i]!r}) has no numeric reading")
     return list(range(len(vals))), ["0"], np.array(vals, dtype=float).reshape(-1, 1)
 
 def _vector(x, nan_policy=None):
@@ -675,10 +675,25 @@ impl CommandLibrary for Scipy {
         quarb_pyvalue::importable(&["scipy", "numpy"], "scipy")
     }
 
+    fn wraps(&self) -> Option<&str> {
+        Some("scipy")
+    }
+
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {
         match self.synopsis(name) {
             Some(s) => Ok(s),
-            None => REFLECT.resolve(name),
+            // a name the package lacks too: the refusal lists what
+            // the library declares, as every library's does (spec:
+            // Command libraries, "an unknown command lists the
+            // library's commands"; it said "scipy has no 'nosuch'"
+            // and stopped)
+            None => REFLECT.resolve(name).map_err(|why| {
+                let declared: Vec<&str> = self.commands().iter().map(|s| s.name).collect();
+                format!(
+                    "{why}; the commands the library declares: {}",
+                    declared.join(", ")
+                )
+            }),
         }
     }
 
@@ -862,6 +877,7 @@ mod tests {
             value: n / 1000.0,
             base: "kg".into(),
             written: Some((n, "g".into())),
+            glued: false,
         };
         let sample = Value::list(vec![grams(3750.0), grams(3800.0), grams(5200.0)]);
         let r = agg("describe", sample, vec![("digits", Value::Int(3))]).unwrap();
@@ -878,6 +894,7 @@ mod tests {
                 value: 2.0,
                 base: "m".into(),
                 written: Some((2.0, "m".into())),
+                glued: false,
             },
         ]);
         let e = agg("describe", mixed, vec![]).unwrap_err();

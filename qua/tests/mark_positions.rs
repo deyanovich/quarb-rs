@@ -116,13 +116,24 @@ fn positions_within_the_marks_answer() {
 fn a_dot_after_a_pipe_counts_on_both_sides() {
     // on a node it files a mark, yet the parser cannot know the
     // topic's face: it counts toward the values and toward the marks
+    // (so `$.2` passes the parse; at the read the thread holds one
+    // value, which is the unbound regula's refusal since 2026-11-25,
+    // and the query answers for it where it means to)
     assert_eq!(
-        rows("/teams/* | . | .(::floor) | /members/* | %(a = $$.1::name; c = $.1; d = $.2)"),
+        rows(
+            "/teams/* | . | .(::floor) | /members/* \
+             | %(a = $$.1::name; c = $.1; d = $.2 ?? \"none\")"
+        ),
         [
-            "%(a = \"web\"; c = 3; d = null)",
-            "%(a = \"web\"; c = 3; d = null)",
-            "%(a = \"data\"; c = 4; d = null)"
+            "%(a = \"web\"; c = 3; d = \"none\")",
+            "%(a = \"web\"; c = 3; d = \"none\")",
+            "%(a = \"data\"; c = 4; d = \"none\")"
         ]
+    );
+    let e = err("/teams/* | . | .(::floor) | /members/* | %(c = $.1; d = $.2)");
+    assert!(
+        e.contains("the thread holds no regula at '$.2' where it is read; it holds 1 value"),
+        "{e}"
     );
     let e = err("/teams/* | . | .(::floor) | /members/* | $$.2::name");
     assert!(
@@ -218,13 +229,21 @@ fn a_push_that_may_run_more_than_once_stands_uncounted() {
         rows("(/a .(::v)){2} | %(x = $.1; y = $.2)"),
         ["%(x = 1; y = 2)"]
     );
+    // (a thread that walked fewer rounds holds fewer regulae: the
+    // read of one it lacks is the unbound regula's refusal since
+    // 2026-11-25, and `??` answers for the shorter walks)
     assert_eq!(
-        rows("(/a .(::v))+ | %(x = $.1; y = $.2; z = $.3)"),
+        rows("(/a .(::v))+ | %(x = $.1; y = $.2 ?? null; z = $.3 ?? null)"),
         [
             "%(x = 1; y = null; z = null)",
             "%(x = 1; y = 2; z = null)",
             "%(x = 1; y = 2; z = 3)"
         ]
+    );
+    let e = answer("(/a .(::v))+ | %(x = $.1; y = $.2)", &nest).unwrap_err();
+    assert!(
+        e.contains("the thread holds no regula at '$.2' where it is read; it holds 1 value"),
+        "{e}"
     );
     // the quantified push files one regula per round
     assert_eq!(
@@ -266,11 +285,11 @@ fn a_value_read_as_a_mark_is_refused() {
     }
     // a name no push made is refused under `$$` as under `$`
     let e = err("/teams/* | /members/* | $$.zz::name");
-    assert!(e.contains("no push '.zz' before this point"), "{e}");
+    assert!(e.contains("no push '.zz' in the query"), "{e}");
     let e = err("/teams/* | /members/* | ((@zz))::name");
-    assert!(e.contains("no push '.zz' before this point"), "{e}");
+    assert!(e.contains("no push '.zz' in the query"), "{e}");
     let e = err("/teams/* | /members/* | $.zz");
-    assert!(e.contains("no push '.zz' before this point"), "{e}");
+    assert!(e.contains("no push '.zz' in the query"), "{e}");
     // a mark, a push of one reference, and a name a later mark took
     // over all read as marks
     assert_eq!(

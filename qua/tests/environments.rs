@@ -121,12 +121,85 @@ fn after_the_plain_pipe_once_per_capsa_on_the_topics_text() {
         run_with("/p/* | ::n | u:printf(\"%s-%s\"; $_; ::x)", vec![bin()]).unwrap(),
         vec!["a-2", "b-1"]
     );
-    // A bare node feeds what `$_` reads on it: nothing (ruling
-    // 2026-11-05: a node's name is not its value); the text comes
-    // through a projection, `| ::` above.
+    // A thread standing on a node with nothing projected hands the
+    // program the node's text, as the aggregation pipe does (the
+    // user's ruling of 2026-11-28: "plain pipe and aggregation pipe
+    // should agree"). (It handed it what `$_` reads there, nothing:
+    // three empty lines, and no word said.)
     assert_eq!(
         run_with("/w/* | u:tr(a-z; A-Z)", vec![bin()]).unwrap(),
-        vec!["", "", ""]
+        vec!["PEAR", "APPLE", "FIG"]
+    );
+    // A record and a list are their JSON on one line, as after the
+    // aggregation pipe (his word: "Agreed, JSON on both pipes").
+    // (They were handed in Quarb's own notation, `%(a = 1; b = "x")`
+    // and `1, 2`.)
+    for (pipe, query) in [
+        ("|", "= %(a = 1; b = \"x\") | u:cat"),
+        ("@|", "= %(a = 1; b = \"x\") @| u:cat"),
+    ] {
+        assert_eq!(
+            run_with(query, vec![bin()]).unwrap(),
+            vec!["{\"a\": 1, \"b\": \"x\"}"],
+            "{pipe}"
+        );
+    }
+    assert_eq!(
+        run_with("= @(1; 2) | u:cat", vec![bin()]).unwrap(),
+        vec!["[1, 2]"]
+    );
+    // a scalar is its text, as it was
+    assert_eq!(
+        run_with("= true | u:cat", vec![bin()]).unwrap(),
+        vec!["true"]
+    );
+}
+
+/// One framing wherever a value reaches a program, on its input or
+/// as an argument word (the user's ruling of 2026-11-28: "OK, JSON
+/// into shell tools by default for record, list, or table"). A table
+/// was handed in Quarb's own notation after either pipe, and so was
+/// a record or a list given as an operand, the headless form's first
+/// operand among them.
+#[test]
+fn a_structure_reaches_a_program_as_json_on_its_input_and_as_a_word() {
+    let table = r#"[{"n": "a", "x": 2}, {"n": "b", "x": 1}]"#;
+    // a table on the input, after either pipe: the rows `| json`
+    // prints for it
+    for q in [
+        "/p/* | %(::n; ::x) @| # | u:cat",
+        "/p/* | %(::n; ::x) @| # @| u:cat",
+        "/p/* | %(::n; ::x) @| # | json",
+    ] {
+        assert_eq!(run_with(q, vec![bin()]).unwrap(), vec![table], "{q}");
+    }
+    // an operand that is a structure: one argument word of its JSON
+    assert_eq!(
+        run_with("/p/* | u:printf(\"%s\"; %(::n; ::x))", vec![bin()]).unwrap(),
+        vec![r#"{"n": "a", "x": 2}"#, r#"{"n": "b", "x": 1}"#]
+    );
+    assert_eq!(
+        run_with("/p/* | u:printf(\"%s\"; @(::n; ::x))", vec![bin()]).unwrap(),
+        vec![r#"["a", 2]"#, r#"["b", 1]"#]
+    );
+    // the headless form, whose first operand fills the input
+    assert_eq!(
+        run_with("= u:cat(%(a = 1; b = \"x\"))", vec![bin()]).unwrap(),
+        vec![r#"{"a": 1, "b": "x"}"#]
+    );
+    assert_eq!(
+        run_with("= u:cat(@(1; 2))", vec![bin()]).unwrap(),
+        vec!["[1, 2]"]
+    );
+    // through the shell the same
+    assert_eq!(
+        run_with("/p/*[1] | sh:printf(\"%s\"; %(::n; ::x))", vec![shell()]).unwrap(),
+        vec![r#"{"n": "a", "x": 2}"#]
+    );
+    // scalar operands are their text, as they were
+    assert_eq!(
+        run_with("/p/* | u:printf(\"%s-%s\"; ::n; ::x)", vec![bin()]).unwrap(),
+        vec!["a-2", "b-1"]
     );
 }
 

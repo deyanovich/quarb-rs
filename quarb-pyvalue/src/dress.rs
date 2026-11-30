@@ -133,10 +133,11 @@ fn dress_of(name: &str, items: &[&Value]) -> Result<Option<Dress>, LibFailure> {
                 value,
                 base,
                 written,
+                ..
             } => match &dress {
                 None => {
                     let (unit, factor) = match written {
-                        Some((mag, u)) if *mag != 0.0 => (u.clone(), value / mag),
+                        Some((mag, u)) if *mag != 0.0 => (u.to_string(), value / mag),
                         _ => (base.clone(), 1.0),
                     };
                     dress = Some(Dress {
@@ -186,7 +187,8 @@ impl Dress {
         Value::Quantity {
             value: quarb::quantity::scale_by(x, self.factor),
             base: self.base.clone(),
-            written: Some((x, self.unit.clone())),
+            written: Some((x, self.unit.clone().into())),
+            glued: false,
         }
     }
 
@@ -202,7 +204,8 @@ impl Dress {
         Value::Quantity {
             value: quarb::quantity::scale_by(x, factor),
             base,
-            written: Some((x, unit)),
+            written: Some((x, unit.into())),
+            glued: false,
         }
     }
 

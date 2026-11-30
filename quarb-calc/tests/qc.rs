@@ -274,26 +274,88 @@ fn version_names_the_calculator() {
     }
 }
 
-/// Unit text keys a correlation by magnitude at the calculator as it
-/// does in `qua` (the review of 2026-11-23): the calculator's door
+/// A key read as a quantity meets by magnitude at the calculator as
+/// it does in `qua` (the review of 2026-11-23): the calculator's door
 /// installs no unit resolver, and two readers took "no resolver" for
-/// "no unit", so `"1 km"` missed `"1000 m"` here alone.
+/// "no unit", so `1 km` missed `1000 m` here alone.
+///
+/// The keys are read as quantities because the tables declare them
+/// so. As TEXTS they are texts, to a correlation's key as to every
+/// keyed command (the rule of 2026-11-29: two texts compare as
+/// texts), and "1 km" meets no "1000 m"; unit text keyed by its
+/// magnitude before.
 #[test]
-fn unit_text_keys_a_correlation_by_magnitude_at_the_calculator() {
-    let (ok, out) = qc(&[concat!(
-        r#"#(@(k; b); %("2000 m"; "y"); %("1000 m"; "x"); %("7 m"; "z")) "#,
-        r#"| #(-c=:k<text>; -i=:k) | .u "#,
-        r#"| #(@(k; a); %("1 km"; 1); %("2 km"; 2); %("3 km"; 3)) "#,
-        r#"| #(-c=:k<text>) | correlate($.u; --on=:k)"#,
-    )]);
-    assert!(ok, "{out}");
+fn a_quantity_keys_a_correlation_by_magnitude_at_the_calculator() {
+    let correlated = |ty: &str| -> Vec<String> {
+        let (ok, out) = qc(&[&format!(
+            concat!(
+                r#"#(@(k; b); %("2000 m"; "y"); %("1000 m"; "x"); %("7 m"; "z")) "#,
+                r#"| #(-c=:k<{ty}>; -i=:k) | .u "#,
+                r#"| #(@(k; a); %("1 km"; 1); %("2 km"; 2); %("3 km"; 3)) "#,
+                r#"| #(-c=:k<{ty}>) | correlate($.u; --on=:k)"#,
+            ),
+            ty = ty
+        )]);
+        assert!(ok, "{out}");
+        out.lines().map(str::to_string).collect()
+    };
     assert_eq!(
-        out.lines().collect::<Vec<_>>(),
+        correlated("quantity"),
         [
             "#(@(k; a; b);",
-            r#"  %("1_km"; 1; "x");"#,
-            r#"  %("2_km"; 2; "y");"#,
+            r#"  %(1_km; 1; "x");"#,
+            r#"  %(2_km; 2; "y");"#,
+            "  %(3_km; 3; null))",
+        ]
+    );
+    assert_eq!(
+        correlated("text"),
+        [
+            "#(@(k; a; b);",
+            r#"  %("1_km"; 1; null);"#,
+            r#"  %("2_km"; 2; null);"#,
             r#"  %("3_km"; 3; null))"#,
         ]
+    );
+}
+
+#[test]
+fn with_input_the_topic_is_let_through_and_a_projection_refused() {
+    // The head reads nothing bare (the user's ruling of 2026-11-28).
+    // Where the calculator is handed its input, that text is the
+    // head's topic and `$_` denotes it; a projection is refused there
+    // as elsewhere, a text on the input being no node and no record.
+    // (They were kept as projectors: `= :a + 1` was null, exit 0.)
+    for (query, read) in [
+        ("= :a", ":a"),
+        ("= ::a", "::a"),
+        ("= %(x = :a)", ":a"),
+        ("= :a + 1", ":a"),
+        ("= upper(::a)", "::a"),
+        (":a", ":a"),
+    ] {
+        let (ok, told) = qc_in(&[query], Some(r#"{"a": 1}"#));
+        assert!(!ok, "{query} ran: {told}");
+        assert!(
+            told.contains(&format!(
+                "'{read}': the expression head stands on no node and holds no topic yet: \
+                 nothing to project from"
+            )),
+            "{query}: {told}"
+        );
+    }
+    assert_eq!(
+        qc_in(&["= $_"], Some(r#"{"a": 1}"#)),
+        (true, "{\"a\": 1}\n".to_string())
+    );
+    assert_eq!(
+        qc_in(&["= @($_; $_ + 1)"], Some("5")),
+        (true, "@(\"5\"; 6)\n".to_string())
+    );
+    assert_eq!(qc_in(&["$_ + 1"], Some("5")), (true, "6\n".to_string()));
+    // the read after a pipe, of the record the input decodes to
+    assert_eq!(
+        qc_in(&["= $_ | decode(json) | :a"], Some(r#"{"a": 1}"#)),
+        (true, "1\n".to_string())
     );
 }

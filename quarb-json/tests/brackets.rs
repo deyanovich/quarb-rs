@@ -253,6 +253,116 @@ fn a_projection_takes_the_bracket() {
     );
 }
 
+/// The bracket after a projection reads the value projected wherever
+/// the path stands (spec: Indexing a Value; the user's ruling of
+/// 2026-11-27, "mend the bracket before the release"): "each node the
+/// path reaches has its own value read, so //speech::cite[3] is the
+/// third item of every speech's list. A bracket that follows the
+/// parenthesis reads what the group answers". Where the path was an
+/// OPERAND, a record's field, a parenthesized group, a call's
+/// argument, a predicate's operand, the bracket was read on the
+/// operand's value, the list of every node's: `[2]` was the second
+/// NODE's whole value, where the head of a query and a push's body
+/// read each node's second item. (Lang's finding of 2026-11-27, old:
+/// 0.74.0 too.)
+#[test]
+fn a_bracket_after_a_projection_reads_each_nodes_own_value() {
+    const PLAY: &str = r#"[
+ {"who": "BARNARDO",  "n": 1, "cite": ["Hamlet", "ACT I", "SCENE I"]},
+ {"who": "FRANCISCO", "n": 2, "cite": ["Hamlet", "ACT I", "SCENE I"]},
+ {"who": "KING",      "n": 3, "cite": ["Hamlet", "ACT I", "SCENE II"]},
+ {"who": "HAMLET",    "n": 1, "cite": ["Hamlet", "ACT III", "SCENE I"]}
+]"#;
+    let doc = quarb_json::JsonAdapter::parse(PLAY).unwrap();
+    let said = |q: &str| -> Vec<String> {
+        match quarb::run(q, &doc).unwrap() {
+            QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
+            QueryResult::Nodes(ns) => vec![format!("{} nodes", ns.len())],
+        }
+    };
+    const ACTS: &str = r#"%(a = @("ACT I"; "ACT I"; "ACT I"; "ACT III"))"#;
+    // the head of a query and a push's body, as they read before
+    assert_eq!(
+        said("//*[::who]::cite[2]"),
+        ["ACT I", "ACT I", "ACT I", "ACT III"]
+    );
+    assert_eq!(
+        said("^ | .x(//*[::who]::cite[2] @| @) | %(a = $.x)"),
+        [ACTS]
+    );
+    // an operand: a record's field, a parenthesized group, the
+    // expression's head
+    assert_eq!(said("^ | %(a = //*[::who]::cite[2])"), [ACTS]);
+    assert_eq!(
+        said("^ | (//*[::who]::cite[2])"),
+        ["ACT I", "ACT I", "ACT I", "ACT III"]
+    );
+    assert_eq!(said("^ | %(a = (//*[::who]::cite[2] @| @))"), [ACTS]);
+    assert_eq!(
+        said("^ | %(n = (//*[::who]::cite[2] @| unique @| count))"),
+        ["%(n = 2)"]
+    );
+    assert_eq!(
+        said("= //*[::who]::cite[2]"),
+        ["ACT I", "ACT I", "ACT I", "ACT III"]
+    );
+    // in a predicate the path is compared one value at a time, as a
+    // path operand is: true where any node's second item is the act
+    assert_eq!(
+        said(r#"//*[::who][^//*[::who]::cite[2] = "ACT III"] @| count"#),
+        ["4"]
+    );
+    assert_eq!(
+        said(r#"//*[::who][^//*[::who]::cite[2] = "ACT V"] @| count"#),
+        ["0"]
+    );
+    // the read stands on the node it reads: a bracket that takes its
+    // ordinal from the node's own property
+    assert_eq!(
+        said("^ | %(a = //*[::who]::cite[&::n])"),
+        [r#"%(a = @("Hamlet"; "ACT I"; "SCENE II"; "Hamlet"))"#]
+    );
+    // a range, a condition and a pick after it, a position past the end
+    assert_eq!(
+        said("^ | %(a = //*[1]::cite[2..])"),
+        [r#"%(a = @("ACT I"; "SCENE I"))"#]
+    );
+    assert_eq!(
+        said(r#"^ | %(a = //*[::who]::cite[!= "ACT I"][2])"#),
+        [r#"%(a = @("SCENE I"; "SCENE I"; "SCENE II"; "ACT III"))"#]
+    );
+    assert_eq!(
+        said("^ | %(a = //*[::who]::cite[9])"),
+        ["%(a = @(null; null; null; null))"]
+    );
+    // a bracket that follows the parenthesis reads what the group
+    // answers: the third node's whole list, and inside it
+    assert_eq!(
+        said("^ | %(a = (//*[::who]::cite)[3])"),
+        [r#"%(a = @("Hamlet"; "ACT I"; "SCENE II"))"#]
+    );
+    assert_eq!(
+        said("^ | %(a = (//*[::who]::cite)[3][2]; b = (//*[::who]::cite[2])[4])"),
+        [r#"%(a = "ACT I"; b = "ACT III")"#]
+    );
+    // a projection on the thread's own node is one value: both
+    // spellings read inside it, as before
+    assert_eq!(
+        said("//*[::who] | %(a = ::cite[2]; b = (::cite)[2]) @| first"),
+        [r#"%(a = "ACT I"; b = "ACT I")"#]
+    );
+    // the canonical text reads back as what it was
+    assert_eq!(
+        expanded("^ | %(a = //*[::who]::cite[2]; b = (//*[::who]::cite)[3])"),
+        "^ | %(a = //*[::who]::cite[2]; b = (//*[::who]::cite)[3])"
+    );
+    // (a short condition is spelled in full there, as everywhere)
+    assert_eq!(
+        expanded(r#"^ | %(a = //*[::who]::cite[!= "ACT I"][2])"#),
+        r#"^ | %(a = //*[::who]::cite[$_ != "ACT I"][2])"#
+    );
+}
+
 #[test]
 fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
     let retired = |base: &str, bracket: &str, threads: bool| {
@@ -311,7 +421,8 @@ fn the_piped_value_forms_are_refused_with_the_spelling_without_the_pipe() {
         refused("= 2 | .k | /books/* @| # | [$.k]"),
         "refused: '| [$.k]' holds an ordinal here (2), and after a pipe a bracket is a \
          condition on the thread: inside the value it is written without the pipe, '$_[$.k]'; \
-         the threads are selected with '@| [$.k]'"
+         the threads are selected with '@| [$.k]'; a test that it is there is \
+         '@| [$.k != null]'"
     );
     assert_eq!(
         refused("/books/* @| # | [:price > 10]"),
@@ -387,9 +498,16 @@ fn the_short_comparison_compares_the_subject_of_the_bracket() {
     assert!(refused("/books/*[::price > 10 && < 20]::title").contains("'[:: < 20]'"));
     // glued, `>` is the sibling step it was: the book before book 4
     assert_eq!(rows("/books/*[>4]::title"), [r#""Histories""#]);
-    // not taken: after `!`, in a parenthesis, the spelled comparison
+    // a negated ordering is an operator as `!=` is (0.75, ruling
+    // 2026-11-29), so the short comparison takes it: it was a parse
+    // error, the `!` read as a negation with no operand
+    assert_eq!(rows("/books/*::price | [!> 10]"), ["8"]);
+    assert_eq!(rows("/books/*::price | [!< 15]"), ["15", "20"]);
+    assert_eq!(rows("/books/*::price @| @[!>= 12]"), ["@(8)"]);
+    // not taken: after a negation, in a parenthesis, the spelled
+    // comparison
     for q in [
-        "/books/*::price | [!> 10]",
+        "/books/*::price | [! > 10]",
         "/books/*::price | [(> 10)]",
         "/books/*::price | [.gt. 10]",
     ] {
@@ -552,7 +670,7 @@ fn pivot_takes_the_bracket_with_its_fields_named() {
     );
 }
 
-/// The iteration pipe never drops a thread (ruling 2026-11-22: "$|
+/// The map pipe never drops a thread (ruling 2026-11-22: "$|
 /// never drops threads, it does not operate on threads"): the items
 /// it runs are a group within the thread, not threads beside it. A
 /// topic that is no list is taken as a list of that one item: one
@@ -593,5 +711,95 @@ fn the_iteration_pipe_never_drops_a_thread() {
     assert_eq!(
         tagged("/books/*::tags $| upper | $THREAD"),
         ["1", "2", "3", "4"]
+    );
+}
+
+/// Brackets on a null answer null, under an ordinal and under a
+/// condition alike (the user's ruling of 2026-11-26: "A null in
+/// brackets answers null, under an ordinal and under a condition
+/// alike. A text and a number stay refused, since "abc"[1] is a
+/// mistake of kind and a missing list is absent data"). One book
+/// without the property refused the whole run: an ordinal on a null
+/// was "null has no index", then a refusal naming the read and two
+/// spellings that run, and a condition was refused as on a value
+/// that is no list. It is now what the map pipe answers, which
+/// leaves a null as it is, and what an ordinal past the end of a
+/// list answers.
+#[test]
+fn brackets_on_a_null_answer_null() {
+    // the Iliad with two tags, the Histories with no `tags`, Emma
+    // with an empty list
+    const GAPS: &str = r#"{"books": [
+ {"title": "Iliad", "tags": ["epic", "verse"]},
+ {"title": "Histories"},
+ {"title": "Emma", "tags": []}]}"#;
+    let gaps = |q: &str| rows_of(GAPS, q);
+    // an ordinal: the item, null for the book with no list, null
+    // past the end of the empty one
+    assert_eq!(
+        gaps("/books/* | %(::title; first = ::tags[1])"),
+        [
+            r#"%(title = "Iliad"; first = "epic")"#,
+            r#"%(title = "Histories"; first = null)"#,
+            r#"%(title = "Emma"; first = null)"#
+        ]
+    );
+    // a condition: the items that hold, null, the empty list
+    assert_eq!(
+        gaps(r#"/books/* | %(::title; long = ::tags[$_ != "verse"])"#),
+        [
+            r#"%(title = "Iliad"; long = @("epic"))"#,
+            r#"%(title = "Histories"; long = null)"#,
+            r#"%(title = "Emma"; long = @())"#
+        ]
+    );
+    // every other bracket form: a slice, a list of ordinals, an
+    // ordinal read off the thread, two coordinates, the unit filter
+    for (q, answer) in [
+        (
+            "/books/* | (::tags[1..2])",
+            [r#"@("epic"; "verse")"#, "null", "@()"],
+        ),
+        (
+            "/books/* | (::tags[@(2; 1)])",
+            [r#"@("verse"; "epic")"#, "null", "@()"],
+        ),
+        (
+            "/books/* | .t(::tags) | ($.t[$THREAD])",
+            [r#""epic""#, "null", "null"],
+        ),
+        ("/books/*[2] | (::tags[1; 2])", ["null", "", ""]),
+        ("/books/* | (::tags[<_h>])", ["@()", "null", "@()"]),
+    ] {
+        let want: Vec<&str> = answer.into_iter().filter(|a| !a.is_empty()).collect();
+        assert_eq!(gaps(q), want, "{q}");
+    }
+    // a null that is a record's field or a table's cell is the same
+    // null
+    assert_eq!(gaps("/books/*[2] | %(t = ::tags) | (:t[1])"), ["null"]);
+    // the default and the flag predicate run as they did
+    assert_eq!(
+        gaps("/books/* | %(::title; first = (::tags ?? @())[1])"),
+        [
+            r#"%(title = "Iliad"; first = "epic")"#,
+            r#"%(title = "Histories"; first = null)"#,
+            r#"%(title = "Emma"; first = null)"#
+        ]
+    );
+    assert_eq!(
+        gaps("/books/*[::tags] | %(::title; first = ::tags[1])"),
+        [r#"%(title = "Iliad"; first = "epic")"#]
+    );
+    // a number and a text are mistakes of kind, and refused word for
+    // word as they were
+    assert_eq!(refused("= 5[2]"), "refused: a number has no index");
+    assert_eq!(
+        refused(r#"= "abc"[1]"#),
+        "refused: a string is not indexed: 'substr' and 'cc' read its characters"
+    );
+    assert_eq!(
+        refused(r#"= "abc"[$_ != "a"]"#),
+        "refused: a condition in brackets reads the rows of a table or the items of a list, not \
+         text: a condition on the value itself filters the thread, '@| [$_ != \"a\"]'"
     );
 }

@@ -121,7 +121,9 @@ fn recall_resolution_is_scope_aware() {
         vec![Value::Str("b".to_string())]
     );
     assert_eq!(
-        vals(src, "//recall[::ref = \"$.tmp\"]::ref-->::name"),
+        // (a regula's spelling as a text takes single quotes: in
+        // double quotes `$.tmp` is the regula's expansion)
+        vals(src, "//recall[::ref = '$.tmp']::ref-->::name"),
         vec![Value::Str("tmp".to_string())]
     );
     // `$.` means the latest preceding site *in scope* — the
@@ -135,7 +137,7 @@ fn recall_resolution_is_scope_aware() {
     // enclosing pipeline made, and resolves to it.
     let src = r#"/row | .d(::dept * 1) | .m(^/row[::dept = $.d] @| count) | $.m"#;
     assert_eq!(
-        vals(src, "//recall[::ref = \"$.d\"]::ref-->::name"),
+        vals(src, "//recall[::ref = '$.d']::ref-->::name"),
         vec![Value::Str("d".to_string())]
     );
     // `$$1` inside a subcontext body of a correlated query means
@@ -231,5 +233,39 @@ fn the_keeping_concatenation_fills_what_a_node_lacks() {
     assert_eq!(
         refused("//step | $_ ++? %(nope = 1)"),
         "refused: ++?: a step node has no property 'nope'"
+    );
+}
+
+/// A fold's node holds the fold's own text as its form, the selector
+/// in it (a defect on the list of 2026-11-29: "the fold's reflection
+/// node prints its form without the selector"). The form was the
+/// command's text after a bare pipe, `@| count`, so a form spliced
+/// back lost the partition.
+#[test]
+fn a_folds_form_holds_its_selector() {
+    let vals = |src: &str, q: &str| -> Vec<String> {
+        let a = QueryArbor::parse(src).unwrap();
+        match quarb::run(q, &a).unwrap() {
+            QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect(),
+            QueryResult::Nodes(_) => panic!("expected values"),
+        }
+    };
+    let src = "/row | .g(::dept) @|{.g} count";
+    assert_eq!(
+        vals(src, "/query/pipeline/*[::group]::form"),
+        ["@|{.g} count"]
+    );
+    assert_eq!(vals(src, "/query/pipeline/*[::group]::group"), [".g"]);
+    assert_eq!(vals(src, "/query/pipeline/*[::group]:name"), ["agg"]);
+    // a record folded by a property push in the selector
+    let src = "/row @|{.::dept} %($.dept; n = count)";
+    assert_eq!(
+        vals(src, "/query/pipeline/*[::group]::form"),
+        ["@|{.dept} %($.dept; n = count)"]
+    );
+    // the query's own form carries it, as it did
+    assert_eq!(
+        vals(src, "/query::form"),
+        ["/row | .dept(::dept) @|{.dept} %($.dept; n = count)"]
     );
 }

@@ -1296,6 +1296,50 @@ pub const STATEMENTS: [&str; 17] = [
 /// Parse model-file text. A `use FILE;` statement needs a location
 /// to resolve against, so it is refused here; [`parse_model_file`]
 /// is the entry point for a model on disk.
+/// Whether a word is a notation's name, under which no model
+/// declares a trait: the notations a text is read in, by their own
+/// names and by the extension synonyms the mount's `?format=` and
+/// `graft` take (the composing layer's vocabulary), and the source
+/// languages' words (the syntax adapter's `EXTENSIONS`). The source
+/// languages are held on every build, with the source reading or
+/// without it, so that a model loads on one build as on another.
+fn is_notation_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "json"
+            | "jsonl"
+            | "ndjson"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "html"
+            | "htm"
+            | "markdown"
+            | "md"
+            | "text"
+            | "txt"
+            | "plain"
+            | "csv"
+            | "tsv"
+            | "fb2"
+            | "rs"
+            | "py"
+            | "js"
+            | "mjs"
+            | "cjs"
+            | "jsx"
+            | "c"
+            | "h"
+            // the languages' long names, their synonyms where a
+            // notation is named (`graft(rust)`), and the traits a
+            // source file bears: no model declares one either
+            | "rust"
+            | "python"
+            | "javascript"
+    )
+}
+
 pub fn parse_model(text: &str) -> Result<Model, String> {
     parse_model_in(text, None, &mut Vec::new(), &mut Vec::new())
 }
@@ -1734,6 +1778,20 @@ fn parse_model_in(
                 if model.traits.iter().any(|t| t.name == decl.name) {
                     return Err(format!("trait <{}> is declared twice: '{stmt}'", decl.name));
                 }
+                // a notation's name is the notation's (spec: Notation
+                // traits, "no model declares a trait under one of
+                // them"): `<json>` at a step reads what the step
+                // names as JSON and opens it. (A model's `trait
+                // <xml>: …` was taken, and the step's trait then held
+                // by the model's word, the leaf unread.)
+                if is_notation_name(&decl.name) {
+                    return Err(format!(
+                        "trait <{0}>: '{0}' is a notation's name, and '<{0}>' at a step reads \
+                         what the step names in that notation; a model's trait takes another \
+                         name: '{stmt}'",
+                        decl.name
+                    ));
+                }
                 model.traits.push(decl);
             }
             "property" => {
@@ -1885,6 +1943,15 @@ mod tests {
                 "'{kw}' is listed and the parser does not know it: {err}"
             );
         }
+        // a notation's name is no model's trait
+        for word in ["json", "xml", "md", "csv", "rs", "h"] {
+            let err = parse_model(&format!("trait <{word}>: meta;")).unwrap_err();
+            assert!(
+                err.starts_with(&format!("trait <{word}>: '{word}' is a notation's name")),
+                "{err}"
+            );
+        }
+        assert!(parse_model("trait <jsonish>: meta;").is_ok());
         let err = parse_model("frobnicate x;").unwrap_err();
         assert!(
             err.contains("unknown model statement") && err.contains("units"),
@@ -1941,8 +2008,8 @@ mod tests {
             r#"
             # the forum's implied graph
             mount forum: posts.csv;
-            node /ips/ip:         /forum/posts/*::ip     | unique;
-            node /cookies/cookie: /forum/posts/*::cookie | unique;
+            node /ips/ip:         /forum/posts/*::ip    @| unique;
+            node /cookies/cookie: /forum/posts/*::cookie @| unique;
             ref /forum/posts/*::ip     --> ips;
             ref /forum/posts/*::cookie --> cookies;
             edge /forum/posts/*: ::cookie -- ::ip;
@@ -1956,7 +2023,7 @@ mod tests {
         assert_eq!(m.nodes[0].name, "ips");
         assert_eq!(m.nodes[0].role, "ip");
         assert_eq!(m.nodes[0].trait_name, "ip");
-        assert_eq!(m.nodes[0].query, "/forum/posts/*::ip     | unique");
+        assert_eq!(m.nodes[0].query, "/forum/posts/*::ip    @| unique");
         assert_eq!(m.refs.len(), 2);
         assert_eq!(m.refs[1].scope, "/forum/posts/*");
         assert_eq!(m.refs[1].field, "cookie");
@@ -1970,13 +2037,13 @@ mod tests {
     #[test]
     fn trailing_comments_are_stripped_but_glued_hashes_survive() {
         let m = parse_model(
-            "node /ips/ip: /row::ip | unique;   # distinct ips\n\
-             node /tags/tag: /row::tag | s/#(\\d+)/$1/ | unique;\n\
+            "node /ips/ip: /row::ip @| unique;   # distinct ips\n\
+             node /tags/tag: /row::tag | s/#(\\d+)/$1/ @| unique;\n\
              ref /row::ip --> ips;  # resolves there\n",
         )
         .unwrap();
         assert_eq!(m.nodes.len(), 2);
-        assert_eq!(m.nodes[0].query, "/row::ip | unique");
+        assert_eq!(m.nodes[0].query, "/row::ip @| unique");
         // the glued '#' inside the substitution is body text
         assert!(m.nodes[1].query.contains("s/#("));
         assert_eq!(m.refs.len(), 1);
@@ -2007,7 +2074,7 @@ mod tests {
 
     #[test]
     fn declares_an_explicit_trait() {
-        let m = parse_model("node /ips/ip<addr>: /row::ip | unique;").unwrap();
+        let m = parse_model("node /ips/ip<addr>: /row::ip @| unique;").unwrap();
         assert_eq!(m.nodes[0].role, "ip");
         assert_eq!(m.nodes[0].trait_name, "addr");
     }
@@ -2043,7 +2110,7 @@ mod tests {
         // the edge's endpoints are references; without the refs
         // there is nothing to connect
         let err = parse_model(
-            "node /ips/ip: /row::ip | unique;\n\
+            "node /ips/ip: /row::ip @| unique;\n\
              edge /row: ::cookie -- ::ip;",
         )
         .unwrap_err();

@@ -43,11 +43,20 @@ fn qua(q: &str, file: &str) -> (bool, String, String) {
     )
 }
 
-/// The answer of a query that answers with nothing said beside it.
+/// The answer of a query that answers with nothing said beside it,
+/// but that the command leaves, where it is `shift` or `window`:
+/// both are deprecated from 0.75 and say so.
 fn answer(q: &str, file: &str) -> String {
     let (ok, out, err) = qua(q, file);
     assert!(ok, "{q}: {err}");
-    assert_eq!(err, "", "{q}");
+    let said: Vec<&str> = err
+        .lines()
+        .filter(|l| {
+            !l.starts_with("warning SHIFT_DEPRECATED")
+                && !l.starts_with("warning WINDOW_DEPRECATED")
+        })
+        .collect();
+    assert!(said.is_empty(), "{q}: {err}");
     out
 }
 

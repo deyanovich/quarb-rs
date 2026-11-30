@@ -757,7 +757,7 @@ impl<'a> Lower<'a> {
                     onym: onym.clone(),
                     family: Some(*family),
                     margin: false,
-                    at: Some((*at).min(len)),
+                    at: Some(quarb_text::trimmed_offset(&para.text, *at as usize) as u32),
                 }),
                 Apparatus::Mark(term) => self.out.push(Block::IndexMark { term: term.clone() }),
                 Apparatus::Ref(target, text, internal) => self.out.push(Block::Ref {

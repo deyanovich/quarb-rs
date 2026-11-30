@@ -21,8 +21,8 @@ fn forum() -> ModelAdapter<SqliteAdapter> {
     let base = SqliteAdapter::load(&conn).unwrap();
     let model = parse_model(
         r#"
-        node /ips/ip:         /posts/*::ip     | unique;
-        node /cookies/cookie: /posts/*::cookie | unique;
+        node /ips/ip:         /posts/*::ip    @| unique;
+        node /cookies/cookie: /posts/*::cookie @| unique;
         ref /posts/*::ip     --> ips;
         ref /posts/*::cookie --> cookies;
         edge /posts/*: ::cookie -- ::ip;

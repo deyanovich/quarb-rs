@@ -556,3 +556,86 @@ fn a_first_witness_join_is_run_where_a_unique_key_binds() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// One door answers a plan's questions over one connection (the
+/// review of 2026-11-23, adapters R4): the catalog, the forms of the
+/// plan's float sums and the statement, asked of the same door in
+/// the order the reference tool asks them and plan after plan, are
+/// what the three functions answer, each of which opens the file
+/// for itself. The tables' specs are read once by the door, for the
+/// sums and for the order.
+#[test]
+fn one_door_answers_a_plans_questions() {
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-door-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.duckdb");
+    {
+        let conn = duckdb::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE groups (id INTEGER PRIMARY KEY, rate DOUBLE);
+             INSERT INTO groups SELECT i, i / 10.0 FROM range(0, 5) t(i);
+             CREATE TABLE prices (id INTEGER PRIMARY KEY, g INTEGER, x DOUBLE, f FLOAT, n INTEGER);
+             INSERT INTO prices
+               SELECT i, i % 5, ((i * 7919) % 39801 + 200) / 100.0,
+                      ((i * 104729) % 1000) / 8.0, i % 97
+               FROM range(1, 2001) t(i);",
+        )
+        .unwrap();
+    }
+    let door = quarb_duckdb::PlanDoor::open(&path).unwrap();
+    for q in [
+        "/prices/*::x @| sum",
+        "/prices/*::f @| mean",
+        "/prices/*[::n > 90]::id",
+        "/prices/* @| sort_by(::n) @| [..3] | ::id",
+        "/prices/* | ::x | .g(::g) @|{.g} sum | .s | %.",
+        "/prices/* <=> /groups/*[::id = $$0::g] | ::x @| sum",
+        "/prices/* @| count",
+    ] {
+        let plan = quarb_sql::pushdown(q, None).unwrap_or_else(|| panic!("{q} is not pushed"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        assert_eq!(
+            door.column_catalog(&tables).unwrap(),
+            quarb_duckdb::column_catalog(&path, &tables).unwrap(),
+            "{q}"
+        );
+        let sums: Vec<_> = plan
+            .sums
+            .iter()
+            .map(|s| quarb_relational::FloatSum {
+                mean: s.mean,
+                table: &s.table,
+                column: &s.column,
+                column_sql: &s.column_sql,
+                order: s
+                    .order
+                    .iter()
+                    .map(|(t, n)| (t.as_str(), n.as_str()))
+                    .collect(),
+            })
+            .collect();
+        let forms = door.float_sum_forms(&sums).unwrap();
+        assert_eq!(
+            forms,
+            quarb_duckdb::float_sum_forms(&path, &sums).unwrap(),
+            "{q}"
+        );
+        let mut sql = plan.sql.clone();
+        for (s, form) in plan.sums.iter().zip(forms) {
+            if let Some(form) = form {
+                sql = sql.replace(&s.text, &form);
+            }
+        }
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let asked = door.raw_query(&sql, &order_of(&plan), join).unwrap();
+        let alone = quarb_duckdb::raw_query(&path, &sql, &order_of(&plan), join).unwrap();
+        assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}: {sql}");
+        assert!(!asked.1.is_empty(), "{q}");
+    }
+    drop(door);
+    let _ = std::fs::remove_dir_all(&dir);
+}

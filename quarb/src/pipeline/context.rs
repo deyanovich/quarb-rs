@@ -25,7 +25,7 @@ pub(crate) fn effective_topic<H: Host>(c: &Thread<H::Ext>, host: &H) -> Value {
         .unwrap_or(Value::Null)
 }
 
-/// Partition the context for `window` / `shift`: for each thread, the
+/// Partition the context for `shift` and `zscore`: for each thread, the
 /// ordered list of context indices it may reach and its own position
 /// within that list. Without a key there is one list — the whole
 /// context. With a key, threads whose keys compare equal share a
@@ -77,67 +77,46 @@ pub(crate) fn peer_lists<H: Host>(
     (lists, of)
 }
 
-/// The span and optional partition key of a `window` / `shift` call
-/// (shapes validated at parse time). A count `window(n)` is the
-/// trailing span `-(n-1)..0`.
-pub(crate) fn window_args(call: &FnCall) -> (Option<i64>, Option<i64>, Option<&Operand>) {
-    let key = match call.args.get(1) {
-        Some(Arg::Expr(e)) => Some(e),
-        _ => None,
+/// `@| shift` is deprecated (the user's ruling of 2026-11-25: the
+/// windowed push replaces it; it answers as before through 0.75,
+/// with this warning, and leaves in 0.76). The message names the
+/// push that reads the same neighbour: its offset, and its selector
+/// where the command took a key. (`@| window`, deprecated with it,
+/// was retired in 0.75 by his ruling of 2026-11-29, and its warning
+/// left with it.)
+pub(crate) fn shift_deprecated(command: &Command, call: &FnCall) {
+    use crate::syntax::unparse;
+    let written = unparse::command(command);
+    let (n, key) = shift_args(call);
+    // `shift(n)` reads the thread n places back: the offset -n
+    let scope = format!("[{}]($_)", n.saturating_neg());
+    let push = match key {
+        None => format!("| .name@{scope}"),
+        Some(k) => format!("| .k({}) | .name@{{.k}}{scope}", unparse::operand(k)),
     };
-    match call.args.first() {
-        Some(Arg::Range(a, b)) => (*a, *b, key),
-        Some(Arg::Lit(Value::Int(n))) => (Some(-(n - 1)), Some(0), key),
-        _ => (None, None, key),
-    }
+    crate::value::ambient::record_diagnostic_once(crate::diagnostic::Diagnostic::warning(
+        crate::diagnostic::SHIFT_DEPRECATED,
+        "pipeline",
+        format!(
+            "'{written}' is deprecated and leaves in 0.76: the windowed push with a single \
+             offset reads the same neighbour, '{push}', and files its topic under the name \
+             on each thread, null at the edge; the thread keeps its own topic"
+        ),
+    ));
 }
 
-/// `@| window(span[, key])`: populate each thread's members with its
-/// reachable neighbors at offsets within the span (0 = self; an open
-/// end runs to the partition edge; a short edge window holds what
-/// exists), and set the list topic from their effective topics.
-pub(crate) fn window_command<H: Host>(
-    call: &FnCall,
-    caps: Vec<Thread<H::Ext>>,
-    host: &H,
-    trace: &H::Trace,
-    outer: Option<&Scope<'_, H::Ext>>,
-    peers: Option<&Peers<H::Ext>>,
-) -> Vec<Thread<H::Ext>> {
-    let (from, to, key) = window_args(call);
-    let (lists, of) = peer_lists(&caps, key, host, trace, outer, peers);
-    let windows: Vec<Vec<usize>> = of
-        .iter()
-        .map(|&(li, p)| {
-            let list = &lists[li];
-            let p = p as i64;
-            // Saturating: span ends come from query text unclamped,
-            // so `window(0..i64::MAX)` must not overflow the adds.
-            let lo = from.map_or(0, |a| p.saturating_add(a).max(0)) as usize;
-            let hi = to.map_or(list.len() as i64 - 1, |b| {
-                p.saturating_add(b).min(list.len() as i64 - 1)
-            });
-            if hi < lo as i64 {
-                return Vec::new();
-            }
-            list[lo..=hi as usize].to_vec()
-        })
-        .collect();
-    let members: Vec<Vec<Thread<H::Ext>>> = windows
-        .iter()
-        .map(|w| w.iter().map(|&j| caps[j].clone()).collect())
-        .collect();
-    caps.into_iter()
-        .zip(members)
-        .map(|(mut c, members)| {
-            c.topic = Some(Value::list(
-                members.iter().map(|m| effective_topic(m, host)).collect(),
-            ));
-            c.prov = Prov::list(members.iter().map(|m| effective_prov(host, m)).collect());
-            c.members = members;
-            c
-        })
-        .collect()
+/// The offset and the key `@| shift(n[, key])` was written with.
+fn shift_args(call: &FnCall) -> (i64, Option<&Operand>) {
+    match call.args.split_first() {
+        Some((Arg::Lit(Value::Int(n)), rest)) => (
+            *n,
+            match rest.first() {
+                Some(Arg::Expr(e)) => Some(e),
+                _ => None,
+            },
+        ),
+        _ => (1, None),
+    }
 }
 
 /// `@| shift(n[, key])`: replace each thread's topic with the
@@ -152,16 +131,7 @@ pub(crate) fn shift_command<H: Host>(
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
-    let (n, key) = match call.args.split_first() {
-        Some((Arg::Lit(Value::Int(n)), rest)) => (
-            *n,
-            match rest.first() {
-                Some(Arg::Expr(e)) => Some(e),
-                _ => None,
-            },
-        ),
-        _ => (1, None),
-    };
+    let (n, key) = shift_args(call);
     let (lists, of) = peer_lists(&caps, key, host, trace, outer, peers);
     let topics: Vec<(Value, Prov)> = of
         .iter()

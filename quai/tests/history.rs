@@ -1,4 +1,4 @@
-//! The history suffixes (spec: .quai; quai's `:help`): `&N#` replays
+//! The history suffixes (spec: .quai; quai's `:help`): `&N=` replays
 //! line N's frozen footprint, `&N!` re-runs line N against a freshly
 //! read source — in the session and in the `.quai` runner alike, and
 //! a session goes on (and ends) cleanly after a frozen replay.
@@ -48,7 +48,7 @@ fn quai(dir: &Path, args: &[&str], lines: &str) -> (String, String, bool) {
 #[test]
 fn a_session_goes_on_after_a_frozen_replay() {
     let dir = scratch();
-    let (out, err, ok) = quai(&dir, &[], "/books/*/title::\n&1#\n&1!\n:quit\n");
+    let (out, err, ok) = quai(&dir, &[], "/books/*/title::\n&1=\n&1!\n:quit\n");
     assert!(ok, "{err}");
     assert!(!err.contains("panicked"), "{err}");
     assert_eq!(out.matches("Emma").count(), 3, "{out}");
@@ -59,12 +59,12 @@ fn the_runner_reads_the_history_suffixes() {
     let dir = scratch();
     std::fs::write(
         dir.join("cells.quai"),
-        "    /books/*/title::\n\n    &1#\n\n    &1!\n",
+        "    /books/*/title::\n\n    &1=\n\n    &1!\n",
     )
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(ok, "{out}\n{err}");
-    assert!(out.contains("&2  &1#"), "{out}");
+    assert!(out.contains("&2  &1="), "{out}");
     assert!(out.contains("&3  &1!"), "{out}");
     assert_eq!(out.matches("    Emma").count(), 3, "{out}");
     assert!(!out.contains("error:"), "{out}");
@@ -73,10 +73,10 @@ fn the_runner_reads_the_history_suffixes() {
 #[test]
 fn the_runner_refuses_a_replay_of_a_line_that_has_not_run() {
     let dir = scratch();
-    std::fs::write(dir.join("cells.quai"), "    &9#\n").unwrap();
+    std::fs::write(dir.join("cells.quai"), "    &9=\n").unwrap();
     let (out, _, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(!ok);
-    assert!(out.contains("&9# has no captured result"), "{out}");
+    assert!(out.contains("&9= has no captured result"), "{out}");
 }
 
 #[test]
@@ -84,17 +84,17 @@ fn the_runner_reads_a_hash_inside_a_cell_as_the_query_s_own() {
     let dir = scratch();
     std::fs::write(
         dir.join("cells.quai"),
-        "    = #(@(A; B); %(1; \"x\"))\n\n    = 5\n\n    &1#\n",
+        "    = #(@(A; B); %(1; \"x\"))\n\n    = 5\n\n    &1=\n",
     )
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(ok, "{out}\n{err}");
     assert!(!out.contains("error:"), "{out}");
     assert!(out.contains("&2  = 5"), "{out}");
-    assert!(out.contains("&3  &1#"), "{out}");
+    assert!(out.contains("&3  &1="), "{out}");
 }
 
-/// A history reference heads a pipeline (finding 2026-11-05): `&N#`
+/// A history reference heads a pipeline (finding 2026-11-05): `&N=`
 /// hands the captured result to the tail, `&N!` the live re-run, as
 /// the bare `&N | …` re-runs the line through the macro table; a
 /// session recall in parentheses opens a query.
@@ -103,25 +103,25 @@ fn the_runner_reads_a_history_reference_heading_a_pipeline() {
     let dir = scratch();
     std::fs::write(
         dir.join("cells.quai"),
-        "    /books/*/price::\n\n    &1# | ($_ * 2)\n\n    &1! @| sum\n\n    &1 @| count\n\n    \
-         /books/* @| # | ,t\n\n    ($,t | count)\n\n    &1# @| sum\n",
+        "    /books/*/price::\n\n    &1= | ($_ * 2)\n\n    &1! @| sum\n\n    &1 @| count\n\n    \
+         /books/* @| # | ,t\n\n    ($,t | count)\n\n    &1= @| sum\n",
     )
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(ok, "{out}\n{err}");
     assert!(!out.contains("error:"), "{out}");
     assert!(
-        out.contains("&2  &1# | ($_ * 2)\n    50\n    36\n"),
+        out.contains("&2  &1= | ($_ * 2)\n    50\n    36\n"),
         "{out}"
     );
     assert!(out.contains("&3  &1! @| sum\n    43\n"), "{out}");
     assert!(out.contains("&4  &1 @| count\n    2\n"), "{out}");
     assert!(out.contains("&6  ($,t | count)\n    2\n"), "{out}");
-    assert!(out.contains("&7  &1# @| sum\n    43\n"), "{out}");
+    assert!(out.contains("&7  &1= @| sum\n    43\n"), "{out}");
 }
 
 /// A value-headed cell — a constructor, a literal — is recalled like
-/// any other: `&N | ,df` files the cell's value, `&N#` and `&N!`
+/// any other: `&N | ,df` files the cell's value, `&N=` and `&N!`
 /// stand too (finding 2026-11-05: a `@(…)` head read as the
 /// aggregation pipe, so the line never became a macro).
 #[test]
@@ -130,19 +130,19 @@ fn a_constructor_headed_cell_is_recalled() {
     std::fs::write(
         dir.join("cells.quai"),
         "    @(%(Name = \"a\"; Age = 1); %(Name = \"b\"; Age = 2)) | #\n\n    &1 | ,df\n\n    \
-         ($,df | count)\n\n    &1# | count\n\n    &1! | count\n\n    @%(@(a); %(1); %(2))\n\n    &6 | count\n",
+         ($,df | count)\n\n    &1= | count\n\n    &1! | count\n\n    @%(@(a); %(1); %(2))\n\n    &6 | count\n",
     )
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(ok, "{out}\n{err}");
     assert!(!out.contains("error:"), "{out}");
     assert!(out.contains("&3  ($,df | count)\n    2\n"), "{out}");
-    assert!(out.contains("&4  &1# | count\n    2\n"), "{out}");
+    assert!(out.contains("&4  &1= | count\n    2\n"), "{out}");
     assert!(out.contains("&5  &1! | count\n    2\n"), "{out}");
     assert!(out.contains("&7  &6 | count\n    2\n"), "{out}");
 }
 
-/// A headed frozen reference to a line with no result (`&9# | …`) in
+/// A headed frozen reference to a line with no result (`&9= | …`) in
 /// a notebook reports its error and the runner goes on: matched in
 /// place, the session's borrow lived across the arms and the error
 /// arm panicked ("RefCell already borrowed"), losing every cell
@@ -152,12 +152,12 @@ fn the_runner_survives_a_headed_reference_to_an_empty_line() {
     let dir = scratch();
     std::fs::write(
         dir.join("nb.quai"),
-        "    &9# @| count\n\n    /books/*::title\n",
+        "    &9= @| count\n\n    /books/*::title\n",
     )
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "nb.quai"], "");
     assert!(!err.contains("panicked"), "{err}");
-    assert!(out.contains("&9# has no captured result"), "{out}");
+    assert!(out.contains("&9= has no captured result"), "{out}");
     // the cell after it ran
     assert!(out.contains("Emma") && out.contains("Iliad"), "{out}");
     // and the run reports the failed cell by its exit
@@ -180,7 +180,7 @@ fn the_previous_line_forms_resolve_to_a_label() {
          /books/*/titel:: |\n\
          &_\n\
          &-3 | upper\n\
-         &_#\n\
+         &_=\n\
          = \"&_ is text here\"\n\
          :history\n\
          :quit\n",
@@ -190,7 +190,7 @@ fn the_previous_line_forms_resolve_to_a_label() {
     assert!(out.contains("Iliad\n2\n2\n"), "{out}");
     // &4 = `&-3 | upper`, three back from the fifth line: &1
     assert!(out.contains("EMMA\nILIAD\n"), "{out}");
-    // &5 = `&_#`, the frozen &4
+    // &5 = `&_=`, the frozen &4
     assert_eq!(out.matches("EMMA").count(), 2, "{out}");
     // a text is not touched
     assert!(out.contains("&_ is text here"), "{out}");
@@ -296,4 +296,139 @@ fn an_engine_error_is_told_under_its_code() {
         err.starts_with("error SYNTAX (mount): parse error: 'py=python:python3' names no module: "),
         "{err}"
     );
+}
+
+/// The stored result is `&N=` (the user's ruling of 2026-11-25), with
+/// the relative forms and a pipe tail; `&N#`, its spelling through
+/// 0.74, is refused naming the new one, in the terminal and in a
+/// notebook. A relative form is turned into its number before the
+/// head is read, and the resolver reads the suffix before it lexes
+/// the line: a glued `=` is no token of the language.
+#[test]
+fn the_stored_result_is_the_equals_suffix_and_the_hash_is_refused() {
+    let dir = scratch();
+    let (out, err, ok) = quai(
+        &dir,
+        &[],
+        "/books/*/price::\n&1=\n&_=\n&-2= @| sum\n&_= | ($_ * 2)\n&1#\n&_#\n&1# | count\n:quit\n",
+    );
+    assert!(ok, "{err}");
+    // lines 1 to 3 answer the two prices, line 4 their sum, line 5
+    // the sum doubled
+    assert_eq!(out.matches("25\n18\n").count(), 3, "{out}");
+    assert!(out.contains("43\n86\n"), "{out}");
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.contains("is retired"))
+            .collect::<Vec<_>>(),
+        [
+            "error: '&1#' is retired: the stored result of line 1 is '&1='",
+            "error: '&5#' is retired: the stored result of line 5 is '&5='",
+            "error: '&1#' is retired: the stored result of line 1 is '&1='",
+        ],
+        "{err}"
+    );
+    // a notebook's cell
+    std::fs::write(
+        dir.join("cells.quai"),
+        "    /books/*/title::\n\n    &1#\n\n    &1=\n",
+    )
+    .unwrap();
+    let (out, _, ok) = quai(&dir, &["--run", "cells.quai"], "");
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("&2  &1#\n    error: '&1#' is retired: the stored result of line 1 is '&1='"),
+        "{out}"
+    );
+    assert!(out.contains("&3  &1=\n    Emma\n    Iliad"), "{out}");
+}
+
+/// The rounded spellings keep the suffix inside the parentheses (the
+/// user's ruling of 2026-11-25: "(=N) is &N … then (=N=) is clearly
+/// the right choice for &N="): `(=N=)` the stored result, `(=N!)`
+/// the line run again, with the relative forms and a pipe tail.
+/// `(=_!)` was resolved to `(=7!)` and then read by nothing: the
+/// session's head reader knew the sigil alone, and the engine
+/// refused the bang on a pure fragment.
+#[test]
+fn the_rounded_twins_keep_the_suffix_inside() {
+    let dir = scratch();
+    let (out, err, ok) = quai(
+        &dir,
+        &[],
+        "/books/*/price::\n(=1=)\n(=_=)\n(=-2=) @| sum\n(=1!)\n(=_!) @| count\n(=1)\n:quit\n",
+    );
+    assert!(ok, "{err}");
+    assert_eq!(err.trim(), "", "{out}");
+    let lines: Vec<&str> = out.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "25", "18", // line 1
+            "25", "18", // (=1=)
+            "25", "18", // (=_=)
+            "43", // (=-2=) @| sum
+            "25", "18", // (=1!)
+            "2",  // (=_!) @| count
+            "25", "18", // (=1)
+        ],
+        "{out}"
+    );
+    // a notebook's cells
+    std::fs::write(
+        dir.join("cells.quai"),
+        "    /books/*/title::\n\n    (=1=)\n\n    (=1!) @| count\n",
+    )
+    .unwrap();
+    let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("&2  (=1=)\n    Emma\n    Iliad"), "{out}");
+    assert!(out.contains("&3  (=1!) @| count\n    2"), "{out}");
+}
+
+/// A line that replayed a stored result has a result and no query, so
+/// `&N` of it names nothing to run. It was "unknown fragment '&2'",
+/// of a number the session had just given. The behaviour stays and
+/// the line says why (the user's ruling of 2026-11-25): which line it
+/// replayed, that `&1` runs the query and `&2=` gives the result.
+#[test]
+fn a_reference_to_a_replay_line_says_why_it_is_no_query() {
+    let dir = scratch();
+    let (out, err, ok) = quai(
+        &dir,
+        &[],
+        "/books/*/price::\n&1=\n&2\n&_ @| count\n(=2) @| count\n&2=\n&2= @| sum\n:quit\n",
+    );
+    assert!(ok, "{err}");
+    let why = "error: '&2' is no query: line 2 replayed the stored result of line 1; '&1' runs \
+               that line's query again, '&2=' gives the result line 2 showed";
+    assert_eq!(
+        err.lines().collect::<Vec<_>>(),
+        [why, why, why],
+        "{err}\n{out}"
+    );
+    // the stored result of the replay line itself is there
+    assert!(out.ends_with("25\n18\n43\n"), "{out}");
+}
+
+/// A cell that is a definition whose body names an earlier cell's
+/// fragment is a definition, read with the session's definitions
+/// before it as it is filed with them. (It did not parse alone, was
+/// taken for a query and refused as one, "a query branch needs at
+/// least one step or a projection"; the cell that used it then
+/// knew no such fragment. The articles' review of 2026-11-26, A11.)
+#[test]
+fn a_definition_cell_may_name_an_earlier_cells_fragment() {
+    let dir = scratch();
+    std::fs::write(
+        dir.join("cells.quai"),
+        "    def &b: /books/*;\n\n    def &dear: &b[::price > 20];\n\n    &dear @| count\n\n    \
+         def &cheap: /books/*[::price < 20];\n\n    &cheap::title\n",
+    )
+    .unwrap();
+    let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
+    assert!(ok, "{out}\n{err}");
+    assert!(!out.contains("error"), "{out}");
+    assert!(out.contains("&3  &dear @| count\n    1\n"), "{out}");
+    assert!(out.contains("&5  &cheap::title\n    Iliad\n"), "{out}");
 }

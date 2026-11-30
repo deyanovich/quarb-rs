@@ -409,10 +409,25 @@ impl CommandLibrary for Sklearn {
         quarb_pyvalue::importable(&["sklearn", "numpy"], "scikit-learn")
     }
 
+    fn wraps(&self) -> Option<&str> {
+        Some("sklearn")
+    }
+
     fn resolve(&self, name: &str) -> Result<&Synopsis, String> {
         match self.synopsis(name) {
             Some(s) => Ok(s),
-            None => REFLECT.resolve(name),
+            // a name the package lacks too: the refusal lists what
+            // the library declares, as every library's does (spec:
+            // Command libraries, "an unknown command lists the
+            // library's commands"; it said "scipy has no 'nosuch'"
+            // and stopped)
+            None => REFLECT.resolve(name).map_err(|why| {
+                let declared: Vec<&str> = self.commands().iter().map(|s| s.name).collect();
+                format!(
+                    "{why}; the commands the library declares: {}",
+                    declared.join(", ")
+                )
+            }),
         }
     }
 

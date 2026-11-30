@@ -708,7 +708,8 @@ impl Plan {
         let mint = |n: f64| Value::Quantity {
             value: n * f,
             base: base.clone(),
-            written: Some((n, unit.to_string())),
+            written: Some((n, unit.to_string().into())),
+            glued: false,
         };
         match v {
             Value::Null => Value::Null,
@@ -720,7 +721,8 @@ impl Plan {
                     Some((value, held, _, _)) if &held == base => Value::Quantity {
                         value,
                         base: base.clone(),
-                        written: Some((unscale_by(value, *f), unit.to_string())),
+                        written: Some((unscale_by(value, *f), unit.to_string().into())),
+                        glued: false,
                     },
                     _ => Value::Str(s),
                 },
@@ -730,7 +732,8 @@ impl Plan {
             } if &held == base => Value::Quantity {
                 value,
                 base: base.clone(),
-                written: Some((unscale_by(value, *f), unit.to_string())),
+                written: Some((unscale_by(value, *f), unit.to_string().into())),
+                glued: false,
             },
             other => other,
         }

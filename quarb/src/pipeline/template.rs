@@ -261,7 +261,21 @@ impl Filler {
             Command::Expr(e)
             | Command::AggExpr(e)
             | Command::ExprPush { expr: e, .. }
-            | Command::AggPush { body: e, .. } => self.operand(e),
+            | Command::AggPush {
+                body: e,
+                window: None,
+                ..
+            } => self.operand(e),
+            Command::AggPush {
+                body: e,
+                window: Some(w),
+                ..
+            } => {
+                if let Some(cond) = &mut w.cond {
+                    self.pred(cond);
+                }
+                self.operand(e)
+            }
             Command::Subcontext { body, .. } => self.query(body),
             Command::Filter(e) => self.pred(e),
             // a selection, a computed one among them (`@| [${$.n}]`:
@@ -269,7 +283,7 @@ impl Filler {
             // a template could not compute it)
             Command::Select(p) => self.selection(p),
             Command::Nav(b) => self.branch(b),
-            Command::Iterate(inner)
+            Command::MapPipe(inner)
             | Command::Repeat { command: inner, .. }
             | Command::Attach { command: inner, .. }
             | Command::Fold { command: inner, .. } => self.command(inner),
@@ -661,15 +675,19 @@ impl Filler {
                 }
             }
             Operand::Neg(i)
+            | Operand::Not(i, _)
+            | Operand::Doubled { inner: i, .. }
             | Operand::Desc(i)
             | Operand::Gathered(i)
+            | Operand::Deref(i)
             | Operand::Spread(i)
             | Operand::Invoking(i)
             | Operand::Position(i)
             | Operand::Driver(i)
             | Operand::Typed { inner: i, .. }
             | Operand::InUnit { inner: i, .. }
-            | Operand::InOffset { inner: i, .. } => self.operand(i),
+            | Operand::InOffset { inner: i, .. }
+            | Operand::InType { inner: i, .. } => self.operand(i),
             Operand::Through { base, projection } => {
                 self.operand(base);
                 self.projection(projection);
@@ -678,7 +696,7 @@ impl Filler {
             Operand::Projected { base, shape } => {
                 self.operand(base);
                 match shape {
-                    ProjShape::Value(v) => self.operand(v),
+                    ProjShape::Value(v) | ProjShape::Key { key: v, .. } => self.operand(v),
                     ProjShape::Columns { items, index, .. } => {
                         for (_, item) in items {
                             self.operand(item);
@@ -743,7 +761,11 @@ impl Filler {
                     self.index_spec(cols);
                 }
             }
-            Operand::Piped { expr, commands } => {
+            Operand::Piped { expr, commands }
+            | Operand::RelRead {
+                rel: expr,
+                reads: commands,
+            } => {
                 self.operand(expr);
                 self.commands(commands);
             }

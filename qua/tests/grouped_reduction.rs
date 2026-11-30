@@ -70,9 +70,17 @@ fn the_record_push_files_one_anonymous_regula() {
         ok(&d, "/row/* @| [..2] | .%(::Sex; a = ::Age) | %.*"),
         "%(.1 = %(Sex = \"male\"; a = 22))\n%(.1 = %(Sex = \"female\"; a = 38))"
     );
-    assert_eq!(
-        ok(&d, "/row/* @| [..2] | .%(::Sex; ::Age) | $.Age"),
-        "null\nnull"
+    // its fields are no regulae: a read of one is the unbound
+    // regula's refusal (ruling 2026-11-25; it answered null on every
+    // row in silence, the parser's check being off for a query that
+    // pushes a record)
+    let e = err(&d, "/row/* @| [..2] | .%(::Sex; ::Age) | $.Age");
+    assert!(
+        e.contains(
+            "error UNBOUND_REGULA ($.Age): refused: the thread holds no regula '.Age' where \
+             '$.Age' is read; it holds none"
+        ),
+        "{e}"
     );
     assert_eq!(
         ok(&d, "/row/* @| [..2] | %(::Sex; ::Age) | .% | %."),
@@ -393,7 +401,7 @@ fn indexed_tables_under_an_operator_and_unstack() {
 /// The keyed thread commands on the plain pipe rank a table's rows
 /// or a list's items, the table (the list) answered with its index
 /// kept; `:::index` ranks by label; a node thread is refused with
-/// the pointer, and after `@| window` the per-window form stands.
+/// the pointer.
 #[test]
 fn keyed_commands_over_a_table_value() {
     let d = fixture();

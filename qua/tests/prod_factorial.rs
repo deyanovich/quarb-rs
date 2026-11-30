@@ -216,11 +216,12 @@ fn a_command_on_the_other_pipe_is_told_where_it_is_written() {
         err.contains("'upper' takes one value at a time: write '| upper'"),
         "{err}"
     );
-    // a number glued to a unit is a bare word
-    let err = refusal("= 1 | 12h");
-    assert!(
-        err.contains("'12h' is not a command")
-            && err.contains("the quantity literal is written 12_h"),
-        "{err}"
-    );
+    // a number glued to a built-in unit is the literal it writes
+    // (ruling 2026-11-29); it was a bare word and no command, with
+    // the pointer at `12_h`. A unit only a source could declare
+    // makes none, and the word names no command.
+    let (out, warnings) = answer_and_warnings("= 1 | 12h");
+    assert_eq!((out.as_str(), warnings.as_str()), ("12h", ""));
+    let err = refusal("= 1 | 3U");
+    assert!(err.contains("'3U' is not a command"), "{err}");
 }

@@ -121,7 +121,7 @@ fn the_fold_s_selector_is_refused_when_misspelled() {
 #[test]
 fn a_recall_of_a_name_no_push_made_is_refused() {
     let e = err("/books/* | .g(::genre) | $.nothere");
-    assert!(e.contains("no push '.nothere' before this point"), "{e}");
+    assert!(e.contains("no push '.nothere' in the query"), "{e}");
     assert!(e.contains("the regulae are .g"), "{e}");
     let e = err("/books/* | .g(::genre) | 5 | .n | $.nothere");
     assert!(e.contains("the regulae are .g, .n"), "{e}");

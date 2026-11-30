@@ -148,3 +148,31 @@ fn a_trait_is_a_form_and_has_a_constructor() {
     let e = err("macro &bad(@r): /r | syntax:node($_); &bad(1) | count");
     assert!(e.contains("nothing given to build like"), "{e}");
 }
+
+#[test]
+fn a_null_default_is_rebuilt_from_its_two_sides() {
+    // Lang's finding of 2026-11-28, from article 18: the whole-query
+    // rebuild could not rebuild `a ?? b`, which had no arm in the
+    // constructor ("a operand node takes no children from a
+    // constructor"), and so not the guard the user ruled for the
+    // page, `[(::style ?? "") !== (/none/)]`.
+    let same = "macro &same($q): \
+                /q//* \
+                | .:b(([!/*[!:.b]] | syntax:node($_; /*:.b)) ?? null){1;} \
+                | ^/q/*:.b @| first;";
+    for q in [
+        "/row | %(n = (::a ?? 1))",
+        "/row @| [(::style ?? \"\") !== (/none/)]",
+        // a chain of them, in a predicate
+        "/row[(::a ?? ::b ?? 0) > 1]::title",
+    ] {
+        assert_eq!(exp(&format!("{same} &same(q({q}))")), q);
+    }
+    // a kind the constructor does not rebuild is still refused, and
+    // named with its article
+    let e = err(&format!("{same} &same(q(/row | ::tags[1]))"));
+    assert!(
+        e.contains("syntax:node: an operand node takes no children from a constructor"),
+        "{e}"
+    );
+}

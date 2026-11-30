@@ -29,6 +29,14 @@ pub(crate) struct GraphExt {
     /// where (`$$__/…`, a mark). `node` then holds the root as a
     /// placeholder the host never answers for.
     pub(crate) unplaced: bool,
+    /// No neighbour (spec: the windowed push): the thread a windowed
+    /// push's body is run on where the context has no thread at the
+    /// offset. It is unplaced, and a read of it from where it
+    /// stands, with or without steps, finds nothing: where a
+    /// reduction's thread goes on from the root (`@| count |
+    /// /clerk::name`), an absent neighbour has no root to go on
+    /// from.
+    pub(crate) absent: bool,
     /// The walk that ended here (spec: Edge facts): set at a
     /// quantified group's exit, read by the one command after it
     /// (`$iter`, `$steps`, `$total`, `@total`), cleared when that
@@ -59,6 +67,11 @@ pub(crate) struct WalkFacts {
     /// the braces stack): a count brace's step count, a budget brace's
     /// cost as a quantity; one entry under a single brace.
     pub(crate) costs: Vec<Value>,
+    /// The total and the costs of the walks around this one, the
+    /// outermost group's first, each by its own braces: what
+    /// `$total2` and `@total2` read.
+    #[allow(clippy::type_complexity)]
+    pub(crate) outer: Vec<(Option<(f64, String, f64, String)>, Vec<Value>)>,
     /// A digest of the walk's history (the nodes it crossed), so
     /// two walks ending alike stay two threads (spec: Expansion
     /// paths).
@@ -73,6 +86,7 @@ impl PartialEq for WalkFacts {
         self.steps_taken == other.steps_taken
             && self.total == other.total
             && self.costs == other.costs
+            && self.outer == other.outer
             && self.trail == other.trail
     }
 }
@@ -100,12 +114,38 @@ impl crate::thread::WalkLevels for WalkFacts {
                 Some((value, base, mag, unit)) => Value::Quantity {
                     value: *value,
                     base: base.clone(),
-                    written: Some((*mag, unit.clone())),
+                    written: Some((*mag, unit.clone().into())),
+                    glued: false,
                 },
                 None => Value::Null,
             },
             WalkFact::Totals => Value::list(self.costs.clone()),
         }
+    }
+    /// A fact of the walk at `level` of the nest: this walk's own at
+    /// the last level, and for a group around it the round, the steps
+    /// since that walk began, and the total and the costs under that
+    /// group's own braces.
+    fn fact_at(&self, level: usize, fact: crate::syntax::ast::WalkFact) -> Option<Value> {
+        use crate::syntax::ast::WalkFact;
+        if level + 1 == self.rounds.len() {
+            return Some(self.fact(fact));
+        }
+        let (total, costs) = self.outer.get(level)?;
+        Some(match fact {
+            WalkFact::Iter => Value::Int(self.rounds.get(level).copied().unwrap_or(0) as i64),
+            WalkFact::Steps => Value::Int(self.steps_at(level) as i64),
+            WalkFact::Total => match total {
+                Some((value, base, mag, unit)) => Value::Quantity {
+                    value: *value,
+                    base: base.clone(),
+                    written: Some((*mag, unit.clone().into())),
+                    glued: false,
+                },
+                None => Value::Null,
+            },
+            WalkFact::Totals => Value::list(costs.clone()),
+        })
     }
     fn same(&self, other: &Self) -> bool {
         self.rounds == other.rounds
@@ -178,6 +218,7 @@ impl crate::thread::Attachment for GraphExt {
     fn bare(&self) -> GraphExt {
         GraphExt {
             unplaced: self.unplaced,
+            absent: self.absent,
             steps: self.steps,
             ..GraphExt::continuing(self.node)
         }
@@ -198,6 +239,7 @@ impl GraphExt {
             bindings: Vec::new(),
             arrived: Vec::new(),
             unplaced: false,
+            absent: false,
             walk: None,
             trail: None,
         }
@@ -220,6 +262,15 @@ impl GraphExt {
             // a reduction's thread stands for many paths
             steps: None,
             ..GraphExt::continuing(root)
+        }
+    }
+
+    /// The neighbour that is not there: unplaced, and read as
+    /// nothing.
+    pub(crate) fn absent(root: NodeId) -> GraphExt {
+        GraphExt {
+            absent: true,
+            ..GraphExt::unplaced(root)
         }
     }
 }
@@ -350,21 +401,66 @@ pub(crate) fn anchor_nodes(
         Anchor::Id(op) => {
             let vs = discard(|| eval_operand_at(adapter, current, op, trace, bound, scope));
             let mut ids: Vec<NodeId> = Vec::new();
-            fn collect(v: &Value, out: &mut Vec<NodeId>) {
+            // The values of a kind that is never an id (NOT_AN_ID;
+            // the user's ruling of 2026-11-28): how many, and the
+            // first. `((!x))`, a doubled group around a negation,
+            // reads as the anchor and stood on no node in silence.
+            let mut never: (usize, Option<&Value>) = (0, None);
+            fn collect<'v>(
+                v: &'v Value,
+                out: &mut Vec<NodeId>,
+                never: &mut (usize, Option<&'v Value>),
+            ) {
                 match v {
                     Value::Int(n) if *n >= 0 => out.push(NodeId(*n as u64)),
                     Value::Node(n) => out.push(NodeId(n.id)),
-                    Value::Record(fields) => {
-                        if let Some((_, id)) = fields.iter().find(|(k, _)| k == "id") {
-                            collect(id, out);
+                    // a null asks for no node, and a negative
+                    // integer is a coordinate no node carries, as a
+                    // stale one is: both silent
+                    Value::Null | Value::Int(_) => {}
+                    // A text that writes a whole number is the id it
+                    // writes, as it is that number in a comparison
+                    // and in arithmetic (the user's ruling of
+                    // 2026-11-28, relayed by lang: "agreed"): a
+                    // coordinate that came back through a CSV or a
+                    // program's lines is such a text. (The anchor was
+                    // the one place that read it as no number, and
+                    // stood on no node.)
+                    Value::Str(_) if matches!(v.numeric_reading(), Some(Value::Int(_))) => {
+                        if let Some(Value::Int(n)) = v.numeric_reading()
+                            && n >= 0
+                        {
+                            out.push(NodeId(n as u64));
                         }
                     }
-                    Value::List(items) => items.iter().for_each(|i| collect(i, out)),
-                    _ => {}
+                    Value::Record(fields) => {
+                        match fields.iter().find(|(k, _)| k == "id") {
+                            Some((_, id)) => collect(id, out, never),
+                            // a record that holds no `id`
+                            None => {
+                                never.0 += 1;
+                                never.1.get_or_insert(v);
+                            }
+                        }
+                    }
+                    Value::List(items) => items.iter().for_each(|i| collect(i, out, never)),
+                    // a boolean, a text, a float, an instant, a
+                    // period, a quantity, anything else
+                    _ => {
+                        never.0 += 1;
+                        never.1.get_or_insert(v);
+                    }
                 }
             }
             for v in &vs {
-                collect(v, &mut ids);
+                collect(v, &mut ids, &mut never);
+            }
+            if let (count, Some(first)) = never {
+                crate::value::ambient::not_an_id(
+                    &crate::syntax::unparse::operand(op),
+                    count,
+                    first,
+                );
             }
             dedup(ids)
                 .into_iter()
@@ -529,6 +625,11 @@ pub(crate) const CORE_FIELDS: &[&str] = &[
 /// adapter's domain.
 pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> Option<Value> {
     let index = || index_of(adapter, node);
+    // A node outside the tree, or beneath one: the components that
+    // locate a node from the root answer null for it, and it is no
+    // root (spec: Non-tree nodes; a parentless node answered the
+    // root's own path, depth 0 and `:is-root` true).
+    let outside = || outside_the_tree(adapter, node);
     let n_siblings = || {
         adapter
             .parent(node)
@@ -544,6 +645,7 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
         ),
         "id" => Some(Value::Int(adapter.intrinsic(node).0 as i64)),
         "index" => Some(index().map_or(Value::Null, |i| Value::Int(i as i64))),
+        "depth" if outside() => Some(Value::Null),
         "depth" => Some(Value::Int(depth_of(adapter, node) as i64)),
         "parent-name" => Some(
             adapter
@@ -602,16 +704,18 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
                 .unwrap_or_else(|| "node".to_string()),
         )),
         "is-leaf" => Some(Value::Bool(adapter.children(node).is_empty())),
-        "is-root" => Some(Value::Bool(adapter.parent(node).is_none())),
+        "is-root" => Some(Value::Bool(adapter.parent(node).is_none() && !outside())),
         "is-first-child" => Some(Value::Bool(index() == Some(1))),
         "is-last-child" => Some(Value::Bool(
             matches!((index(), n_siblings()), (Some(i), Some(n)) if i == n + 1),
         )),
-        "is-top-level" => Some(Value::Bool(depth_of(adapter, node) == 1)),
-        // A node the adapter declares outside the tree (joined to
-        // it by crosslinks alone); the shipped adapters declare none.
-        "is-non-tree" => Some(Value::Bool(adapter.non_tree_nodes().contains(&node))),
+        "is-top-level" => Some(Value::Bool(depth_of(adapter, node) == 1 && !outside())),
+        // A node outside the tree: one the adapter declares so
+        // (joined to the tree by crosslinks alone), or one that
+        // stands beneath such a node.
+        "is-non-tree" => Some(Value::Bool(outside())),
         // Root-relative location paths, one token per level.
+        "name-path" | "index-path" | "id-path" if outside() => Some(Value::Null),
         "name-path" => Some(Value::Str(ancestor_path(adapter, node, |a, n| a.name(n)))),
         "index-path" => Some(Value::Str(ancestor_path(adapter, node, |a, n| {
             index_of(a, n).map(|i| i.to_string())
@@ -704,6 +808,17 @@ pub(crate) fn ancestor_path<A: AstAdapter>(
     }
     parts.reverse();
     format!("/{}", parts.join("/"))
+}
+
+/// Whether `node` stands outside the tree: the top of its chain of
+/// parents is not the root. (A non-tree node has no parent; what it
+/// holds has one, and is outside the tree with it.)
+pub(crate) fn outside_the_tree(adapter: &impl AstAdapter, node: NodeId) -> bool {
+    let mut top = node;
+    while let Some(p) = adapter.parent(top) {
+        top = p;
+    }
+    top != adapter.root()
 }
 
 /// 1-based position of `node` among its parent's children.

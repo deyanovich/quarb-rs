@@ -5,7 +5,7 @@
 //! History is the language's own reuse mechanism, not a bolted-on
 //! cell store: line 3 is the fragment `&3`, continued through the pipe
 //! (`&3 | /name::`, `&3 @| [pred]`, `&3 @| count`). Frozen recall
-//! (`&N#`) replays a line's captured footprint; the live/version-
+//! (`&N=`) replays a line's captured footprint; the live/version-
 //! pinned variants sharpen once a re-materializing executor (the
 //! daemon) is in play.
 
@@ -21,8 +21,12 @@ pub struct Session {
     /// round-trips for display, and persists trivially.
     defs_text: String,
     /// Each line's rendered output, captured at commit — the frozen
-    /// footprint a `&N#` recall replays. In memory only for now.
+    /// footprint a `&N=` recall replays. In memory only for now.
     snapshots: HashMap<usize, Vec<Cell>>,
+    /// The lines that replayed a stored result, each with the line
+    /// whose result it was: such a line has a result and no query, so
+    /// `&N` of it names nothing to run ([`Session::read`] says so).
+    replays: HashMap<usize, usize>,
     /// The next line's number — the `&N` a fresh line will claim.
     line_no: usize,
     /// A bound every line is held to before it runs: the executor
@@ -41,6 +45,7 @@ impl Session {
             store,
             defs_text: state.defs_text,
             snapshots: HashMap::new(),
+            replays: HashMap::new(),
             line_no,
             budget: None,
         }
@@ -100,14 +105,19 @@ impl Session {
     /// so the second seeding dropped the first, and a persisted
     /// session lost its own definitions at every start. What the
     /// table holds already is not added again.
+    ///
+    /// The engine's error comes back as it is: the host names the
+    /// file the definitions stand in, as `qua` does ("parsing
+    /// definitions in FILE"). (It was laid under "parsing --defs"
+    /// here, for a model's definitions too.)
     pub fn seed_defs(&mut self, text: &str) -> Result<()> {
-        quarb::parse_defs(text).context("parsing --defs")?;
+        quarb::parse_defs(text)?;
         let stripped = quarb::strip_defs_comments(text);
         if !stripped.trim().is_empty() && self.defs_text.contains(stripped.trim()) {
             return Ok(());
         }
         let candidate = format!("{}{}\n", self.defs_text, stripped);
-        quarb::parse_defs(&candidate).context("parsing --defs")?;
+        quarb::parse_defs(&candidate)?;
         self.defs_text = candidate;
         self.persist();
         Ok(())
@@ -123,7 +133,7 @@ impl Session {
     /// a query line, a definition is not run — but it is a cell of the
     /// session and takes its ordinal (spec: .quai, Numbering): the line
     /// number advances, with no result behind it, so `&N` of a
-    /// definition is a reference to a cell with no result and `&N#`
+    /// definition is a reference to a cell with no result and `&N=`
     /// replays nothing.
     pub fn add_def(&mut self, line: &str) -> Result<()> {
         let candidate = format!("{}{}\n", self.defs_text, line);
@@ -192,7 +202,7 @@ impl Session {
         self.in_line(self.executor.run_rich(&q))
     }
 
-    /// The rich form of values already in hand (a frozen `&N#`
+    /// The rich form of values already in hand (a frozen `&N=`
     /// replay), under the session's setting.
     pub fn rich_of(&self, cells: &[Cell]) -> Option<String> {
         let mode = self.pretty_mode();
@@ -294,7 +304,7 @@ impl Session {
     }
 
     /// Register an accepted line as `&N` and capture its output as the
-    /// frozen footprint for `&N#`. Returns whether the line's shape
+    /// frozen footprint for `&N=`. Returns whether the line's shape
     /// could be a fragment body (so `&N` will resolve); either way the
     /// line number advances so labels track what the user saw.
     pub fn commit(&mut self, line: &str, snapshot: Vec<Cell>) -> bool {
@@ -311,7 +321,7 @@ impl Session {
         referenceable
     }
 
-    /// `&N# | …` — line N's frozen footprint as the head of a
+    /// `&N= | …` — line N's frozen footprint as the head of a
     /// pipeline: the captured cells as literals, one cell the value
     /// itself, several a list spread into one thread each (a node
     /// cell its locator as text), then the tail. The query every
@@ -319,7 +329,7 @@ impl Session {
     pub fn frozen_head_query(&self, n: usize, tail: &str) -> std::result::Result<String, String> {
         let cells = self
             .frozen(n)
-            .ok_or_else(|| format!("&{n}# has no captured result (line {n} hasn't run)"))?;
+            .ok_or_else(|| format!("&{n}= has no captured result (line {n} hasn't run)"))?;
         let lits: Vec<String> = cells
             .iter()
             .map(|c| match c {
@@ -334,15 +344,17 @@ impl Session {
         Ok(format!("= {head} {tail}"))
     }
 
-    /// The frozen output of line `n`, if captured — what a `&N#`
+    /// The frozen output of line `n`, if captured — what a `&N=`
     /// recall replays.
     pub fn frozen(&self, n: usize) -> Option<&Vec<Cell>> {
         self.snapshots.get(&n)
     }
 
-    /// Record a frozen-recall line: it takes the next number and keeps
-    /// its own snapshot, but is not itself a referenceable fragment body.
-    pub fn record_frozen(&mut self, snapshot: Vec<Cell>) {
+    /// Record a line that replayed the stored result of line `of`: it
+    /// takes the next number and keeps its own snapshot, but is not
+    /// itself a referenceable fragment body.
+    pub fn record_frozen(&mut self, of: usize, snapshot: Vec<Cell>) {
+        self.replays.insert(self.line_no, of);
         self.snapshots.insert(self.line_no, snapshot);
         self.line_no += 1;
         self.persist();
@@ -387,6 +399,7 @@ impl Session {
     pub fn reset(&mut self) {
         self.defs_text.clear();
         self.snapshots.clear();
+        self.replays.clear();
         self.line_no = 1;
         self.persist();
     }
@@ -418,23 +431,51 @@ mod tests {
     }
 }
 
-/// `&N#` / `&N!` heading a line, alone or before a pipe tail
-/// (`&4# | ,df`, `&4! | count`): N, the suffix, and the tail from its
+/// `&N=` / `&N!` heading a line, alone or before a pipe tail
+/// (`&4= | ,df`, `&4! | count`): N, the suffix, and the tail from its
 /// pipe (empty when the reference stands alone). The session reads
-/// the two suffixes, not the engine, whose lexer has no `#` and
+/// the suffixes, not the engine, whose lexer refuses a glued `=` and
 /// whose `!` marks a data-aware macro. One reading for every host:
 /// the terminal's had it alone, and the browser's refused `&3# |
 /// count` and handed `&3! | count` to the engine.
+///
+/// `=` is the stored result, as it was when the line ran, nothing
+/// run; it was written `#` through 0.74 (the user's ruling of
+/// 2026-11-25: the quarq's `#` ran its body and this one ran
+/// nothing, so the two take different marks, `&$.f!!` and `&N=`).
+/// `#` is still read here, so that a host can refuse it naming the
+/// spelling ([`retired_suffix`]).
+///
+/// The rounded spellings keep the suffix inside the parentheses
+/// (the user's ruling of 2026-11-25): `(=3=)` and `(=3!)`, as
+/// `(=3)` is `&3`. (`(=3!)` was resolved from `(=_!)` and then read
+/// by nothing: the engine refused it as a bang on a pure fragment.)
 pub fn history_head(line: &str) -> Option<(usize, char, &str)> {
-    let rest = line.trim().strip_prefix('&')?;
+    let line = line.trim();
+    let (rest, rounded) = match line.strip_prefix('&') {
+        Some(rest) => (rest, false),
+        None => (line.strip_prefix("(=")?, true),
+    };
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     if digits == 0 {
         return None;
     }
     let n: usize = rest[..digits].parse().ok()?;
     let rest = &rest[digits..];
-    let suffix = rest.chars().next().filter(|c| matches!(c, '#' | '!'))?;
-    let tail = rest[1..].trim_start();
+    let suffix = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '=' | '!' | '#'))?;
+    let rest = if rounded {
+        // (the retired `#` never had a rounded spelling)
+        if suffix == '#' {
+            return None;
+        }
+        rest[1..].strip_prefix(')')?
+    } else {
+        &rest[1..]
+    };
+    let tail = rest.trim_start();
     if !(tail.is_empty()
         || tail.starts_with('|')
         || tail.starts_with("@|")
@@ -443,4 +484,295 @@ pub fn history_head(line: &str) -> Option<(usize, char, &str)> {
         return None;
     }
     Some((n, suffix, tail))
+}
+
+/// What a host answers `&N#` with: the stored result's suffix of
+/// 0.74, retired, and the spelling that replaced it.
+pub fn retired_suffix(n: usize) -> String {
+    format!("'&{n}#' is retired: the stored result of line {n} is '&{n}='")
+}
+
+/// What hands the session a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// A line of a session, a terminal's or a page's: `&_` and `&-N`
+    /// are its forms, and a line that opens with `def` or `macro` is
+    /// a definition.
+    Line,
+    /// A cell of a notebook file: it names its cell (`&N`; the
+    /// previous-line forms are refused), a cell of definitions alone
+    /// extends the table and one that goes on to a query is the
+    /// query, and a cell whose first word is a model's statement is
+    /// the model's.
+    Cell,
+}
+
+/// What a session's text is: read once, for every host (the review
+/// of 2026-11-23, front ends R2 and T3). The terminal's loop, the
+/// notebook runner, the browser's line and its cell each decided
+/// this for themselves, and each new kind of line (`man`, `version`,
+/// the mount line, `&_`, the stored result's suffix) was written
+/// into three or four of them, differing: a notebook's `&1=` cell
+/// replayed in the terminal's runner and went to the engine in the
+/// browser's; the retired `&N#` was refused by name where it stood
+/// in the browser alone. A host asks [`Session::read`] and prints.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Read {
+    /// `man WORD`, `version`: the page, or the manual's refusal of a
+    /// word it does not have. No query: it takes no ordinal.
+    Manual(std::result::Result<String, String>),
+    /// `mount NAME: ?options`: the sources read again under options,
+    /// as the statements of a model cell (`mount NAME: ?…;`, one a
+    /// line). The host has the sources.
+    Remount(String),
+    /// A mount line that names a target. A line re-reads a mounted
+    /// source and adds none; the host says how one is added.
+    MountTarget,
+    /// A model cell of a file: its text (the re-reads alone, as
+    /// [`Read::Remount`] has them, where the cell holds nothing
+    /// else).
+    Model(String),
+    /// Refused before anything runs, in the session's own sentence.
+    Refused(String),
+    /// Definitions and nothing else: the fragment table's.
+    Definitions(String),
+    /// A line's stored result, alone: replayed, nothing run.
+    Stored(usize),
+    /// A query to run and to commit under this text: the line
+    /// itself, a stored result at its head written out as literals
+    /// before the tail, a live reference as its `&N` and the tail.
+    /// `fresh`: against the source read again.
+    Query { text: String, fresh: bool },
+}
+
+/// A line or a cell that re-reads mounted sources under options, as
+/// a model cell the parser reads: `mount NAME: ?options`, the name
+/// left out where one source is mounted (`mount: ?null=NA`), a
+/// closing `;` or none. `None` for any other text: a query, or a
+/// model cell whose mounts name targets.
+pub fn remount_cell(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for stmt in text.split(';') {
+        let stmt = stmt.trim();
+        if stmt.is_empty() {
+            continue;
+        }
+        let rest = stmt.strip_prefix("mount")?;
+        if !rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
+            return None;
+        }
+        let (name, target) = rest.split_once(':')?;
+        if !target.trim().starts_with('?') {
+            return None;
+        }
+        out.push_str(&format!("mount {}: {};\n", name.trim(), target.trim()));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The line a history reference `&N` with `suffix` names where it
+/// stands anywhere in a text, outside a quoted string: `&3= | count`,
+/// `(&12#) | dim`. A `#` or an `=` of the query's own (`| #`, `#(…)`,
+/// ` = `) is no suffix: the suffix touches the digits, and what
+/// follows it is no word.
+pub fn embedded_ref(text: &str, suffix: char) -> Option<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    i += 1;
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '&' => {
+                let mut j = i + 1;
+                while chars.get(j).is_some_and(|d| d.is_ascii_digit()) {
+                    j += 1;
+                }
+                if j > i + 1 && chars.get(j) == Some(&suffix) {
+                    let before = i == 0 || !chars[i - 1].is_alphanumeric();
+                    let after = !chars.get(j + 1).is_some_and(|d| d.is_alphanumeric());
+                    if before && after {
+                        return chars[i + 1..j].iter().collect::<String>().parse().ok();
+                    }
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+impl Session {
+    /// The replay line a text invokes as a fragment, `&N` or its
+    /// rounded `(=N)`, with the line it replayed: outside a quoted
+    /// text, and not where a suffix makes it the stored result
+    /// (`&N=`), which such a line has.
+    fn names_a_replay(&self, text: &str) -> Option<(usize, usize)> {
+        if self.replays.is_empty() {
+            return None;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut quote: Option<char> = None;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            match quote {
+                Some(q) => {
+                    if c == '\\' {
+                        i += 1;
+                    } else if c == q {
+                        quote = None;
+                    }
+                }
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None if c == '&' || (c == '(' && chars.get(i + 1) == Some(&'=')) => {
+                    let from = if c == '&' { i + 1 } else { i + 2 };
+                    let mut j = from;
+                    while chars.get(j).is_some_and(|d| d.is_ascii_digit()) {
+                        j += 1;
+                    }
+                    let before = i == 0 || !chars[i - 1].is_alphanumeric();
+                    let goes_on = chars
+                        .get(j)
+                        .is_some_and(|d| d.is_alphanumeric() || matches!(d, '=' | '_'));
+                    if j > from
+                        && before
+                        && !goes_on
+                        && let Ok(n) = chars[from..j].iter().collect::<String>().parse::<usize>()
+                        && let Some(of) = self.replays.get(&n)
+                    {
+                        return Some((n, *of));
+                    }
+                }
+                None => {}
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// What `text` is to this session ([`Read`]). Nothing is run and
+    /// nothing committed: the host acts on the answer, prints in its
+    /// own way, and keeps its own rule for the ordinal of a text
+    /// that is refused (a session's line takes none, a file's cell
+    /// keeps its own).
+    pub fn read(&self, text: &str, reader: Reader) -> Read {
+        let text = text.trim();
+        // the manual and the build: no query opens with a bare word
+        if let Some(page) = quarb::man::line(text) {
+            return Read::Manual(page);
+        }
+        let first = text.split_whitespace().next().unwrap_or_default();
+        let defines = text.starts_with("def ")
+            || text == "def"
+            || text.starts_with("macro ")
+            || text == "macro";
+        let resolved;
+        let text = match reader {
+            Reader::Line => {
+                // `mount NAME: ?options`, and a mount line that is
+                // none
+                if let Some(cell) = remount_cell(text) {
+                    return Read::Remount(cell);
+                }
+                if text
+                    .strip_prefix("mount")
+                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == ':'))
+                {
+                    return Read::MountTarget;
+                }
+                // `&_`, `&-N`: the label they name, before anything
+                // else reads the line (a failed line takes no label,
+                // so the latest label is the last line that ran)
+                let last = self.line_no().saturating_sub(1);
+                resolved = match quarb::resolve_previous_line(text, last) {
+                    Ok(resolved) => resolved,
+                    Err(e) => return Read::Refused(e),
+                };
+                let text = resolved.as_deref().unwrap_or(text);
+                if text.starts_with("def ")
+                    || text == "def"
+                    || text.starts_with("macro ")
+                    || text == "macro"
+                {
+                    return Read::Definitions(text.to_string());
+                }
+                text
+            }
+            Reader::Cell => {
+                // a file names its cell
+                if let Some(why) = quarb::previous_line_in_a_file(text) {
+                    return Read::Refused(why);
+                }
+                // definitions alone go to the table; a cell that
+                // holds a definition and its query is the query, run
+                // whole as `qua` runs it
+                // (read with the session's definitions before it, as
+                // the definitions are filed: a `def` whose body names
+                // an earlier cell's fragment, `def &big: &b[…];`, did
+                // not parse alone, was taken for a query and refused
+                // as one, "a query branch needs at least one step";
+                // the review of 2026-11-26, A11)
+                let defs_alone =
+                    defines && quarb::parse_defs(&format!("{}{text}", self.defs_text)).is_ok();
+                if defs_alone {
+                    return Read::Definitions(text.to_string());
+                }
+                // a model cell, or the re-read of the one source
+                // (the bare `mount:` is no keyword of the model's)
+                let re_read = remount_cell(text);
+                if (quarb_model::STATEMENTS.contains(&first) && !defines) || re_read.is_some() {
+                    return Read::Model(re_read.unwrap_or_else(|| text.to_string()));
+                }
+                text
+            }
+        };
+        // the stored result's suffix of 0.74, refused by name
+        // wherever it stands
+        if let Some(n) = embedded_ref(text, '#') {
+            return Read::Refused(retired_suffix(n));
+        }
+        // `&N` of a line that replayed a stored result: the line has
+        // a result and no query (the user's ruling of 2026-11-25: the
+        // behaviour stays, and the line says why; it was "unknown
+        // fragment '&2'", of a number the session had just given)
+        if let Some((n, of)) = self.names_a_replay(text) {
+            return Read::Refused(format!(
+                "'&{n}' is no query: line {n} replayed the stored result of line {of}; \
+                 '&{of}' runs that line's query again, '&{n}=' gives the result line {n} showed"
+            ));
+        }
+        match history_head(text) {
+            Some((n, '=', "")) => Read::Stored(n),
+            Some((n, '=', tail)) => match self.frozen_head_query(n, tail) {
+                Ok(headed) => Read::Query {
+                    text: headed,
+                    fresh: false,
+                },
+                Err(e) => Read::Refused(e),
+            },
+            Some((n, '!', tail)) => Read::Query {
+                text: format!("&{n} {tail}").trim_end().to_string(),
+                fresh: true,
+            },
+            // a stored result anywhere else in a line has no meaning
+            _ if embedded_ref(text, '=').is_some() => Read::Refused(
+                "'&N=' recalls a stored result: alone on a line, or at its head before a pipe \
+                 ('&N= | count')"
+                    .to_string(),
+            ),
+            _ => Read::Query {
+                text: text.to_string(),
+                fresh: false,
+            },
+        }
+    }
 }

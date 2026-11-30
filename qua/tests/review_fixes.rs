@@ -112,12 +112,15 @@ fn a_regex_construct_without_a_reading_refuses_by_name() {
 #[test]
 fn a_window_span_may_lie_on_one_side_of_the_row() {
     // the predecessors and the successors are windows too; a span
-    // reaching nothing is the empty window, never a refusal
+    // reaching nothing is the empty window, never a refusal (the
+    // windowed push's spans; `@| window`, which these were written
+    // for, is retired and says so)
     let d = fixture("window");
-    assert_eq!(ok(&d, &["= 5 @| window(5..)"]), "@()");
-    assert_eq!(ok(&d, &["= 5 @| window(-1..1)"]), "@(5)");
-    let e = refused(&d, &["= 5 @| window(3..1)"]);
-    assert!(e.contains("start <= end"), "{e}");
+    assert_eq!(ok(&d, &["= 5 | .w@[5..]($_) | $.w"]), "@()");
+    assert_eq!(ok(&d, &["= 5 | .w@[-1..1]($_) | $.w"]), "@(5)");
+    assert_eq!(ok(&d, &["= 5 | .w@[3..1]($_) | $.w"]), "@()");
+    let e = refused(&d, &["= 5 @| window(-1..1)"]);
+    assert!(e.contains("'@| window' is retired"), "{e}");
 }
 
 #[test]

@@ -182,11 +182,18 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   vocabulary; tables denormalize into nested lists carrying the
   \texttt{<table>} trait. Bare \texttt{::} is the flattened prose
   of the subtree. The apparatus is first class (litogramma's
-  model): \texttt{footnote}/\texttt{endnote} callouts and bodies
-  share their family name, resolve by (family, onym) into
-  \texttt{->footnote}/\texttt{->endnote} edges, and carry
-  \texttt{<deixis>} (the callout), \texttt{<note>} (the body),
-  and \texttt{<dangling>} traits; the \texttt{aside} family
+  model): a note is one node, its body, a \texttt{footnote} or an
+  \texttt{endnote} wearing \texttt{<note>}, and a non-tree node
+  (\texttt{non\_tree\_nodes}: no child of the document, reached by
+  its edge and by \texttt{*//}, its tokens counted inside it); its
+  callout resolves
+  by (family, onym) into the \texttt{->footnote}/\texttt{->endnote}
+  edge, which leaves the token the callout follows under a reading
+  that holds tokens and the flow block otherwise, carries the
+  callout's place as \texttt{at}, and gives its source the traits
+  \texttt{<noteref>}, \texttt{<deixis>} and \texttt{<ref>}; a
+  callout whose body is missing stays a node wearing
+  \texttt{<dangling>}; the \texttt{aside} family
   (anchored margin content) rides the same machinery without
   \texttt{<note>}, and margin-spelled footnotes carry
   \texttt{:::form}; \texttt{index-mark} nodes expose
@@ -1201,9 +1208,10 @@ hold this), so the rungs trade only latency and transfer:
     sort and that cut over the rows whose key is not null
     (\texttt{WHERE n IS NOT NULL}), as the commands leave a null
     key out. A sort, a fold and a distinct count go by a numeric
-    column only (\texttt{Pushdown::keyed\_by}): to the engine two
-    texts that read as one number are one value, to \texttt{GROUP
-    BY}, \texttt{DISTINCT} and a collation two, and the database
+    column only (\texttt{Pushdown::keyed\_by}): to the engine a
+    text keys and orders as it is written, to \texttt{GROUP BY},
+    \texttt{DISTINCT} and \texttt{ORDER BY} by the column's
+    collation, and the database
     would run the plan over a text column all the same; so those
     are pushed where the catalog is asked and scanned where it is
     not, and a key the catalog says is not numeric is told under
@@ -1244,6 +1252,14 @@ hold this), so the rungs trade only latency and transfer:
     column. A door with no catalog relies on the typed engine to
     reject a mixed comparison, and does not take a plan that
     compares two columns, which no engine rejects.
+    A count of the rows reads none of its input
+    (\texttt{COUNT(*)} whatever was read before it), so its
+    statement holds no column the query named and no database
+    refuses one the table lacks: the plan lists those names
+    (\texttt{ColumnTypes::unread}) and is used only where the
+    catalog lists every one; a name it does not list scans, where
+    the engine tells of it (\texttt{UNKNOWN\_PROPERTY}). A door
+    with no catalog takes the count as before.
     Text against a text literal is the engine's comparison of
     characters (case, accents and trailing spaces tell; an order is
     the order of UTF-8 bytes), written per dialect: as it stands on
@@ -1341,6 +1357,19 @@ hold this), so the rungs trade only latency and transfer:
     (\texttt{json\_valid} and kin) and refuses
     numeric-looking literals (Quarb's \texttt{value\_eq}
     coerces those numerically; no extractor matches that).
+    A plan that tests a JSON key as a property
+    (\texttt{[/col::key = "x"]}, \texttt{[/col::key]}) names
+    the key (\texttt{ColumnTypes::json\_keys}), and the door is
+    asked before the plan runs whether any row it would read has
+    it (\texttt{quarb\_sql::json\_key\_questions}, one row at
+    most, under the query's other leading conditions;
+    \texttt{SqlSource::any\_row}, SQLite's door alone so far).
+    A JSON value's names are judged by the run
+    (\texttt{UNKNOWN\_PROPERTY}), and a statement reads no node:
+    where no row has the key and some row has the node it is
+    read on, the plans are written again with no dialect, the
+    conditions on JSON stay with the engine, and the scan tells
+    the name (\texttt{CONDITION\_NOT\_PUSHED} says why).
     Measured: unpushable grouping over a 1\%-selective filter,
     2.31\,s vs.\ 0.081\,s; JSON numeric compare over 200k
     rows, 1.46\,s scanned vs.\ 0.25\,s prefiltered.
@@ -1446,8 +1475,8 @@ root-anchored sequence of steps, each an axis followed by a name:
     folded thread, the folding regula stays where it was pushed and
     a reduction keeps it with what its inputs share, each member
     holding the group's value there, ruling 2026-11-10;
-    \texttt{group} retired 2026-11-04),
-    \texttt{ungroup} for windows, and the three ordinal operands
+    \texttt{group} retired 2026-11-04, \texttt{ungroup} with
+    \texttt{window} in 0.75), and the three ordinal operands
     (ruling 2026-11-23; one word until 0.74, \texttt{\$ORD} in 0.73
     and \texttt{\$ord} before): \texttt{\$THREAD}, the ordinal of
     the thread at the top of the query (\texttt{Scope::top}; at a
@@ -1462,7 +1491,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     acyclic promise, the search by total, each of which has fewer
     walks in flight; a push inside a group reads both thread
     ordinals); \texttt{\$ord}, the ordinal within
-    a condition in brackets or an iteration pipe
+    a condition in brackets or a map pipe
     (\texttt{Scope::ord}, read outward through \texttt{outer}).
     The two in lower case are checked after the parse
     (\texttt{syntax::local\_ordinal}). In a value's brackets an
@@ -1522,8 +1551,9 @@ root-anchored sequence of steps, each an axis followed by a name:
     the body that reads each member (\texttt{reads\_each\_member}: a
     reducer under \texttt{--of=}, a keyed command, an association)
     takes the members with the list, so its expression is read on
-    each member's own node; a window's thread holds its members
-    itself and reads as before. Until 0.73 all of these read the
+    each member's own node (a window's thread held its members
+    itself; the command is retired, and no thread holds members
+    now). Until 0.73 all of these read the
     seed's node, the first member's: \texttt{(::n | sum)} was the
     first value and \texttt{sum(--of=::n)} in a body the first value
     times the count;
@@ -1700,13 +1730,63 @@ root-anchored sequence of steps, each an axis followed by a name:
     in-process mode only; the Python \texttt{Session}/kernel
     accrete defs-only cells through the \texttt{parse\_defs}
     binding) \\
-\texttt{@| window(-2..0) | mean}, \texttt{@| window(..0) | sum},
 \texttt{@| shift(1, ::k)}
-  & \live window functions: offset-range spans over context
-    neighbors as members (partial edges; \texttt{window(n)} =
-    trailing count; open start = expanding), \texttt{shift} lag
-    with own registers kept, and optional partition keys
-    (per-group windows in original row order) \\
+  & \live the lag: each thread's topic the effective topic of the
+    thread a distance back in its partition, its own registers
+    kept, an optional partition key. Deprecated from 0.75, it
+    leaves in 0.76 (ruling 2026-11-25): it answers as before and
+    \texttt{shift\_deprecated} raises \texttt{SHIFT\_DEPRECATED}
+    once a command however often it runs
+    (\texttt{record\_diagnostic\_once}, by the command's text),
+    the message writing out the windowed push that reads the same
+    neighbour. \texttt{@| window} and \texttt{@| ungroup},
+    deprecated with it, are retired in 0.75 (ruling 2026-11-29):
+    two rows of the registry's retired table, refused at the parse
+    with the push that replaces the window; the thread's
+    \texttt{members}, which the window alone filled, are empty
+    everywhere and leave with the 0.76 cleanup \\
+\texttt{| .t@[..0](sum)}, \texttt{| .m@\{.who\}[-1..1](mean)},
+\texttt{| .n@[..-1][::who = \$.who](count)},
+\texttt{| .p@[-1](\$\_ ?? 0)}
+  & \live the windowed push (rulings 2026-11-25), the third scope
+    of the aggregate push: \texttt{Command::AggPush} with a
+    \texttt{Window} (\texttt{Span::One} or \texttt{Span::Range},
+    and the condition). The lexer reads the bracket glued to the
+    push's sigil or its selector as one token, \texttt{PushSpan}
+    (square, or rounded \texttt{(?\ldots)}); the parser the
+    selector, the span, then the condition by the brackets' own
+    reader. \texttt{windowed\_push} runs the body once a thread:
+    the neighbours are the threads of its list at the span's
+    offsets (\texttt{window::bounds}, the whole context or its
+    partition by \texttt{partition\_by}), less those the condition
+    does not hold for, judged on a thread made of the neighbour's
+    node and topic and the thread's own register; the body is an
+    aggregate body over them (\texttt{Scope::whole\_of}), on a
+    seed thread that carries the thread's own register where the
+    whole-context body's has the shared one
+    (\texttt{shared\_register} is not asked, so it names no
+    regula as unshared). A single offset feeds one neighbour as the
+    body's own thread. At the edge that thread stands on
+    \texttt{Host::absent\_ext} (\texttt{GraphExt.absent}): the
+    three path reads of the graph host find no node from it
+    (\texttt{reads\_no\_node}), where a thread that is merely
+    unplaced goes on from the root for a path with steps. Kernels
+    (\texttt{pipeline/window.rs}): where the body is
+    \texttt{count}, \texttt{sum}, \texttt{mean}, \texttt{min} or
+    \texttt{max} alone and there is no condition
+    (\texttt{lone\_reducer}), \texttt{window::reduce} answers for
+    a whole list in one pass, or declines and the body runs: the
+    count is the window's size; a sum over a span open at its start
+    is \texttt{CarefulSum}'s state after each addition; over any
+    other span a difference of running totals, whole numbers only
+    and only where their absolute values together fit; the extremes
+    a queue under \texttt{Value::compare\_with}, the last of the
+    equals. Plain numbers only. Reflection: a \texttt{span} child
+    (kind \texttt{range}, or \texttt{offset} for a single one)
+    and a \texttt{filter} child before the body. Tests:
+    \texttt{qua/tests/windowed\_push.rs}, whose net holds each
+    kernel to the same push under a condition every neighbour
+    meets \\
 \texttt{"\$\{::name\} (\$\{::age\})"},
 \texttt{macro \&m(\$p, @rest): body;}
   & \live string interpolation (double-quoted \texttt{\$\{expr\}}
@@ -1717,6 +1797,33 @@ root-anchored sequence of steps, each an axis followed by a name:
     by value, \texttt{@rest} collects the remainder, and the text
     results — joined, reparsed against strictly-earlier fragments —
     become the expansion (\texttt{--expand} = macroexpand) \\
+\texttt{"\$.n \$\_ \$THREAD \$col"}, \texttt{"\$\{.2\} \$\{col\}"},
+\texttt{q(\$\{.n\} + \$\{k\})}
+  & \live the expansions without braces and the braces' names
+    without a dollar (rulings 2026-11-29). The lexer reads a
+    string into parts (\texttt{InterpPart}): \texttt{\$.name},
+    \texttt{\$\_} and an accessor's word are holes
+    (\texttt{bare\_expansion}), and any other \texttt{\$word} a
+    \texttt{Word}, kept only where a header above it wrote that
+    name with a dollar or the scope a hole's source is lexed in
+    holds it (\texttt{settle\_words}, \texttt{lex\_in}), so a
+    string that names no parameter is the token it always was. The
+    parser, which knows the scope, makes a word the parameter that
+    is its longest head, cut at a hyphen
+    (\texttt{interp\_segments}, \texttt{parameter\_head}). In
+    braces a body that is one name is read with its dollar put back
+    (\texttt{hole\_source}: \texttt{.name}, \texttt{.N} alone,
+    the dot alone for the top regula, a parameter in scope, an
+    accessor's word), in a string and in a quarq alike. The same name written with its dollar there is
+    \texttt{Operand::Doubled} around the name it reads
+    (\texttt{told\_doubled}): it answers the same, tells
+    \texttt{INTERPOLATION\_DEPRECATED} once where it is evaluated,
+    and prints as the name. A macro's body runs while the query is
+    parsed, where no run stands to tell: the expander keeps the
+    deprecations of its expansions (\texttt{Reflector::take\_told})
+    and the parsed query hands them to each run
+    (\texttt{Query::told}). Tests:
+    \texttt{quarb/tests/interpolation\_bare.rs} \\
 \texttt{macro \&pivot!(\$col): /data/row | \$col @| unique | ...}
   & \live data-aware macros: \texttt{!} on the definition mounts the
     queried dataset as \texttt{/data} in the expansion arbor, and
@@ -2072,7 +2179,10 @@ root-anchored sequence of steps, each an axis followed by a name:
     have and every label that leaves or reaches them answers
     \texttt{surface(node)} for a member \texttt{node}: \texttt{Surface
     \{ container, properties, labels \}}, each list whole or
-    \texttt{None} where that side is open. quarb-relational answers,
+    \texttt{None} where that side is open, with \texttt{leaving} and
+    \texttt{reaching}, the labels among them that an edge out of a
+    member and an edge into one bears (a key of a table that points
+    at the table itself is in both). quarb-relational answers,
     for a row, its table's columns and the labels of its keys and of
     the keys that point at it; quarb-csv, for a row, the header, the
     labels open; quarb-model the base's properties with its own
@@ -2083,8 +2193,9 @@ root-anchored sequence of steps, each an axis followed by a name:
     macro to its inner one; the autounits wrapper stays open, its
     names being the renamed ones. The default is \texttt{None}, a
     source that declares nothing (JSON, a document store, the
-    filesystem), of which nothing is said; so is a node that is no
-    member (the table itself, a cell). The word is ``declared'', not
+    filesystem), which is judged by the run (the next entry); so is
+    a node that is no member (the table itself, a cell), of which
+    nothing is said. The word is ``declared'', not
     ``closed'': a closed surface is the other thing, an adapter
     whose properties document content cannot grow. Two places ask,
     through \texttt{steps::unknown\_property} and
@@ -2097,8 +2208,138 @@ root-anchored sequence of steps, each an axis followed by a name:
     container and name (\texttt{ambient::surface\_asked}; a source
     that declares nothing is not recorded, its containers being as
     many as its nodes), the names there listed, the nearest first
-    where they are many. No answer changes. Tests:
-    \texttt{qua/tests/surface.rs} \\
+    where they are many, a label under each arrow it takes
+    (\texttt{->manager, <-manager}; bare where the source does not
+    say which way it goes). A label the surface has, borne only the
+    other way than a one-way step asks, is told too (ruling
+    2026-11-29; \texttt{label\_miss} answers \texttt{Absent} or
+    \texttt{OtherWay}): \texttt{/departments/*->department}, where
+    the label reaches the table. That line waits for the run's end
+    (\texttt{ambient::label\_other\_way}, by the step's place and
+    its way) and is dropped where the same step walked an edge from
+    another node (\texttt{label\_hit}: a union of two tables, a
+    repetition's last round); each step asks a container for the
+    way once (\texttt{label\_way\_asked}). \texttt{@| edges} and
+    the library's commands, which collect by the same step, ask
+    for the whole context where a step collected nothing
+    (\texttt{unknown\_label\_among}): a container that bears the
+    label the way asked answers for all of it. No answer changes.
+    Tests: \texttt{qua/tests/surface.rs} \\
+\texttt{AstAdapter::not\_in\_notation}, \texttt{graft\_node},
+  \texttt{graft\_property}; \texttt{NOT\_IN\_NOTATION}
+  & \live a notation the query asserts reads what it names and tells
+    what it cannot (the user's rulings of 2026-11-29). A step that
+    names its node and carries one positive trait alone
+    (\texttt{steps::asserted\_notation}) asks, where the trait test
+    failed, \texttt{not\_in\_notation(node, name)}: the text of a
+    leaf that the notation's reader refused. The composing layer
+    answers for a leaf it probed under the request and grafted
+    nothing of (a null, a leaf read in another notation and a
+    notation whose reader refuses nothing answer \texttt{None}).
+    Where no child of the step's name stands, the step asks
+    \texttt{graft\_property(node, name, notation)}: a text property
+    of that name is grafted as a free root kept by node, property
+    and notation, which answers to the property's name under the
+    node (its \texttt{name}, \texttt{parent}, locator and
+    provenance), so a CSV's cell is reached by its column.
+    \texttt{graft\_node(node, operand)} is the command's on a thread
+    that stands on a node: a leaf grafts where it lies under a
+    notation's name, or what it declares, and the answer is the
+    node; any other operand reads the leaf's text as
+    \texttt{graft\_text} reads a topic's. \texttt{graft\_text}
+    answers \texttt{GraftRefusal}: \texttt{NotWritten \{ notation,
+    text \}}, which the command turns into null, or
+    \texttt{Refused}, the query's refusal. The texts are tallied by
+    the step or the command as written
+    (\texttt{ambient::record\_not\_in\_notation}), a step's leaf
+    counted once, and told when the run ends with the count and the
+    first. The layer that grafts on demand only looks at what a
+    request grafted before it declines (\texttt{graft\_probe}), so
+    the path walks on into a leaf a step has read. The forwarding
+    macro, the mount and the model's two wrappers forward the three
+    methods; the model's trait test asks the base for a trait it
+    does not list. Tests: \texttt{qua/tests/notation\_asserted.rs} \\
+\texttt{AstAdapter::judged\_by\_the\_run}; \texttt{UNKNOWN\_PROPERTY}
+  & \live a source that declares nothing is judged by the run (the
+    user's ruling of 2026-11-25: a mistyped property on a schemaless
+    document printed its nulls and nothing else, where a CSV names
+    its columns). \texttt{project} reads a property with whether
+    the node has it (\texttt{property\_read}); a node that has it
+    is the evidence that the name is no mistake
+    (\texttt{ambient::property\_found}), and a node where no
+    surface answers and the name is absent is tallied
+    (\texttt{steps::undeclared\_miss}, \texttt{property\_missed}),
+    the first 32 giving their own property names. When the run ends,
+    a name that was missed and that no node read has is one warning,
+    at the site \texttt{::name}, with the count of the nodes and
+    the names there (\texttt{PropertyRead::warning}); a run that
+    refused tells its error alone. A property that is there and null
+    is there, and so is a key that holds a container
+    (\texttt{children\_named}), a node's property names including
+    its children's. \texttt{judged\_by\_the\_run(node, name)},
+    \texttt{true} by default, says whether such a read is evidence:
+    quarb-relational and quarb-csv answer \texttt{false} (their
+    nodes that are no members declare nothing of their own),
+    quarb-model \texttt{false} for a name it declares, absent as it
+    is outside its scope, and the base's answer otherwise;
+    quarb-text \texttt{false} for a name of the level's own
+    vocabulary (\texttt{quarb\_text::VOCABULARY}, the names its
+    three reads match on, held to their arms by
+    \texttt{quarb-text/tests/vocabulary.rs}) and, on a reference
+    entry, for a campus or an alias of one: the vocabulary is
+    closed, and a node without one of its names is data; the
+    mount, compose and the reflection forward to the adapter that
+    owns the node, the forwarding macro to its inner one. A flag
+    predicate is judged the same way. A read whose absence the
+    query answers for itself, the left of \texttt{??} and an
+    interpolation's defaulted hole, is no evidence
+    (\texttt{ambient::with\_default}, asked in
+    \texttt{undeclared\_miss}); a declared surface tells of a name
+    it lacks there too. A count that reads no node asks the name
+    all the same (\texttt{correlate::NameAsked},
+    \texttt{steps::tell\_of\_name}). The warning lists the nodes'
+    own listing and stops before an empty one. No answer changes.
+    Tests: \texttt{qua/tests/surface.rs}. \\
+\texttt{ambient::with\_default}; \texttt{UNBOUND\_REGULA}
+  & \live a recall of one regula the thread does not hold is the
+    run's error (the user's rulings of 2026-11-25); it answered null
+    in silence. One function reads a regula,
+    \texttt{pipeline::register::recall}, and refuses there
+    (\texttt{unbound}): a name or an ordinal the register lacks, in
+    plain text and in a quarq's body alike, since a body runs as its
+    commands written in place; a quarq's body is not checked where
+    it is written. Quiet under \texttt{ambient::with\_default}, the
+    left of \texttt{??} and an interpolation's defaulted hole. The
+    one thread after a reduction gives the reason
+    (\texttt{shared\_register} records the names it leaves behind,
+    \texttt{ambient::regulae\_unshared}). The parse check
+    (\texttt{PushNames}, order-blind by the ruling of 2026-11-04)
+    carries the code and says ``in the query''. A mark a thread
+    lacks answers nothing, as before. Tests:
+    \texttt{qua/tests/unbound.rs}. \\
+\texttt{ast::PRIVATE}; the private binder
+  & \live \texttt{.\&t}, read \texttt{\$.\&t} (rounded
+    \texttt{.=t}, \texttt{(.=t)}; a mark \texttt{\$\$.\&m},
+    \texttt{((=m))}): the local of the quarq, the \texttt{def} body
+    or the macro template it is written in (the user's rulings of
+    2026-11-25). The lexer reads the sigil into the name as a mark
+    (\texttt{\textbackslash u\{4\}}); the fresh name is the
+    hygiene's (\texttt{fresh\_name}), given at the graft always, at
+    a def's splice and at the close of the outermost quarq literal
+    (\texttt{freshen\_private}; a nested literal shares the outer's
+    number), only where the tokens hold one (\texttt{private\_seen},
+    \texttt{Def::private}). A quarq literal keeps its written
+    spelling as its source, so the value prints as written and reads
+    back; \texttt{--expand} shows an expansion's fresh names.
+    Refused in a query's bare text (\texttt{refuse\_private\_outside})
+    and as a property a constructor sets. Reflection: the property
+    \texttt{private} on the kinds that file or read a regula by a
+    name, the name as written (\texttt{ast::written\_private});
+    vocabulary 6, with the splice kind's \texttt{as}. The renaming
+    walk carries a mark's read with its binder
+    (\texttt{rename\_anchor}). Tests:
+    \texttt{qua/tests/private\_binder.rs},
+    \texttt{quarb/tests/vocabulary.rs}. \\
 \texttt{agreed\_keys}; \texttt{INDEX\_CAST}, \texttt{TRANSPOSE\_CAST}
   & \live two indexes that meet agree on a type, level by level,
     before any label is compared (the user's rulings of 2026-11-10):
@@ -2590,8 +2831,16 @@ root-anchored sequence of steps, each an axis followed by a name:
     bridge writes it), and the plain pipe's raises the info
     \texttt{CANONICAL\_FORM}
     once per spelling (\texttt{commands::accepted\_spelling}, called
-    by \texttt{apply\_commands} and by the inline pipe's loop, never
-    under the map pipe). A condition under a fold's selector is
+    by the one command loop, \texttt{commands::run\_commands},
+    never under the map pipe; the loop runs a pipeline's commands
+    and an expression's pipe tail alike, and what differs by where
+    the run stands is its \texttt{Stand}: the top of the query
+    numbers its commands, notes the lineage and lets a trailing
+    \texttt{session} answer nothing; a tail seeds \texttt{default},
+    tells LONE\_LIST, reads a scalar command's expression arguments
+    on the enclosing thread and hands on null for a value that lost
+    its topic. Until 0.75 the tail had a loop of its own, which did
+    not end a walk's facts after one command). A condition under a fold's selector is
     refused. A template's expansion fills a value's bracket
     (\texttt{Filler::index\_spec}): with the piped position gone it
     is where a template computes an index. The rows
@@ -2912,6 +3161,12 @@ pub trait AstAdapter {
     /// source declares them all (a table's columns and keys, a
     /// CSV's header). `None` is a source that declares nothing.
     fn surface(&self, _node: NodeId) -> Option<Surface> { None }
+    /// Whether a property `name` that `node` lacks, where no
+    /// surface answers, is evidence for the run's verdict (ruling
+    /// 2026-11-25): a source that declares nothing is judged by the
+    /// run. `false` for a node that is no member of a source that
+    /// declares its members, and for a name a layer declares.
+    fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool { true }
     /// The node `node` stands for (identity is intrinsic, ruling
     /// 2026-11-06): a model's role node answers the source it aliases.
     fn intrinsic(&self, node: NodeId) -> NodeId { node }
@@ -2948,6 +3203,13 @@ pub trait AstAdapter {
     /// node-id anchor `((!expr))`. Default: probe parent and name
     /// under catch_unwind.
     fn has_node(&self, node: NodeId) -> bool { ... }
+    /// The prose of a text between two positions, the second left
+    /// out (`text:span`, `text:milestone-span`): each a node that
+    /// marks one, with the place its edge carried where the node is
+    /// a block; no `end` where the adapter finds it from the start
+    /// (a milestone's next of its scheme and unit). Default: None.
+    fn prose_between(&self, _start: NodeId, _start_at: Option<i64>,
+        _end: Option<NodeId>, _end_at: Option<i64>) -> Option<String> { None }
     /// What the source recorded about `node`: source, path within
     /// it, instant (and which rung it came from), dpid; a list when
     /// several sources stand behind one node (mounts, grafts,

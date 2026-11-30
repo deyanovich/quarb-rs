@@ -245,6 +245,15 @@ pub trait CommandLibrary: Send + Sync {
         &[]
     }
 
+    /// The package the library wraps, where its commands are more
+    /// than the declared ones: every function of that package is a
+    /// command under its own name, its signature read from the
+    /// package ([`resolve`](Self::resolve)). `None` for a library
+    /// whose commands are the declared ones alone.
+    fn wraps(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether the requirements are met here; `Err` names what is
     /// missing, and a query using the library is refused with it
     /// before the run.
@@ -313,6 +322,20 @@ pub fn check(lib: &dyn CommandLibrary, name: &str, call: &FnCall, agg: bool) -> 
         _ => syn.render(prefix),
     };
     if !syn.pipes.admits(agg) {
+        // A command of the aggregation pipe written with no pipe of
+        // its own (a record's field, `test = sp:spearmanr(…)`) or
+        // after the plain one: it reads the threads of a context,
+        // and a list in hand is spread into them first. (It was
+        // told "written after '|'" of a command written after no
+        // pipe, and named no form that works. The articles' review
+        // of 2026-11-26, A31.)
+        if matches!(syn.pipes, Pipe::Agg) {
+            return Err(format!(
+                "'{prefix}:{name}' rides the aggregation pipe: it reads the threads of a \
+                 context, '@| {prefix}:{name}(…)', and a list in hand is spread into threads \
+                 first, '($_ | ... @| {prefix}:{name}(…))'; the signature: {shown}"
+            ));
+        }
         return Err(format!(
             "'{prefix}:{name}' rides {}; written after '{}'; the signature: {shown}",
             match syn.pipes {

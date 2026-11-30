@@ -19,7 +19,8 @@
 //!   `_` one.
 //! - Aggregates (`COUNT(*)`, `SUM`/`AVG`/`MIN`/`MAX`) → `@|`
 //!   reductions over the piped column, `COUNT(col)` →
-//!   `count(--values)`; `GROUP BY k` → `| .k(::k) @|{.k}` with the
+//!   `count(--values)`; `GROUP BY k` → `@|{.::k}` (an aliased key is
+//!   pushed first, `| .a(::k) @|{.a}`) with the
 //!   aggregate folding by the pushed key and `HAVING` a filter
 //!   after it.
 //! - `JOIN t2 ON …` → the every-witness correlation, one thread for
@@ -56,8 +57,9 @@
 
 mod export;
 pub use export::{
-    ColumnFact, ColumnTypes, Dialect, FloatSum, Partial, Pushdown, export, partial_pushdown,
-    partial_pushdown_explained, partial_pushdown_keyed, pushdown, pushdown_explained,
+    ColumnFact, ColumnTypes, Dialect, FloatSum, Partial, Pushdown, TextFold, export,
+    export_lenient, json_key_questions, partial_pushdown, partial_pushdown_explained,
+    partial_pushdown_keyed, pushdown, pushdown_explained,
 };
 
 use quarb::diagnostic as d;
@@ -79,6 +81,11 @@ pub enum SqlError {
     /// one word per reason) and the reason.
     #[error("unsupported SQL construct: {1}")]
     NotTranslated(&'static str, String),
+    /// A construct of Quarb whose nearest SQL answers otherwise: the
+    /// exporter refuses it by its code and `--lenient` writes it,
+    /// telling what differs.
+    #[error("no exact SQL form: {1}")]
+    Lenient(&'static str, String),
     /// SQL can spell the construct, but with provably different
     /// semantics (NULL propagation, collation, coercion) — the
     /// refusal names the divergence, not a missing feature.
@@ -121,6 +128,7 @@ impl SqlError {
     pub fn not_translated(&self) -> Option<(&'static str, &str, bool)> {
         match self {
             SqlError::NotTranslated(code, reason) => Some((code, reason, false)),
+            SqlError::Lenient(code, reason) => Some((code, reason, true)),
             _ => None,
         }
     }
@@ -154,7 +162,8 @@ pub enum Refusal {
     State,
     /// A correlation in a form with no JOIN.
     Join,
-    /// A reducer over row nodes, or one SQL has no aggregate for.
+    /// A reducer over row nodes, after a fold or another reducer (a
+    /// plan reduces once), or one SQL has no aggregate for.
     Reducer,
     /// A comparison that would follow the column's declared type
     /// where the engine follows each value.
@@ -212,6 +221,9 @@ impl Refusal {
 pub struct Translation {
     pub query: String,
     pub notes: Vec<String>,
+    /// What `--lenient` wrote in its nearest form, and how the answer
+    /// differs (the exporter's; the importer has no lenient class).
+    pub warnings: Vec<String>,
 }
 
 // ---------------------------------------------------------------
@@ -1239,7 +1251,11 @@ fn translate_union(toks: &[Tok], cuts: &[usize]) -> Result<Translation, SqlError
         q.push_str(" @| unique");
     }
     q.push_str(&tail);
-    Ok(Translation { query: q, notes })
+    Ok(Translation {
+        query: q,
+        notes,
+        warnings: Vec::new(),
+    })
 }
 
 /// One `SELECT`, its tokens lexed.
@@ -1575,7 +1591,16 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 format!("the GROUP BY key {key_name:?} (no plain name for a push)"),
             ));
         }
-        write!(q, " | .{key_name}({})", scope.operand(k)?).unwrap();
+        // A key that is the column under its own name is the
+        // selector's property push, `@|{.::k}` (ruling 2026-11-26:
+        // it pushes the property and goes by it), the form the pages
+        // teach; an alias, or a key that is no plain column of the
+        // rows, is pushed before the pipe under its name.
+        let key_read = scope.operand(k)?;
+        let by_property = key_alias.is_none() && key_read == format!("::{key_name}");
+        if !by_property {
+            write!(q, " | .{key_name}({key_read})").unwrap();
+        }
         // The column an aggregate reads is piped to it; COUNT(col)
         // counts its values other than NULL, `count(--values)`.
         if let Some(c) = col {
@@ -1588,7 +1613,8 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 format!("the aggregate alias {name:?} (no plain name for a push)"),
             ));
         }
-        write!(q, " @|{{.{key_name}}} {} | .{name}", agg_fn(a)).unwrap();
+        let selector = if by_property { ".::" } else { "." };
+        write!(q, " @|{{{selector}{key_name}}} {} | .{name}", agg_fn(a)).unwrap();
         if let Some(h) = &having {
             // HAVING refers to the aggregate (an aggregate call,
             // its alias, or its function name) or the group key.
@@ -1623,7 +1649,11 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
         }
         // the groups as one table (see the plain SELECT below)
         q.push_str(" @| #");
-        return Ok(Translation { query: q, notes });
+        return Ok(Translation {
+            query: q,
+            notes,
+            warnings: Vec::new(),
+        });
     } else if items.iter().any(|i| matches!(i, SelectItem::Agg(..))) {
         // Bare aggregates over the whole table.
         if items.len() != 1 {
@@ -1684,7 +1714,11 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
             if table {
                 q.push_str(" @| #");
             }
-            return Ok(Translation { query: q, notes });
+            return Ok(Translation {
+                query: q,
+                notes,
+                warnings: Vec::new(),
+            });
         }
         if let Some(n) = &limit {
             write!(q, " @| [..{n}]").unwrap();
@@ -1706,7 +1740,11 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
                 write!(q, " | %({}) @| #", fields.join("; ")).unwrap();
             }
         }
-        return Ok(Translation { query: q, notes });
+        return Ok(Translation {
+            query: q,
+            notes,
+            warnings: Vec::new(),
+        });
     }
 
     // ORDER BY / LIMIT after the bare aggregate form.
@@ -1719,7 +1757,11 @@ fn translate_select(toks: Vec<Tok>) -> Result<Translation, SqlError> {
     if let Some(n) = &limit {
         write!(q, " @| [..{n}]").unwrap();
     }
-    Ok(Translation { query: q, notes })
+    Ok(Translation {
+        query: q,
+        notes,
+        warnings: Vec::new(),
+    })
 }
 
 /// The fields of the record a select list of columns projects: a

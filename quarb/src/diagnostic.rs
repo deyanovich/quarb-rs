@@ -278,6 +278,44 @@ pub fn translator_refusal(
     }
 }
 
+/// A failure as the one line a host tells it by, where the engine
+/// raised it (the review of 2026-11-23, front ends R1: every host
+/// looked for the engine's error in its own way, and under a host's
+/// context `qua` laid the context out as `Error:` with the engine's
+/// line under `Caused by:` where `quai` put the context in front of
+/// the message). The form is the user's word of 2026-11-24, "use the
+/// quai form for the one teller": the engine's diagnostic line, the
+/// code, the site, the message and the door to its remedy, with the
+/// contexts a host laid over it in front of the message, the
+/// outermost first. `None` for a failure with no engine error in
+/// it: it has no code, and a host tells it as it tells any other.
+pub fn told(e: &(dyn std::error::Error + 'static)) -> Option<String> {
+    told_as(e, |q| q.diagnostic())
+}
+
+/// [`told`], the engine's error made into its diagnostic by the host
+/// (`qua` counts a position past the definitions it put in front of
+/// the query).
+pub fn told_as(
+    e: &(dyn std::error::Error + 'static),
+    diagnostic: impl FnOnce(&crate::QuarbError) -> Diagnostic,
+) -> Option<String> {
+    let mut context: Vec<String> = Vec::new();
+    let mut cause = Some(e);
+    while let Some(c) = cause {
+        if let Some(q) = c.downcast_ref::<crate::QuarbError>() {
+            let mut d = diagnostic(q);
+            if !context.is_empty() {
+                d.message = format!("{}: {}", context.join(": "), d.message);
+            }
+            return Some(d.line());
+        }
+        context.push(c.to_string());
+        cause = c.source();
+    }
+    None
+}
+
 static MANUAL_DOOR: std::sync::RwLock<&'static str> = std::sync::RwLock::new("qua man");
 
 /// The words a line's tail opens the manual with: `qua man` from
@@ -325,6 +363,21 @@ codes! {
     /// An exact walk whose expansion paths in flight exceeded the
     /// frontier bound.
     FRONTIER_BOUND,
+    /// A recall of a regula that is not there (ruling 2026-11-25):
+    /// no push of the query files the name, told when the query is
+    /// parsed, or the thread that reads does not hold it when the
+    /// read is made, a name filed only later or on other threads,
+    /// an ordinal past its regulae. A read whose absence the query
+    /// answers for, on the left of `??` or in an interpolation with
+    /// a default, is not refused.
+    UNBOUND_REGULA,
+    /// Warning: `@| shift(n)` (the user's ruling of 2026-11-25): the
+    /// windowed push with a single offset, `| .name@[-n]($_)`,
+    /// replaces it. The command answers as before through 0.75 and
+    /// leaves in 0.76; one message per command, naming the push.
+    /// (`WINDOW_DEPRECATED` told the same of `@| window`, which was
+    /// retired in 0.75; the code left with the command.)
+    SHIFT_DEPRECATED,
     /// Debug: the walk engine's account of one round.
     WALK,
     /// Lone values of a kind a numeric command does not take (text with
@@ -338,6 +391,54 @@ codes! {
     /// counting them and naming the spelling that reads them. Quiet
     /// on null and on a quantity of another dimension.
     NOT_A_QUANTITY,
+    /// A type on a read, `::age<int>`, or a model's typed property,
+    /// met values that do not read as the type (the user's rulings
+    /// of 2026-11-29): each answered null; one warning per spelling,
+    /// counting them and showing the first.
+    NOT_OF_TYPE,
+    /// A keyed command (`sort`, `unique`, a fold's key) ordered or
+    /// told apart, as the texts they are, values that write numbers
+    /// (the user's ruling of 2026-11-29: "I'm fine with the
+    /// warning"): one warning per command, counting them, showing
+    /// the first pair and naming the type on the read and
+    /// `--as=number`.
+    NUMBERS_AS_TEXT,
+    /// A `!` (or `.not.`) written before a comparison negated its
+    /// left operand alone, as it binds tight (the user's ruling of
+    /// 2026-11-29: "I would not refuse it but give a warning"): one
+    /// warning per spelling, naming the parenthesized form and the
+    /// negative operator.
+    NEGATED_OPERAND,
+    /// A `+` stood between two texts, one of them a quoted literal
+    /// the query wrote or one that writes no number, quantity, span
+    /// or instant (the user's ruling of 2026-11-29: "I would add a
+    /// warning here that for string concatenation ++ should be
+    /// used"): one warning per spelling, naming `++`.
+    TEXTS_ADDED,
+    /// `${$.n}` in an interpolated string, the regula in braces with
+    /// its `$` (the user's ruling of 2026-11-29: "deprecate
+    /// ${$.n}"): it answers as before; one warning per spelling,
+    /// naming `$.n` and `${.n}`.
+    INTERPOLATION_DEPRECATED,
+    /// A text read in a notation the query asserted, by a named step
+    /// that carries the notation trait alone or by `graft`, is not
+    /// written in it (the user's ruling of 2026-11-29, "1,
+    /// harmonize"): the step matches nothing there and the command
+    /// answers null; one warning per spelling, with the count of
+    /// such texts and the first. Declared with its row; raised from
+    /// the pin that builds the notation's telling.
+    NOT_IN_NOTATION,
+    /// A source cut a listing at a bound of its own (the user's
+    /// ruling of 2026-11-29, decision 10: "agreed on all three"; a
+    /// listing cut at a bound is told): the message names the
+    /// listing, the bound and the option that raises it. A count
+    /// over the listing answers the bound.
+    LISTING_BOUNDED,
+    /// A span in a source's option written in the older form of the
+    /// options, minutes as `m` (decision 10: a span in an option is
+    /// span text, as a query writes it): it reads as before through
+    /// 0.76, and the message names the span text, `since=90min`.
+    OPTION_SPAN_DEPRECATED,
     /// Info: a spelling accepted beside its canonical form was read,
     /// a condition after the plain pipe (`| [cond]`, canonical `@|
     /// [cond]`, ruling 2026-11-21); once per spelling, naming the
@@ -366,13 +467,24 @@ codes! {
     /// one warning per command, counting them, naming the first node
     /// and the projection to write before it.
     NOT_A_VALUE,
+    /// Warning: after the plain pipe a command whose input is a list
+    /// (a reducer, a selection by key, an association) was handed a
+    /// lone value or a node and read it as a list of one (the user's
+    /// ruling of 2026-11-26: "should only apply to plain pipes with a
+    /// non-iterable topic"); one warning per command, counting them
+    /// and naming the first. The call form whose first operand is a
+    /// lone literal is the same slip, `join("+")` being `("+" |
+    /// join)`: its warning names the spelling with the input first.
+    NOT_A_LIST,
     /// Warning: a step names a label that the surface its source
     /// declares lacks (a table's keys); the labels there are named. A
     /// source that declares nothing raises nothing (ruling 2026-11-10).
     UNKNOWN_LABEL,
     /// Warning: a projection or a predicate names a property that the
     /// surface its source declares lacks (a table's columns, a CSV's
-    /// header); the properties there are named.
+    /// header), or, on a source that declares nothing, one that no
+    /// node read in the run has (ruling 2026-11-25); the properties
+    /// there are named.
     UNKNOWN_PROPERTY,
     /// Warning: the query read a field by name on records, and no record
     /// it read under that name has it (ruling 2026-11-11): the answer is
@@ -380,6 +492,25 @@ codes! {
     /// where one record read under the name has the field. One warning
     /// per name, when the run ends.
     UNKNOWN_FIELD,
+    /// Warning: a read under the triple colon on a record, a table or
+    /// a list of records names no descriptor of the value (the user's
+    /// ruling of 2026-11-26): the answer is null as ever, the
+    /// descriptors are named, and so is the read of the position that
+    /// reaches the node's own metadata, `$$_:::key`. Quiet where the
+    /// query answers for the absence itself (`:::size ?? 0`). One
+    /// warning per name, when the run ends.
+    UNKNOWN_DESCRIPTOR,
+    /// Warning: a step names a node by a name its kind no longer
+    /// bears in a text reading, or filters by a trait no node wears
+    /// there any more: `dialogue` for the drama speech, `verse`,
+    /// `strophe` and `stichos` for the poetry block, its stanza and
+    /// its line, `<dangling>` for the trait of an undefined reference
+    /// (`speech`, `poetry`, `stanza`, `line`, `<undef-ref>` since
+    /// 0.75; the user's rulings of 2026-11-26 and 2026-11-27): the step
+    /// matches nothing, as it would, and the message names the kind
+    /// or the trait as it is called. One warning per name. It
+    /// leaves with 0.77.
+    KIND_RENAMED,
     /// Warning: a worksheet of a workbook could not be read and is left
     /// out of the mount; the sheet and the reader's error are named
     /// (ruling 2026-11-13: a table missing from a file the user mounted
@@ -407,6 +538,68 @@ codes! {
     /// Quiet where the join only filters, and under `<=>*`, which binds
     /// every candidate (ruling 2026-11-11).
     SEVERAL_WITNESSES,
+    /// Warning: a negative comparison (`!=`, `!==`, `!*=`) or a
+    /// negated equality (`!(a = b)`) in a correlation's condition was
+    /// unknown for some pairs because a side held no value, and the
+    /// condition left them out as an equality leaves them (spec: Null
+    /// keys; the user's rulings of 2026-11-28, to keep the rule and
+    /// end its silence: "ok, proceed as recommended."; of the negated
+    /// equality: "Agreed on both"; of the two others: "Yes, cover !==
+    /// and !*= over a null key"). The answer is unchanged. Raised once for an entry,
+    /// with the number of the pairs judged that the comparison, read
+    /// as it is outside a join's condition, would have admitted, and
+    /// the two ways to ask for them. Quiet for `=`, an ordering, a
+    /// chain and a comparison with the literal null.
+    NULL_KEY,
+    /// Warning: a comparison met a quantity against a quantity of
+    /// another dimension or against a bare number, a pair the rule of
+    /// dimensions never finds equal or ordered, whatever the
+    /// magnitudes (spec: Relations; the user's ruling of 2026-11-28,
+    /// to keep the answer and end its silence: "Agreed, proceed as
+    /// recommended"). Under `=`, `!=` and the four orderings; text
+    /// that reads as a number or as a quantity is told as that number
+    /// or quantity is. A ratio orders with a bare number and is told
+    /// only of its equality. One line for a comparison as written
+    /// when the run ends, with the count of the pairs judged and the
+    /// first of them.
+    UNLIKE_DIMENSIONS,
+    /// Warning: `$$__` was read where no subcontext encloses it, the
+    /// top level, and is null there (spec: the invoking position;
+    /// the user's ruling of 2026-11-28: "Agreed, proceed as
+    /// recommended"). The answer is unchanged. Once for a read as
+    /// written, judged where it runs; silent inside a subcontext,
+    /// whatever the read then answers.
+    NO_INVOKER,
+    /// Warning: a read by name met values that are no record, a
+    /// number, a text, a boolean, an instant, a period or a
+    /// quantity, an item of a list among them; each answers null
+    /// (spec: Fields that are not there; the user's ruling of
+    /// 2026-11-28: "OK."). The answer is unchanged. One line for a
+    /// name when the run ends, with their count and the first. A
+    /// null asks nothing; a record that lacks the field is
+    /// `UNKNOWN_FIELD`'s; a core field's name on a thread that
+    /// stands on a node reads the node.
+    NOT_A_RECORD,
+    /// Warning: the expression of a node-id anchor (`((!expr))`)
+    /// yielded values of a kind that is never an id: a boolean, a
+    /// text that writes no whole number, a float, an instant, a
+    /// period, a quantity, a record that holds no `id` (spec: the
+    /// node-id anchor; the user's ruling of 2026-11-28: "Agreed,
+    /// warning, NOT_AN_ID"; a text that writes a whole number is the
+    /// id it writes, by his word of the same day). The anchor stands
+    /// on no node for them, as it did. One line for an anchor as
+    /// written when the run ends, with their count and the first; for
+    /// a boolean, the spelling of a negation in a group. Quiet for a
+    /// null, an integer no node carries and a negative one.
+    NOT_AN_ID,
+    /// Warning: a budget met no edge that carries a weight of its
+    /// dimension, so its walk crossed none (spec: the budget
+    /// quantifier; the user's ruling of 2026-11-28: "Agreed, warning,
+    /// NO_WEIGHT"). The answer is unchanged. One line for a budget as
+    /// written when the run ends, over all its walks, naming its
+    /// unit and the units of the weights those edges carry. Quiet
+    /// where some edge carried the dimension: that is the data's.
+    NO_WEIGHT,
     /// Info: two indexes met and the labels of a side were cast to the
     /// type they agreed on (a declared index won, two undeclared were
     /// upcast to their common type, an integer met a float).
@@ -420,8 +613,10 @@ codes! {
     /// An induced subgraph a graph library command was asked about
     /// that exceeded the graph bound.
     GRAPH_BOUND,
-    /// Warning: a path after an aggregation pipe went on from the
-    /// root, the context standing on no node (ruling 2026-11-06).
+    /// Warning: a path written with no anchor after an aggregation
+    /// pipe went on from the root, the context standing on no node
+    /// (ruling 2026-11-06). A path anchored there, `^/…`, is quiet
+    /// (ruling 2026-11-26).
     NAVIGATION_RESTARTED,
     /// The error type's own: a construct the grammar reads and the
     /// engine does not run yet.
@@ -469,7 +664,8 @@ codes! {
     // source was not handed, named by what the user wrote. Info.
     /// A sort: a database orders text by its own collation.
     SORT_NOT_PUSHED,
-    /// A fold, or a command over its groups.
+    /// A fold, a command over its groups, or a filter after its
+    /// record that compares the record itself.
     FOLD_NOT_PUSHED,
     /// `unique`: DISTINCT returns rows in no stated order.
     UNIQUE_NOT_PUSHED,
@@ -486,7 +682,8 @@ codes! {
     STATE_NOT_PUSHED,
     /// A correlation in a form with no JOIN.
     JOIN_NOT_PUSHED,
-    /// A reducer over row nodes, or one SQL has no aggregate for.
+    /// A reducer over row nodes, after a fold or another reducer (a
+    /// plan reduces once), or one SQL has no aggregate for.
     REDUCER_NOT_PUSHED,
     /// A comparison or a reducer that would follow the column's
     /// declared type where the engine follows each value.
@@ -541,6 +738,39 @@ codes! {
     /// number; `--lenient` translates it to Quarb's sum, which
     /// leaves the element out, and tells the difference.
     SUM_NOT_TRANSLATED,
+    /// XPath: a union of paths, which answers its nodes in document
+    /// order there where `a || b` answers one branch and then the
+    /// other. Paths that differ in the name of the last step alone
+    /// are one walk, the exact form, with a `text()` after that step
+    /// on every side too; `--lenient` writes `||` for any other and
+    /// tells the order.
+    PATH_UNION_NOT_TRANSLATED,
+    /// To jq: `@| unique`, which keeps the values in the order of
+    /// their first appearance where jq's `unique` sorts them.
+    UNIQUE_NOT_TRANSLATED,
+    /// To jq: `@| min` and `@| max`, which pass over a null and a text
+    /// among numbers, where jq ranks a null below every value and a
+    /// text above every number.
+    EXTREME_NOT_TRANSLATED,
+    /// To XPath: `:::texts`, the trimmed text runs of an element,
+    /// where `text()` keeps its text nodes as written.
+    TEXTS_NOT_TRANSLATED,
+    /// To SQL: a correlation, `<=>`, one row for each driving node,
+    /// where a JOIN answers a row for every matching pair.
+    CORRELATION_NOT_TRANSLATED,
+    /// To SQL: a flag predicate, `[::c]`, where `c IS NOT NULL` keeps
+    /// a zero and an empty text as well. To jq: a path as a
+    /// condition with no short exact filter, where the nearest tests
+    /// the value's truth.
+    FLAG_NOT_TRANSLATED,
+    /// To jq: a test that a key's value is null over a path with no
+    /// short exact filter, where jq's `== null` holds for a missing
+    /// key and not for a container.
+    NULL_TEST_NOT_TRANSLATED,
+    /// XPath: an order against a literal that writes no number,
+    /// never true in XPath 1.0, where the nearest Quarb orders the
+    /// two texts.
+    COMPARISON_NOT_TRANSLATED,
     /// jq, XPath: a literal.
     LITERAL_NOT_TRANSLATED,
     /// XPath: a path (`--lenient` reads a relative one from the root).

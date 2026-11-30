@@ -110,6 +110,12 @@ impl DynamodbAdapter {
             Some((p, q)) => (p, Some(q)),
             None => (rest, None),
         };
+        // an option the scheme does not take is refused, naming the
+        // ones it takes (ruling 2026-11-29, decision 10): it was read
+        // as absent, a misspelt option with it
+        if let Some(why) = quarb::target::unknown_option(query, &["endpoint"]) {
+            return Err(DynamodbError::Target(quarb::target::Quoted::of(&why)));
+        }
         let param = |k: &str| {
             query.and_then(|q| {
                 q.split('&')

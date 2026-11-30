@@ -236,3 +236,69 @@ fn a_first_witness_join_is_run_where_a_unique_key_binds() {
         "{refusal}"
     );
 }
+
+/// One door answers a plan's questions over one connection (the
+/// review of 2026-11-23, adapters R4): the catalog, the
+/// statement, asked of the same door in the order the reference tool
+/// asks them and plan after plan, are what the functions answer,
+/// each of which connects for itself.
+#[test]
+#[ignore = "needs QUARB_MYSQL pointing at a music-store database"]
+fn one_door_answers_a_plans_questions() {
+    let config = std::env::var("QUARB_MYSQL").expect("QUARB_MYSQL");
+    let door = quarb_mysql::PlanDoor::connect(&config).unwrap();
+    for q in [
+        "/tracks/*::price @| sum",
+        "/tracks/*[::secs > 200]::title",
+        "/tracks/* | .k(::album_id) @|{.k} count | .n | %.",
+        "/tracks/* <=> /albums/*[::id = $$0::album_id] | %(t = ::title; a = $$1::title)",
+        "/tracks/* @| count",
+    ] {
+        let plan = quarb_sql::pushdown(q, Some(quarb_sql::Dialect::MySql))
+            .unwrap_or_else(|| panic!("{q} is not pushed"));
+        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+        assert_eq!(
+            door.column_catalog(&tables).unwrap(),
+            quarb_mysql::column_catalog(&config, &tables).unwrap(),
+            "{q}"
+        );
+        let sql = plan.sql.clone();
+        let join = plan
+            .join_left
+            .as_ref()
+            .map(|(t, c)| (t.as_str(), c.as_slice()));
+        let asked = door.raw_query(&sql, &order_of(&plan), join).unwrap();
+        let alone = quarb_mysql::raw_query(&config, &sql, &order_of(&plan), join).unwrap();
+        assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}: {sql}");
+        assert!(!asked.1.is_empty(), "{q}");
+    }
+}
+
+/// A pushed SUM over an integer column is run and answers the scan's
+/// integer: MySQL hands it back as a DECIMAL, which no probe of the
+/// door's took, so the plan was made and then the scan answered.
+/// A mean keeps the refusal: AVG of integers is a DECIMAL cut at
+/// four places.
+#[test]
+#[ignore = "needs QUARB_MYSQL pointing at a music-store database"]
+fn an_integer_sum_is_run() {
+    let config = std::env::var("QUARB_MYSQL").expect("QUARB_MYSQL");
+    let none = quarb_relational::PlanOrder::default();
+    let plan = quarb_sql::pushdown("/tracks/*::secs @| sum", Some(quarb_sql::Dialect::MySql))
+        .expect("the sum is pushed");
+    let (_, rows) = quarb_mysql::raw_query(&config, &plan.sql, &none, None).unwrap();
+    let adapter = quarb_mysql::MysqlAdapter::connect(&config).unwrap();
+    let scanned = match quarb::run("/tracks/*::secs @| sum", &adapter).unwrap() {
+        quarb::QueryResult::Values(vs) => vs[0].to_string(),
+        quarb::QueryResult::Nodes(_) => panic!("a value"),
+    };
+    assert_eq!(rows[0][0].to_string(), scanned);
+    assert!(
+        matches!(rows[0][0], quarb::Value::Int(_)),
+        "{:?}",
+        rows[0][0]
+    );
+    let mean = quarb_sql::pushdown("/tracks/*::secs @| mean", Some(quarb_sql::Dialect::MySql))
+        .expect("the mean is pushed");
+    assert!(quarb_mysql::raw_query(&config, &mean.sql, &none, None).is_err());
+}

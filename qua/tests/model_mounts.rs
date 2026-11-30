@@ -157,3 +157,63 @@ fn a_model_mount_keeps_a_name_with_a_dot() {
     assert!(err.contains("reading books.csv=books.csv"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A constructor over an earlier derived container (spec: Node
+/// Constructors, "Constructors may reference earlier derived
+/// containers as well as the base"): its members are the members
+/// they are there, the base node each aliases or the value it
+/// holds. The scratch view's own node went on as a node of the
+/// base: over two mounts the mount read its index out of it and
+/// panicked ("index out of bounds: the len is 2 but the index is
+/// 127", lang's finding of 2026-11-29), and over one source the
+/// container had its count and every read of a member was null.
+#[test]
+fn a_constructor_over_an_earlier_container_holds_its_members() {
+    let dir = fixture("chained");
+    std::fs::write(
+        dir.join("lib.model"),
+        "node /library/book: /books/*;\n\
+         node /classics/classic: /library/*[::year < 1800];\n\
+         node /tongues/tongue: /authors/*::language @| unique;\n\
+         node /spoken/language: /tongues/*;\n",
+    )
+    .unwrap();
+    assert_eq!(qua(&dir, "/classics/classic @| count"), "2");
+    // an aliased node reads as the row it aliases, two containers on
+    assert_eq!(qua(&dir, "/classics/classic::title"), "The Iliad\nHamlet");
+    assert_eq!(
+        qua(&dir, "/classics/classic | %(::title; ::year)"),
+        "%(title = \"The Iliad\"; year = \"-750\")\n%(title = \"Hamlet\"; year = \"1601\")"
+    );
+    // an elevated value is the value
+    assert_eq!(qua(&dir, "/spoken/language::"), "Greek\nEnglish");
+    assert_eq!(qua(&dir, "/spoken/* @| count"), "2");
+}
+
+/// An aliased node holds everything its source holds (spec:
+/// Elevation and aliasing, "because it is the source under a role,
+/// never a copy"), so its whole record is the source's (Tables and
+/// Reshapes: "On a node, `| %` is the record of its properties").
+/// It listed no properties: `| %` on an aliased row answered the
+/// empty record where each read by name answered the cell (lang's
+/// reading, 2026-11-29). An elevated value has no named properties.
+#[test]
+fn an_aliased_row_gives_its_sources_record() {
+    let dir = fixture("record");
+    std::fs::write(
+        dir.join("lib.model"),
+        "node /library/book: /books/*;\n\
+         node /classics/classic: /library/*[::year < 1800];\n\
+         node /tongues/tongue: /authors/*::language @| unique;\n",
+    )
+    .unwrap();
+    let row = r#"%(title = "The Iliad"; year = "-750"; author = "1")"#;
+    assert_eq!(qua(&dir, "/books/*[1] | %"), row);
+    assert_eq!(qua(&dir, "/library/book[1] | %"), row);
+    assert_eq!(qua(&dir, "/classics/classic[1] | %"), row);
+    assert_eq!(
+        qua(&dir, "/library/book[1] | :props"),
+        "@(::title; ::year; ::author)"
+    );
+    assert_eq!(qua(&dir, "/tongues/tongue[1] | %"), "%()");
+}

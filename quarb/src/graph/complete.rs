@@ -59,7 +59,7 @@ fn push_all(out: &mut Vec<Candidate>, names: &[&str], kind: Kind, prefix: &str) 
             out.push(Candidate {
                 text: (*n).to_string(),
                 kind,
-                doc: crate::syntax::registry::spec(n).map(|s| s.doc),
+                doc: crate::syntax::registry::doc(n),
             });
         }
     }

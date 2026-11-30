@@ -98,8 +98,9 @@ def _repl(session: Session, color: bool) -> None:
                 print(f"error: {e}", file=sys.stderr)
             continue
 
-        # Capture references (&N#, &N!) are resolved here, not by the
-        # engine (its lexer has no '#', and '!' marks data-aware macros).
+        # Capture references (&N=, &N!) are resolved here, not by the
+        # engine (its lexer refuses a glued '=', and '!' marks data-aware
+        # macros).
         try:
             kind, arg = _prepare(line)
         except ValueError as e:
@@ -110,7 +111,7 @@ def _repl(session: Session, color: bool) -> None:
             snap = session.frozen(arg)
             if snap is None:
                 print(
-                    f"error: &{arg}# has no captured result (line {arg} hasn't run)",
+                    f"error: &{arg}= has no captured result (line {arg} hasn't run)",
                     file=sys.stderr,
                 )
             else:
@@ -135,18 +136,37 @@ def _repl(session: Session, color: bool) -> None:
 
 
 def _prepare(line: str):
+    # The stored result was written &N# through 0.74 (ruling
+    # 2026-11-25: the quarq's `#` ran its body and this one ran
+    # nothing, so the two take different marks): refused by name.
     n = _numeric_ref(line, "#")
+    if n is not None:
+        raise ValueError(
+            f"'&{n}#' is retired: the stored result of line {n} is '&{n}='"
+        )
+    n = _numeric_ref(line, "=")
+    if n is None:
+        # the rounded spelling keeps the suffix inside: (=N=)
+        n = _rounded_ref(line, "=")
     if n is not None:
         return ("frozen", n)
     n = _numeric_ref(line, "!")
+    if n is None:
+        n = _rounded_ref(line, "!")
     if n is not None:
         # Live re-run; for a fixed in-process document this equals &N.
         return ("eval", f"&{n}")
     # (A line that holds a `#` elsewhere is a query: a table, `@| #`
-    # and `#(…)`, or a `#` inside a string. Every such line was
-    # refused here as a misplaced frozen-history suffix; the browser
-    # session lost that refusal on 2026-11-09.)
+    # and `#(…)`, or a `#` inside a string.)
     return ("eval", line)
+
+
+def _rounded_ref(line: str, suffix: str):
+    if line.startswith("(=") and line.endswith(suffix + ")"):
+        body = line[2:-2]
+        if body.isdigit():
+            return int(body)
+    return None
 
 
 def _numeric_ref(line: str, suffix: str):
@@ -170,7 +190,7 @@ def _command(session: Session, line: str) -> bool:
         print(
             "  <query>       run a query; its result is labelled &N and reusable\n"
             "  &N            re-run line N (a labelled fragment); continue with a pipe: &N | /key::\n"
-            "  &N#           replay line N's frozen output (as it was when it ran)\n"
+            "  &N=           replay line N's stored output (as it was when it ran)\n"
             "  def &x: ... ; add a named fragment to the session\n"
             "  :history      show the labelled fragments (&1, &2, ...)\n"
             "  :reset        clear the history and restart numbering\n"

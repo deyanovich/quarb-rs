@@ -199,3 +199,99 @@ fn a_bare_python_is_told_the_librarys_own_package() {
         "{e}"
     );
 }
+
+/// One `qua man WORD`: what it printed, and whether it answered.
+fn man(word: &str) -> (String, bool) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .args(["man", word])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let text = if out.status.success() {
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    } else {
+        String::from_utf8_lossy(&out.stderr).trim_end().to_string()
+    };
+    (text, out.status.success())
+}
+
+/// The library and its commands have a manual page, and an unknown
+/// name lists what the library declares (spec: Command libraries).
+/// (`man sp:describe` was "no command 'sp:describe'; the nearest:
+/// describe": a wrapped library's command showed its signature only
+/// through a refusal, and its defaults nowhere. The articles' review
+/// of 2026-11-26, A33.)
+#[test]
+fn the_library_and_its_commands_have_a_manual_page() {
+    // the library: its requirement, the commands it declares, and
+    // what else answers under its prefix (no package is imported)
+    let (page, ok) = man("sp");
+    assert!(ok, "{page}");
+    let lines: Vec<&str> = page.lines().collect();
+    assert_eq!(lines[0], "sp — a command library (requires scipy)");
+    assert!(
+        lines[1].starts_with("  sp:describe ") && lines[1].contains("the sample described"),
+        "{page}"
+    );
+    assert!(page.contains("\n  sp:spearmanr "), "{page}");
+    assert_eq!(
+        lines[lines.len() - 1],
+        "  note      'man sp:NAME' prints a command's page; every other function of the package \
+         scipy is a command under its own name, and its page is the signature the package \
+         declares"
+    );
+    // a word that is no library is the inventory's to answer
+    let (said, ok) = man("nosuchlib:x");
+    assert!(!ok);
+    assert!(said.contains("no command 'nosuchlib:x'"), "{said}");
+    if !installed() {
+        return;
+    }
+    // a declared command: its signature, its pipe, what its operands
+    // and options say of themselves
+    let (page, ok) = man("sp:spearmanr");
+    assert!(ok, "{page}");
+    assert_eq!(
+        page,
+        "sp:spearmanr — Spearman's rho with its p-value over two numeric columns\n  \
+         synopsis  sp:spearmanr{table}(--alternative=x? --nan-policy=x? --digits=x?) → record \
+         %(statistic; pvalue)\n  pipes     @|\n  operands  table: the table (the input)\n  \
+         options   --alternative: two-sided (the default), less, greater; --nan-policy: omit \
+         drops a null (a hole) from the sample; without it a hole refuses the command; \
+         --digits: round every float in the result to this many significant digits\n  \
+         library   sp (requires scipy)"
+    );
+    // a function of the package itself, by its own name: the
+    // signature the package declares, its defaults with it
+    let (page, ok) = man("sp:stats.gmean");
+    assert!(ok, "{page}");
+    assert!(page.starts_with("sp:stats.gmean — "), "{page}");
+    assert!(page.contains("--axis: default 0"), "{page}");
+    // a name neither has
+    let (said, ok) = man("sp:nosuch");
+    assert!(!ok);
+    assert!(
+        said.contains(
+            "scipy has no 'nosuch'; the commands the library declares: describe, ttest, \
+             mannwhitneyu"
+        ),
+        "{said}"
+    );
+    assert!(
+        refuse("/rows/* @| sp:nosuch")
+            .contains("scipy has no 'nosuch'; the commands the library declares: describe, ttest"),
+    );
+}
+
+/// A stream's refusal names its item counted from one, as the matrix
+/// counts its rows and every ordinal of the language counts (it
+/// counted from zero: "item 2 (None)" for the third).
+#[test]
+fn a_null_in_the_stream_is_named_by_its_ordinal() {
+    if !installed() {
+        return;
+    }
+    let e = refuse("/holes/*::hp @| sp:describe");
+    assert!(e.contains("item 3 (None) has no numeric reading"), "{e}");
+}

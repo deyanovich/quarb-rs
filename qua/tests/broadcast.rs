@@ -156,3 +156,66 @@ fn the_matrix_product() {
     assert_eq!(one(r#"= "x""#), "x");
     assert_eq!(one("= %(x = 1) | :x"), "1");
 }
+
+/// A cell whose type does not admit the operation is left as it is
+/// (spec: Arithmetic over structures), and an instant admits what an
+/// instant's arithmetic has: a span by `+` and `-`, a span from an
+/// instant by `-`. It was admitted by its type alone, so a table with
+/// a column of dates was refused whole under `* 2`, "the product is
+/// not defined for an instant and a number" (lang's finding of
+/// 2026-11-28, from the review of the guides).
+#[test]
+fn an_instant_is_carried_through_where_the_operation_is_not_its_own() {
+    let dated = "#(@(d; v); %(2026-01-01; 1); %(2026-01-02; 2))";
+    assert_eq!(
+        one(&format!("= {dated} * 2")),
+        "#(@(d; v);\n  %(2026-01-01; 2);\n  %(2026-01-02; 4))"
+    );
+    assert_eq!(
+        one("= %(d = 2026-01-01; v = 1) * 2"),
+        "%(d = 2026-01-01; v = 2)"
+    );
+    assert_eq!(one("= @(2026-01-01; 1) * 2"), "@(2026-01-01; 2)");
+    assert_eq!(one("= 2 * @(2026-01-01; 1)"), "@(2026-01-01; 2)");
+    assert_eq!(one("= @(2026-01-01; 1) div 2"), "@(2026-01-01; 0.5)");
+    // a number is no span: the instant stays, the number is summed
+    assert_eq!(one("= @(2026-01-01; 1) + 1"), "@(2026-01-01; 2)");
+    // what an instant's arithmetic has is applied, on either side
+    assert_eq!(
+        one("= @(2026-01-01; 2026-01-05) + 1_d"),
+        "@(2026-01-02; 2026-01-06)"
+    );
+    assert_eq!(
+        one("= 1_d + @(2026-01-01; 2026-01-05)"),
+        "@(2026-01-02; 2026-01-06)"
+    );
+    assert_eq!(
+        one("= @(2026-01-01; 2026-01-05) - 1_d"),
+        "@(2025-12-31; 2026-01-04)"
+    );
+    assert_eq!(one("= @(2026-01-01; 2026-01-05) - 2026-01-01"), "@(0s; 4d)");
+    assert_eq!(one("= 2026-01-10 - @(2026-01-01; 2026-01-05)"), "@(9d; 5d)");
+    // a span less an instant is not defined: the instants stay
+    assert_eq!(
+        one("= 1_d - @(2026-01-01; 2026-01-05)"),
+        "@(2026-01-01; 2026-01-05)"
+    );
+    // beside a text cell, which stays too
+    assert_eq!(
+        one(r#"= @(2026-01-01; "a") + 1_d"#),
+        r#"@(2026-01-02; "a")"#
+    );
+    // the scalar's own refusal is what it was
+    let e = refuse("= 2026-01-01 * 2");
+    assert!(
+        e.contains("the product is not defined for an instant and a number"),
+        "{e}"
+    );
+    // and a coordinate written against an instant's field is refused
+    // naming the field, as against any field that takes none
+    let e = refuse("= %(d = 2026-01-01; v = 1) * @(2; 3)");
+    assert!(
+        e.contains("*: field 'd' is an instant and takes no *"),
+        "{e}"
+    );
+}

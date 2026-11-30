@@ -129,4 +129,16 @@ fn mock_gitlab() {
         quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| b.locator(n)).collect(),
     };
     assert_eq!(vb("/*/*::name"), ["gauge"]);
+    // and the entity answers by its own name there, as what `/*`
+    // lists (a name at the root was a group's or a user's alone, and
+    // `/kettle` under a project's anchor answered nothing)
+    assert_eq!(vb("/instruments/*::name"), ["gauge"]);
+    let c = GitlabAdapter::connect("gitlab:tesslab/kettle").unwrap();
+    let vc = |q: &str| match quarb::run(q, &c).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| c.locator(n)).collect(),
+    };
+    assert_eq!(vc("/*::stars"), ["128"]);
+    assert_eq!(vc("/kettle::stars"), ["128"]);
+    assert_eq!(vc("/kettle/releases/*::tag"), ["v1.0"]);
 }

@@ -58,8 +58,11 @@ fn a_literal_after_a_pipe_opens_an_expression() {
         );
     }
     assert!(refuse("= 12 h").contains("12_h"));
-    let e = refuse("= 3 | 12h");
-    assert!(e.contains("12_h") && e.contains("\"12h\""), "{e}");
+    // a glued literal is a literal (ruling 2026-11-29): the span
+    // it writes. It was refused as a bare word, with the pointer at
+    // `12_h` and at the quoted text.
+    assert_eq!(one("= 3 | 12h"), "12h");
+    assert_eq!(one("= 3 | 12h | type"), "duration");
     let e = refuse("= 3 | 12 x");
     assert!(e.contains("takes a right side"), "{e}");
 }

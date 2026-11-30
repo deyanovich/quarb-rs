@@ -194,7 +194,10 @@ pub(crate) fn scope_memo(
 pub(crate) fn whole_arbor(adapter: &impl AstAdapter) -> Vec<NodeId> {
     let mut all = Vec::new();
     collect_subtree(adapter, adapter.root(), &mut all);
-    all.extend(adapter.non_tree_nodes());
+    // (each node outside the tree, and what stands beneath it)
+    for n in adapter.non_tree_nodes() {
+        collect_subtree(adapter, n, &mut all);
+    }
     all
 }
 

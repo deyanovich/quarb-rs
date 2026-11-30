@@ -354,8 +354,15 @@ def _array(x):
             return np.array([_array(v) for v in x])
         read = [_read(v) for v in x]
         if read and all(v is None or _isnum(v) for v in read):
-            if any(v is None for v in read):
-                return np.array([np.nan if v is None else float(v) for v in read], dtype=float)
+            # A null among numbers is a hole, and an array has no
+            # missing value of its own: refused, naming the item, as
+            # the matrix refuses a null field (spec: the libraries; a
+            # null crosses "never as NaN", "an array refuses it"). It
+            # crossed as NaN in silence, and a mean over a column with
+            # one null answered nan.
+            for i, v in enumerate(read):
+                if v is None:
+                    raise TypeError(f"item {i + 1} is null (a hole in the array)")
             return np.array(read)
         return np.array(read)
     return x

@@ -1,7 +1,7 @@
 //! The two ordinals that belong to a construct (rulings 2026-11-23):
 //! `$thread`, the ordinal among the threads that parentheses have in
 //! flight, and `$ord`, the ordinal within a condition in brackets or
-//! an iteration pipe.
+//! a map pipe.
 //!
 //! `$THREAD` is a global: the ordinal of the thread at the top of
 //! the query, read wherever a thread stands. The two words in lower
@@ -22,7 +22,7 @@
 //! shorter form ([`group_reads_thread`]).
 //!
 //! `$ord` reads the nearest condition in brackets that is asked
-//! inside one thread, or iteration pipe: at a step it numbers the
+//! inside one thread, or map pipe: at a step it numbers the
 //! nodes the step reached from one origin and the predicates to its
 //! left kept, on a value its items, under `$|` the items. A bracket
 //! after `@|` or `|` chooses among threads, whose ordinal is
@@ -35,7 +35,7 @@
 //! picks by the bracket's own ordinal, as a literal number does
 //! (ruling 2026-11-23: "This feature does something, I don't see a
 //! compelling reason to ban it"; no warning). The bracket's own
-//! ordinal is `$ord` at a step and in an iteration pipe's bracket,
+//! ordinal is `$ord` at a step and in a map pipe's bracket,
 //! `$THREAD` after a pipe at the top of the query, `$thread` after a
 //! pipe inside parentheses. So `[$THREAD]` at a step is
 //! `[$ord = $THREAD]`, the k-th node of the k-th thread, and
@@ -49,8 +49,8 @@
 //!
 //! The bracket's own word is not such a number. Alone, the comparison
 //! would hold for everything, and the form is refused (ruling
-//! 2026-11-23: "refuse if tautology"): `[$ord]` at a step and in an
-//! iteration pipe's bracket, `@| [$THREAD]` at the top of the query,
+//! 2026-11-23: "refuse if tautology"): `[$ord]` at a step and in a
+//! map pipe's bracket, `@| [$THREAD]` at the top of the query,
 //! `@| [$thread]` inside parentheses. In arithmetic alone it is
 //! refused too, as any arithmetic that reads what the brackets are
 //! judging is (ruling 2026-11-24: "Refuse any arithmetic that reads
@@ -164,7 +164,7 @@ struct Check {
     constructs: usize,
     /// How many brackets that choose threads stand around it.
     filters: usize,
-    /// Whether the command about to be visited is an iteration
+    /// Whether the command about to be visited is a map
     /// pipe's own: its bracket is asked of the items.
     of_items: bool,
     refused: Option<Lack>,
@@ -177,7 +177,7 @@ impl Check {
     /// A range in a bracket after a pipe is read once, before its
     /// threads: a bound that is the bracket's own ordinal (`@|
     /// [1..($THREAD)]` at the top of the query, `$thread` inside
-    /// parentheses, `$ord` under an iteration pipe) has no thread to
+    /// parentheses, `$ord` under a map pipe) has no thread to
     /// read it for. Refused here, when the query is parsed, as a
     /// step's is; the run refused it where it was asked.
     fn range_of_own(&mut self, e: &PredExpr, own: &'static str) {
@@ -298,13 +298,13 @@ impl Visitor for Check {
     fn command(&mut self, c: &Command) {
         let of_items = std::mem::take(&mut self.of_items);
         match c {
-            // an iteration pipe's command is asked of the items
-            Command::Iterate(inner) => self.counted(|v| {
+            // a map pipe's command is asked of the items
+            Command::MapPipe(inner) => self.counted(|v| {
                 v.of_items = true;
                 v.command(inner);
                 v.of_items = false;
             }),
-            // the iteration pipe's own bracket is asked of the items:
+            // the map pipe's own bracket is asked of the items:
             // `$ord` is their own ordinal
             Command::Filter(e) | Command::Select(Predicate::Expr(e)) if of_items => {
                 if let Some(word @ "$ord") = alone(e) {
@@ -349,7 +349,7 @@ impl Visitor for Check {
 }
 
 /// Refuse a `$thread` that no parentheses enclose, and a `$ord` that
-/// no condition asked inside one thread and no iteration pipe
+/// no condition asked inside one thread and no map pipe
 /// encloses.
 pub(crate) fn check(q: &Query) -> Result<(), String> {
     let mut v = Check {
@@ -371,7 +371,7 @@ pub(crate) fn check(q: &Query) -> Result<(), String> {
         Lack::Parentheses => "'$thread' reads a group or a subcontext around it, and none \
                               encloses it here; the query's thread is '$THREAD'"
             .to_string(),
-        Lack::Construct => "'$ord' reads a bracket's condition or an iteration pipe around it, \
+        Lack::Construct => "'$ord' reads a bracket's condition or a map pipe around it, \
                             and none encloses it here; the thread's ordinal is '$THREAD'"
             .to_string(),
         Lack::Threads { inside } => format!(
@@ -385,6 +385,13 @@ pub(crate) fn check(q: &Query) -> Result<(), String> {
         // (after a plain pipe a number in brackets is refused: the
         // number that picks a thread is written `@| [2]`, and the
         // advice named the refused form)
+        // (arithmetic that opens with a negation: `!` takes the atom
+        // after it, where it took the whole expression)
+        Lack::Arithmetic(written) if written.starts_with('!') => format!(
+            "'[{written}]' is arithmetic on a negation, '!' taking what stands right after \
+             it alone: the arithmetic negated is written '[!({})]'",
+            &written[1..]
+        ),
         Lack::Arithmetic(written) => format!(
             "'[{written}]' is arithmetic on what the brackets are judging, neither an ordinal \
              nor a test: compare it, '[{written} = 1]'"
@@ -564,9 +571,9 @@ impl Visitor for Own {
     }
 
     fn command(&mut self, c: &Command) {
-        // an iteration pipe inside this condition numbers its own
+        // a map pipe inside this condition numbers its own
         // items; a bracket that chooses threads is read past
-        if !matches!(c, Command::Iterate(_)) {
+        if !matches!(c, Command::MapPipe(_)) {
             visit::walk_command(self, c);
         }
     }

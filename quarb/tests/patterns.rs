@@ -424,11 +424,17 @@ fn boolean_words_canonicalize() {
     ] {
         assert_eq!(canon(q), pointy, "{q}");
     }
-    // the words are loose like `not`: they negate a whole condition
+    // the words bind as `!` does, to the atom after them (ruling
+    // 2026-11-29): a comparison is negated in parentheses
+    assert_eq!(
+        canon("/u(?.не. (::age .nonminor. 18))"),
+        canon("/u[!(::age >= 18)]")
+    );
     assert_eq!(
         canon("/u(?.не. ::age .nonminor. 18)"),
         canon("/u[!::age >= 18]")
     );
+    assert_ne!(canon("/u[!::age >= 18]"), canon("/u[!(::age >= 18)]"));
     // English joins the comparison words (the Fortran heritage)
     assert_eq!(
         canon("/u[::age .lt. 18 .or. ::age .ge. 65]"),
@@ -798,9 +804,22 @@ fn rounded_hole_canonicalizes() {
         canon(r#"/r | "(_::name) is (_::age)""#),
         canon(r#"/r | "${::name} is ${::age}""#)
     );
+    // a regula's rounded hole is the dot form's, `${.f}`, and
+    // canonical text writes the regula without braces where nothing
+    // runs into its name (ruling 2026-11-29)
     assert_eq!(
         canon(r#"/r | ::f | .f | "fare (_(.f)), doubled (_(_) * 2)""#),
-        canon(r#"/r | ::f | .f | "fare ${$.f}, doubled ${$_ * 2}""#)
+        canon(r#"/r | ::f | .f | "fare ${.f}, doubled ${$_ * 2}""#)
+    );
+    assert_eq!(
+        canon(r#"/r | ::f | .f | "fare ${.f}, doubled ${$_ * 2}""#),
+        r#"/r | ::f | .f | "fare $.f, doubled ${$_ * 2}""#
+    );
+    // the doubled form is deprecated, and canonical text writes the
+    // regula it reads
+    assert_eq!(
+        canon(r#"/r | ::f | .f | "fare ${$.f}""#),
+        r#"/r | ::f | .f | "fare $.f""#
     );
     assert!(canon(r#"/r | "(_::name)""#).contains("${::name}"));
 }

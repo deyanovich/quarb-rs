@@ -211,7 +211,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
         e.contains("'&f' puts an ordinal predicate after the plain pipe ('| [2]')"),
         "{e}"
     );
-    // on the iteration pipe it is the slice the written bracket is
+    // on the map pipe it is the slice the written bracket is
     assert_eq!(
         one("def &f($n): | @(10; 20; 30) $| [$n]; = 0 | &f(2)"),
         "@(20)"

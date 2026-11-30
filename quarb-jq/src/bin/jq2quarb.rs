@@ -42,7 +42,16 @@ fn main() -> ExitCode {
     match result {
         Ok(tr) => {
             for warning in &tr.warnings {
-                eprintln!("warning: {warning}");
+                // the line `qua` prints for it, under its code
+                eprintln!(
+                    "{}",
+                    quarb::Diagnostic::warning(
+                        quarb::diagnostic::LENIENT_TRANSLATION,
+                        "jq",
+                        warning.clone()
+                    )
+                    .line()
+                );
             }
             for note in &tr.notes {
                 eprintln!("note: {note}");

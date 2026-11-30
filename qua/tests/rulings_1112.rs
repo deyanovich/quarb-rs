@@ -44,33 +44,41 @@ fn a_reducer_s_by_after_the_aggregation_pipe_is_refused() {
     assert!(
         e.contains(&format!(
             "{WHY}: write '| count(--by=:author)' on the table, or group the threads with \
-             the fold, '| .author(::author) @|{{.author}} count'"
+             the fold, '@|{{.::author}} count'"
         )),
         "{e}"
     );
     // the short spelling, a table's column, the table held by one
     // thread
-    for q in [
-        "/novels/* @| count(-b=::author)",
-        "/novels/* @| # @| count(--by=:author)",
-        "/novels/* @| # @| mean(--by=:author)",
+    // (a property is pushed by the selector itself; a table's column
+    // is pushed before the pipe)
+    for (q, fold) in [
+        ("/novels/* @| count(-b=::author)", "'@|{.::author} count'"),
+        (
+            "/novels/* @| # @| count(--by=:author)",
+            "'| .author(:author) @|{.author} count'",
+        ),
+        (
+            "/novels/* @| # @| mean(--by=:author)",
+            "'| .author(:author) @|{.author} mean'",
+        ),
     ] {
         let e = refused(q);
         assert!(e.contains(WHY), "{q}: {e}");
-        assert!(e.contains("'| .author("), "{q}: {e}");
+        assert!(e.contains(fold), "{q}: {e}");
     }
     // the reduction's other arguments stay with it in the fold
     let e = refused("/novels/* @| sum(--of=::year --by=::author)");
     assert!(
         e.contains(
             "write '| sum(… --by=:author)' on the table, or group the threads with the fold, \
-             '| .author(::author) @|{.author} sum(--of=::year)'"
+             '@|{.::author} sum(--of=::year)'"
         ),
         "{e}"
     );
     let e = refused("/novels/* @| percentile(50; --of=::year --by=::author)");
     assert!(
-        e.contains("'| .author(::author) @|{.author} percentile(50; --of=::year)'"),
+        e.contains("'@|{.::author} percentile(50; --of=::year)'"),
         "{e}"
     );
     // several keys, or a key that is no one name: the spellings in

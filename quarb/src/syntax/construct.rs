@@ -267,11 +267,7 @@ const COMMANDS: &[Synopsis] = &[
         "a piped operand: the expression, then the commands beneath",
         []
     ),
-    kind!(
-        "map",
-        "the iteration pipe's command: the command beneath",
-        []
-    ),
+    kind!("map", "the map pipe's command: the command beneath", []),
     kind!(
         "repeat",
         "a quantified command: the command beneath",
@@ -519,6 +515,7 @@ impl Form {
                 body: Operand::Topic,
                 regs: Vec::new(),
                 keep: false,
+                window: None,
             }),
             "attach" => Form::Command(Command::Attach {
                 name: None,
@@ -571,7 +568,7 @@ impl Form {
                 expr: Box::new(Operand::Topic),
                 commands: Vec::new(),
             }),
-            "map" => Form::Command(Command::Iterate(Box::new(Command::Push(None)))),
+            "map" => Form::Command(Command::MapPipe(Box::new(Command::Push(None)))),
             "repeat" => Form::Command(Command::Repeat {
                 command: Box::new(Command::Push(None)),
                 min: 1,
@@ -596,10 +593,16 @@ impl Form {
     /// a count the kind does not admit, is refused naming the kind.
     pub(crate) fn with_children(self, children: Vec<Form>) -> Result<Form, String> {
         let kind = self.node_kind();
+        // (the article its kind takes: "an operand node")
+        let a = if kind.starts_with(['a', 'e', 'i', 'o', 'u']) {
+            "an"
+        } else {
+            "a"
+        };
         let count = |n: usize, what: &str| -> Result<(), String> {
             if children.len() != n {
                 Err(format!(
-                    "a {kind} node holds {what}; {} given",
+                    "{a} {kind} node holds {what}; {} given",
                     children.len()
                 ))
             } else {
@@ -608,7 +611,7 @@ impl Form {
         };
         let cannot = |child: &Form| -> String {
             format!(
-                "a {kind} node cannot hold {} ('{}')",
+                "{a} {kind} node cannot hold {} ('{}')",
                 child.kind(),
                 child.text()
             )
@@ -692,7 +695,11 @@ impl Form {
                 })
             }
             Form::Command(Command::AggPush {
-                name, regs, keep, ..
+                name,
+                regs,
+                keep,
+                window,
+                ..
             }) => {
                 count(1, "one body")?;
                 let c = children.into_iter().next().expect("one");
@@ -701,6 +708,7 @@ impl Form {
                     body: c.into_operand()?,
                     regs,
                     keep,
+                    window,
                 })
             }
             Form::Command(Command::Attach { name, .. }) => {
@@ -880,10 +888,10 @@ impl Form {
                 count(0, "no children")?;
                 Form::Command(Command::Recall(r))
             }
-            Form::Command(Command::Iterate(_)) => {
+            Form::Command(Command::MapPipe(_)) => {
                 count(1, "one command")?;
                 let c = children.into_iter().next().expect("one");
-                Form::Command(Command::Iterate(Box::new(
+                Form::Command(Command::MapPipe(Box::new(
                     as_command(c).map_err(|c| cannot(&c))?,
                 )))
             }
@@ -947,7 +955,7 @@ impl Form {
                 let expr = it
                     .next()
                     .ok_or_else(|| {
-                        format!("a {kind} node holds an expression, then commands; none given")
+                        format!("{a} {kind} node holds an expression, then commands; none given")
                     })?
                     .into_operand()?;
                 let mut commands = Vec::new();
@@ -970,12 +978,26 @@ impl Form {
                     bare,
                 })
             }
+            // `a ?? b`, the null default: its two sides in order.
+            // (It had no arm and fell to the last one, which keeps a
+            // childless node and refuses the rest: a macro that
+            // rebuilds a pasted query node by node could not rebuild
+            // `(::style ?? "")`, "a operand node takes no children
+            // from a constructor": lang's finding of 2026-11-28.)
+            Form::Operand(Operand::Coalesce { .. }) => {
+                count(2, "two operands")?;
+                let mut it = children.into_iter();
+                Form::Operand(Operand::Coalesce {
+                    left: Box::new(it.next().expect("two").into_operand()?),
+                    right: Box::new(it.next().expect("two").into_operand()?),
+                })
+            }
             other => {
                 if children.is_empty() {
                     other
                 } else {
                     return Err(format!(
-                        "a {kind} node takes no children from a constructor"
+                        "{a} {kind} node takes no children from a constructor"
                     ));
                 }
             }

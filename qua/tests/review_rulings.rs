@@ -245,6 +245,17 @@ fn a_path_after_an_aggregation_pipe_warns_that_it_restarted_from_the_root() {
         err.contains("restarted from the root after the aggregation pipe"),
         "{err}"
     );
+    // A path the query anchors at the root says from where itself,
+    // and is quiet (the user's ruling of 2026-11-26: "no warning on
+    // explicit ^"); in parentheses it was quiet already.
+    for anchored in [
+        "/books/* @| count | .n | ^/books/*::title @| count",
+        "/books/* @| count | .n | (^/books/*::title @| count)",
+    ] {
+        let (success, out, err) = qua(&d, &["--diagnostics=warning", anchored, "books.json"]);
+        assert!(success, "{anchored}: {err}");
+        assert_eq!((out.as_str(), err.as_str()), ("3", ""), "{anchored}");
+    }
 }
 
 #[test]

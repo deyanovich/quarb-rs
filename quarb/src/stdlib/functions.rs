@@ -21,9 +21,18 @@ use unicode_segmentation::UnicodeSegmentation;
 type Scale<'a> = &'a dyn Fn(&str) -> Option<(f64, String)>;
 use std::ops::Deref;
 
-/// The internal aggregate standing in for a closing `@| csv` /
-/// `@| pretty` while a tool renders it (see `run_for_rendering`).
+/// The named item that marks a closing `@| csv` / `@| pretty` a tool
+/// draws itself ([`Query::for_rendering`](crate::Query::for_rendering)):
+/// the command then answers its rows and no table. Not a name a query
+/// can write.
 pub(crate) const ROWS_FOR_RENDERING: &str = "\u{1}rows";
+
+/// Whether `call` is a closing `@| csv` / `@| pretty` a tool draws.
+pub(crate) fn drawn_by_the_tool(call: &FnCall) -> bool {
+    call.args
+        .iter()
+        .any(|a| matches!(a, Arg::Named { name, .. } if name == ROWS_FOR_RENDERING))
+}
 
 /// Records as columns: the named columns in their order, or the
 /// union of the records' fields in first-seen order (a scalar rides
@@ -185,10 +194,16 @@ fn grid(
         return lines.join("\n");
     }
     let width = |s: &str| s.graphemes(true).count();
-    // a numeric cell's two parts: before the point, and the point
-    // with what follows (empty where the number is whole)
+    // A numeric cell's two parts: before the decimal mark, and the
+    // mark with what follows (empty where the number is whole). The
+    // mark is the one the cells are written with: under an output
+    // locale that writes `12,5` the column aligns on the comma, and
+    // a point that groups the thousands, `12.345`, is no mark (the
+    // split was on the point always, so such a column stood
+    // right-aligned as text, or broke at the thousands).
+    let point = mark.as_deref().filter(|m| !m.is_empty()).unwrap_or(".");
     let parts = |s: &str| -> (usize, usize) {
-        match s.find('.') {
+        match s.rfind(point) {
             Some(i) => (width(&s[..i]), width(&s[i..])),
             None => (width(s), 0),
         }
@@ -1219,6 +1234,22 @@ fn apply_scalar_inner(
                 _ => Value::Null,
             }];
         }
+        _ => text_scalars(call, topic, &text, scale),
+    }
+}
+
+/// The scalar commands that read the topic's text: case, trimming,
+/// counts, slices, padding, splitting, the word and character
+/// classes, the string distances, the stress and script commands.
+/// `apply_scalar`'s arms, in the order they stood; any other name
+/// goes on to [`encoding_scalars`].
+fn text_scalars(
+    call: &FnCall,
+    topic: Value,
+    text: &str,
+    scale: &dyn Fn(&str) -> Option<(f64, String)>,
+) -> Vec<Value> {
+    match call.name.as_str() {
         "upper" => vec![Value::Str(text.to_uppercase())],
         "lower" => vec![Value::Str(text.to_lowercase())],
         // Title case, Python-shaped: each word's first alphabetic
@@ -1297,7 +1328,7 @@ fn apply_scalar_inner(
             let fill = arg_str(call, 1, " ");
             let have = text.graphemes(true).count();
             if have >= n || fill.is_empty() {
-                vec![Value::Str(text.clone())]
+                vec![Value::Str(text.to_string())]
             } else if let Some(refused) = pad_too_wide(&call.name, n, have, fill) {
                 vec![refused]
             } else {
@@ -1313,7 +1344,7 @@ fn apply_scalar_inner(
             let fill = arg_str(call, 1, " ");
             let have = text.graphemes(true).count();
             if have >= n || fill.is_empty() {
-                vec![Value::Str(text.clone())]
+                vec![Value::Str(text.to_string())]
             } else if let Some(refused) = pad_too_wide(&call.name, n, have, fill) {
                 vec![refused]
             } else {
@@ -1666,6 +1697,20 @@ fn apply_scalar_inner(
                 .collect(),
         )],
 
+        _ => encoding_scalars(call, topic, text, scale),
+    }
+}
+
+/// The hashes and encodings of the topic's text (RFC 4648; SHA-256).
+/// `apply_scalar`'s arms; any other name goes on to
+/// [`temporal_scalars`].
+fn encoding_scalars(
+    call: &FnCall,
+    topic: Value,
+    text: &str,
+    scale: &dyn Fn(&str) -> Option<(f64, String)>,
+) -> Vec<Value> {
+    match call.name.as_str() {
         // Hashing and encodings (RFC 4648; SHA-256 per FIPS
         // 180-4), over the topic's text bytes.
         "sha256" => vec![Value::Str(crate::value::encoding::sha256_hex(
@@ -1712,6 +1757,21 @@ fn apply_scalar_inner(
         }
         "hex" => vec![Value::Str(crate::value::encoding::hex(text.as_bytes()))],
 
+        _ => temporal_scalars(call, topic, text, scale),
+    }
+}
+
+/// The temporal scalars (spec: The Temporal Fragment): the readings
+/// of an instant, its parts, its formats, the durations, and the
+/// bibliographic reference beside them. `apply_scalar`'s arms; any
+/// other name goes on to [`quantity_scalars`].
+fn temporal_scalars(
+    call: &FnCall,
+    topic: Value,
+    text: &str,
+    scale: &dyn Fn(&str) -> Option<(f64, String)>,
+) -> Vec<Value> {
+    match call.name.as_str() {
         // Temporal scalars (spec: The Temporal Fragment). All are
         // defined via the temporal reading, so they serve typed
         // instants, epoch integers, and ISO text alike; no reading
@@ -1780,7 +1840,7 @@ fn apply_scalar_inner(
                 Value::Quantity {
                     written: Some((_, u)),
                     ..
-                } => u.as_str(),
+                } => &**u,
                 Value::Quantity { base, .. } => base.as_str(),
                 _ => "",
             };
@@ -2138,6 +2198,7 @@ fn apply_scalar_inner(
                         value: seconds,
                         base: "s".to_string(),
                         written: None,
+                        glued: false,
                     }
                 }
                 _ => Value::Null,
@@ -2157,7 +2218,8 @@ fn apply_scalar_inner(
                 Value::Quantity {
                     value,
                     base,
-                    written: Some((wv, wu)),
+                    written: Some((wv, wu.into())),
+                    glued: false,
                 }
             }
             _ => topic
@@ -2269,6 +2331,21 @@ fn apply_scalar_inner(
         // naming the ones this build reads.
         "bibref" => bibref_scalar(call, topic.clone()),
 
+        _ => quantity_scalars(call, topic, text, scale),
+    }
+}
+
+/// The quantity commands: the unit-text parser, the conversion, the
+/// unit, the magnitude, the prefix scale, the dimension, and the
+/// rounding of a quantity. `apply_scalar`'s arms; any other name
+/// goes on to [`numeric_scalars`].
+fn quantity_scalars(
+    call: &FnCall,
+    topic: Value,
+    text: &str,
+    scale: &dyn Fn(&str) -> Option<(f64, String)>,
+) -> Vec<Value> {
+    match call.name.as_str() {
         // `quantity` — the unit-text parser, defined via the unital
         // reading: `5km` / `0.2 kW` to a quantity, a quantity
         // passing through, no reading null. The untyped substrate's
@@ -2280,7 +2357,8 @@ fn apply_scalar_inner(
                 .map(|(value, base, wv, wu)| Value::Quantity {
                     value,
                     base,
-                    written: Some((wv, wu)),
+                    written: Some((wv, wu.into())),
+                    glued: false,
                 })
                 .unwrap_or(Value::Null),
             _ => Value::Null,
@@ -2305,8 +2383,10 @@ fn apply_scalar_inner(
             // the written unit in its canonical spelling, as the
             // display prints it (5_кг and 5_kΩ answer kg and kohm)
             Some(Value::Quantity { base, written, .. }) => Value::Str(
-                crate::value::quantity::canonical_unit(&written.map_or(base, |(_, u)| u))
-                    .replace(' ', ""),
+                crate::value::quantity::canonical_unit(
+                    &written.map_or(base, |(_, u)| u.into_string()),
+                )
+                .replace(' ', ""),
             ),
             Some(_) => Value::Null,
             None if !arg_str(call, 0, "").is_empty() => match topic.numeric() {
@@ -2316,7 +2396,8 @@ fn apply_scalar_inner(
                         Some((factor, base)) => Value::Quantity {
                             value: crate::value::quantity::scale_by(n, factor),
                             base,
-                            written: Some((n, target)),
+                            written: Some((n, target.into())),
+                            glued: false,
                         },
                         None => Value::Null,
                     }
@@ -2406,6 +2487,16 @@ fn apply_scalar_inner(
         "round" | "floor" | "ceil" if matches!(topic, Value::Quantity { .. }) => {
             round_quantity(topic, call, scale)
         }
+        _ => numeric_scalars(call, topic, text),
+    }
+}
+
+/// The numeric scalars: rounding, sign, the factorial and the
+/// combinatorial ones, the logarithms and powers, the association
+/// measures. `apply_scalar`'s arms; any other name goes on to
+/// [`other_scalars`].
+fn numeric_scalars(call: &FnCall, topic: Value, text: &str) -> Vec<Value> {
+    match call.name.as_str() {
         // Bare `round` reads to an integer; `round(d)` keeps `d`
         // decimal places and stays a float (`round(0)` included —
         // the argument form always answers in the topic's float
@@ -2431,10 +2522,12 @@ fn apply_scalar_inner(
                 value,
                 base,
                 written,
+                ..
             } => Value::Quantity {
                 value: value.abs(),
                 base,
                 written: written.map(|(v, u)| (v.abs(), u)),
+                glued: false,
             },
             other => numeric_or_same(other, |n| Value::Float(n.abs())),
         }],
@@ -2636,6 +2729,15 @@ fn apply_scalar_inner(
             };
             vec![Value::Str(out.into_owned())]
         }
+        _ => other_scalars(call, topic),
+    }
+}
+
+/// What is left of the scalar commands: the default, the
+/// serializations of one value, the link, and the name that has no
+/// arm. `apply_scalar`'s last arms.
+fn other_scalars(call: &FnCall, topic: Value) -> Vec<Value> {
+    match call.name.as_str() {
         // `default(v)` — replace a null topic with `v` (pandas'
         // fillna, jq's `//`); non-null topics pass through.
         "default" => vec![match topic {
@@ -2733,6 +2835,15 @@ fn substr_scalar(call: &FnCall, text: &str) -> Vec<Value> {
             return vec![Value::Null];
         }
     };
+    // A range that ends at 0 holds nothing: the text before the
+    // first character (the user's ruling of 2026-11-27: "OK, return
+    // empty text instead of refusing", for a place that opens its
+    // block, `substr(..($.at))` with `at` 0). 0 as a position or as a
+    // start is still no position.
+    let a_range = matches!(call.args.first(), Some(Arg::Range(..)));
+    if a_range && b == Some(0) && a != Some(0) {
+        return vec![Value::Str(String::new())];
+    }
     if a == Some(0) || b == Some(0) {
         crate::value::ambient::record_refusal(
             "substr(0): positions are 1-based — 1 is the first \
@@ -2883,7 +2994,8 @@ fn duration_units(call: &FnCall, topic: Value) -> Vec<Value> {
             .map(|n| Value::Quantity {
                 value: n * unit,
                 base: "s".to_string(),
-                written: Some((n, written.to_string())),
+                written: Some((n, written.to_string().into())),
+                glued: false,
             })
             .unwrap_or(Value::Null),
     ]
@@ -2943,7 +3055,8 @@ fn lift_quantity(topic: Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) ->
                 Value::Quantity {
                     value,
                     base,
-                    written: Some((wv, wu)),
+                    written: Some((wv, wu.into())),
+                    glued: false,
                 }
             })
         }
@@ -2970,7 +3083,8 @@ fn convert_scalar(
         return vec![Value::Quantity {
             value: n,
             base,
-            written: Some((crate::value::quantity::unscale_by(n, factor), target)),
+            written: Some((crate::value::quantity::unscale_by(n, factor), target.into())),
+            glued: false,
         }];
     }
     let Some(topic) = lift_quantity(topic, scale) else {
@@ -2986,7 +3100,8 @@ fn convert_scalar(
             Value::Quantity { value, base, .. } => Value::Quantity {
                 value,
                 base: base.clone(),
-                written: Some((value, base)),
+                written: Some((value, base.into())),
+                glued: false,
             },
             _ => Value::Null,
         }];
@@ -2996,7 +3111,11 @@ fn convert_scalar(
             Some((factor, tbase)) if &tbase == base => Value::Quantity {
                 value: *value,
                 base: base.clone(),
-                written: Some((crate::value::quantity::unscale_by(*value, factor), target)),
+                written: Some((
+                    crate::value::quantity::unscale_by(*value, factor),
+                    target.into(),
+                )),
+                glued: false,
             },
             // A unit of another dimension: refused (ruling
             // 2026-11-10; spec: Physical Quantities, the conversion
@@ -3020,6 +3139,13 @@ fn convert_scalar(
                         ": two currencies have no fixed rate; state one, as in \
                          exchange(%({a} = 1.08_{b}); {b})"
                     ),
+                    // a calendar offset into a span's unit: the
+                    // pointer at the year that is a span
+                    _ if base == crate::value::quantity::CALENDAR_BASE && tbase == "s" => {
+                        ": a calendar offset has no length in days; the year as a span, \
+                         365.25 days, is 'yr'"
+                            .to_string()
+                    }
                     _ => String::new(),
                 };
                 crate::record_refusal(format!(
@@ -3046,11 +3172,14 @@ fn round_quantity(
         value,
         base,
         written,
+        ..
     } = &topic
     else {
         unreachable!()
     };
-    let (wv, wu) = written.clone().unwrap_or_else(|| (*value, base.clone()));
+    let (wv, wu) = written
+        .clone()
+        .unwrap_or_else(|| (*value, base.clone().into()));
     let rounded = match call.name.as_str() {
         "round" => match round_digits(call) {
             Some(d) => round_to(wv, d),
@@ -3064,6 +3193,7 @@ fn round_quantity(
         value: crate::value::quantity::scale_by(rounded, factor),
         base: base.clone(),
         written: Some((rounded, wu)),
+        glued: false,
     }]
 }
 
@@ -3165,10 +3295,12 @@ fn negated_quantity(v: Value) -> Value {
             value,
             base,
             written,
+            ..
         } => Value::Quantity {
             value: -value,
             base,
             written: written.map(|(v, u)| (-v, u)),
+            glued: false,
         },
         other => other,
     }
@@ -3345,10 +3477,17 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         }
     }
     match call.name.as_str() {
-        // What `run_for_rendering` leaves where a closing `@| csv` /
-        // `@| pretty` stood: the rows themselves, for the tool to
-        // tabulate. Not a name a query can write.
-        ROWS_FOR_RENDERING => input,
+        // A closing `@| csv` / `@| pretty` a tool draws: the rows
+        // themselves, as the command reads them (a table and a
+        // library value opened into their rows above), for the tool
+        // to tabulate; and the digits `pretty` was asked for, read
+        // where an expression writes them.
+        "csv" | "pretty" if drawn_by_the_tool(call) => {
+            if call.name == "pretty" {
+                crate::value::ambient::note_closing_precision(pretty_precision(call));
+            }
+            input
+        }
         // The stream as a table, read by rows or by columns, or
         // reshaped (spec: Command Libraries, "A library value";
         // the reshapes): one library value reads as itself, a
@@ -3518,6 +3657,54 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
                 }
                 _ => vec![of_row(&input)],
             }
+        }
+        // A numeric reducer reads what its values write and leaves
+        // out what writes nothing it can read; it says how many it
+        // left (NOT_NUMERIC; spec: the numeric coercion's consumers,
+        // "A numeric command that left a text out as no number says
+        // so when the run ends"). A null is no value and is not
+        // counted; `mean` over 10, "unknown", 9 answered 9.5 with no
+        // word.
+        //
+        // What is left out is whatever the reducer cannot read, of
+        // any kind (lang's finding of 2026-11-29: `@| mean` over
+        // threads that hold records answered null with no word,
+        // where a text was told and a list refused): a record, a
+        // table, a period; and an instant under every reducer but
+        // `min` and `max`, which order instants and give the
+        // earliest and the latest. A list is another line's matter
+        // (LISTS_SKIPPED).
+        "sum" | "prod" | "min" | "max" | "mean" | "median" | "percentile" | "std" | "var"
+            if {
+                let orders = matches!(call.name.as_str(), "min" | "max");
+                let read = |v: &Value| -> bool {
+                    if orders {
+                        return has_reading(v, scale);
+                    }
+                    v.numeric().is_some()
+                        || v.durational_reading().is_some()
+                        || match v {
+                            Value::Str(s) => {
+                                crate::value::quantity::parse_unit_text_with(s, scale).is_some()
+                            }
+                            Value::Quantity { .. } => true,
+                            _ => false,
+                        }
+                };
+                for v in input
+                    .iter()
+                    .filter(|v| !matches!(v, Value::Null | Value::List(_)) && !read(v))
+                {
+                    crate::value::ambient::record_left_out(
+                        &call.name,
+                        "numbers and quantities",
+                        || shown(v),
+                    );
+                }
+                false
+            } =>
+        {
+            unreachable!("the guard only tallies")
         }
         "sum" => vec![sum(&input, scale)],
         "prod" => vec![product(&input, scale)],
@@ -3783,9 +3970,10 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         // are one combination and one value, so a group counts
         // them together. `pairs` and `triples` are n = 2 and 3.
         // The adjacent n-windows of the stream, in stream order,
-        // full windows only (`window(n)` keeps the partial ones at
-        // the start); each a list. What is tokenized is chosen
-        // upstream: `//token<word>::lower @| bigrams`.
+        // full windows only (a windowed push, `| .w@[-1..0](…)`,
+        // reads the partial ones at the start); each a list. What
+        // is tokenized is chosen upstream: `//token<word>::lower @|
+        // bigrams`.
         "ngrams" | "bigrams" | "trigrams" => {
             let n = match call.name.as_str() {
                 "bigrams" => 2,
@@ -4198,7 +4386,12 @@ fn quantital_fold(input: &[Value], scale: Scale) -> QuantFold {
                 value,
                 base,
                 written,
-            } => (*value, base.clone(), written.clone()),
+                ..
+            } => (
+                *value,
+                base.clone(),
+                written.clone().map(|(m, u)| (m, u.into_string())),
+            ),
             // unit text, else span text (a span in seconds), else
             // numeric text as a bare number; any other text is
             // missing, as a null and a bool are
@@ -4313,7 +4506,8 @@ fn quantital_result(value: f64, base: String, unit: Option<(f64, String)>) -> Va
     Value::Quantity {
         value,
         base,
-        written: unit.map(|(f, u)| (crate::value::quantity::unscale_by(value, f), u)),
+        written: unit.map(|(f, u)| (crate::value::quantity::unscale_by(value, f), u.into())),
+        glued: false,
     }
 }
 
@@ -4492,6 +4686,7 @@ fn product(input: &[Value], scale: Scale) -> Value {
                 value,
                 base,
                 written,
+                ..
             },
         ] => {
             let factor: f64 = input
@@ -4503,6 +4698,7 @@ fn product(input: &[Value], scale: Scale) -> Value {
                 value: value * factor,
                 base: base.clone(),
                 written: written.as_ref().map(|(m, u)| (m * factor, u.clone())),
+                glued: false,
             };
         }
         // two quantities and more: the factors folded by the
@@ -4893,7 +5089,8 @@ pub(crate) fn power(text: &str, locale: crate::value::number::Decimal) -> Option
         |(value, base, wv, wu)| Value::Quantity {
             value,
             base,
-            written: Some((wv, wu)),
+            written: Some((wv, wu.into())),
+            glued: false,
         },
     )
 }
@@ -5157,6 +5354,15 @@ fn correlate(call: &FnCall, topic: Value) -> Result<Value, String> {
     let appended: Vec<usize> = (u.index..u.width()).collect();
     let mut rows: Vec<Vec<Value>> = Vec::with_capacity(t.n_rows());
     let (mut matched, mut unmatched) = (0usize, 0usize);
+    // The keys that matched nothing because no label is of their
+    // dimension (UNLIKE_DIMENSIONS; the user's ruling of 2026-11-28:
+    // "agreed"): a quantity beside labels of another dimension or
+    // bare numbers, a bare number beside quantities. Such a key
+    // matches no label whatever the magnitudes, the rows answered
+    // null (or were left out under `--inner`), and nothing was said.
+    // What the labels read as is asked of the index once.
+    let kinds = labels.kinds();
+    let mut unlike: (usize, Option<[String; 4]>) = (0, None);
     for i in 0..t.n_rows() {
         let left: Vec<Value> = (0..t.width()).map(|j| t.cell(i, j)).collect();
         let key = t.cell(i, key_col);
@@ -5173,6 +5379,22 @@ fn correlate(call: &FnCall, topic: Value) -> Result<Value, String> {
         };
         if hits.is_empty() {
             unmatched += 1;
+            if !matches!(key, Value::Null)
+                && let Some((of_key, of_labels)) = labels.unlike_of(&kinds, &key)
+            {
+                unlike.0 += 1;
+                if unlike.1.is_none() {
+                    // (as the tables print them: where the two key
+                    // columns were brought to text to meet, above, a
+                    // quantity's or a number's text is shown bare)
+                    let shown = |v: &Value| match v {
+                        Value::Str(s) => s.clone(),
+                        other => other.to_quarb(),
+                    };
+                    let label = labels.first_of(&of_labels).map(shown).unwrap_or_default();
+                    unlike.1 = Some([shown(&key), label, of_key, of_labels]);
+                }
+            }
             if !inner {
                 let mut row = left;
                 row.extend(appended.iter().map(|_| Value::Null));
@@ -5193,6 +5415,14 @@ fn correlate(call: &FnCall, topic: Value) -> Result<Value, String> {
             row.extend(appended.iter().map(|&j| u.cell(r, j)));
             rows.push(row);
         }
+    }
+    // (told once for the command as written, by its key)
+    if let (count, Some(first)) = unlike {
+        let written = match &on {
+            Some(name) => format!("correlate(--on=:{name})"),
+            None => "correlate".to_string(),
+        };
+        crate::value::ambient::record_unlike_keys(&written, count, first);
     }
     let site = t.name.clone().unwrap_or_else(|| "the table".to_string());
     let mut msg = format!(
@@ -5645,7 +5875,8 @@ pub(crate) fn clean_text(
         return Value::Quantity {
             value: crate::value::quantity::scale_by(n, factor),
             base,
-            written: Some((n, "%".to_string())),
+            written: Some((n, "%".into())),
+            glued: false,
         };
     }
     // a power as written, `6.02 × 10^23`, `10^-3`
@@ -5688,7 +5919,8 @@ pub(crate) fn clean_text(
         return Value::Quantity {
             value,
             base,
-            written: Some((wv, wu)),
+            written: Some((wv, wu.into())),
+            glued: false,
         };
     }
     Value::Str(t)
@@ -6550,11 +6782,17 @@ fn extreme(input: Vec<Value>, want: std::cmp::Ordering, scale: Scale) -> Vec<Val
     }
     // NaN is never an extreme: it orders after every other number
     // and a stream's least or greatest is a number.
+    // (`min` and `max` are numeric commands: they read what a text
+    // writes, as `sum` does, where the commands that order by the
+    // one key take a text as a text; spec: the numeric coercion's
+    // consumers. So the values are compared as read, whatever the
+    // command around them asked of its keys.)
+    let read = Some(crate::value::KeyReading::Auto);
     match input
         .into_iter()
         .filter(|v| has_reading(v, scale) && !is_nan(v))
         .reduce(|a, b| {
-            if a.compare_with(&b, scale) == want {
+            if crate::value::with_key_reading(read, || a.compare_with(&b, scale)) == want {
                 a
             } else {
                 b
@@ -6724,6 +6962,11 @@ fn exported(input: Vec<Value>) -> Vec<Value> {
 /// a table's one word per column, in header order.
 pub(crate) fn type_of(v: &Value) -> Value {
     match v {
+        // A structured projector shaped as a table answers the
+        // shape's word, as one shaped as a list or a record does
+        // (spec: Quarqs, "`type` answers the shape's word for it");
+        // a table of data answers its columns' types.
+        Value::Table(_) if v.holds_projector() => Value::Str("table".into()),
         Value::Table(t) => t.types_value(),
         Value::Null => Value::Str("null".into()),
         Value::Bool(_) => Value::Str("bool".into()),
@@ -7282,6 +7525,15 @@ pub(crate) fn concat(mode: ConcatMode, left: Value, right: Value) -> Result<Valu
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
     }
+    // a glued literal on the left is the text it was written as
+    // (spec: Glued literals, "where a text is asked for, by a pattern
+    // operator, by the concatenation or by a command that takes
+    // texts, `2h` gives `2h`"): `2h ++ "x"` is `2hx`, as it was while
+    // the bare word was a text
+    let left = match left {
+        Value::Quantity { glued: true, .. } => Value::Str(left.to_string()),
+        other => other,
+    };
     match (mode, left) {
         (ConcatMode::Item, Value::List(l)) => {
             let mut out = l.to_vec();
@@ -8259,6 +8511,9 @@ pub(crate) fn table_command_shaped(
                 .into(),
         );
     }
+    // over records a cast is the key's declaration: the cells are
+    // read by it ([`declare_fields`])
+    let v = declare_fields(v, &casts);
     // `--null=@(…)` and `--locale="de"` on a table: a text cell that
     // is a null word is null, one that reads as a number under the
     // locale is that number; the columns retype (the document-tables
@@ -8585,6 +8840,72 @@ fn header_items(
     Ok(out)
 }
 
+/// A header's or `--cast`'s declarations, set on the records a table
+/// is about to be read from: a key no record declares takes the
+/// declaration, and its cells are then read by it, as the cells of a
+/// key declared in the record are (`%(isbn<text> = …)`). The table
+/// was read first and the column cast after: an undeclared column is
+/// read by what its cells look like, so a text of digits was a
+/// number before the declaration saw it, and `<text>` gave the
+/// number's text back, `"0140449132"` as `"140449132"`, `"12.00"` as
+/// `"12.0"`. A key some record declares is left to that record: what
+/// the two declarations make of each other is told where it was.
+fn declare_fields(v: Value, declared: &[(String, crate::value::ColumnType)]) -> Value {
+    if declared.is_empty() {
+        return v;
+    }
+    let declare = |mut record: crate::value::Record,
+                   names: &[&(String, crate::value::ColumnType)]| {
+        let keys: Vec<String> = record.iter().map(|(k, _)| k.clone()).collect();
+        for (i, k) in keys.iter().enumerate() {
+            if let Some((_, ty)) = names.iter().find(|(name, _)| name == k) {
+                record.declare(i, Some(ty.clone()));
+            }
+        }
+        record
+    };
+    let declares = |record: &crate::value::Record, name: &str| {
+        record
+            .iter()
+            .enumerate()
+            .any(|(i, (k, _))| k == name && record.declaration(i).is_some())
+    };
+    match v {
+        Value::List(items)
+            if !items.is_empty() && items.iter().all(|i| matches!(i, Value::Record(_))) =>
+        {
+            let names: Vec<&(String, crate::value::ColumnType)> = declared
+                .iter()
+                .filter(|(name, _)| {
+                    !items
+                        .iter()
+                        .any(|i| matches!(i, Value::Record(r) if declares(r, name)))
+                })
+                .collect();
+            if names.is_empty() {
+                return Value::List(items);
+            }
+            Value::list(
+                items
+                    .iter()
+                    .map(|i| match i {
+                        Value::Record(r) => Value::Record(declare(r.clone(), &names)),
+                        other => other.clone(),
+                    })
+                    .collect(),
+            )
+        }
+        Value::Record(r) => {
+            let names: Vec<&(String, crate::value::ColumnType)> = declared
+                .iter()
+                .filter(|(name, _)| !declares(&r, name))
+                .collect();
+            Value::Record(declare(r, &names))
+        }
+        other => other,
+    }
+}
+
 /// `#(--header=@(:a<int>; :b<text>))` (spec: The Table, draft 166):
 /// the header of projectors. Over a flat list the keys name the
 /// columns (their count the width) and a declared column is cast to
@@ -8607,7 +8928,7 @@ fn typed_table(
             declared
                 .iter()
                 .map(|(k, t)| match t {
-                    Some(t) => format!(":{k}<{}>", t.word()),
+                    Some(t) => format!(":{k}<{}>", t.trait_word()),
                     None => format!(":{k}"),
                 })
                 .collect::<Vec<_>>()
@@ -8643,9 +8964,26 @@ fn typed_table(
         // a table, or what reads as one: the named columns, in the
         // header's order, cast as declared (`t:#(h...)`)
         Value::Table(_) | Value::Foreign(_) | Value::List(_) | Value::Record(_) => {
-            let t = match table_reading(v)? {
-                Value::Table(t) => t,
-                other => return Err(wrap(format!("{} is no table", kind_of(&other)))),
+            // over records the header's declarations are the keys':
+            // the cells are read by them
+            let typed: Vec<(String, ColumnType)> = declared
+                .iter()
+                .filter_map(|(k, ty)| ty.clone().map(|ty| (k.clone(), ty)))
+                .collect();
+            let t = match table_reading(declare_fields(v, &typed)) {
+                Ok(Value::Table(t)) => t,
+                Ok(other) => return Err(wrap(format!("{} is no table", kind_of(&other)))),
+                // a cell that does not cast to the header's
+                // declaration is the header's refusal, as it was
+                // when the cast came after the read
+                Err(e)
+                    if !typed.is_empty()
+                        && e.starts_with("column '")
+                        && e.contains("' is declared ") =>
+                {
+                    return Err(wrap(e));
+                }
+                Err(e) => return Err(e),
             };
             let names: Vec<String> = match &t.header {
                 Some(h) => h.clone(),
@@ -10803,6 +11141,7 @@ mod tests {
                 value: 30.0 * 86400.0,
                 base: "s".into(),
                 written: Some((30.0, "d".into())),
+                glued: false,
             }]
         );
     }
@@ -11021,7 +11360,8 @@ mod tests {
         let q = |value: f64, written: Option<(f64, &str)>| Value::Quantity {
             value,
             base: "m^2*kg/s^3".into(),
-            written: written.map(|(m, u)| (m, u.to_string())),
+            written: written.map(|(m, u)| (m, u.into())),
+            glued: false,
         };
         // Same written unit: the total keeps it.
         let watts = vec![q(142.5, Some((142.5, "W"))), q(290.0, Some((290.0, "W")))];
@@ -11044,6 +11384,7 @@ mod tests {
                 value: 2000.0,
                 base: "m".into(),
                 written: Some((2.0, "km".into())),
+                glued: false,
             },
         ];
         for f in ["sum", "mean", "median", "min", "max", "std"] {
@@ -11118,7 +11459,8 @@ mod tests {
     fn compare_is_a_total_order() {
         // The old pairwise fallbacks cycled (10 < "1z" < "9" < 10);
         // the canonical key sorts the same triple deterministically:
-        // the magnitude line first, readingless text after.
+        // the magnitude line first, text after, and a text is a text
+        // whatever it writes (ruling 2026-11-29), `"9"` among them.
         assert_eq!(
             agg(
                 "sort",
@@ -11129,13 +11471,12 @@ mod tests {
                 ]
             ),
             vec![
-                Value::Str("9".into()),
                 Value::Int(10),
-                Value::Str("1z".into())
+                Value::Str("1z".into()),
+                Value::Str("9".into())
             ]
         );
-        // Rank order: null, booleans, the line (readings included),
-        // then text.
+        // Rank order: null, booleans, the line, then text.
         assert_eq!(
             agg(
                 "sort",
@@ -11151,7 +11492,7 @@ mod tests {
                 Value::Null,
                 Value::Bool(true),
                 Value::Int(5),
-                Value::Str("2h".into()), // 7200 s on the line
+                Value::Str("2h".into()), // a text, before "b"
                 Value::Str("b".into()),
             ]
         );
@@ -11167,7 +11508,14 @@ mod tests {
             Value::Str("10 zorkmid".into()),
             Value::Str("5 zorkmid".into()),
         );
-        assert_eq!(a.compare_with(&b, &custom), Ordering::Greater);
+        // (read as what they write, the reading `--as=auto` asks for:
+        // by themselves two texts compare as texts)
+        let read = Some(crate::value::KeyReading::Auto);
+        assert_eq!(
+            crate::value::with_key_reading(read, || a.compare_with(&b, &custom)),
+            Ordering::Greater
+        );
+        assert_eq!(a.compare_with(&b, &custom), Ordering::Less);
         // without the resolver a spaced unknown unit is text, and the
         // two compare as text
         assert_eq!(
@@ -11181,7 +11529,8 @@ mod tests {
         let q = |value: f64, written: Option<(f64, &str)>| Value::Quantity {
             value,
             base: "b".into(),
-            written: written.map(|(v, u)| (v, u.to_string())),
+            written: written.map(|(v, u)| (v, u.into())),
+            glued: false,
         };
         // A typed quantity engages the fold; unit text lifts, as in
         // ± arithmetic — and the shared written unit survives.
@@ -11537,6 +11886,7 @@ mod tests {
                     value: 4.0,
                     base: "m".into(),
                     written: None,
+                    glued: false,
                 }
             ),
             vec![Value::Null]
@@ -11797,6 +12147,7 @@ mod tests {
             value: 3.14159,
             base: "m".into(),
             written: Some((3.14159, "m".into())),
+            glued: false,
         };
         assert_eq!(
             sc_args("round", d(2), q),
@@ -11804,6 +12155,7 @@ mod tests {
                 value: 3.14,
                 base: "m".into(),
                 written: Some((3.14, "m".into())),
+                glued: false,
             }]
         );
     }
@@ -11857,6 +12209,7 @@ mod tests {
             value: 5700.0,
             base: "m".into(),
             written: Some((5.7, "km".into())),
+            glued: false,
         };
         assert_eq!(
             sc("round", q.clone()),
@@ -11864,6 +12217,7 @@ mod tests {
                 value: 6000.0,
                 base: "m".into(),
                 written: Some((6.0, "km".into())),
+                glued: false,
             }]
         );
         assert_eq!(
@@ -11872,6 +12226,7 @@ mod tests {
                 value: 5000.0,
                 base: "m".into(),
                 written: Some((5.0, "km".into())),
+                glued: false,
             }]
         );
         assert_eq!(
@@ -11880,6 +12235,7 @@ mod tests {
                 value: 6000.0,
                 base: "m".into(),
                 written: Some((6.0, "km".into())),
+                glued: false,
             }]
         );
     }
@@ -11891,6 +12247,7 @@ mod tests {
             value: -5000.0,
             base: "m".into(),
             written: Some((-5.0, "km".into())),
+            glued: false,
         };
         assert_eq!(
             sc("abs", q),
@@ -11898,6 +12255,7 @@ mod tests {
                 value: 5000.0,
                 base: "m".into(),
                 written: Some((5.0, "km".into())),
+                glued: false,
             }]
         );
     }
@@ -11919,11 +12277,13 @@ mod tests {
             value: 5000.0,
             base: "m".into(),
             written: Some((5.0, "km".into())),
+            glued: false,
         };
         let minus_q = Value::Quantity {
             value: -5000.0,
             base: "m".into(),
             written: Some((-5.0, "km".into())),
+            glued: false,
         };
         assert_eq!(sc("neg", q.clone()), vec![minus_q.clone()]);
         // the operator answers the same (it answered null)
@@ -12096,6 +12456,7 @@ mod tests {
             value: v * 1000.0,
             base: "m".into(),
             written: Some((v, "km".into())),
+            glued: false,
         };
         assert_eq!(agg("prod", vec![km(2.0), Value::Int(3)]), vec![km(6.0)]);
         // two quantities multiply with their units, as `*` does (the

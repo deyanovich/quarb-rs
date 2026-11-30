@@ -121,7 +121,7 @@ fn a_parameter_reaches_a_value_index() {
 fn a_templates_regulae_are_its_own_in_every_position() {
     let d = fixture("hygiene");
     // the fold's selector is renamed with the push it names: it was
-    // "no push '.g' before this point"
+    // "no push '.g' in the query"
     assert_eq!(
         ok(
             &d,
@@ -971,7 +971,7 @@ fn parallel_legs_stay_two_edges() {
     }
 }
 
-/// `&$.f!` and `&$.f#` apply the held quarq on the capsa as it stood
+/// `&$.f!` and `&$.f!!` apply the held quarq on the capsa as it stood
 /// before the push (spec: Quarqs, the held quarq's appliers), through
 /// every command of the body, and the body sees a regula it pushed
 /// itself (ruling 2026-11-10; the review, pipeline F3 and F4). The
@@ -991,7 +991,7 @@ fn a_held_quarq_applies_on_the_capsa_before_its_push() {
     assert_eq!(held("$_ * $.k", "7", "!"), "14");
     // a command before the read (it read the applying capsa: 21, 15)
     assert_eq!(held("abs | $_ * $.k", "7", "!"), "14");
-    assert_eq!(held("abs | $_ * $.k", "7", "#"), "10");
+    assert_eq!(held("abs | $_ * $.k", "7", "!!"), "10");
     assert_eq!(held("$_ @| sum | $_ * $.k", "7", "!"), "14");
     // the commands that read the register whole (3, and both regulae)
     assert_eq!(held("default($.k)", "null", "!"), "2");
@@ -1011,17 +1011,17 @@ fn a_held_quarq_applies_on_the_capsa_before_its_push() {
     // applying position, so the tags answered nulls) ...
     let q = |query: &str| ok(&d, &[query, "books.json"]);
     assert_eq!(
-        q("/books/* | .f(q(/tags/*)) | &$.f# | ::"),
+        q("/books/* | .f(q(/tags/*)) | &$.f!! | ::"),
         "war\ngods\nsea\ngods\ncourt"
     );
     // ... and one that does not walk returns to where it applied
     assert_eq!(
-        q("/books/*[1] | .f(q(::t | upper)) | /tags/* | &$.f# | %(v = $_; at = $$_)"),
+        q("/books/*[1] | .f(q(::t | upper)) | /tags/* | &$.f!! | %(v = $_; at = $$_)"),
         "%(v = \"ILIAD\"; at = /books/1/tags/1)\n%(v = \"ILIAD\"; at = /books/1/tags/2)"
     );
     // a push that stood on no node photographs no position (the root
     // was read off it)
-    assert_eq!(q("/books/* | ::t @| count | .f(q($$_)) | &$.f#"), "null");
+    assert_eq!(q("/books/* | ::t @| count | .f(q($$_)) | &$.f!!"), "null");
 }
 
 /// A spliced body runs as if written in place (ruling 2026-11-10):
@@ -1434,6 +1434,13 @@ fn a_models_wrong_query_is_refused() {
         (
             "index /towns/*[::code;\n",
             "the query '/towns/*[' is refused",
+        ),
+        // a reference's target, a path over the source: it was
+        // refused when a query first walked the reference, and the
+        // model loaded in silence for every other query
+        (
+            "ref /legs/*::a --> /towns/((;\n",
+            "ref /legs/*::a --> /towns/((: the target '/towns/((' is refused: parse error",
         ),
     ] {
         let (success, out, err) = with(model, "/towns/* @| count");
@@ -2147,12 +2154,17 @@ fn a_levelled_column_is_named_by_its_path_in_the_options() {
         e.contains("--index names column 'bar:C'") && e.contains("its columns: bar:A, bar:B, baz"),
         "{e}"
     );
-    // outside the options a trait on a field of a field is a trait
-    // on a value, as before
-    let e = refused(&d, &["= %(a = %(b = 5)) | :a:b<int>"]);
+    // outside the options a type on a field of a field is the type
+    // on a read (ruling 2026-11-29, "A type stands on a read in the
+    // same way"): the value cast, null and told where it does not
+    // read. It was refused as a trait on a value.
+    assert_eq!(ok(&d, &["= %(a = %(b = 5)) | :a:b<int>"]), "5");
+    let (success, out, err) = qua(&d, &[r#"= %(a = %(b = "x")) | :a:b<int>"#]);
+    assert!(success, "{err}");
+    assert_eq!(out, "null");
     assert!(
-        e.contains("declares a field, and stands where a value does"),
-        "{e}"
+        err.contains("warning NOT_OF_TYPE (:a:b<int>): '<int>' reads a value as int"),
+        "{err}"
     );
 }
 
@@ -2343,13 +2355,16 @@ fn five_rows_of_the_pipeline_review() {
 
     // F16: a projector is the simplest quarq, and the two appliers
     // read one held as the bare sigil does (both refused "the regula
-    // holds a projector"): `!` on the applying cursor, `#` on the
+    // holds a projector"): `!` on the applying cursor, `!!` on the
     // node the push stood at
     assert_eq!(on(r"/books/2 | .f(q(::title)) | \ | /1 | &$.f"), "Iliad");
     assert_eq!(on(r"/books/2 | .f(q(::title)) | \ | /1 | &$.f!"), "Iliad");
-    assert_eq!(on(r"/books/2 | .f(q(::title)) | \ | /1 | &$.f#"), "Odyssey");
     assert_eq!(
-        on(r"/books/2 | .f(q(%(::title; ::price))) | \ | /1 | &$.f#"),
+        on(r"/books/2 | .f(q(::title)) | \ | /1 | &$.f!!"),
+        "Odyssey"
+    );
+    assert_eq!(
+        on(r"/books/2 | .f(q(%(::title; ::price))) | \ | /1 | &$.f!!"),
         r#"%(title = "Odyssey"; price = 15)"#
     );
     let e = refused(&d, &["/books/*[1] | .f(5) | &$.f!", "two.json"]);
@@ -2428,7 +2443,7 @@ fn an_expansion_the_fill_does_not_reach_is_refused() {
     assert_eq!(ok(&d, &["= 2 | q($_ + ${$_}) | :unq"]), "$_ + 2");
 }
 
-/// The review's pipeline F14: the iteration pipe ran its command in
+/// The review's pipeline F14: the map pipe ran its command in
 /// navigation mode, where a bare projection over a null topic reads
 /// the node, so `@(null; 1) $| ::title` answered the title twice
 /// where `map(::title)` answers null for the null. Each item is its

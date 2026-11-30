@@ -49,7 +49,7 @@ fn the_bare_target_names_a_root_level_container_of_the_source() {
 #[test]
 fn a_declared_container_still_wins_the_name() {
     let a = shelf(
-        "node /authors/writer: /books/*::author | unique;\nref /books/*::author --> authors;",
+        "node /authors/writer: /books/*::author @| unique;\nref /books/*::author --> authors;",
     );
     a.check().unwrap();
     assert_eq!(values(&a, "/books/1->writer"), ["writer"]);

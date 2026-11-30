@@ -549,6 +549,27 @@ pub enum Confidence {
     Exact,
 }
 
+/// Why a text did not graft on demand ([`AstAdapter::graft_text`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum GraftRefusal {
+    /// The text is not written in the notation asked of it (spec:
+    /// Grafting): the command answers null, as a null topic does,
+    /// and the run tells NOT_IN_NOTATION. The notation as the
+    /// operand names it, or as the leaf declares it where none was
+    /// named, and the text.
+    NotWritten { notation: String, text: String },
+    /// Anything else, in the words of the query's refusal: an operand
+    /// that names no notation, a reading that reads no lone text, a
+    /// text that declares nothing where nothing was named.
+    Refused(String),
+}
+
+impl From<String> for GraftRefusal {
+    fn from(why: String) -> Self {
+        GraftRefusal::Refused(why)
+    }
+}
+
 /// The surface a source declares for a container
 /// ([`AstAdapter::surface`]): what its members have, all of it. Each
 /// side is declared or open on its own: a CSV declares its columns
@@ -566,6 +587,14 @@ pub struct Surface {
     /// table's declared keys and those that point at it), where the
     /// list is whole; `None` where it is open.
     pub labels: Option<Vec<String>>,
+    /// Of those labels, the ones an edge that leaves a member bears
+    /// (`->label`: a table's own keys), where the source says which
+    /// way each goes. A message lists a label by its arrows.
+    pub leaving: Vec<String>,
+    /// Of those labels, the ones an edge that reaches a member bears
+    /// (`<-label`: the keys that point at the table). A label may be
+    /// in both, a key of a table that points at the table itself.
+    pub reaching: Vec<String>,
 }
 
 impl Surface {
@@ -922,6 +951,21 @@ pub fn arena_estimate<A: AstAdapter + ?Sized>(
         },
     })
 }
+
+/// The metadata key under which a source's root answers the names
+/// its kinds bore in an earlier release: a record, each field an old
+/// name and its value the sentence to say of it, whole ("no node of a
+/// text reading is named 'dialogue': the drama speech is 'speech'
+/// since 0.75"). A field whose name stands in angle brackets,
+/// `<dangling>`, is a trait no node of the source wears any more.
+/// The engine reads it after a run and tells
+/// of a step that asks for such a name (KIND_RENAMED). Metadata, and
+/// no method of its own, because every wrapper hands a node's
+/// metadata on, and a plan or a name hook is not handed down by all
+/// of them (a `//name` from the root is walked by the engine without
+/// asking the source by name at all). To leave in 0.77 with the one
+/// reading that answers it.
+pub const KINDS_RENAMED: &str = "kinds-renamed";
 
 /// [`AstAdapter::select`]'s default, through the individual hooks:
 /// a child step by `children_named`; a descendant search by
@@ -1313,6 +1357,51 @@ pub trait AstAdapter {
         self.traits(node).iter().any(|t| t == name)
     }
 
+    /// The text of `node` where it is a text that the notation
+    /// `name` does not read (spec: Grafting): a leaf holding a text
+    /// that is not written in the notation the query names at a
+    /// step. The engine asks after [`has_trait`](Self::has_trait)
+    /// answered no, and only where a named step carries the
+    /// notation trait alone; it tells NOT_IN_NOTATION once for the
+    /// step, with the count of such texts and the first. `None` by
+    /// default, and for a node that holds no text, a name that is no
+    /// notation, and a leaf that is read in another notation.
+    fn not_in_notation(&self, _node: NodeId, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Graft the text a thread's node holds, on demand (spec:
+    /// Grafting, `graft` on a thread that stands on a node): a leaf
+    /// read as `notation`, or as its name and its bytes declare
+    /// where none is named, is grafted where it lies, and the answer
+    /// is the node itself, which holds the document from then on;
+    /// under a reading (`text:markdown`) or a property reading
+    /// (`json2`) the parsed document is a free root, as a text
+    /// topic's is. `None` where this adapter has no composing layer
+    /// or the node holds no text to read.
+    fn graft_node(
+        &self,
+        _node: NodeId,
+        _notation: Option<&str>,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
+        None
+    }
+
+    /// Graft a text property of `node` where a step names it under
+    /// a notation (spec: Grafting, "a cell of a row, named by its
+    /// column"): the parsed document's root, the same node each time
+    /// the same property is asked. `None` where this adapter has no
+    /// composing layer, or the node has no property of that name
+    /// that holds a text.
+    fn graft_property(
+        &self,
+        _node: NodeId,
+        _name: &str,
+        _notation: &str,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
+        None
+    }
+
     /// The default projection of `node` — bare `::`, adapter-specific
     /// (a filesystem adapter returns file content).
     fn default_value(&self, _node: NodeId) -> Option<Value> {
@@ -1642,12 +1731,29 @@ pub trait AstAdapter {
     /// says so for a member (a row), and a query that names what the
     /// surface lacks is warned. `None`, the default, is a source that
     /// declares nothing: a key absent from one JSON object is
-    /// ordinary data, and nothing is said. So is a node that is no
-    /// member (the table itself, a cell). A composite answers for
+    /// ordinary data, and the run is the judge
+    /// ([`judged_by_the_run`](Self::judged_by_the_run)). So is a
+    /// node that is no member (the table itself, a cell), of which
+    /// nothing is said. A composite answers for
     /// the adapter that owns the node and names the container from
     /// its own root ([`Surface::under`]).
     fn surface(&self, _node: NodeId) -> Option<Surface> {
         None
+    }
+    /// Whether a property `name` that `node` lacks, where no surface
+    /// answers for the node, is evidence for the run's verdict
+    /// (ruling 2026-11-25): a source that declares nothing is judged
+    /// by the run itself, and a name no node read under it has is
+    /// told of when the run ends. `true`, the default, is such a
+    /// source (a JSON document, a markup tree). A source that
+    /// declares its members' surfaces answers `false`: the nodes
+    /// there that are no members (a table, a cell) declare nothing
+    /// of their own, and what they lack is nobody's mistake. So does
+    /// a layer for a name it declares itself (a model's property,
+    /// absent outside its scope). A composite answers for the
+    /// adapter that owns the node.
+    fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
+        true
     }
     /// The columns of the rows `row_text` serves, asked for the
     /// source `node` belongs to (the one-pass typed build,
@@ -1881,6 +1987,28 @@ pub trait AstAdapter {
         probe::silently(|| self.parent(node).is_some() || self.name(node).is_some())
     }
 
+    /// The prose of a text between two positions, from the first up
+    /// to the second (the engine's own `text:span(START; END)`,
+    /// spec: The text library). A position is told by the node that
+    /// marks it, a token or a milestone, each standing for the place
+    /// just before the token it is or points at; where the node is a
+    /// block the place is the one its edge carried there, in
+    /// characters (`start_at`, `end_at`: a span's end under a reading
+    /// with no tokens), else the block's own start. With no `end`
+    /// the adapter finds it from the start alone, where it has a
+    /// rule for that. `None` where the adapter reads no text (the
+    /// default), where a node marks no position, and where the two
+    /// are not two positions of one text in their order.
+    fn prose_between(
+        &self,
+        _start: NodeId,
+        _start_at: Option<i64>,
+        _end: Option<NodeId>,
+        _end_at: Option<i64>,
+    ) -> Option<String> {
+        None
+    }
+
     /// The data provenance of `node` as a list — every source the
     /// substrate records for the datum, and how many it elides.
     /// The default is the singular answer as a one-entry list; an
@@ -1926,8 +2054,13 @@ pub trait AstAdapter {
     /// about itself when none is, and answer the parsed document's
     /// root, a free root with no parent in the arbor. `None` when
     /// this adapter has no composing layer to graft with; `Some(Err)`
-    /// names what did not parse or what the operand did not name.
-    fn graft_text(&self, _text: &str, _notation: Option<&str>) -> Option<Result<NodeId, String>> {
+    /// says whether the text is not written in the notation, which
+    /// answers null and is told, or what else refuses the query.
+    fn graft_text(
+        &self,
+        _text: &str,
+        _notation: Option<&str>,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
         None
     }
 
@@ -1983,7 +2116,7 @@ macro_rules! forward_ast_adapter {
             resolve_needs_label reverse_label tree_identities
             property_names resolves_references index_lookup
             index_referrers non_tree_nodes child_host children_named
-            answers_to has_trait default_value metadata
+            answers_to has_trait not_in_notation graft_node graft_property default_value metadata
             metadata_keys metadata_catalogue
             aliased_metadata links backlinks link_rows edge_rows backlink_rows
             link_rows_by backlink_rows_by backlinks_unsupported
@@ -1991,11 +2124,11 @@ macro_rules! forward_ast_adapter {
             resolve_fragment ref_property ref_label link_property
             document_by_ref reverse_resolve descendants_named
             descendants_where may_hold_below select select_plan estimate count
-            surface row_columns intrinsic row_text prefetch_properties
+            surface judged_by_the_run row_columns intrinsic row_text prefetch_properties
             prefetch_links prefetch_links_by whole_listings refresh link_property_names edge_weights acyclic_link quantifier_bound frontier_bound
             property_withheld withheld_properties nodes_withheld
             graph_bound graph_declarations graph_measure store_graph_measure
-            provenance has_node
+            provenance has_node prose_between
             provenance_list unit_scale unit_names declared_notation graft_text grafts_on_demand
             form_of
         );
@@ -2075,6 +2208,7 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [count $($r:ident)*] count) => {};
     (@unless [$i:tt] [row_columns $($r:ident)*] row_columns) => {};
     (@unless [$i:tt] [surface $($r:ident)*] surface) => {};
+    (@unless [$i:tt] [judged_by_the_run $($r:ident)*] judged_by_the_run) => {};
     (@unless [$i:tt] [intrinsic $($r:ident)*] intrinsic) => {};
     (@unless [$i:tt] [row_text $($r:ident)*] row_text) => {};
     (@unless [$i:tt] [prefetch_properties $($r:ident)*] prefetch_properties) => {};
@@ -2088,10 +2222,14 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [acyclic_link $($r:ident)*] acyclic_link) => {};
     (@unless [$i:tt] [provenance $($r:ident)*] provenance) => {};
     (@unless [$i:tt] [has_node $($r:ident)*] has_node) => {};
+    (@unless [$i:tt] [prose_between $($r:ident)*] prose_between) => {};
     (@unless [$i:tt] [provenance_list $($r:ident)*] provenance_list) => {};
     (@unless [$i:tt] [unit_scale $($r:ident)*] unit_scale) => {};
     (@unless [$i:tt] [unit_names $($r:ident)*] unit_names) => {};
     (@unless [$i:tt] [declared_notation $($r:ident)*] declared_notation) => {};
+    (@unless [$i:tt] [not_in_notation $($r:ident)*] not_in_notation) => {};
+    (@unless [$i:tt] [graft_node $($r:ident)*] graft_node) => {};
+    (@unless [$i:tt] [graft_property $($r:ident)*] graft_property) => {};
     (@unless [$i:tt] [graft_text $($r:ident)*] graft_text) => {};
     (@unless [$i:tt] [grafts_on_demand $($r:ident)*] grafts_on_demand) => {};
     (@unless [$i:tt] [form_of $($r:ident)*] form_of) => {};
@@ -2458,6 +2596,11 @@ macro_rules! forward_ast_adapter {
             $crate::forward_ast_adapter!(@target self $i).surface(node)
         }
     };
+    (@fwd [$i:tt] judged_by_the_run) => {
+        fn judged_by_the_run(&self, node: $crate::NodeId, name: &str) -> bool {
+            $crate::forward_ast_adapter!(@target self $i).judged_by_the_run(node, name)
+        }
+    };
     (@fwd [$i:tt] intrinsic) => {
         fn intrinsic(&self, node: $crate::NodeId) -> $crate::NodeId {
             $crate::forward_ast_adapter!(@target self $i).intrinsic(node)
@@ -2563,6 +2706,18 @@ macro_rules! forward_ast_adapter {
             $crate::forward_ast_adapter!(@target self $i).has_node(node)
         }
     };
+    (@fwd [$i:tt] prose_between) => {
+        fn prose_between(
+            &self,
+            start: $crate::NodeId,
+            start_at: Option<i64>,
+            end: Option<$crate::NodeId>,
+            end_at: Option<i64>,
+        ) -> Option<String> {
+            $crate::forward_ast_adapter!(@target self $i)
+                .prose_between(start, start_at, end, end_at)
+        }
+    };
     (@fwd [$i:tt] provenance_list) => {
         fn provenance_list(&self, node: $crate::NodeId) -> $crate::ProvenanceList {
             $crate::forward_ast_adapter!(@target self $i).provenance_list(node)
@@ -2573,12 +2728,36 @@ macro_rules! forward_ast_adapter {
             $crate::forward_ast_adapter!(@target self $i).declared_notation(node)
         }
     };
+    (@fwd [$i:tt] not_in_notation) => {
+        fn not_in_notation(&self, node: $crate::NodeId, name: &str) -> Option<String> {
+            $crate::forward_ast_adapter!(@target self $i).not_in_notation(node, name)
+        }
+    };
+    (@fwd [$i:tt] graft_node) => {
+        fn graft_node(
+            &self,
+            node: $crate::NodeId,
+            notation: Option<&str>,
+        ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
+            $crate::forward_ast_adapter!(@target self $i).graft_node(node, notation)
+        }
+    };
+    (@fwd [$i:tt] graft_property) => {
+        fn graft_property(
+            &self,
+            node: $crate::NodeId,
+            name: &str,
+            notation: &str,
+        ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
+            $crate::forward_ast_adapter!(@target self $i).graft_property(node, name, notation)
+        }
+    };
     (@fwd [$i:tt] graft_text) => {
         fn graft_text(
             &self,
             text: &str,
             notation: Option<&str>,
-        ) -> Option<Result<$crate::NodeId, String>> {
+        ) -> Option<Result<$crate::NodeId, $crate::GraftRefusal>> {
             $crate::forward_ast_adapter!(@target self $i).graft_text(text, notation)
         }
     };
@@ -2788,6 +2967,30 @@ mod forwarding {
         fn has_trait(&self, node: NodeId, name: &str) -> bool {
             node.0 == 4 && name == "talias"
         }
+        fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+            Some(format!("unread:{}:{name}", node.0))
+        }
+        fn graft_node(
+            &self,
+            node: NodeId,
+            notation: Option<&str>,
+        ) -> Option<Result<NodeId, GraftRefusal>> {
+            Some(match notation {
+                Some(n) => Ok(NodeId(node.0 + n.len() as u64)),
+                None => Err(GraftRefusal::Refused(format!("node:{}", node.0))),
+            })
+        }
+        fn graft_property(
+            &self,
+            node: NodeId,
+            name: &str,
+            notation: &str,
+        ) -> Option<Result<NodeId, GraftRefusal>> {
+            Some(Err(GraftRefusal::NotWritten {
+                notation: notation.to_string(),
+                text: format!("{}:{name}", node.0),
+            }))
+        }
         fn default_value(&self, node: NodeId) -> Option<Value> {
             Some(Value::Int(-(node.0 as i64)))
         }
@@ -2938,6 +3141,19 @@ mod forwarding {
         fn has_node(&self, node: NodeId) -> bool {
             node.0 == 8
         }
+        fn prose_between(
+            &self,
+            start: NodeId,
+            start_at: Option<i64>,
+            end: Option<NodeId>,
+            end_at: Option<i64>,
+        ) -> Option<String> {
+            Some(format!(
+                "{}@{start_at:?}..{:?}@{end_at:?}",
+                start.0,
+                end.map(|e| e.0)
+            ))
+        }
         fn provenance_list(&self, node: NodeId) -> ProvenanceList {
             ProvenanceList {
                 entries: vec![self.provenance(node)],
@@ -3062,9 +3278,15 @@ mod forwarding {
         same!(provenance, n(2));
         same!(has_node, n(8));
         same!(has_node, n(9));
+        same!(prose_between, n(2), Some(4), Some(n(3)), None);
+        same!(prose_between, n(2), None, None, None);
         same!(provenance_list, n(2));
         same!(unit_scale, "km");
         same!(unit_names);
+        same!(not_in_notation, n(2), "json");
+        same!(graft_node, n(2), Some("json"));
+        same!(graft_node, n(2), None);
+        same!(graft_property, n(2), "col", "json");
     }
 
     #[test]

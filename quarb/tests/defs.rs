@@ -289,8 +289,8 @@ fn group_splice() {
 fn predicate_splice() {
     // a guard refines the step before it
     assert_eq!(
-        exp("def &vis: [!::style == (/none/)]; //div&vis/h3::"),
-        "//div[!(::style == (/none/))]/h3::"
+        exp("def &vis: [::style !== (/none/)]; //div&vis/h3::"),
+        "//div[::style !== (/none/)]/h3::"
     );
     // bracket predicates after a guard join the same predicate run
     assert_eq!(
@@ -304,8 +304,8 @@ fn predicate_splice() {
     );
     // ... and rides the plain pipe as a per-thread filter
     assert_eq!(
-        exp("def &vis: [!::style == (/none/)]; //div | &vis | ::id"),
-        "//div @| [!(::style == (/none/))] | ::id"
+        exp("def &vis: [::style !== (/none/)]; //div | &vis | ::id"),
+        "//div @| [::style !== (/none/)] | ::id"
     );
     // as an operand it reads as a boolean
     assert_eq!(
@@ -525,10 +525,12 @@ fn defs_file_comments() {
     )
     .unwrap();
     assert_eq!(expand("&adults", &defs).unwrap(), "/row[::Age >= 18]");
-    // (the alias `tp` expands canonical: `strptime`)
+    // (the alias `tp` expands canonical: `strptime`; `12d` is the
+    // glued literal, a span, and prints as it was written, where it
+    // was a text and printed quoted)
     assert_eq!(
         expand("/x | &gregorian", &defs).unwrap(),
-        "/x | strptime(\"%Y-%m-%d\") | $_ + \"12d\""
+        "/x | strptime(\"%Y-%m-%d\") | $_ + 12d"
     );
     // only a line-leading `#` comments; `#` has no meaning inside a
     // definition body, so a mid-line `#` still errors as query text
@@ -558,11 +560,10 @@ fn unparse_fixpoint() {
         ":::n-rows",
         "//(/^ch[0-9]+$/)/*.rs",
         "/row | [::name == (/^(\\w+), (\\w+)/)] | %(surname = $1; title = $2)",
-        "/row | ::fare @| window(-2..0) | mean",
-        "/row | ::fare @| window(..0, ::class) | sum",
+        "/row | ::fare | .m@[-2..0](mean) | $.m",
+        "/row | ::fare | .k(::class) | .s@{.k}[..0](sum) | $.s",
         "/row | ::fare | .now @| shift(1, ::class) | $.now - $_",
-        "/row | ::fare @| window(3) | mean",
-        "/row | ::fare @| window(3) @| ungroup",
+        "/row | ::fare | .p@[-1]($_ ?? 0) | $_ - $.p",
         "/row | \"${::name} (${::age})\" @| join(\", \")",
         "/row | ::fare | .f | \"fare \\$${$.f}, doubled ${$_ * 2}\"",
         "//h2>>p:: @| join(\" \")",
@@ -591,7 +592,11 @@ fn unparse_fixpoint() {
         "def &clean: (<-a->b); /x&clean+ @| count",
         "def &g: /a || /b; /x&g{2}",
         "def &p: /price::; //row[&p > 10]::name",
-        "def &vis: [!::style == (/none/)]; //div&vis/h3::",
+        "def &vis: [::style !== (/none/)]; //div&vis/h3::",
+        // a negation written bare before a comparison takes its
+        // atom, and prints as it was written
+        "def &vis: [!::hidden = 1]; //div&vis/h3::",
+        "def &vis: [!(::hidden = 1)]; //div&vis/h3::",
     ];
     for q in queries {
         let once = exp(q);

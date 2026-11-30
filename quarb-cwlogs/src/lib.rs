@@ -121,6 +121,15 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>, Option<String>)
         Some((g, q)) => (g, Some(q)),
         None => (rest, None),
     };
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) = quarb::target::unknown_option(
+        query,
+        &["endpoint", "filter", "limit", "region", "since", "until"],
+    ) {
+        return Err(CwlError::Target(quarb::target::Quoted::of(&why)));
+    }
     let param = |k: &str| {
         query.and_then(|q| {
             q.split('&')
@@ -138,7 +147,7 @@ fn parse_target(target: &str) -> Result<(Target, Option<String>, Option<String>)
             secs * 1000 + (nanos / 1_000_000) as i64
         } else {
             return Err(CwlError::Target(quarb::target::Quoted::of(&format!(
-                "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
+                "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
             ))));
         }),
     };

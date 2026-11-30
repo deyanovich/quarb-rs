@@ -616,7 +616,30 @@ impl AstAdapter for MountAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
-        let (m, inner) = self.decode(node)?;
+        let Some((m, inner)) = self.decode(node) else {
+            // (to leave in 0.77) the names the kinds of the sources
+            // mounted here bore: the root is none of them, and the
+            // engine asks the root after a run. Every mount that is
+            // open answers for it, its fields gathered; a mount no
+            // step entered stays closed and is not opened for this.
+            // (`play=lit:hamlet.tei.xml`, the named mount every page
+            // uses, was not told that `dialogue` is `speech`.)
+            if key != quarb::adapter::KINDS_RENAMED {
+                return None;
+            }
+            let mut renamed: Vec<(String, Value)> = Vec::new();
+            for m in 0..self.mounts.len() {
+                let Some(a) = self.active(m) else { continue };
+                if let Some(Value::Record(fields)) = a.metadata(a.root(), key) {
+                    for (was, now) in fields.iter() {
+                        if !renamed.iter().any(|(k, _)| k == was) {
+                            renamed.push((was.clone(), now.clone()));
+                        }
+                    }
+                }
+            }
+            return (!renamed.is_empty()).then(|| Value::record(renamed));
+        };
         self.adapter(m).metadata(inner, key)
     }
 
@@ -891,6 +914,13 @@ impl AstAdapter for MountAdapter {
         Some(surface.under(&quarb::name_path(self, at)))
     }
 
+    fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+        match self.decode(node) {
+            Some((m, inner)) => self.adapter(m).judged_by_the_run(inner, name),
+            None => true,
+        }
+    }
+
     fn intrinsic(&self, node: NodeId) -> NodeId {
         match self.decode(node) {
             Some((m, inner)) => self.encode(m, self.adapter(m).intrinsic(inner)),
@@ -996,11 +1026,75 @@ impl AstAdapter for MountAdapter {
         }
     }
 
+    fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+        let (m, inner) = self.decode(node)?;
+        self.adapter(m).not_in_notation(inner, name)
+    }
+
+    /// A node's own graft, and a named property's, are its mount's:
+    /// the document's root carries that mount's tag.
+    fn graft_node(
+        &self,
+        node: NodeId,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        let (m, inner) = self.decode(node)?;
+        Some(
+            self.adapter(m)
+                .graft_node(inner, notation)?
+                .map(|n| self.encode(m, n)),
+        )
+    }
+
+    fn graft_property(
+        &self,
+        node: NodeId,
+        name: &str,
+        notation: &str,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
+        let (m, inner) = self.decode(node)?;
+        Some(
+            self.adapter(m)
+                .graft_property(inner, name, notation)?
+                .map(|n| self.encode(m, n)),
+        )
+    }
+
     fn may_hold_below(&self, node: NodeId, name: Option<&str>, traits: &[&str]) -> bool {
         match self.decode(node) {
             None => true,
             Some((m, inner)) => self.adapter(m).may_hold_below(inner, name, traits),
         }
+    }
+
+    /// Two positions of one text stand in one mount (`text:span`);
+    /// two that stand in different mounts are refused (the user's
+    /// ruling of 2026-11-27, to lang's recommendation: "agreed with
+    /// recommendations").
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        let (m, from) = self.decode(start)?;
+        let to = match end {
+            Some(end) => {
+                let (other, to) = self.decode(end)?;
+                if other != m {
+                    quarb::record_refusal(
+                        "text:span reads the prose between two positions of one text: these two \
+                         stand in different mounts"
+                            .to_string(),
+                    );
+                    return None;
+                }
+                Some(to)
+            }
+            None => None,
+        };
+        self.adapter(m).prose_between(from, start_at, to, end_at)
     }
 
     /// Every mount open so far hears it; one opened later hears it
@@ -1147,7 +1241,11 @@ impl AstAdapter for MountAdapter {
     /// source gets one at the mount; spec: Grafting) and carries
     /// that mount's tag, so the thread walks on inside the layer.
     /// An open mount is preferred to opening a latent one.
-    fn graft_text(&self, text: &str, notation: Option<&str>) -> Option<Result<NodeId, String>> {
+    fn graft_text(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, quarb::GraftRefusal>> {
         let m = self.grafting_mount()?;
         Some(
             self.adapter(m)

@@ -185,18 +185,36 @@ fn a_row_out_of_its_table_is_a_record() {
     assert_eq!(diagnostics, [warning("nosuch", "name, floor")]);
 }
 
-/// What is no record has no fields to lack, and a table refuses: a
-/// refused run tells its error and nothing else.
+/// What is no record has no fields to lack: a null asks nothing, and
+/// a scalar read for a field is another code's to tell, NOT_A_RECORD
+/// (the user's ruling of 2026-11-28; a number, a text and a list of
+/// them were quiet here), never this one. A table refuses: a refused
+/// run tells its error and nothing else.
 #[test]
 fn what_is_no_record_is_not_told_of() {
-    for q in [
-        "= null | :x",
-        "= 5 | :x",
-        r#"= "text" | :x"#,
-        "= @(1; 2) | :x",
+    let (_, diagnostics) = outcome("= null | :x");
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (q, met) in [
+        (
+            "= 5 | :x",
+            "1 value read for the field is no record (a number 5)",
+        ),
+        (
+            r#"= "text" | :x"#,
+            "1 value read for the field is no record (text \"text\")",
+        ),
+        // a list is read item by item
+        (
+            "= @(1; 2) | :x",
+            "2 values read for the field are no record (the first: a number 1)",
+        ),
     ] {
         let (_, diagnostics) = outcome(q);
-        assert!(diagnostics.is_empty(), "{q}: {diagnostics:?}");
+        assert_eq!(diagnostics.len(), 1, "{q}: {diagnostics:?}");
+        assert!(
+            diagnostics[0].starts_with(&format!("warning NOT_A_RECORD (:x): {met}")),
+            "{q}: {diagnostics:?}"
+        );
     }
     let q = format!("{T} | :nosuch");
     let e = match quarb::run(&q, &doc()) {

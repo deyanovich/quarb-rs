@@ -107,21 +107,29 @@ fn specs(conn: &Connection, refs: &[(String, String)]) -> Result<Vec<TableSpec>,
             .or_else(|| (is_view && columns.len() == 1).then_some(0));
 
         // Declared foreign keys (an omitted target column means the
-        // target's primary key).
-        let mut fks = Vec::new();
+        // target's primary key). The pragma lists a row a column,
+        // each with its key's id: a key of several columns declares
+        // no reference ([`quarb_relational::one_column_keys`]).
+        let mut keyed = Vec::new();
         {
             let mut stmt =
                 conn.prepare(&format!("PRAGMA foreign_key_list({})", quote_ident(&name)))?;
             let mut rows = stmt.query([])?;
             while let Some(r) = rows.next()? {
+                let key: i64 = r.get(0)?;
                 let target: String = r.get(2)?;
                 let from: String = r.get(3)?;
                 let to: Option<String> = r.get(4)?;
-                if let Some(idx) = columns.iter().position(|c| *c == from) {
-                    fks.push((idx, target, to.unwrap_or_default()));
-                }
+                keyed.push((key, (from, target, to.unwrap_or_default())));
             }
         }
+        let mut fks: Vec<(usize, String, String)> = quarb_relational::one_column_keys(keyed)
+            .into_iter()
+            .filter_map(|(from, target, to)| {
+                let idx = columns.iter().position(|c| *c == from)?;
+                Some((idx, target, to))
+            })
+            .collect();
         // Declared client-side references: synthesize an edge to the
         // target container's key for every matching column the
         // schema does not already cover.
@@ -655,7 +663,20 @@ pub fn column_catalog(
     tables: &[&str],
     numeric: &[String],
 ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    PlanDoor::open(path)?.column_catalog(tables, numeric)
+}
+
+/// [`column_catalog`], over a connection that is open. Whether a
+/// column the plan compares as a number holds a text is `texts`'s to
+/// answer, asked of each such column of numeric affinity: the scan
+/// of the table, its answer where it was asked ahead, or a note of
+/// the question for later ([`PlanDoor::column_catalog_ahead`]).
+fn column_catalog_on(
+    conn: &Connection,
+    tables: &[&str],
+    numeric: &[String],
+    mut texts: impl FnMut(&str, &str) -> Result<bool, SqliteError>,
+) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
     let mut catalog = Vec::new();
     for table in tables {
         // SQLite compares text by its bytes unless a column is
@@ -684,8 +705,8 @@ pub fn column_catalog(
                 declared.trim().to_ascii_lowercase().as_str(),
                 "json" | "jsonb"
             );
-            let holds_numbers = numeric_affinity(&declared)
-                && !(numeric.contains(&name) && holds_text(&conn, table, &name)?);
+            let holds_numbers =
+                numeric_affinity(&declared) && !(numeric.contains(&name) && texts(table, &name)?);
             catalog.push((name, holds_numbers, json, !collated));
         }
     }
@@ -800,13 +821,22 @@ pub fn raw_query(
     order: &quarb_relational::PlanOrder<'_>,
     join_left: Option<(&str, &[String])>,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), SqliteError> {
-    let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    PlanDoor::open(path)?.raw_query(sql, order, join_left)
+}
+
+/// [`raw_query`], over a connection that is open.
+fn raw_query_on(
+    conn: &Connection,
+    sql: &str,
+    order: &quarb_relational::PlanOrder<'_>,
+    join_left: Option<(&str, &[String])>,
+) -> Result<(Vec<String>, Vec<Vec<Value>>), SqliteError> {
     // A witness-JOIN plan is only sound when the ON binds the left
     // table by a unique key (else SQL multiplies rows where
     // Quarb's existential binding does not). Verify against the
     // catalog; refusing sends the caller back to the scan.
     if let Some((table, cols)) = join_left
-        && !unique_key(&conn, table, cols)?
+        && !unique_key(conn, table, cols)?
     {
         return Err(SqliteError::Plan(
             quarb_relational::not_bound_by_a_unique_key(table),
@@ -817,7 +847,7 @@ pub fn raw_query(
     // read by its rowid), so the plan's rows are the scan's.
     let sql = match order.table {
         Some(_) => {
-            let catalog = specs(&conn, &[])?;
+            let catalog = specs(conn, &[])?;
             // The whole read's own key (`fetch`): the rowid of every
             // table that has one, the primary key of a WITHOUT ROWID
             // table. The plan took the declared primary key first, so
@@ -871,6 +901,167 @@ pub fn raw_query(
         );
     }
     Ok((cols, out))
+}
+
+/// One connection for the length of a plan (the review of
+/// 2026-11-23, adapters R4): the catalog its column types are held
+/// against and the statement itself are asked over it. (Each
+/// question opened the file again: [`column_catalog`] and
+/// [`raw_query`] are this door opened for one question.)
+///
+/// Whether a numeric column holds a text is asked of the table
+/// itself ([`holds_text`]), and where the column has no index the
+/// answer "no" costs a read of every row: as much as the plan's
+/// statement, for each column the plan computes or compares. The
+/// door asks these questions BESIDE the statement, each on a
+/// connection of its own in a thread of its own
+/// ([`PlanDoor::column_catalog_ahead`], [`PlanDoor::ask_ahead`]),
+/// and gives the whole catalog when both are in
+/// ([`PlanDoor::column_catalog`]): the same verdict, in the time of
+/// the slower of the two where it took their sum. (0.74.0 asked
+/// first: a pushed sum of two columns over a million rows took 0.11
+/// s where the statement takes 0.04.)
+pub struct PlanDoor {
+    conn: Connection,
+    /// Where the database is, for the connections of the questions
+    /// asked beside the statement.
+    path: std::path::PathBuf,
+    /// Whether a column holds a text, by table and column: to be
+    /// asked, being asked, or answered.
+    texts: std::cell::RefCell<std::collections::HashMap<(String, String), HoldsText>>,
+}
+
+/// What a door knows of whether a column holds a text.
+enum HoldsText {
+    /// The plan's catalog was given with the question open.
+    Wanted,
+    /// Asked beside the statement.
+    Asked(std::thread::JoinHandle<Result<bool, SqliteError>>),
+    Answered(bool),
+}
+
+impl PlanDoor {
+    /// Open the database, read-only.
+    pub fn open(path: &std::path::Path) -> Result<Self, SqliteError> {
+        Ok(PlanDoor {
+            conn: Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            path: path.to_path_buf(),
+            texts: Default::default(),
+        })
+    }
+
+    /// The catalog for a plan's column types: see [`column_catalog`].
+    /// A question asked ahead is waited for here, and none is asked
+    /// twice.
+    pub fn column_catalog(
+        &self,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
+        column_catalog_on(&self.conn, tables, numeric, |table, column| {
+            self.text_in(table, column)
+        })
+    }
+
+    /// The catalog a plan is held against before its statement runs:
+    /// what the pragmas say, with every column of numeric affinity
+    /// taken at its word and the question whether it holds a text
+    /// left open. [`PlanDoor::ask_ahead`] asks the open questions,
+    /// and [`PlanDoor::column_catalog`] is the catalog with their
+    /// answers, which the plan is held against again before its rows
+    /// are used.
+    pub fn column_catalog_ahead(
+        &self,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> Result<Vec<(String, bool, bool, bool)>, SqliteError> {
+        column_catalog_on(&self.conn, tables, numeric, |table, column| {
+            self.texts
+                .borrow_mut()
+                .entry((table.to_string(), column.to_string()))
+                .or_insert(HoldsText::Wanted);
+            Ok(false)
+        })
+    }
+
+    /// Ask the questions [`PlanDoor::column_catalog_ahead`] left
+    /// open, each on a read-only connection of its own in a thread
+    /// of its own, so that they are answered while the plan's
+    /// statement runs on the door's connection. As many at once as
+    /// the machine has processors to spare; a question that finds no
+    /// thread is asked when its answer is wanted, as it would have
+    /// been.
+    pub fn ask_ahead(&self) {
+        let spare = std::thread::available_parallelism()
+            .map_or(1, |n| n.get().saturating_sub(1))
+            .max(1);
+        let mut texts = self.texts.borrow_mut();
+        let mut asked = texts
+            .values()
+            .filter(|t| matches!(t, HoldsText::Asked(_)))
+            .count();
+        for ((table, column), known) in texts.iter_mut() {
+            if asked >= spare {
+                break;
+            }
+            if !matches!(known, HoldsText::Wanted) {
+                continue;
+            }
+            let (path, table, column) = (self.path.clone(), table.clone(), column.clone());
+            let question = std::thread::Builder::new()
+                .name("quarb-sqlite-holds-text".to_string())
+                .spawn(move || {
+                    let conn = Connection::open_with_flags(
+                        &path,
+                        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                    )?;
+                    holds_text(&conn, &table, &column)
+                });
+            if let Ok(handle) = question {
+                *known = HoldsText::Asked(handle);
+                asked += 1;
+            }
+        }
+    }
+
+    /// Whether a column holds a text: the answer of the question
+    /// asked ahead, waited for, or the question asked now.
+    fn text_in(&self, table: &str, column: &str) -> Result<bool, SqliteError> {
+        let key = (table.to_string(), column.to_string());
+        let known = self.texts.borrow_mut().remove(&key);
+        let answer = match known {
+            Some(HoldsText::Answered(answer)) => answer,
+            Some(HoldsText::Asked(question)) => match question.join() {
+                Ok(Ok(answer)) => answer,
+                // the connection beside could not be opened or could
+                // not answer, or its thread ended: the question is
+                // the door's own to ask, as it was before any was
+                // asked beside
+                Ok(Err(_)) | Err(_) => holds_text(&self.conn, table, column)?,
+            },
+            Some(HoldsText::Wanted) | None => holds_text(&self.conn, table, column)?,
+        };
+        self.texts
+            .borrow_mut()
+            .insert(key, HoldsText::Answered(answer));
+        Ok(answer)
+    }
+
+    /// Whether a statement answers a row: a question asked on the
+    /// door's connection before a plan runs (`SELECT 1 … LIMIT 1`).
+    pub fn any_row(&self, sql: &str) -> Result<bool, SqliteError> {
+        Ok(self.conn.prepare(sql)?.exists([])?)
+    }
+
+    /// Run a plan's statement: see [`raw_query`].
+    pub fn raw_query(
+        &self,
+        sql: &str,
+        order: &quarb_relational::PlanOrder<'_>,
+        join_left: Option<(&str, &[String])>,
+    ) -> Result<(Vec<String>, Vec<Vec<Value>>), SqliteError> {
+        raw_query_on(&self.conn, sql, order, join_left)
+    }
 }
 
 impl AstAdapter for SqliteAdapter {

@@ -90,6 +90,35 @@ impl Quoted {
     }
 }
 
+/// The first option of a target's tail that its scheme does not
+/// take, as the refusal's words, naming the options it takes (the
+/// user's ruling of 2026-11-29, decision 10, relayed by lang:
+/// "agreed on all three"; an option the scheme does not take is
+/// refused, by every scheme). `None` where every option is one of
+/// `takes`. A local mount refused such an option already; a remote
+/// one read it as absent, so a misspelt `endpoint=` reached the real
+/// service and a misspelt `since=` an unbounded read.
+///
+/// `options` is the tail after `?` (or `#`), `name=value` pairs
+/// joined by `&`; a bare `name` is an option too. The words hold the
+/// option's NAME and never its value: a misspelt `sas=` or `key=`
+/// carries a secret, and no pattern knows a misspelling for one.
+pub fn unknown_option(options: Option<&str>, takes: &[&str]) -> Option<String> {
+    options?
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .find_map(|pair| {
+            let name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            (!takes.contains(&name)).then(|| {
+                let takes: Vec<String> = takes.iter().map(|t| format!("{t}=")).collect();
+                format!(
+                    "unknown option '{name}=': the target takes {}",
+                    takes.join(", ")
+                )
+            })
+        })
+}
+
 impl std::fmt::Display for Quoted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
@@ -98,7 +127,31 @@ impl std::fmt::Display for Quoted {
 
 #[cfg(test)]
 mod tests {
-    use super::{Quoted, redact};
+    use super::{Quoted, redact, unknown_option};
+
+    /// An option the scheme does not take is named, with the ones it
+    /// takes; every option of the list passes, a bare name too.
+    #[test]
+    fn an_option_the_scheme_does_not_take_is_named() {
+        let takes = ["since", "until", "limit"];
+        assert_eq!(unknown_option(None, &takes), None);
+        assert_eq!(unknown_option(Some(""), &takes), None);
+        assert_eq!(unknown_option(Some("since=1h&limit=10"), &takes), None);
+        assert_eq!(unknown_option(Some("since"), &takes), None);
+        assert_eq!(
+            unknown_option(Some("since=1h&bogus=1"), &takes).as_deref(),
+            Some("unknown option 'bogus=': the target takes since=, until=, limit=")
+        );
+        // a misspelling is an option it does not take
+        assert_eq!(
+            unknown_option(Some("sinse=1h"), &takes).as_deref(),
+            Some("unknown option 'sinse=': the target takes since=, until=, limit=")
+        );
+        // the value never goes into the words: a misspelt secret's
+        // option is named, and its value is not
+        let why = unknown_option(Some("sass=s3cret"), &takes).unwrap();
+        assert!(why.starts_with("unknown option 'sass=':") && !why.contains("s3cret"));
+    }
 
     /// What an error quotes is redacted where it is made, and a note
     /// on one option passes as it is.

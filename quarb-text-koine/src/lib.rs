@@ -54,8 +54,8 @@
 //! - **Verbatim** blocks keep their text as authored
 //!   (`:::lang` from the first genos); an `englossis` reads as
 //!   verbatim in its embedded dialect's name; verse stichoi
-//!   lower as `verse`/`strophe`/`stichos`, the
-//!   stichos taxis the citation coordinate.
+//!   lower as `verse`/`stanza`/`line`, the line's taxis the
+//!   citation coordinate.
 //! - **Tables** (litogramma's stichoi table: pipe cells, a
 //!   dash-run separating the header row) lower through the
 //!   shared [`Block::Table`] rule.
@@ -71,7 +71,7 @@ use std::path::Path;
 use atrep::dendron::{Block as ABlock, Inline, Strophe, Taxis};
 use atrep::dialektos::{self, Dialektos};
 use atrep::{Checked, kanonizo};
-use quarb_text::{Block, Cell, Container, NoteFamily, TextModel};
+use quarb_text::{Block, Cell, Container, NoteFamily, Part, TextModel};
 
 /// An error mounting a document at the koine reading.
 #[derive(Debug, thiserror::Error)]
@@ -88,6 +88,93 @@ pub enum KoineError {
     UnknownFormat(String),
 }
 
+/// What a mount asks of the milestones its source declares, under
+/// any of the readings (the user's rulings of 2026-11-27).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Citing {
+    /// `?scheme=`: the scheme a scripture's chapter and verse markers
+    /// become milestones under (at-usfm's; `web`, and the values
+    /// `jhn.3.16`), and the scheme `::milestone` reads where a
+    /// document holds several.
+    pub scheme: Option<String>,
+    /// `?milestones=inline` ("Let's add a ?milestones=inline mount
+    /// option that simply inserts them into the plain text as
+    /// "[jhn.3.16]" - that way users can use simple pattern matching
+    /// to find them"): each milestone of the scheme `::milestone`
+    /// reads is written into the prose at its place, as its value in
+    /// square brackets. The text is prose then: tokenized, counted.
+    pub inline: bool,
+}
+
+thread_local! {
+    static CITING: std::cell::RefCell<Citing> = std::cell::RefCell::new(Citing::default());
+}
+
+/// Run `f`, a read of this crate's, under what the mount asks of the
+/// milestones: every entry point of the crate reads it, whatever the
+/// reading. The opener sets it around the read of one source; what
+/// stood before stands again after.
+pub fn with_citing<R>(citing: Citing, f: impl FnOnce() -> R) -> R {
+    struct Restore(Citing);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CITING.with(|c| *c.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = Restore(CITING.with(|c| std::mem::replace(&mut *c.borrow_mut(), citing)));
+    f()
+}
+
+fn citing() -> Citing {
+    CITING.with(|c| c.borrow().clone())
+}
+
+/// [`with_citing`] under a scheme the caller names itself (the
+/// literary entry points' `scheme` argument), the rest as it stands.
+fn under_scheme<R>(scheme: Option<&str>, f: impl FnOnce() -> R) -> R {
+    match scheme {
+        Some(s) => with_citing(
+            Citing {
+                scheme: Some(s.to_string()),
+                ..citing()
+            },
+            f,
+        ),
+        None => f(),
+    }
+}
+
+/// The scheme a scripture's milestones bear where the mount names
+/// none: the convention its values are written in, USFM's book codes
+/// with the source's own numbers (`jhn.3.16`), whichever of the three
+/// formats the source is.
+const SCRIPTURE: &str = "usfm";
+
+/// A scripture's chapter and verse markers are milestones with
+/// full-path values (`jhn.3.16`), under the scheme the mount names
+/// (`?scheme=web`) and, where it names none, under `usfm` (the
+/// user's rulings of 2026-11-27: to lang's "should a scripture's
+/// chapter and verse markers be milestones with NO option", "Agreed
+/// with all three recommendations"; then of the name, which was
+/// `milestone`: "I don't think "jhn.3.16" is a universal milestone
+/// format (certainly not in the Orthodox world, not sure about
+/// Catholic), so it must have some kind of scheme name", and to
+/// lang's "I recommend `usfm`", "Agreed with all three
+/// recommendations").
+/// They were milestones only under `?scheme=`: a bare mount of a
+/// gospel held none, and `?milestones=inline` alone wrote nothing.
+/// A scripture is a document of atrep's scripture dialect: what its
+/// USFM, USX and OSIS importers write. Under a scheme the mount
+/// names the rewrite is asked of every document, as it was. Before
+/// the document is settled.
+fn apply_scheme(doc: &mut atrep::Document) {
+    match citing().scheme {
+        Some(scheme) => atrep::endo::usfm_apply_scheme(doc, &scheme),
+        None if doc.dialect_id == "at-usfm" => atrep::endo::usfm_apply_scheme(doc, SCRIPTURE),
+        None => {}
+    }
+}
+
 /// Mount a document file (`.atd` source or `.atk` kanon) at the
 /// text level. `kanonizo::tasso` settles taxis and autonyms first,
 /// so note onyms are always present.
@@ -97,6 +184,7 @@ pub fn parse_file(path: &Path) -> Result<TextModel, KoineError> {
         Checked::Document(mut doc) => {
             let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
             let dial = dialektos::resolve(&base, &doc.dialect_id)?;
+            apply_scheme(&mut doc);
             kanonizo::tasso(&mut doc, &dial, &base)?;
             let head = head_meta(&doc, &dial);
             let mut model = finish_model(blocks(&doc, &dial));
@@ -113,6 +201,7 @@ pub fn parse_str(source: &str, dir: &Path) -> Result<TextModel, KoineError> {
         Checked::Dialektos(_) => Err(KoineError::NotADocument),
         Checked::Document(mut doc) => {
             let dial = dialektos::resolve(dir, &doc.dialect_id)?;
+            apply_scheme(&mut doc);
             kanonizo::tasso(&mut doc, &dial, dir)?;
             let head = head_meta(&doc, &dial);
             let mut model = finish_model(blocks(&doc, &dial));
@@ -182,7 +271,12 @@ pub fn parse_djot(text: &str) -> Result<TextModel, KoineError> {
 pub fn parse_xml_as(text: &str, kind: &str) -> Result<TextModel, KoineError> {
     let doc = match kind {
         "usfm" => atrep::endo::usfm_to_document(text)?,
-        "tei" => atrep::endo::tei_to_document(text)?,
+        // (under a scheme a TEI verse text gets its line milestones,
+        // as the literary reading's does)
+        "tei" => match citing().scheme {
+            Some(scheme) => atrep::endo::tei_to_document_lines(text, Some(&scheme))?,
+            None => atrep::endo::tei_to_document(text)?,
+        },
         // FictionBook 2: titled sections, epigraphs and citations as
         // quotation blocks, poems as strophes, notes as footnotes;
         // the description's title and author as declared identity.
@@ -305,6 +399,7 @@ fn import_with(doc: atrep::Document, lit: bool) -> Result<TextModel, KoineError>
 /// wrote at the top leaves the text once it is read into the head.
 fn import_from(mut doc: atrep::Document, lit: bool, header: bool) -> Result<TextModel, KoineError> {
     let dial = dialektos::resolve(Path::new("."), &doc.dialect_id)?;
+    apply_scheme(&mut doc);
     kanonizo::tasso(&mut doc, &dial, Path::new("."))?;
     let head = head_meta(&doc, &dial);
     if header {
@@ -326,8 +421,11 @@ fn import_from(mut doc: atrep::Document, lit: bool, header: bool) -> Result<Text
 }
 
 /// The blocks of the hoisted header, by index: the title, author,
-/// abstract and languages lines standing before the first block of
-/// the text itself (an ordinary paragraph, a section, a verse).
+/// editor, abstract and languages lines standing before the first
+/// block of the text itself (an ordinary paragraph, a section, a
+/// verse). (The editor's line was not among them: a TEI header's
+/// `<editor role="translator">` stood in the text as its first
+/// paragraph, tokens and all.)
 fn hoisted_header(doc: &atrep::Document, dial: &Dialektos) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, block) in doc.blocks.iter().enumerate() {
@@ -336,7 +434,7 @@ fn hoisted_header(doc: &atrep::Document, dial: &Dialektos) -> Vec<usize> {
                 [Inline::Endo { symbol, .. }]
                     if matches!(
                         sim_name(dial, symbol).as_str(),
-                        "title" | "author" | "abstract" | "languages"
+                        "title" | "author" | "editor" | "abstract" | "languages"
                     ) =>
                 {
                     out.push(i)
@@ -511,6 +609,9 @@ fn head_meta(doc: &atrep::Document, dial: &Dialektos) -> quarb_text::HeadMeta {
                     head.author = Some(quarb_text::normalize_ws(&text));
                 }
             }
+            // (an editor or a translator the header names: declared,
+            // `::head:editor`, and no author)
+            "editor" => head.declare("editor", &text),
             "abstract" => {
                 head.declare("abstract", &text);
                 if head.description.is_none() {
@@ -583,24 +684,19 @@ pub fn parse_lit_file(path: &Path) -> Result<TextModel, KoineError> {
 /// full-path values under `scheme` (`scheme:jhn.3.16`), and
 /// `::cite` answers under it.
 pub fn parse_lit_file_with(path: &Path, scheme: Option<&str>) -> Result<TextModel, KoineError> {
-    match atrep::check_any(path)? {
+    under_scheme(scheme, || match atrep::check_any(path)? {
         Checked::Dialektos(_) => Err(KoineError::NotADocument),
         Checked::Document(mut doc) => {
             let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
             let dial = dialektos::resolve(&base, &doc.dialect_id)?;
-            if let Some(s) = scheme {
-                atrep::endo::usfm_apply_scheme(&mut doc, s);
-            }
+            apply_scheme(&mut doc);
             kanonizo::tasso(&mut doc, &dial, &base)?;
             let head = head_meta(&doc, &dial);
             let mut model = finish_model(blocks_with(&doc, &dial, true));
             model.set_head_meta(head);
-            if let Some(s) = scheme {
-                model.set_cite_scheme(s);
-            }
             Ok(model)
         }
-    }
+    })
 }
 
 /// The literary reading of document text; `dir` anchors dialektos
@@ -610,6 +706,7 @@ pub fn parse_lit_str(source: &str, dir: &Path) -> Result<TextModel, KoineError> 
         Checked::Dialektos(_) => Err(KoineError::NotADocument),
         Checked::Document(mut doc) => {
             let dial = dialektos::resolve(dir, &doc.dialect_id)?;
+            apply_scheme(&mut doc);
             kanonizo::tasso(&mut doc, &dial, dir)?;
             let head = head_meta(&doc, &dial);
             let mut model = finish_model(blocks_with(&doc, &dial, true));
@@ -634,27 +731,23 @@ pub fn parse_lit_xml_as_with(
     kind: &str,
     scheme: Option<&str>,
 ) -> Result<TextModel, KoineError> {
-    let mut doc = match kind {
-        "usfm" => atrep::endo::usfm_to_document(text)?,
-        // Under a scheme a TEI verse text gets line milestones
-        // (`book.line` at every fifth `<l n>`) beside its own.
-        "tei" => atrep::endo::tei_to_document_lines(text, scheme)?,
-        "usx" => atrep::endo::usx_to_document(text)?,
-        "osis" => atrep::endo::osis_to_document(text)?,
-        "fb2" => atrep::fb2::fb2_to_document(text)?,
-        "rnc" => atrep::epimerismos::rnc_to_document(text)?,
-        "opencorpora" => atrep::epimerismos::opencorpora_to_document(text)?,
-        "proiel" => atrep::epimerismos::proiel_to_document(text)?,
-        other => return Err(KoineError::UnknownFormat(other.to_string())),
-    };
-    if let Some(s) = scheme {
-        atrep::endo::usfm_apply_scheme(&mut doc, s);
-    }
-    let mut model = import_from(doc, true, has_header(kind))?;
-    if let Some(s) = scheme {
-        model.set_cite_scheme(s);
-    }
-    Ok(model)
+    under_scheme(scheme, || {
+        let scheme = citing().scheme;
+        let doc = match kind {
+            "usfm" => atrep::endo::usfm_to_document(text)?,
+            // Under a scheme a TEI verse text gets line milestones
+            // (`book.line` at every fifth `<l n>`) beside its own.
+            "tei" => atrep::endo::tei_to_document_lines(text, scheme.as_deref())?,
+            "usx" => atrep::endo::usx_to_document(text)?,
+            "osis" => atrep::endo::osis_to_document(text)?,
+            "fb2" => atrep::fb2::fb2_to_document(text)?,
+            "rnc" => atrep::epimerismos::rnc_to_document(text)?,
+            "opencorpora" => atrep::epimerismos::opencorpora_to_document(text)?,
+            "proiel" => atrep::epimerismos::proiel_to_document(text)?,
+            other => return Err(KoineError::UnknownFormat(other.to_string())),
+        };
+        import_from(doc, true, has_header(kind))
+    })
 }
 
 /// Lower a settled document into the block event stream —
@@ -666,7 +759,7 @@ pub fn blocks(doc: &atrep::Document, dial: &Dialektos) -> Vec<Block> {
 /// [`blocks`] in the literary reading when `lit` is set: inline
 /// simmeres become [`Block::Span`]s (byte offsets into the
 /// normalized text of their block, genoses, aphanes fields), a
-/// dialogue line a [`Block::Speech`], a milestone a
+/// dialogue line a [`Block::DialogueLine`], a milestone a
 /// [`Block::Milestone`], a paragraph's own aphanes monosims a
 /// [`Block::Annotate`]. The text level's flattening reading is
 /// `lit = false`.
@@ -685,6 +778,12 @@ pub fn blocks_with(doc: &atrep::Document, dial: &Dialektos, lit: bool) -> Vec<Bl
         para_fields: Vec::new(),
         note_bodies: Vec::new(),
         notes: 0,
+        placed: false,
+        inline: citing().inline,
+        inline_scheme: citing().scheme,
+        carry: Vec::new(),
+        writing: false,
+        written: Vec::new(),
     };
     lower.seq(&doc.blocks, dial);
     lower.out
@@ -869,6 +968,10 @@ fn finish_model(blocks: Vec<Block>) -> TextModel {
     if has_bib {
         attach_bib_aliases(&mut model);
     }
+    // (the scheme `::milestone` reads, where the mount names one)
+    if let Some(scheme) = citing().scheme {
+        model.set_cite_scheme(&scheme);
+    }
     model
 }
 
@@ -943,11 +1046,13 @@ enum Pending {
         genoses: Vec<String>,
         fields: Vec<(String, String)>,
     },
-    /// The literary reading: a milestone at a byte offset.
+    /// The literary reading: a milestone at a byte offset, with
+    /// what its source says of it beside its scheme (its unit).
     Milestone {
         scheme: String,
         value: String,
         at: u32,
+        genoses: Vec<String>,
     },
     /// The dictionary vocabulary: an inline node with text of its
     /// own that is not in the prose (an inflection lookup key).
@@ -1042,6 +1147,31 @@ struct Lower {
     note_bodies: Vec<(String, NoteFamily, String)>,
     /// A running number for the inline notes' onyms.
     notes: u32,
+    /// The inline content being flattened is the own text of the
+    /// flow block its marks are filed on (a paragraph, a heading, a
+    /// line of dialogue or of verse): a callout's place in it is its
+    /// place in the block. In a lemma, a hypograph or a cell it is
+    /// not, and the callout keeps none.
+    placed: bool,
+    /// `?milestones=inline` ([`Citing::inline`]): the milestones of
+    /// one scheme are written into the prose as `[value]`.
+    inline: bool,
+    /// The scheme whose milestones are written: the mount's
+    /// `?scheme=`, else the first met (the one `::milestone` reads).
+    inline_scheme: Option<String>,
+    /// The values of the milestones whose mark waits for the next
+    /// paragraph or line of verse: one that closes its block ("a
+    /// milestone that closes its block is written at the start of the
+    /// next"), one met where no such text is (a heading, a lemma).
+    carry: Vec<String>,
+    /// The content being flattened is a paragraph's or a line's
+    /// ([`Lower::flatten_flow`]): a mark is written where its
+    /// milestone is met.
+    writing: bool,
+    /// The marks written into the text being flattened: the index of
+    /// each one's milestone among the pending, where its `[` stands
+    /// and where its `]` ends.
+    written: Vec<(usize, usize, usize)>,
 }
 
 /// Whether a monosim is an at-aphanes sim: the unseen pack's
@@ -1049,6 +1179,16 @@ struct Lower {
 /// `skopos`, …) is the property the value answers under.
 fn is_aphanes(symbol: &str) -> bool {
     symbol.starts_with('?')
+}
+
+/// Callouts that have no place: met where the text is no block's
+/// own prose (a table's caption or header).
+fn unplace(marks: &mut [Pending]) {
+    for p in marks {
+        if let Pending::Note(_, _, at) = p {
+            *at = None;
+        }
+    }
 }
 
 /// Push text with whitespace normalized as `normalize_ws` would:
@@ -1084,7 +1224,7 @@ impl Lower {
                 ] = inlines.as_slice()
                     && let Some(level) = flat_heading_level(&sim_name(dial, symbol))
                 {
-                    let lemma = self.flatten(content, dial);
+                    let lemma = self.flatten_placed(content, dial);
                     self.out.push(Block::Heading { level, lemma });
                     if let Some(onym) = &ann.onym {
                         self.out.push(Block::Label { onym: onym.clone() });
@@ -1131,18 +1271,24 @@ impl Lower {
                     ] = inlines.as_slice()
                     && sim_name(dial, symbol) == "dialogue-line"
                 {
-                    let text = self.flatten(content, dial);
+                    let text = self.flatten_flow(content, dial);
                     let mut fields = std::mem::take(&mut self.para_fields);
                     fields.retain(|(k, _)| !k.is_empty());
-                    self.out.push(Block::Speech {
+                    // (a line of dialogue is the speaker's words: the
+                    // reading's one trait for a spoken block)
+                    let mut genoses = ann.genoses.clone();
+                    if !genoses.iter().any(|g| g == quarb_text::SPOKEN) {
+                        genoses.push(quarb_text::SPOKEN.to_string());
+                    }
+                    self.out.push(Block::DialogueLine {
                         text,
-                        genoses: ann.genoses.clone(),
+                        genoses,
                         fields,
                     });
                     self.drain_pending();
                     return;
                 }
-                let text = self.flatten(inlines, dial);
+                let text = self.flatten_flow(inlines, dial);
                 // A paragraph that is only a milestone (a chapter
                 // marker between paragraphs) has no prose of its
                 // own: the milestone stands at the END of the flow
@@ -1188,7 +1334,7 @@ impl Lower {
                     // sense's own paragraphs.
                     "entry" if self.dict => {
                         self.seen_entry = true;
-                        let lemma = self.flatten(lemma, dial);
+                        let lemma = self.flatten_placed(lemma, dial);
                         self.out.push(Block::Open {
                             kind: Container::Entry {
                                 taxis: taxis_n,
@@ -1196,16 +1342,18 @@ impl Lower {
                             },
                             lemma: (!lemma.is_empty()).then_some(lemma),
                         });
+                        self.drain_part(Part::Lemma);
                         self.drain_pending();
                         self.seq(children, dial);
                         self.out.push(Block::Close { hypograph: None });
                     }
                     "sense" if self.dict => {
-                        let lemma = self.flatten(lemma, dial);
+                        let lemma = self.flatten_placed(lemma, dial);
                         self.out.push(Block::Open {
                             kind: Container::Sense { taxis: taxis_n },
                             lemma: (!lemma.is_empty()).then_some(lemma),
                         });
+                        self.drain_part(Part::Lemma);
                         self.drain_pending();
                         self.seq(children, dial);
                         self.out.push(Block::Close { hypograph: None });
@@ -1248,7 +1396,11 @@ impl Lower {
                         }
                     }
                     _ if HEADINGS.contains(&name) => {
-                        let lemma = self.flatten(lemma, dial);
+                        // (the heading is the section's own text: a
+                        // callout in it keeps its place. TEI's and
+                        // FictionBook's headings arrive here, and
+                        // their callouts had none.)
+                        let lemma = self.flatten_placed(lemma, dial);
                         self.heading_depth += 1;
                         self.out.push(Block::Heading {
                             level: self.heading_depth,
@@ -1308,11 +1460,12 @@ impl Lower {
                         self.out.push(Block::Close { hypograph: None });
                     }
                     "unordered-item" | "ordered-item" | "definition-item" => {
-                        let lemma = self.flatten(lemma, dial);
+                        let lemma = self.flatten_placed(lemma, dial);
                         self.out.push(Block::Open {
                             kind: Container::Item,
                             lemma: (!lemma.is_empty()).then_some(lemma),
                         });
+                        self.drain_part(Part::Lemma);
                         self.seq(children, dial);
                         self.out.push(Block::Close { hypograph: None });
                     }
@@ -1322,10 +1475,11 @@ impl Lower {
                             lemma: None,
                         });
                         self.seq(children, dial);
-                        let hypograph = self.flatten(hypograph, dial);
+                        let hypograph = self.flatten_placed(hypograph, dial);
                         self.out.push(Block::Close {
                             hypograph: (!hypograph.is_empty()).then_some(hypograph),
                         });
+                        self.drain_part(Part::Hypograph);
                         self.drain_pending();
                     }
                     // A `definition` (@;) flows inside its item.
@@ -1333,31 +1487,47 @@ impl Lower {
                         self.seq(children, dial);
                     }
                     // A `dialogue` (@:) — TEI's `<said who>` and
-                    // `<sp><speaker>` arrive as this sim — is one
-                    // paragraph whose lemma names the speaker, never
-                    // a label paragraph before the speech: the
-                    // first paragraph the speech lowers to takes the
-                    // speaker as its lemma, the rest of the body
-                    // flows after it.
-                    "dialogue" | ":" => {
-                        let speaker = self.flatten(lemma, dial);
+                    // `<sp><speaker>` arrive as this sim — is the
+                    // speech: a container that holds what the speech
+                    // holds, its paragraphs, a verse, a block stage
+                    // direction, with the speech prefix as its lemma
+                    // (the user's ruling of 2026-11-26: litogramma's
+                    // structure mapped as it is, in every reading).
+                    // It was the first paragraph relabelled, and the
+                    // rest of the speech plain siblings after it.
+                    // (the sim is `speech` since the ruling of
+                    // 2026-11-26 and was `dialogue`: both are read,
+                    // so a pack is read before and after the swap)
+                    "speech" | "dialogue" | ":" => {
+                        let held = self.para_fields.len();
+                        let speaker = self.flatten_placed(lemma, dial);
+                        self.out.push(Block::Open {
+                            kind: Container::Speech,
+                            lemma: (!speaker.is_empty()).then_some(speaker),
+                        });
+                        // The speech's own unseen metadata stands
+                        // first inside the block, in its lemma (TEI's
+                        // `who`: `@: @?:(hamlet)HAMLET`): the
+                        // speech's fields, where they were its first
+                        // paragraph's, which was the speech.
+                        self.annotate_with_fields_since(held);
+                        // A callout on the speaker line is the
+                        // speech's, at its place in the line (the
+                        // user's ruling of 2026-11-27: "Agreed with
+                        // the edge leaving the speech and counting
+                        // into the speaker line"). It stayed pending
+                        // and fell to the speech's first paragraph,
+                        // with no place.
+                        self.drain_part(Part::Lemma);
                         let at = self.out.len();
                         self.seq(children, dial);
-                        if !speaker.is_empty()
-                            && let Some(Block::Paragraph { text }) = self.out.get(at)
-                        {
-                            let text = text.clone();
-                            self.out[at] = Block::Dialogue {
-                                lemma: speaker,
-                                text,
-                                lit: self.lit,
-                            };
-                        }
-                        let hypograph = self.flatten(hypograph, dial);
-                        if !hypograph.is_empty() {
-                            self.out.push(Block::Paragraph { text: hypograph });
-                            self.drain_pending();
-                        }
+                        self.mark_spoken(at);
+                        let hypograph = self.flatten_placed(hypograph, dial);
+                        self.out.push(Block::Close {
+                            hypograph: (!hypograph.is_empty()).then_some(hypograph),
+                        });
+                        self.drain_part(Part::Hypograph);
+                        self.drain_pending();
                     }
                     // The literary reading: a cast entry with a
                     // description (at-drama `@:!! name … !!:@(id)`)
@@ -1385,13 +1555,13 @@ impl Lower {
                         // lemma opens as a paragraph, children
                         // flow, the hypograph closes as one.
                         let at = self.out.len();
-                        let lemma = self.flatten(lemma, dial);
+                        let lemma = self.flatten_placed(lemma, dial);
                         if !lemma.is_empty() {
                             self.out.push(Block::Paragraph { text: lemma });
                             self.drain_pending();
                         }
                         self.seq(children, dial);
-                        let hypograph = self.flatten(hypograph, dial);
+                        let hypograph = self.flatten_placed(hypograph, dial);
                         if !hypograph.is_empty() {
                             self.out.push(Block::Paragraph { text: hypograph });
                             self.drain_pending();
@@ -1436,22 +1606,99 @@ impl Lower {
                     self.table(lemma, strophes, hypograph, dial);
                 } else {
                     // The verse vocabulary: stichoi
-                    // lower as verse/strophe/stichos, the line
+                    // lower as verse/stanza/line, the line
                     // taxis the citation coordinate.
-                    let lemma = self.flatten(lemma, dial);
-                    let hypograph = self.flatten(hypograph, dial);
-                    // Deixes inside stichos lines collect and
-                    // anchor at the verse block (line-level
-                    // anchoring is the recorded follow-up).
-                    let strophes = strophes
+                    let held = self.para_fields.len();
+                    // (each part's marks apart: a callout keeps its
+                    // place in the part it stands in)
+                    let before = std::mem::take(&mut self.pending);
+                    let lemma = self.flatten_placed(lemma, dial);
+                    let mut of_the_lemma = std::mem::take(&mut self.pending);
+                    let hypograph = self.flatten_placed(hypograph, dial);
+                    let of_the_hypograph = std::mem::take(&mut self.pending);
+                    self.pending = before;
+                    // A verse dialogue (at-drama's `@:~ Speaker …
+                    // ~:@`) is a speech that holds a verse: the
+                    // lemma is the speech's prefix, not the verse's
+                    // title, and what it holds unseen (the speaker's
+                    // id) is the speech's. (It was a verse with the
+                    // speaker as its lemma: no speech, no cast link,
+                    // the speaker's name read among the verse's
+                    // words, and the speaker's id left for the next
+                    // paragraph to take.)
+                    let speech = matches!(name.as_str(), "verse-speech" | "verse-dialogue");
+                    if speech {
+                        self.out.push(Block::Open {
+                            kind: Container::Speech,
+                            lemma: (!lemma.is_empty()).then_some(lemma.clone()),
+                        });
+                        self.annotate_with_fields_since(held);
+                    }
+                    let lemma = if speech { String::new() } else { lemma };
+                    // (the speaker line's callouts are the speech's,
+                    // each at its place in the line, as a prose
+                    // speech's are; what else the line holds is filed
+                    // with the verse, as it was)
+                    if speech {
+                        let rest = std::mem::replace(&mut self.pending, of_the_lemma);
+                        self.drain_part(Part::Lemma);
+                        of_the_lemma = std::mem::replace(&mut self.pending, rest);
+                    }
+                    // What the lemma and the hypograph hold anchors
+                    // at the verse block; what a line holds anchors
+                    // at that line, whose offsets it carries. The
+                    // lines are numbered as the block's lowering
+                    // numbers them: the empty ones are dropped.
+                    let of_the_block = std::mem::take(&mut self.pending);
+                    let mut of_the_lines: Vec<(usize, Vec<Pending>)> = Vec::new();
+                    let mut line_no = 0usize;
+                    let strophes: Vec<Vec<String>> = strophes
                         .iter()
-                        .map(|s| s.0.iter().map(|line| self.flatten(line, dial)).collect())
+                        .map(|s| {
+                            s.0.iter()
+                                .map(|line| {
+                                    let text = self.flatten_flow(line, dial);
+                                    let marks = std::mem::take(&mut self.pending);
+                                    if !text.trim().is_empty() {
+                                        line_no += 1;
+                                        if !marks.is_empty() {
+                                            of_the_lines.push((line_no, marks));
+                                        }
+                                    }
+                                    text
+                                })
+                                .collect()
+                        })
                         .collect();
                     self.out.push(Block::Verse {
                         lemma: (!lemma.is_empty()).then_some(lemma),
                         strophes,
                         hypograph: (!hypograph.is_empty()).then_some(hypograph),
                     });
+                    // (a verse speech's verse is the speaker's words)
+                    if speech && self.lit {
+                        self.out.push(Block::Wear {
+                            genoses: vec![quarb_text::SPOKEN.to_string()],
+                        });
+                    }
+                    self.pending = of_the_block;
+                    self.drain_pending_only();
+                    self.pending = of_the_lemma;
+                    if !speech {
+                        self.drain_part(Part::Lemma);
+                    }
+                    self.drain_pending_only();
+                    self.pending = of_the_hypograph;
+                    self.drain_part(Part::Hypograph);
+                    self.drain_pending_only();
+                    for (line, marks) in of_the_lines {
+                        self.out.push(Block::AtLine { line });
+                        self.pending = marks;
+                        self.drain_pending_only();
+                    }
+                    if speech {
+                        self.out.push(Block::Close { hypograph: None });
+                    }
                     self.drain_pending();
                 }
             }
@@ -1520,6 +1767,12 @@ impl Lower {
     ) {
         let mut headers: Option<Vec<String>> = None;
         let mut rows: Vec<Vec<Cell>> = Vec::new();
+        // The marks met in the cells: a body cell's by its row among
+        // the body rows and its place in the row, both from one; a
+        // header cell's are the table's, a header cell being no
+        // node.
+        let mut of_the_table: Vec<Pending> = std::mem::take(&mut self.pending);
+        let mut of_the_cells: Vec<(usize, usize, Vec<Pending>)> = Vec::new();
         // Columns a cell above spans into: (column, rows left).
         let mut reserved: Vec<(usize, usize)> = Vec::new();
         let take_reserved = |reserved: &mut Vec<(usize, usize)>, col: usize| -> bool {
@@ -1546,6 +1799,7 @@ impl Lower {
                 continue;
             }
             let mut row: Vec<Cell> = Vec::new();
+            let mut row_marks: Vec<(usize, Vec<Pending>)> = Vec::new();
             let mut col = 0usize;
             let mut cells = children.iter().filter_map(|c| match c {
                 ABlock::Para {
@@ -1567,6 +1821,10 @@ impl Lower {
                 };
                 let (text, hspan, vspan) = self.cell_text(blocks, dial);
                 let label = self.flatten(lemma, dial);
+                let marks = std::mem::take(&mut self.pending);
+                if !marks.is_empty() {
+                    row_marks.push((row.len() + 1, marks));
+                }
                 row.push(Cell {
                     label: (!label.is_empty()).then_some(label),
                     text,
@@ -1588,12 +1846,16 @@ impl Lower {
                 if headers.is_none() {
                     headers = Some(row.into_iter().map(|c| c.text).collect());
                 }
+                of_the_table.extend(row_marks.into_iter().flat_map(|(_, m)| m));
             } else {
                 rows.push(row);
+                of_the_cells.extend(row_marks.into_iter().map(|(cell, m)| (rows.len(), cell, m)));
             }
         }
         let lemma = self.flatten(lemma, dial);
         let hypograph = self.flatten(hypograph, dial);
+        of_the_table.append(&mut self.pending);
+        unplace(&mut of_the_table);
         let caption = if !lemma.is_empty() {
             Some(lemma)
         } else if !hypograph.is_empty() {
@@ -1606,6 +1868,22 @@ impl Lower {
             headers,
             rows,
         });
+        // The table's own marks, then each cell's on its cell. (Where
+        // no callout is among them they are filed as they were, on
+        // the flow block before the table.)
+        let noted = |marks: &[Pending]| marks.iter().any(|p| matches!(p, Pending::Note(..)));
+        if noted(&of_the_table) {
+            self.out.push(Block::AtCell { row: 0, cell: 0 });
+        }
+        self.pending = of_the_table;
+        self.drain_pending_only();
+        for (row, cell, marks) in of_the_cells {
+            if noted(&marks) {
+                self.out.push(Block::AtCell { row, cell });
+            }
+            self.pending = marks;
+            self.drain_pending_only();
+        }
         self.drain_pending();
     }
 
@@ -1630,7 +1908,17 @@ impl Lower {
                             rest = &rest[1..];
                         }
                     }
-                    let text = self.flatten(rest, dial);
+                    // (a callout's place is in the cell's text: the
+                    // paragraphs read before it, and the space that
+                    // joins them, stand before its own)
+                    let from = self.pending.len();
+                    let base = parts.iter().map(String::len).sum::<usize>() + parts.len();
+                    let text = self.flatten_placed(rest, dial);
+                    for p in self.pending.iter_mut().skip(from) {
+                        if let Pending::Note(_, _, Some(at)) = p {
+                            *at += base as u32;
+                        }
+                    }
                     if !text.is_empty() {
                         parts.push(text);
                     }
@@ -1696,6 +1984,75 @@ impl Lower {
     /// index endo its mark (the displayed segment stays in the
     /// prose; `index-hidden` leaves none), reference monosims keep
     /// their key as written.
+    /// Emit the pending marks as those of a part of the block just
+    /// pushed, its lemma or its hypograph, where a callout is among
+    /// them: it is the block's, at its place in that part. Where
+    /// none is, they stay pending and are filed as they were.
+    fn drain_part(&mut self, part: Part) {
+        if self.pending.iter().any(|p| matches!(p, Pending::Note(..))) {
+            self.out.push(Block::AtPart { part });
+            self.drain_pending_only();
+        }
+    }
+
+    /// [`Lower::flatten_placed`] for the text of a paragraph or of a
+    /// line of verse, where `?milestones=inline` writes the marks:
+    /// the ones carried here first, then each where its milestone is
+    /// met. A mark that would close the text is the next text's, and
+    /// its milestone stands at the end of this block; a text with
+    /// nothing of its own takes no mark.
+    fn flatten_flow(&mut self, inlines: &[Inline], dial: &Dialektos) -> String {
+        if !self.inline {
+            return self.flatten_placed(inlines, dial);
+        }
+        let was = (
+            std::mem::replace(&mut self.placed, true),
+            std::mem::replace(&mut self.writing, true),
+        );
+        self.written.clear();
+        let carried = std::mem::take(&mut self.carry);
+        let mut out = String::new();
+        for value in &carried {
+            out.push('[');
+            out.push_str(value);
+            out.push_str("] ");
+        }
+        let lead = out.len();
+        self.flatten_into(inlines, dial, &mut out);
+        (self.placed, self.writing) = was;
+        out.truncate(out.trim_end().len());
+        let mut closing = Vec::new();
+        while let Some(&(pending, start, end)) = self.written.last() {
+            if end < out.len() {
+                break;
+            }
+            if let Some(Pending::Milestone { value, at, .. }) = self.pending.get_mut(pending) {
+                closing.insert(0, value.split_whitespace().collect::<Vec<_>>().join(" "));
+                *at = u32::MAX;
+            }
+            out.truncate(start);
+            out.truncate(out.trim_end().len());
+            self.written.pop();
+        }
+        self.written.clear();
+        if out.len() < lead {
+            // nothing of its own: the marks wait on
+            out.clear();
+            self.carry = carried;
+        }
+        self.carry.extend(closing);
+        out
+    }
+
+    /// [`Lower::flatten`] for the own text of a flow block: a
+    /// callout met in it keeps its place ([`Lower::placed`]).
+    fn flatten_placed(&mut self, inlines: &[Inline], dial: &Dialektos) -> String {
+        let was = std::mem::replace(&mut self.placed, true);
+        let text = self.flatten(inlines, dial);
+        self.placed = was;
+        text
+    }
+
     fn flatten(&mut self, inlines: &[Inline], dial: &Dialektos) -> String {
         let mut out = String::new();
         self.flatten_into(inlines, dial, &mut out);
@@ -1750,7 +2107,7 @@ impl Lower {
                         self.pending.push(Pending::Note(
                             onym.clone(),
                             family,
-                            Some(out.len() as u32),
+                            self.placed.then_some(out.len() as u32),
                         ));
                         self.note_bodies.push((onym, family, text));
                     }
@@ -1863,15 +2220,17 @@ impl Lower {
                 Inline::EndoDiaphane { content, ann } => match content.first() {
                     // The dictionary vocabulary: text shown only in
                     // a full reading (DSL's secondary text) is a
-                    // span of kind `secondary`.
+                    // node named `secondary` (it was named `span`
+                    // with the kind `secondary`: the user's ruling
+                    // of 2026-11-27, the name saying it).
                     _ if self.dict && ann.genoses.iter().any(|g| g == "secondary") => {
                         let idx = self.pending.len();
                         self.pending.push(Pending::Span {
-                            kind: "span".to_string(),
+                            kind: "secondary".to_string(),
                             lo: out.len() as u32,
                             hi: 0,
                             genoses: Vec::new(),
-                            fields: vec![("kind".to_string(), "secondary".to_string())],
+                            fields: Vec::new(),
                         });
                         self.open_spans.push(idx);
                         self.flatten_into(content, dial, out);
@@ -2010,7 +2369,13 @@ impl Lower {
                         _ => None,
                     };
                     if let Some(family) = family {
-                        self.pending.push(Pending::Note(onym.clone(), family, None));
+                        // (the callout stands where the text read so
+                        // far ends, as an inline-bodied note's does)
+                        self.pending.push(Pending::Note(
+                            onym.clone(),
+                            family,
+                            self.placed.then_some(out.len() as u32),
+                        ));
                     }
                 }
                 Inline::OnymAnchor(o) => {
@@ -2018,17 +2383,47 @@ impl Lower {
                     // position — the point style.
                     self.pending.push(Pending::Point(o.clone()));
                 }
-                // The literary reading keeps a milestone as a
-                // point in the prose (`@("page:12")`).
-                Inline::Milestone { scheme, value, .. } if self.lit => {
+                // A milestone is a point in the prose (`@("page:12")`),
+                // under every reading: it stands outside the tree
+                // and points to the text (the user's ruling of
+                // 2026-11-27; the text and koine levels dropped it).
+                Inline::Milestone { scheme, value, ann } => {
+                    let mut at = out.len();
+                    if self.inline {
+                        let label = if scheme.is_empty() {
+                            "milestone"
+                        } else {
+                            scheme.as_str()
+                        };
+                        let chosen = self.inline_scheme.get_or_insert_with(|| label.to_string());
+                        if chosen == label {
+                            let value = value.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if self.writing {
+                                // (the milestone stands at its mark)
+                                if !out.is_empty() && !out.ends_with(' ') {
+                                    out.push(' ');
+                                }
+                                at = out.len();
+                                out.push('[');
+                                out.push_str(&value);
+                                out.push(']');
+                                self.written.push((self.pending.len(), at, out.len()));
+                                out.push(' ');
+                            } else {
+                                self.carry.push(value);
+                            }
+                        }
+                    }
+                    // (what the source says of it beside its scheme,
+                    // its unit: kept, where it was dropped)
                     self.pending.push(Pending::Milestone {
                         scheme: scheme.clone(),
                         value: value.clone(),
-                        at: out.len() as u32,
+                        at: at as u32,
+                        genoses: ann.genoses.clone(),
                     });
                 }
-                Inline::Milestone { .. } | Inline::EndoAxioma { .. } | Inline::AxiomaRef { .. } => {
-                }
+                Inline::EndoAxioma { .. } | Inline::AxiomaRef { .. } => {}
             }
         }
     }
@@ -2064,6 +2459,67 @@ impl Lower {
         }
         if open.is_some() {
             self.out.push(Block::Close { hypograph: None });
+        }
+    }
+
+    /// Mark the speaker's words among what a speech lowered to
+    /// (`out[at..]`), under the literary reading: a paragraph that
+    /// wears no sim of its own and a verse wear [`quarb_text::SPOKEN`],
+    /// at the speech's own level and inside a quotation within it (a
+    /// quotation read aloud is the speaker's). What is not the
+    /// speaker's stays unmarked by construction: a block stage
+    /// direction or a pause wears its own sim (the generic arm puts
+    /// the `Wear` right after each paragraph it marks), a note's body
+    /// opens a container that is no quotation. So the spoken words of
+    /// a speech are asked for by what they are, `//speech/*<spoken>`,
+    /// where they were asked for by a list of what to leave out
+    /// (`paragraph<!stage-direction>`), which grows with every kind
+    /// of block a source puts inside a speech. The user's idea of
+    /// 2026-11-26; its extent as lang recommended it to him. List
+    /// items are left unmarked until a play has one.
+    fn mark_spoken(&mut self, at: usize) {
+        if !self.lit {
+            return;
+        }
+        let tail: Vec<Block> = self.out.drain(at..).collect();
+        // the containers open inside the speech: whether each is a
+        // quotation
+        let mut inside: Vec<bool> = Vec::new();
+        let mut blocks = tail.into_iter().peekable();
+        while let Some(block) = blocks.next() {
+            let spoken = match &block {
+                Block::Open { kind, .. } => {
+                    inside.push(matches!(kind, Container::Blockquote));
+                    false
+                }
+                Block::Close { .. } => {
+                    inside.pop();
+                    false
+                }
+                Block::Paragraph { .. } => {
+                    inside.iter().all(|quoted| *quoted)
+                        && !matches!(blocks.peek(), Some(Block::Wear { .. }))
+                }
+                Block::Verse { .. } => inside.iter().all(|quoted| *quoted),
+                _ => false,
+            };
+            self.out.push(block);
+            if spoken {
+                self.out.push(Block::Wear {
+                    genoses: vec![quarb_text::SPOKEN.to_string()],
+                });
+            }
+        }
+    }
+
+    /// Annotate the block just opened with the unseen metadata read
+    /// since `held` fields were pending: what a block's own lemma
+    /// carried (`@: @?:(hamlet)HAMLET`). The literary reading alone
+    /// collects them.
+    fn annotate_with_fields_since(&mut self, held: usize) {
+        if self.para_fields.len() > held {
+            let fields = self.para_fields.split_off(held);
+            self.out.push(Block::Annotate { fields });
         }
     }
 
@@ -2113,9 +2569,17 @@ impl Lower {
                     genoses,
                     fields,
                 }),
-                Pending::Milestone { scheme, value, at } => {
-                    self.out.push(Block::Milestone { scheme, value, at })
-                }
+                Pending::Milestone {
+                    scheme,
+                    value,
+                    at,
+                    genoses,
+                } => self.out.push(Block::Milestone {
+                    scheme,
+                    value,
+                    at,
+                    genoses,
+                }),
                 Pending::Hidden {
                     kind,
                     text,

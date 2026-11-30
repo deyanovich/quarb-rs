@@ -132,6 +132,16 @@ fn char_width(lead: u8) -> usize {
 struct Lower<'a> {
     src: &'a [u8],
     pos: usize,
+    /// The scanner reads the file itself, and its positions are the
+    /// file's (`:::offset`); the mini-lowering of an argument does
+    /// not, and what it makes knows no place.
+    of_file: bool,
+    /// Where the command being read begins (its backslash).
+    cmd_at: usize,
+    /// Where the open paragraph's text began.
+    para_at: usize,
+    /// Where the open bibliography entry began.
+    bib_at: usize,
     out: Vec<Block>,
     /// What the source declares: `\title`, `\author`, `\date`.
     head: HeadMeta,
@@ -139,9 +149,10 @@ struct Lower<'a> {
     para: String,
     /// Callouts and index marks for the open paragraph, in order.
     inline: Vec<Inline>,
-    /// Note bodies collected for the document end:
-    /// (onym, family, margin-form, text).
-    notes: Vec<(String, NoteFamily, bool, String)>,
+    /// Note bodies collected for the document end: (onym, family,
+    /// margin-form, text, the marks met in the text, where the note
+    /// is written in the file).
+    notes: Vec<(String, NoteFamily, bool, String, Vec<Inline>, Option<u32>)>,
     /// The open \bibitem key: flush_para closes the entry as a
     /// bib block instead of a paragraph.
     bib_key: Option<String>,
@@ -164,7 +175,11 @@ struct Lower<'a> {
 /// Inline apparatus captured mid-paragraph, emitted after the
 /// paragraph's block in source order.
 enum Inline {
-    Note(String, NoteFamily, bool),
+    /// A callout: onym, family, the margin spelling, its place, the
+    /// length of the open paragraph's text where it was met, and the
+    /// byte of the file its command stands at, where the scanner
+    /// reads the file itself.
+    Note(String, NoteFamily, bool, Option<u32>, Option<u32>),
     Mark(String),
     /// A mention met in flow: (target, authored text, internal).
     Ref(String, Option<String>, bool),
@@ -176,11 +191,40 @@ enum Inline {
     Cite(String, Option<String>),
 }
 
+/// A callout whose place was taken in `written`, moved to the text
+/// as it is handed over, folded ([`quarb_text::normalized_offset`]).
+fn folded(ev: Inline, written: &str) -> Inline {
+    match ev {
+        Inline::Note(onym, family, margin, Some(at), source) => Inline::Note(
+            onym,
+            family,
+            margin,
+            Some(quarb_text::normalized_offset(written, at as usize) as u32),
+            source,
+        ),
+        other => other,
+    }
+}
+
+/// A callout with no text of its own block to stand in.
+fn placeless(ev: Inline) -> Inline {
+    match ev {
+        Inline::Note(onym, family, margin, _, source) => {
+            Inline::Note(onym, family, margin, None, source)
+        }
+        other => other,
+    }
+}
+
 impl<'a> Lower<'a> {
     fn new(source: &'a str) -> Self {
         Lower {
             src: source.as_bytes(),
             pos: 0,
+            of_file: false,
+            cmd_at: 0,
+            para_at: 0,
+            bib_at: 0,
             out: Vec::new(),
             head: HeadMeta::default(),
             para: String::new(),
@@ -197,7 +241,12 @@ impl<'a> Lower<'a> {
     }
 
     fn run(mut self) -> (Vec<Block>, HeadMeta) {
+        self.of_file = true;
         while self.pos < self.src.len() {
+            // (a paragraph begins at what first writes into it)
+            if self.para.trim().is_empty() {
+                self.para_at = self.pos;
+            }
             match self.src[self.pos] {
                 b'%' => self.skip_comment(),
                 b'\\' => self.command(),
@@ -264,7 +313,7 @@ impl<'a> Lower<'a> {
         self.close_lists_to(0);
         // The bodies, at the document end — the model's canonical
         // placement, whatever LaTeX's own at-callout convention.
-        for (onym, family, margin, text) in std::mem::take(&mut self.notes) {
+        for (onym, family, margin, text, marks, source) in std::mem::take(&mut self.notes) {
             self.out.push(Block::Open {
                 kind: Container::Note {
                     onym,
@@ -273,7 +322,14 @@ impl<'a> Lower<'a> {
                 },
                 lemma: None,
             });
+            if let Some(offset) = source {
+                self.out.push(Block::Source { offset });
+            }
             self.out.push(Block::Paragraph { text });
+            // (what the note's text holds is the note's)
+            for ev in marks {
+                self.emit(ev);
+            }
             self.out.push(Block::Close { hypograph: None });
         }
         (self.out, self.head)
@@ -295,8 +351,22 @@ impl<'a> Lower<'a> {
         self.pos += 1; // the newline is consumed with the comment
     }
 
+    /// Where byte `at` of this scanner's text stands in the file,
+    /// for a scanner that reads the file.
+    fn in_file(&self, at: usize) -> Option<u32> {
+        self.of_file.then_some(at as u32)
+    }
+
+    /// Say where the block just handed over starts ([`Block::Source`]).
+    fn source(&mut self, at: usize) {
+        if let Some(offset) = self.in_file(at) {
+            self.out.push(Block::Source { offset });
+        }
+    }
+
     /// A control sequence at `pos` (on the backslash).
     fn command(&mut self) {
+        self.cmd_at = self.pos;
         self.pos += 1;
         // An escaped symbol: \%, \&, \$, \_, \#, \{, \}, \\ …
         if self.pos < self.src.len() && !self.src[self.pos].is_ascii_alphabetic() {
@@ -353,10 +423,52 @@ impl<'a> Lower<'a> {
             let lemma = self.braced().unwrap_or_default();
             self.flush_para();
             self.close_lists_to(0);
+            // A note written in the heading is the heading's: its
+            // callout stands in the heading at its place, its body
+            // goes to the document end with the others, numbered
+            // with them. (The heading was stripped of its markup
+            // and the note with it: `\section{Catalogue\footnote{…}
+            // of ships}` had no note at all.) The other marks of a
+            // heading are dropped as before.
+            let counters = [
+                self.counter,
+                self.e_counter,
+                self.text_counter,
+                self.e_text_counter,
+                self.a_counter,
+            ];
+            let mut sub = scan_inline(&lemma, counters);
+            [
+                self.counter,
+                self.e_counter,
+                self.text_counter,
+                self.e_text_counter,
+                self.a_counter,
+            ] = [
+                sub.counter,
+                sub.e_counter,
+                sub.text_counter,
+                sub.e_text_counter,
+                sub.a_counter,
+            ];
+            let text = quarb_text::normalize_ws(&sub.para);
+            let no_text = text.is_empty();
             self.out.push(Block::Heading {
                 level: *level,
-                lemma: strip_inline(&lemma),
+                lemma: text,
             });
+            self.source(self.cmd_at);
+            for ev in std::mem::take(&mut sub.inline) {
+                if matches!(ev, Inline::Note(..)) {
+                    let ev = if no_text {
+                        placeless(ev)
+                    } else {
+                        folded(ev, &sub.para)
+                    };
+                    self.emit(ev);
+                }
+            }
+            self.notes.append(&mut sub.notes);
             return;
         }
         match name.as_str() {
@@ -368,8 +480,11 @@ impl<'a> Lower<'a> {
                 let c = self.auto_counter(family);
                 *c += 1;
                 let onym = c.to_string();
-                self.inline.push(Inline::Note(onym.clone(), family, margin));
-                self.notes.push((onym, family, margin, strip_inline(&body)));
+                let at = Some(self.para.len() as u32);
+                let source = self.in_file(self.cmd_at);
+                self.inline
+                    .push(Inline::Note(onym.clone(), family, margin, at, source));
+                self.note_body(onym, family, margin, &body);
             }
             "footnotemark" | "endnotemark" | "sidenotemark" => {
                 let family = family_of(&name);
@@ -381,8 +496,15 @@ impl<'a> Lower<'a> {
                         c.to_string()
                     }
                 };
-                self.inline
-                    .push(Inline::Note(onym, family, name == "sidenotemark"));
+                let at = Some(self.para.len() as u32);
+                let source = self.in_file(self.cmd_at);
+                self.inline.push(Inline::Note(
+                    onym,
+                    family,
+                    name == "sidenotemark",
+                    at,
+                    source,
+                ));
             }
             "footnotetext" | "endnotetext" | "sidenotetext" => {
                 let family = family_of(&name);
@@ -395,8 +517,7 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let body = self.braced().unwrap_or_default();
-                self.notes
-                    .push((onym, family, name == "sidenotetext", strip_inline(&body)));
+                self.note_body(onym, family, name == "sidenotetext", &body);
             }
             "marginpar" | "marginnote" => {
                 // Unnumbered anchored content — the aside family.
@@ -407,10 +528,16 @@ impl<'a> Lower<'a> {
                 let _ = self.optional();
                 self.a_counter += 1;
                 let onym = self.a_counter.to_string();
-                self.inline
-                    .push(Inline::Note(onym.clone(), NoteFamily::Aside, false));
-                self.notes
-                    .push((onym, NoteFamily::Aside, false, strip_inline(&body)));
+                let at = Some(self.para.len() as u32);
+                let source = self.in_file(self.cmd_at);
+                self.inline.push(Inline::Note(
+                    onym.clone(),
+                    NoteFamily::Aside,
+                    false,
+                    at,
+                    source,
+                ));
+                self.note_body(onym, NoteFamily::Aside, false, &body);
             }
             "index" => {
                 // An index mark: the term as written;
@@ -439,6 +566,7 @@ impl<'a> Lower<'a> {
                         kind: Container::Item,
                         lemma: None,
                     });
+                    self.source(self.cmd_at);
                 }
             }
             "ref" | "cref" | "Cref" | "eqref" | "pageref" => {
@@ -483,6 +611,7 @@ impl<'a> Lower<'a> {
                 self.flush_para();
                 if let Some(key) = self.braced() {
                     self.bib_key = Some(key);
+                    self.bib_at = self.cmd_at;
                 }
             }
             "label" => {
@@ -492,11 +621,15 @@ impl<'a> Lower<'a> {
                 // whole; mid-flow it is a point anchor at this
                 // position.
                 if let Some(key) = self.braced() {
+                    // (past what the heading says of itself: where
+                    // it stands, the callouts written in it)
+                    let before = self
+                        .out
+                        .iter()
+                        .rev()
+                        .find(|b| !matches!(b, Block::Source { .. } | Block::NoteRef { .. }));
                     if self.para.trim().is_empty()
-                        && matches!(
-                            self.out.last(),
-                            Some(Block::Heading { .. } | Block::Label { .. })
-                        )
+                        && matches!(before, Some(Block::Heading { .. } | Block::Label { .. }))
                     {
                         self.out.push(Block::Label { onym: key });
                     } else {
@@ -598,6 +731,7 @@ impl<'a> Lower<'a> {
                     kind: Container::Blockquote,
                     lemma: None,
                 });
+                self.source(self.cmd_at);
                 self.envs.push(("quote", false));
             }
             "itemize" | "enumerate" => {
@@ -610,6 +744,7 @@ impl<'a> Lower<'a> {
                     },
                     lemma: None,
                 });
+                self.source(self.cmd_at);
                 self.envs.push(("list", false));
             }
             "verse" => {
@@ -627,12 +762,16 @@ impl<'a> Lower<'a> {
                 self.pos += stop + end.len().min(rest.len() - stop);
                 // Each line lowers through a sub-scan whose
                 // apparatus is harvested: a \footnote or
-                // \endnotemark inside a verse line anchors at
-                // the verse block (line-level anchoring is the
-                // recorded follow-up). Auto-numbered marks inside
-                // verse need explicit [n] — the sub-scan's
-                // counters are isolated.
+                // \endnotemark inside a verse line is the line's,
+                // at its place in it; the other marks anchor at the
+                // verse block. Auto-numbered marks inside verse
+                // need explicit [n] — the sub-scan's counters are
+                // isolated.
                 let mut strophes: Vec<Vec<String>> = Vec::new();
+                // the callouts of each line that is kept, by the
+                // line's number as the lowering counts them
+                let mut of_the_lines: Vec<(usize, Vec<Inline>)> = Vec::new();
+                let mut line_no = 0usize;
                 for chunk in body.split("\n\n") {
                     let mut lines = Vec::new();
                     for line in chunk.split("\\\\") {
@@ -662,10 +801,26 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        self.inline.append(&mut sub.inline);
                         self.notes.append(&mut sub.notes);
                         let text = quarb_text::normalize_ws(&sub.para);
-                        if !text.is_empty() {
+                        let (callouts, rest): (Vec<Inline>, Vec<Inline>) =
+                            std::mem::take(&mut sub.inline)
+                                .into_iter()
+                                .partition(|ev| matches!(ev, Inline::Note(..)));
+                        self.inline.extend(rest);
+                        if text.is_empty() {
+                            // (a line of nothing is no line: its
+                            // callouts are the block's, placeless)
+                            self.inline.extend(callouts.into_iter().map(placeless));
+                        } else {
+                            line_no += 1;
+                            if !callouts.is_empty() {
+                                let placed = callouts
+                                    .into_iter()
+                                    .map(|ev| folded(ev, &sub.para))
+                                    .collect();
+                                of_the_lines.push((line_no, placed));
+                            }
                             lines.push(text);
                         }
                     }
@@ -679,25 +834,12 @@ impl<'a> Lower<'a> {
                     hypograph: None,
                 });
                 for ev in std::mem::take(&mut self.inline) {
-                    match ev {
-                        Inline::Note(onym, family, margin) => self.out.push(Block::NoteRef {
-                            onym,
-                            family: Some(family),
-                            margin,
-                            at: None,
-                        }),
-                        Inline::Mark(term) => self.out.push(Block::IndexMark { term }),
-                        Inline::Ref(target, text, internal) => {
-                            self.out.push(Block::Ref {
-                                target,
-                                text,
-                                internal,
-                            });
-                        }
-                        Inline::Point(onym) => self.out.push(Block::Anchor { onym }),
-                        Inline::Cite(target, locator) => {
-                            self.out.push(Block::Cite { target, locator })
-                        }
+                    self.emit(ev);
+                }
+                for (line, callouts) in of_the_lines {
+                    self.out.push(Block::AtLine { line });
+                    for ev in callouts {
+                        self.emit(ev);
                     }
                 }
             }
@@ -713,6 +855,7 @@ impl<'a> Lower<'a> {
                     .trim_matches('\n')
                     .to_string();
                 self.out.push(Block::Verbatim { lang: None, text });
+                self.source(self.cmd_at);
                 self.pos += stop + end.len().min(rest.len() - stop);
             }
             e if SKIP_ENVS.contains(&e) => {
@@ -796,8 +939,9 @@ impl<'a> Lower<'a> {
     /// Paragraph otherwise), then its inline apparatus — callouts
     /// and index marks — in source order.
     fn flush_para(&mut self) {
-        let text = quarb_text::normalize_ws(&self.para);
-        self.para.clear();
+        let handed = std::mem::take(&mut self.para);
+        let text = quarb_text::normalize_ws(&handed);
+        let no_text = text.is_empty();
         if let Some(key) = self.bib_key.take() {
             // The open bibliography entry closes here — its full
             // reference text, however styled, is the block.
@@ -808,33 +952,113 @@ impl<'a> Lower<'a> {
                     fields: Vec::new(),
                     genus: None,
                 });
+                self.source(self.bib_at);
             }
         } else if !text.is_empty() {
             if self.envs.is_empty() {
                 self.out.push(Block::Paragraph { text });
+                self.source(self.para_at);
             } else {
+                // (text of the open item or quotation: its
+                // container said where it stands)
                 self.out.push(Block::Text { text });
             }
+        } else if self.inline.iter().any(|ev| matches!(ev, Inline::Note(..))) {
+            // A note written as a block by itself, between two blank
+            // lines: the paragraph that holds nothing else is handed
+            // over as it is, and the lowering reads the callout as
+            // closing the block before it.
+            self.out.push(if self.envs.is_empty() {
+                Block::Paragraph {
+                    text: String::new(),
+                }
+            } else {
+                Block::Text {
+                    text: String::new(),
+                }
+            });
         }
+        // (a callout's place was the length of the paragraph as
+        // written; the text is handed folded, and the place with it)
         for ev in std::mem::take(&mut self.inline) {
-            match ev {
-                Inline::Note(onym, family, margin) => self.out.push(Block::NoteRef {
+            let ev = if no_text {
+                placeless(ev)
+            } else {
+                folded(ev, &handed)
+            };
+            self.emit(ev);
+        }
+    }
+
+    /// Keep a note's body for the document end, with what its text
+    /// holds: a citation, a reference, an index mark, a label, a
+    /// note of its own. (The body was stripped of its markup, and a
+    /// `\cite` written in a `\footnote` was no citation at all: its
+    /// entry read as cited by nothing. On 0.74.0 too.) A note written
+    /// inside is numbered with the document's others, after the note
+    /// that holds it, and its body follows that note's.
+    fn note_body(&mut self, onym: String, family: NoteFamily, margin: bool, raw: &str) {
+        let counters = [
+            self.counter,
+            self.e_counter,
+            self.text_counter,
+            self.e_text_counter,
+            self.a_counter,
+        ];
+        let mut sub = scan_inline(raw, counters);
+        [
+            self.counter,
+            self.e_counter,
+            self.text_counter,
+            self.e_text_counter,
+            self.a_counter,
+        ] = [
+            sub.counter,
+            sub.e_counter,
+            sub.text_counter,
+            sub.e_text_counter,
+            sub.a_counter,
+        ];
+        let text = quarb_text::normalize_ws(&sub.para);
+        let marks = std::mem::take(&mut sub.inline)
+            .into_iter()
+            .map(|ev| {
+                if text.is_empty() {
+                    placeless(ev)
+                } else {
+                    folded(ev, &sub.para)
+                }
+            })
+            .collect();
+        let source = self.in_file(self.cmd_at);
+        self.notes.push((onym, family, margin, text, marks, source));
+        self.notes.append(&mut sub.notes);
+    }
+
+    /// Emit one inline event after its block.
+    fn emit(&mut self, ev: Inline) {
+        match ev {
+            Inline::Note(onym, family, margin, at, source) => {
+                self.out.push(Block::NoteRef {
                     onym,
                     family: Some(family),
                     margin,
-                    at: None,
-                }),
-                Inline::Mark(term) => self.out.push(Block::IndexMark { term }),
-                Inline::Ref(target, text, internal) => {
-                    self.out.push(Block::Ref {
-                        target,
-                        text,
-                        internal,
-                    });
+                    at,
+                });
+                if let Some(offset) = source {
+                    self.out.push(Block::Source { offset });
                 }
-                Inline::Point(onym) => self.out.push(Block::Anchor { onym }),
-                Inline::Cite(target, locator) => self.out.push(Block::Cite { target, locator }),
             }
+            Inline::Mark(term) => self.out.push(Block::IndexMark { term }),
+            Inline::Ref(target, text, internal) => {
+                self.out.push(Block::Ref {
+                    target,
+                    text,
+                    internal,
+                });
+            }
+            Inline::Point(onym) => self.out.push(Block::Anchor { onym }),
+            Inline::Cite(target, locator) => self.out.push(Block::Cite { target, locator }),
         }
     }
 
@@ -906,7 +1130,24 @@ fn family_of(command: &str) -> NoteFamily {
 /// (a heading lemma or footnote body may itself carry \emph and
 /// \label).
 fn strip_inline(raw: &str) -> String {
+    quarb_text::normalize_ws(&scan_inline(raw, [0; 5]).para)
+}
+
+/// The mini-lowering of an argument's raw text: the scanner after
+/// it, its prose in `para`, the callouts it met in `inline` (each
+/// with its place in that prose) and their bodies in `notes`. The
+/// note counters start from `counters` (footnote, endnote, their
+/// text counters, aside), so a caller that keeps what the argument
+/// holds numbers it with the document's own.
+fn scan_inline(raw: &str, counters: [usize; 5]) -> Lower<'_> {
     let mut lower = Lower::new(raw);
+    [
+        lower.counter,
+        lower.e_counter,
+        lower.text_counter,
+        lower.e_text_counter,
+        lower.a_counter,
+    ] = counters;
     while lower.pos < lower.src.len() {
         match lower.src[lower.pos] {
             b'%' => lower.skip_comment(),
@@ -929,5 +1170,5 @@ fn strip_inline(raw: &str) -> String {
             }
         }
     }
-    quarb_text::normalize_ws(&lower.para)
+    lower
 }

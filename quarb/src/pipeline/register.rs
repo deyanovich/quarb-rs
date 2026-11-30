@@ -182,11 +182,22 @@ pub(crate) fn fold_index(register: &[Reg], r: &RegRef) -> Option<usize> {
     recall_index(register, r)
 }
 
-/// The value a register reference recalls.
+/// The value a register reference recalls. A recall of one regula
+/// the thread does not hold is the run's error ([`unbound`]).
 pub(crate) fn recall(register: &[Reg], r: &RegRef) -> Value {
+    recall_in(register, r, false)
+}
+
+/// [`recall`], told whether the read stands in a body that is fed
+/// its context as a whole (an aggregate push's, a field of `@|
+/// %(…)`): the refusal of a regula the threads did not share names
+/// the body as the reader, where after a reducer it names the one
+/// thread the reduction left.
+pub(crate) fn recall_in(register: &[Reg], r: &RegRef, body: bool) -> Value {
     if matches!(r, RegRef::Session(_) | RegRef::SessionRecord) {
         return session_recall(r);
     }
+    unbound(register, r, body);
     recall_part(
         register,
         r,
@@ -195,6 +206,105 @@ pub(crate) fn recall(register: &[Reg], r: &RegRef) -> Value {
         Value::list,
         Value::record,
     )
+}
+
+/// A recall of one regula, by its name or by its ordinal, that the
+/// thread does not hold when the read is made: the run's error,
+/// UNBOUND_REGULA (the user's ruling of 2026-11-25). It answered
+/// null in silence: `= 5 | $.k | .k(3)`, a name filed only after the
+/// read; `= 5 | .f(q($_ * $.k)) | 7 | &$.f`, a quarq run where its
+/// name never was; an ordinal past the regulae where the parser
+/// could not count them. One rule at the read, wherever it stands:
+/// a quarq's body runs as its commands would run written in its
+/// place, and is not checked where it is written, since a quarq
+/// written before a push may be applied after it.
+///
+/// A read whose absence the query answers for is not refused: the
+/// left of `??`, an interpolation's defaulted hole
+/// ([`with_default`](crate::value::ambient::with_default)); the
+/// accumulator's first round is `$.acc ?? 0`. The views (`@.`,
+/// `%.`) name no one regula and are never unbound, and a mark a
+/// thread lacks answers nothing, as before.
+fn unbound(register: &[Reg], r: &RegRef, body: bool) {
+    if !matches!(
+        r,
+        RegRef::Named(_) | RegRef::Top | RegRef::Index(_) | RegRef::Back(_)
+    ) || recall_index(register, r).is_some()
+        || crate::value::ambient::under_default()
+    {
+        return;
+    }
+    // a private binder is told of as it is written, `.&t`, and the
+    // fresh names a thread holds (a template's, a quarq's locals)
+    // are no regulae a reader can name
+    let written = |name: &str| {
+        if crate::syntax::ast::is_private_name(name) {
+            format!("&{}", crate::syntax::ast::written_private(name))
+        } else {
+            crate::syntax::ast::display_name(name)
+        }
+    };
+    let spelled = match r {
+        RegRef::Named(name) if crate::syntax::ast::is_private_name(name) => {
+            format!("$.{}", written(name))
+        }
+        _ => crate::syntax::unparse::reg(r),
+    };
+    let values = register
+        .iter()
+        .filter(|r| !is_reference(r) && !is_hidden(r))
+        .count();
+    let told = match r {
+        RegRef::Named(name) => {
+            let mut held: Vec<String> = Vec::new();
+            for reg in register.iter().filter(|r| !is_hidden(r)) {
+                if let Some(n) = reg.name.as_deref() {
+                    let shown = written(n);
+                    if !held.contains(&shown) {
+                        held.push(shown);
+                    }
+                }
+            }
+            let shown = written(name);
+            if crate::value::ambient::regula_unshared(name) && body {
+                // a body fed its context as a whole is read once for
+                // all its threads, on the regulae they share: no
+                // reduction has left a thread yet
+                // (`| .s@($.w)`, where `.s@(sum(--of=$.w))` reads
+                // each thread's own)
+                // (what to write, with the refusal: the review of
+                // 2026-11-26, B1)
+                format!(
+                    "the threads did not share '.{shown}', so the body, read once for all of \
+                     them, does not hold it where '{spelled}' is read; every member's value \
+                     is in the list '#.:{shown}', and a reducer reads each member's by \
+                     '--of={spelled}'"
+                )
+            } else if crate::value::ambient::regula_unshared(name) {
+                // the one thread after a reduction: the reason with
+                // the refusal (the recipe on reducing to one thread)
+                format!(
+                    "the threads did not share '.{shown}', so the one thread after the \
+                     reduction does not hold it where '{spelled}' is read"
+                )
+            } else {
+                format!(
+                    "the thread holds no regula '.{shown}' where '{spelled}' is read; {}",
+                    if held.is_empty() {
+                        "it holds none".to_string()
+                    } else {
+                        format!("it holds .{}", held.join(", ."))
+                    }
+                )
+            }
+        }
+        _ => format!(
+            "the thread holds no regula at '{spelled}' where it is read; it holds {values} \
+             value{}",
+            if values == 1 { "" } else { "s" }
+        ),
+    };
+    crate::value::ambient::record_refusal_coded(crate::diagnostic::UNBOUND_REGULA, spelled, told);
 }
 
 /// The origins a register reference recalls — what a read of it
@@ -291,9 +401,29 @@ pub(crate) fn named_register_all(register: &[Reg]) -> Vec<(String, Value)> {
 pub(crate) type RegKey = Vec<(Option<String>, String)>;
 
 /// What a round of a quantified push may change on a thread: its
-/// node, its topic, the named view of its register, and the regulae
-/// attached to its node.
-pub(crate) type RoundState<K> = (K, Option<Value>, Vec<(String, Value)>, Vec<(String, Value)>);
+/// node, its topic, the named view of its register, the latest
+/// value pushed under no name, and the regulae attached to its node.
+pub(crate) type RoundState<K> = (
+    K,
+    Option<Value>,
+    Vec<(String, Value)>,
+    Option<Value>,
+    Vec<(String, Value)>,
+);
+
+/// The latest regula pushed under no name: to the loop of an unnamed
+/// push what the named view's entry is to a named one's. (The loop's
+/// signature held the named view alone, so an unnamed push changed
+/// nothing it saw and a ranged quantifier stopped one round past its
+/// minimum: `.($. * 2){1;5}` ran twice. The review of 2026-11-26,
+/// A3.)
+pub(crate) fn latest_unnamed(register: &[Reg]) -> Option<Value> {
+    register
+        .iter()
+        .rev()
+        .find(|r| r.name.is_none())
+        .map(|r| r.value.clone())
+}
 
 /// A register rendered as a hashable dedup key: names plus value
 /// text (Value carries floats, so it cannot be a key itself).

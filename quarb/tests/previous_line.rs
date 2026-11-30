@@ -32,7 +32,14 @@ fn the_forms_are_found_where_the_sigil_is_the_query_s_own() {
         }]
     );
     // a suffix is not part of the form
-    assert_eq!(previous_line_forms("&_#")[0].written, "&_");
+    assert_eq!(previous_line_forms("&_=")[0].written, "&_");
+    assert_eq!(previous_line_forms("&-2= | upper")[0].written, "&-2");
+    assert_eq!(previous_line_forms("  &_=")[0].start, 3);
+    // (a glued `=` that is no suffix of the line's head does not lex,
+    // and a line that does not lex holds no form)
+    for line in ["&_=3", "&_==", "= 1 | &_="] {
+        assert!(previous_line_forms(line).is_empty(), "{line}");
+    }
     assert_eq!(previous_line_forms("&-2!")[0].written, "&-2");
     // a name goes on: no form
     for line in ["&_x", "&-2x", "&_.a", "&-x", "&-", "&3", "&name", "&_(1)"] {
@@ -64,13 +71,21 @@ fn a_form_resolves_to_the_label_it_names() {
     assert_eq!(resolved("&_", 7), "&7");
     assert_eq!(resolved("&-1", 7), "&7");
     assert_eq!(resolved("&-2 @| count", 7), "&6 @| count");
-    assert_eq!(resolved("&_# | upper", 7), "&7# | upper");
+    assert_eq!(resolved("&_= | upper", 7), "&7= | upper");
+    assert_eq!(resolved("&_=", 7), "&7=");
+    assert_eq!(resolved("&-2=", 7), "&6=");
     assert_eq!(resolved("&_!", 7), "&7!");
     assert_eq!(resolved("&-7", 7), "&1");
     // the rounded twins resolve to the rounded label
     assert_eq!(resolved("(=_) @| count", 7), "(=7) @| count");
     assert_eq!(resolved("(=-2)", 7), "(=6)");
     assert_eq!(resolved("(=_!)", 7), "(=7!)");
+    // the stored result's rounded twin, the suffix inside (the
+    // user's ruling of 2026-11-25: "(=N=) is clearly the right
+    // choice for &N=")
+    assert_eq!(resolved("(=_=)", 7), "(=7=)");
+    assert_eq!(resolved("(=-2=) @| count", 7), "(=6=) @| count");
+    assert_eq!(previous_line_forms("(=_=)")[0].written, "(=_=)");
     // several in one line, the rest of the line as written
     assert_eq!(
         resolved(

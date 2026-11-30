@@ -725,7 +725,32 @@ fn with_percent(t: Table) -> Table {
         "ton",
         Unit::new(Factor::decimal(90_718_474, -5), quanto::Dimension::MASS),
     );
+    // The calendar's dimension, apart from time (spec: The calendar
+    // offset; the user's ruling of 2026-11-29: "1yr (365.25 days)
+    // and 1y which should increment the year in an instant by 1"):
+    // the month, `mo`, and the year of twelve months, `y`. Quarb's
+    // own, outside the table it shares with kaiv ("1. engine's
+    // own"). An offset moves an instant by the calendar and is no
+    // span: it has no length in days.
+    let month = quanto::Dimension::opaque(CALENDAR_BASE);
+    t.declare(CALENDAR_BASE, Unit::new(Factor::integer(1), month.clone()));
+    t.declare("y", Unit::new(Factor::integer(12), month));
     t
+}
+
+/// The base of the calendar's dimension, the month: what a calendar
+/// offset (`1y`, `18mo`) is a quantity of.
+pub const CALENDAR_BASE: &str = "mo";
+
+/// Whether a unit is the year as a span of time, 365.25 days: `yr`,
+/// `a`, and their thousands. It scales a span and is not added to an
+/// instant, where the calendar's `y` is.
+pub fn is_span_year(unit: &str) -> bool {
+    let stem = YEAR_PREFIXES
+        .iter()
+        .find_map(|(prefix, _)| unit.strip_prefix(prefix))
+        .unwrap_or(unit);
+    matches!(stem, "yr" | "a")
 }
 
 /// The engine's names in front of the table: a run's declared units
@@ -1087,7 +1112,12 @@ pub fn exchange(
                 value,
                 base,
                 written,
-            } => Some((*value, base.clone(), written.clone())),
+                ..
+            } => Some((
+                *value,
+                base.clone(),
+                written.clone().map(|(m, u)| (m, u.into_string())),
+            )),
             Value::Str(s) => parse_unit_text_with(s, scale)
                 .map(|(value, base, wv, wu)| (value, base, Some((wv, wu)))),
             _ => None,
@@ -1169,7 +1199,8 @@ pub fn exchange(
         return Ok(Value::Quantity {
             value,
             base,
-            written,
+            written: written.map(|(m, u)| (m, u.into())),
+            glued: false,
         });
     }
     // The cheapest way over the rates, the product of its legs: the
@@ -1235,7 +1266,8 @@ pub fn exchange(
     Ok(Value::Quantity {
         value: value * k,
         base: swap(&base),
-        written: written.map(|(wv, wu)| (wv * k, swap(&wu))),
+        written: written.map(|(wv, wu)| (wv * k, swap(&wu).into())),
+        glued: false,
     })
 }
 
@@ -1388,7 +1420,8 @@ pub fn scale_prefix(
                 lifted = Value::Quantity {
                     value,
                     base,
-                    written: Some((wv, wu)),
+                    written: Some((wv, wu.into())),
+                    glued: false,
                 };
                 &lifted
             }
@@ -1400,18 +1433,20 @@ pub fn scale_prefix(
         value,
         base,
         written,
+        ..
     } = q
     else {
         return Value::Null;
     };
-    let unit = written.as_ref().map_or(base.as_str(), |(_, u)| u.as_str());
+    let unit = written.as_ref().map_or(base.as_str(), |(_, u)| &**u);
     // a span of time walks the time ladder, not the SI prefixes
     if base == "s" {
         let (v, u) = time_scaled(*value);
         return Value::Quantity {
             value: *value,
             base: base.clone(),
-            written: Some((v, u.to_string())),
+            written: Some((v, u.into())),
+            glued: false,
         };
     }
     let Some(stem) = prefix_stem(unit) else {
@@ -1455,7 +1490,11 @@ pub fn scale_prefix(
     Value::Quantity {
         value: *value,
         base: base.clone(),
-        written: Some((unscale_by(in_stem, factor), format!("{prefix}{stem}"))),
+        written: Some((
+            unscale_by(in_stem, factor),
+            format!("{prefix}{stem}").into(),
+        )),
+        glued: false,
     }
 }
 
@@ -1799,7 +1838,8 @@ mod tests {
                 .map(|(value, base, wv, wu)| crate::value::Value::Quantity {
                     value,
                     base,
-                    written: Some((wv, wu)),
+                    written: Some((wv, wu.into())),
+                    glued: false,
                 })
                 .unwrap()
         };
@@ -1891,7 +1931,8 @@ mod tests {
             parse_unit_text("5 кг").map(|(value, base, wv, wu)| crate::value::Value::Quantity {
                 value,
                 base,
-                written: Some((wv, wu)),
+                written: Some((wv, wu.into())),
+                glued: false,
             });
         assert_eq!(q.map(|v| v.to_string()), Some("5_kg".into()));
     }

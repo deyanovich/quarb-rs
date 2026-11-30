@@ -185,6 +185,43 @@ pub(crate) fn render(
     spec: &TreeSpec,
     column: &dyn Fn(NodeId, &Operand) -> Value,
 ) -> String {
+    let root = adapter.root();
+    // Several mounts under an unnamed, sourceless root: a forest,
+    // one top line per mount (each mount root carries its source).
+    let (tops, forest): (Vec<NodeId>, bool) = {
+        let children = adapter.children(root);
+        let forest = adapter.name(root).is_none()
+            && adapter.provenance(root).source.is_none()
+            && !children.is_empty()
+            && children
+                .iter()
+                .all(|c| adapter.provenance(*c).source.is_some());
+        if forest {
+            (children, true)
+        } else {
+            (vec![root], false)
+        }
+    };
+    // The root of a forest has no line of its own: as a starting
+    // point it is its sources, listed one below the other, each to
+    // the depth given (the user's word of 2026-11-26: "all sources
+    // should be listed one below the other, each with the depth
+    // given"): what `/* @| tree` draws. (The root stood under no
+    // top and hung from the last one as a stray, `└── /`, with
+    // nothing below: the first look, `^ | tree(--depth=2)`, drew no
+    // tree under a named mount or beside a second source.)
+    let through_root: Vec<NodeId>;
+    let starts: &[NodeId] = if forest && starts.contains(&root) {
+        through_root = starts
+            .iter()
+            .copied()
+            .filter(|s| *s != root)
+            .chain(tops.iter().copied().filter(|t| !starts.contains(t)))
+            .collect();
+        &through_root
+    } else {
+        starts
+    };
     let mut d = Drawer {
         adapter,
         spec,
@@ -193,19 +230,6 @@ pub(crate) fn render(
         drawn: HashSet::new(),
         out: Vec::new(),
         events: Vec::new(),
-    };
-    let root = adapter.root();
-    // Several mounts under an unnamed, sourceless root: a forest,
-    // one top line per mount (each mount root carries its source).
-    let tops: Vec<NodeId> = {
-        let children = adapter.children(root);
-        let forest = adapter.name(root).is_none()
-            && adapter.provenance(root).source.is_none()
-            && !children.is_empty()
-            && children
-                .iter()
-                .all(|c| adapter.provenance(*c).source.is_some());
-        if forest { children } else { vec![root] }
     };
     // A starting point under no top at all (a non-tree node brought
     // in by `*//` or an arrow) hangs from the last top, without a
@@ -228,6 +252,12 @@ pub(crate) fn render(
         } else {
             Vec::new()
         };
+        // a source of a forest that holds no starting point is no
+        // part of the drawing (`/org | tree` over two sources listed
+        // the other's name under the tree, a line with nothing below)
+        if forest && under.is_empty() && strays.is_empty() {
+            continue;
+        }
         d.draw_top(*top, &under, &strays);
     }
     crate::pipeline::set_drawing_html(html_of(&d.events));
@@ -518,6 +548,9 @@ impl<A: AstAdapter> Drawer<'_, A> {
     /// Siblings drawn in order (spec: The tree): under `--sample=n`
     /// the first n and one line "… and N more"; a run of same-named
     /// leaves collapses into one line with its count (`row ×891`);
+    /// a run of nodes whose subtrees draw alike is the first drawn
+    /// whole and one line with the count of the rest (`… ×199999`),
+    /// where the rest is more than one;
     /// the count and the more lines stand outside the depth.
     fn draw_siblings(
         &mut self,
@@ -554,22 +587,135 @@ impl<A: AstAdapter> Drawer<'_, A> {
             items.push(Sib::One(kid));
         }
         let total = items.len() + usize::from(more > 0);
+        // A run of sibling nodes whose subtrees draw alike (the user's
+        // ruling of 2026-11-26: the items of an array of like objects
+        // drew a line each, 200,002 lines for the first look at a
+        // file): the first is drawn whole and the rest are one line
+        // with their count. Alike is what was drawn: the same lines
+        // below the node, to the depth drawn, and the same suffix on
+        // its own line, so a switch or a column that differs from
+        // node to node keeps them apart. The labels are one name, or
+        // the ordinals of a list, each the last one's successor: a
+        // run never hides a name.
+        //
+        // A rest of one is drawn as itself, whatever lies under it:
+        // two alike siblings are a pair, the two sides of a
+        // comparison, the two fields of a record, and "… ×1" would
+        // tell less than the subtree it stands for; the count line
+        // earns its place from a rest of two. (`^ | tree` over the
+        // query `/row/* | %(::name; ::age)` drew the record's second
+        // path as "… ×1".)
+        struct Alike {
+            suffix: String,
+            /// The lines below the first of the run, without what
+            /// stands before a child's tee.
+            below: Vec<String>,
+            last_label: String,
+            /// How many after the first were drawn alike.
+            rest: usize,
+            /// The first of the rest as it was drawn, kept until a
+            /// second comes.
+            held: Option<Drawn>,
+        }
+        type Drawn = (Vec<String>, Vec<(usize, Line, String)>);
+        let ahead = prefix.chars().count() + 4;
+        let below = |line: &str| -> String { line.chars().skip(ahead).collect() };
+        let follows = |before: &str, label: &str| {
+            before == label
+                || matches!(
+                    (before.parse::<i64>(), label.parse::<i64>()),
+                    (Ok(a), Ok(b)) if a.checked_add(1) == Some(b)
+                )
+        };
+        let mut run: Option<Alike> = None;
         for (i, item) in items.into_iter().enumerate() {
             let last = i + 1 == total && last_group;
             match item {
-                Sib::One(kid) => self.draw_node(kid, prefix, last, remaining),
-                // a lone leaf is a node, drawn with its suffix
-                Sib::Run(_, run) if run.len() == 1 => {
-                    self.draw_node(run[0], prefix, last, remaining)
+                Sib::One(kid) => {
+                    let (label, suffix) = (self.label(kid), self.suffix(kid));
+                    let (at, event) = (self.out.len(), self.events.len());
+                    self.draw_node(kid, prefix, last, remaining);
+                    // a crosslink's line names its target: such a
+                    // subtree is drawn, whatever it is like
+                    let plain = self.events[event..]
+                        .iter()
+                        .all(|(_, kind, _)| *kind == Line::Node);
+                    let alike = plain
+                        && run.as_ref().is_some_and(|r| {
+                            r.suffix == suffix
+                                && follows(&r.last_label, &label)
+                                && r.below.len() == self.out.len() - at - 1
+                                && r.below
+                                    .iter()
+                                    .zip(&self.out[at + 1..])
+                                    .all(|(a, b)| *a == below(b))
+                        });
+                    if alike {
+                        let drawn = (self.out.split_off(at), self.events.split_off(event));
+                        let r = run.as_mut().expect("alike to a run");
+                        r.rest += 1;
+                        r.last_label = label;
+                        r.held = (r.rest == 1).then_some(drawn);
+                        continue;
+                    }
+                    // the run before it closes ahead of this node's
+                    // lines
+                    if let Some(r) = run.take().filter(|r| r.rest > 0) {
+                        let lines = self.out.split_off(at);
+                        let events = self.events.split_off(event);
+                        self.close_run(prefix, false, r.held, r.rest);
+                        self.out.extend(lines);
+                        self.events.extend(events);
+                    }
+                    run = plain.then(|| Alike {
+                        suffix,
+                        below: self.out[at + 1..].iter().map(|l| below(l)).collect(),
+                        last_label: label,
+                        rest: 0,
+                        held: None,
+                    });
                 }
-                Sib::Run(name, run) => {
-                    self.drawn.extend(run.iter().copied());
-                    self.push_line(prefix, last, format!("{name} ×{}", run.len()));
+                item => {
+                    if let Some(r) = run.take().filter(|r| r.rest > 0) {
+                        self.close_run(prefix, false, r.held, r.rest);
+                    }
+                    match item {
+                        Sib::One(_) => unreachable!("matched above"),
+                        // a lone leaf is a node, drawn with its suffix
+                        Sib::Run(_, leaves) if leaves.len() == 1 => {
+                            self.draw_node(leaves[0], prefix, last, remaining)
+                        }
+                        Sib::Run(name, leaves) => {
+                            self.drawn.extend(leaves.iter().copied());
+                            self.push_line(prefix, last, format!("{name} ×{}", leaves.len()));
+                        }
+                    }
                 }
             }
         }
+        if let Some(r) = run.take().filter(|r| r.rest > 0) {
+            self.close_run(prefix, more == 0 && last_group, r.held, r.rest);
+        }
         if more > 0 {
             self.push_line(prefix, last_group, format!("… and {more} more"));
+        }
+    }
+
+    /// What stands for the rest of a run of alike siblings: the one
+    /// node as it was drawn, or the count of several.
+    fn close_run(
+        &mut self,
+        prefix: &str,
+        last: bool,
+        held: Option<(Vec<String>, Vec<(usize, Line, String)>)>,
+        rest: usize,
+    ) {
+        match held {
+            Some((lines, events)) => {
+                self.out.extend(lines);
+                self.events.extend(events);
+            }
+            None => self.push_line(prefix, last, format!("… ×{rest}")),
         }
     }
 

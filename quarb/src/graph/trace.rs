@@ -150,6 +150,7 @@ fn axis_text(a: &Axis) -> &'static str {
         Axis::Child => "/",
         Axis::Descendant(_) => "//",
         Axis::Universal => "*//",
+        Axis::Metadata => "^\\",
         Axis::Parent => "\\",
         Axis::Ancestor(_) => "\\\\",
         Axis::NextSibling => ">",
@@ -227,7 +228,7 @@ fn stage_record(i: usize, p: &PStep, staged: bool) -> qt::Stage {
             r.body = Some(
                 g.alts
                     .iter()
-                    .map(|alt| alt.iter().map(unparse::elem).collect::<String>())
+                    .map(|alt| unparse::elems(alt))
                     .collect::<Vec<_>>()
                     .join("|"),
             );
@@ -389,7 +390,9 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
         arrived: &[EdgeCtx],
     ) -> Vec<Walked> {
         match &step.axis {
-            Axis::Child | Axis::Descendant(_) | Axis::Universal => self.tree_path(from, to, false),
+            Axis::Child | Axis::Descendant(_) | Axis::Universal | Axis::Metadata => {
+                self.tree_path(from, to, false)
+            }
             Axis::Parent | Axis::Ancestor(_) => self.tree_path(to, from, true),
             Axis::NextSibling
             | Axis::PrevSibling

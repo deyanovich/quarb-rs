@@ -87,7 +87,7 @@ fn the_parses_checks_reach_a_values_brackets() {
     let f = data("checks");
     let e = refused(&f, "= @(1;2)[$.nope]");
     assert!(
-        e.contains("SYNTAX") && e.contains("no push '.nope' before this point"),
+        e.contains("UNBOUND_REGULA") && e.contains("no push '.nope' in the query"),
         "{e}"
     );
     let e = refused(&f, "= @(1;2)[$iter]");
@@ -128,7 +128,7 @@ fn a_branchs_trailing_reads_are_walked() {
         "{alone}\n{e}"
     );
     let e = refused(&f, "/a::tags[$.nope] || /b::name");
-    assert!(e.contains("no push '.nope' before this point"), "{e}");
+    assert!(e.contains("no push '.nope' in the query"), "{e}");
     assert_eq!(
         lines(&f, "def &f($n): /a::tags[$n] || /b::name; &f(2)"),
         ["y", "beta"]

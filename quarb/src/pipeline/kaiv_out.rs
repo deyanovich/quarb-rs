@@ -151,8 +151,9 @@ pub fn kaiv_leaf(
             value: bv,
             base,
             written,
+            ..
         } => {
-            let (v, u) = written.clone().unwrap_or((*bv, base.clone()));
+            let (v, u) = written.clone().unwrap_or((*bv, base.clone().into()));
             if b.leaf_with_unit(namepath, "float", Some(&u), &v.to_string(), prov)
                 .is_ok()
             {
@@ -291,6 +292,7 @@ mod tests {
             value: 3.5,
             base: "km".into(),
             written: None,
+            glued: false,
         }];
         let doc = document(&items).unwrap();
         assert!(doc.contains("!float:km"), "unit annotation kept: {doc}");

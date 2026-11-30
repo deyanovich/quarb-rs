@@ -105,6 +105,14 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
     if zone.is_empty() {
         return Err(CflError::Target(quarb::target::Quoted::of(target)));
     }
+    // an option the scheme does not take is refused, naming the
+    // ones it takes (ruling 2026-11-29, decision 10): it was read
+    // as absent, a misspelt option with it
+    if let Some(why) =
+        quarb::target::unknown_option(query, &["endpoint", "fields", "limit", "since", "until"])
+    {
+        return Err(CflError::Target(quarb::target::Quoted::of(&why)));
+    }
     let param = |k: &str| {
         query.and_then(|q| {
             q.split('&')
@@ -125,7 +133,7 @@ fn parse_target(target: &str, now_secs: i64) -> Result<(Target, Option<String>),
                 secs
             } else {
                 return Err(CflError::Target(quarb::target::Quoted::of(&format!(
-                    "since={s}: not a duration (30m, 1h, 2d) or an ISO instant"
+                    "since={s}: not a span (30min, 1h, 2d) or an ISO instant"
                 ))));
             }
         }

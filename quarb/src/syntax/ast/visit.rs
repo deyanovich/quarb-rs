@@ -132,12 +132,27 @@ pub fn walk_command<V: Visitor + ?Sized>(v: &mut V, s: &Command) {
         Command::Expr(e)
         | Command::AggExpr(e)
         | Command::ExprPush { expr: e, .. }
-        | Command::AggPush { body: e, .. } => v.operand(e),
+        | Command::AggPush {
+            body: e,
+            window: None,
+            ..
+        } => v.operand(e),
+        // a windowed push: its condition is read with its body
+        Command::AggPush {
+            body: e,
+            window: Some(w),
+            ..
+        } => {
+            if let Some(cond) = &w.cond {
+                v.pred(cond);
+            }
+            v.operand(e)
+        }
         Command::AggRecord { call, .. } => v.call(call),
         Command::Select(p) => v.predicate(p),
         Command::Filter(e) => v.pred(e),
         Command::Nav(b) => v.branch(b),
-        Command::Iterate(inner)
+        Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
         | Command::Fold { command: inner, .. } => v.command(inner),
@@ -243,7 +258,8 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         Operand::Projected { base, shape } => {
             v.operand(base);
             match shape {
-                crate::syntax::ast::ProjShape::Value(x) => v.operand(x),
+                crate::syntax::ast::ProjShape::Value(x)
+                | crate::syntax::ast::ProjShape::Key { key: x, .. } => v.operand(x),
                 crate::syntax::ast::ProjShape::Columns { items, index, .. } => {
                     for (_, item) in items {
                         v.operand(item);
@@ -255,15 +271,19 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
             }
         }
         Operand::Neg(inner)
+        | Operand::Not(inner, _)
+        | Operand::Doubled { inner, .. }
         | Operand::Desc(inner)
         | Operand::Spread(inner)
         | Operand::Gathered(inner)
+        | Operand::Deref(inner)
         | Operand::Invoking(inner)
         | Operand::Position(inner)
         | Operand::Driver(inner) => v.operand(inner),
         Operand::Typed { inner, .. }
         | Operand::InUnit { inner, .. }
-        | Operand::InOffset { inner, .. } => v.operand(inner),
+        | Operand::InOffset { inner, .. }
+        | Operand::InType { inner, .. } => v.operand(inner),
         Operand::LabelIndex { base, labels } => {
             v.operand(base);
             for l in labels {
@@ -321,7 +341,11 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
                 v.operand(bound);
             }
         }
-        Operand::Piped { expr, commands } => {
+        Operand::Piped { expr, commands }
+        | Operand::RelRead {
+            rel: expr,
+            reads: commands,
+        } => {
             v.operand(expr);
             for s in commands {
                 v.command(s);

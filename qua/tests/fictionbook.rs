@@ -73,7 +73,7 @@ fn qua(dir: &Path, args: &[&str]) -> String {
 fn every_door_reads_fictionbook() {
     let dir = fixture("doors");
     // by extension, at the text level
-    assert_eq!(qua(&dir, &["//stichos @| count", "text:onegin.fb2"]), "4");
+    assert_eq!(qua(&dir, &["//line @| count", "text:onegin.fb2"]), "4");
     assert_eq!(
         qua(&dir, &["//section::title", "text:onegin.fb2"]),
         "Глава первая"
@@ -83,7 +83,7 @@ fn every_door_reads_fictionbook() {
         "Кн. Вяземский"
     );
     // the koine route and the corpus reading
-    assert_eq!(qua(&dir, &["//strophe @| count", "koine:onegin.fb2"]), "2");
+    assert_eq!(qua(&dir, &["//stanza @| count", "koine:onegin.fb2"]), "2");
     assert_eq!(
         qua(&dir, &["//sentence @| count", "corpus:onegin.fb2"]),
         // the prose and the chapter heading (headings are
@@ -95,7 +95,10 @@ fn every_door_reads_fictionbook() {
     );
     // the literary reading keeps the emphasis; the identity is the
     // document node's, in every reading
-    assert_eq!(qua(&dir, &["//emphasis::", "lit:onegin.fb2"]), "начинается");
+    assert_eq!(
+        qua(&dir, &["*//emphasis::", "lit:onegin.fb2"]),
+        "начинается"
+    );
     assert_eq!(qua(&dir, &["//author @| count", "lit:onegin.fb2"]), "0");
     for reading in ["text", "corpus", "lit", "koine"] {
         assert_eq!(
@@ -106,8 +109,8 @@ fn every_door_reads_fictionbook() {
     }
     assert_eq!(qua(&dir, &["::title", "text:onegin.fb2"]), "Евгений Онегин");
     // an .xml declaring the FictionBook namespace reads the same
-    assert_eq!(qua(&dir, &["//stichos @| count", "text:onegin.xml"]), "4");
-    assert_eq!(qua(&dir, &["//stichos @| count", "koine:onegin.xml"]), "4");
+    assert_eq!(qua(&dir, &["//line @| count", "text:onegin.xml"]), "4");
+    assert_eq!(qua(&dir, &["//line @| count", "koine:onegin.xml"]), "4");
     // the plain mount keeps the file's own tree
     assert_eq!(
         qua(&dir, &["//book-title::", "onegin.fb2"]),
@@ -115,19 +118,16 @@ fn every_door_reads_fictionbook() {
     );
     // a folder of books, and the book in its zip
     assert_eq!(
-        qua(&dir, &["/onegin.fb2//stichos @| count", "text:shelf"]),
+        qua(&dir, &["/onegin.fb2//line @| count", "text:shelf"]),
         "4"
     );
     assert_eq!(
-        qua(
-            &dir,
-            &["/onegin.fb2//stichos @| count", "text:onegin.fb2.zip"]
-        ),
+        qua(&dir, &["/onegin.fb2//line @| count", "text:onegin.fb2.zip"]),
         "4"
     );
     // a windows-1251 book reads by its prologue's declaration
     assert_eq!(
-        qua(&dir, &["//stichos[1]::", "text:onegin1251.fb2"]),
+        qua(&dir, &["//line[1]::", "text:onegin1251.fb2"]),
         "«Мой дядя самых честных правил,"
     );
     assert_eq!(

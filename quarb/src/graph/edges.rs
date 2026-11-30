@@ -501,6 +501,19 @@ impl GraphTable {
                             "{shown} takes one step (->link, --road, ->*, ~*, ->(a || b)); write the labels' algebra inside it, not an alternation of steps"
                         ));
                     }
+                    // `graph:distance(<-from->to)`: a walk of two
+                    // steps through the rows that join two nodes (it
+                    // was told of `edges`, which the query never
+                    // wrote; the articles' review of 2026-11-26, B12)
+                    several if library && several.len() > 1 => {
+                        return Err(format!(
+                            "{shown} takes one collecting step (->link, --road, ->*, ~*), and \
+                             this operand walks {}: rows that join two nodes are made one edge \
+                             in a model, 'edge /roads/*: ::from -- ::to as road;', and the \
+                             command then takes '--road'",
+                            several.len()
+                        ));
+                    }
                     _ => return Err(step_message()),
                 },
                 _ => return Err(step_message()),
@@ -699,6 +712,13 @@ pub(crate) struct Row {
     /// The edge's identity where the edge is a row (spec: Edge rows):
     /// two rows on one leg are two rows here.
     row: Option<NodeId>,
+    /// Found by a `<-` step, which walks the edge against the
+    /// direction it is stored in: `from` and `to` stay the stored
+    /// ends, as the `edges` table prints them, and a measure that
+    /// walks from somewhere (`distance`, `route`, `closeness`)
+    /// turns the edge around. An edge two steps of one operand
+    /// both find is kept once, as the first found it.
+    back: bool,
 }
 
 impl Row {
@@ -731,7 +751,8 @@ fn collect_rows(
                     label: String,
                     to: NodeId,
                     tree: bool,
-                    row: Option<NodeId>| {
+                    row: Option<NodeId>,
+                    back: bool| {
         if seen.insert((from, label.clone(), to, row)) {
             rows.push(Row {
                 from,
@@ -739,6 +760,7 @@ fn collect_rows(
                 label,
                 tree,
                 row,
+                back,
             });
         }
     };
@@ -794,6 +816,7 @@ fn collect_rows(
                                 label,
                                 tree: false,
                                 row,
+                                back: false,
                             },
                             t,
                         ));
@@ -819,6 +842,7 @@ fn collect_rows(
                                 label,
                                 tree: false,
                                 row,
+                                back: edge_step.collect == Collect::In,
                             },
                             s,
                         ));
@@ -841,6 +865,7 @@ fn collect_rows(
                                 label: CHILD.to_string(),
                                 tree: true,
                                 row: None,
+                                back: false,
                             },
                             c,
                         ));
@@ -856,6 +881,7 @@ fn collect_rows(
                             label: CHILD.to_string(),
                             tree: true,
                             row: None,
+                            back: false,
                         },
                         p,
                     ));
@@ -894,8 +920,22 @@ fn collect_rows(
                 found.extend(here);
             }
         }
+        // a label no container of the context bears the way the
+        // step asks is told, as a walk's step tells it
+        if found.is_empty()
+            && edge_step.labels.is_empty()
+            && let Some(label) = edge_step.label.as_deref()
+            && let Some((outgoing, incoming)) = match edge_step.collect {
+                Collect::Out => Some((true, false)),
+                Collect::In => Some((false, true)),
+                Collect::Both => Some((true, true)),
+                Collect::Any => None,
+            }
+        {
+            crate::graph::steps::unknown_label_among(adapter, nodes, label, outgoing, incoming);
+        }
         for (r, _) in found {
-            push(&mut rows, r.from, r.label, r.to, r.tree, r.row);
+            push(&mut rows, r.from, r.label, r.to, r.tree, r.row, r.back);
         }
         if !matches!(edge_step.collect, Collect::Out | Collect::In) {
             directed = false;
@@ -1054,7 +1094,7 @@ pub(crate) fn edge_betweenness_table(
             triples.push((b, a, w));
         }
     }
-    let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
+    let edges = quarb_lib_graph::Edges::fold_lightest(nodes.len(), triples);
     let eb = quarb_lib_graph::edge_betweenness(&edges, spec.weight.is_some())
         .map_err(|e| format!("graph:betweenness: {e}"))?;
     let n = nodes.len() as f64;
@@ -1105,7 +1145,7 @@ pub(crate) fn artpoints_values(
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
     Ok(quarb_lib_graph::artpoints(&edges)
         .into_iter()
@@ -1122,8 +1162,8 @@ pub(crate) fn route_values(
     seeds: &[NodeId],
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
-    let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, true)?;
+    let edges = quarb_lib_graph::Edges::fold_lightest(nodes.len(), triples);
     let seeds: Vec<usize> = seeds
         .iter()
         .filter_map(|s| nodes.iter().position(|n| n == s))
@@ -1152,7 +1192,7 @@ pub(crate) fn closeness_values(
     harmonic: bool,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, true)?;
     // the distances in the unit named, as `distance` prints them, not
     // in the base unit the weights are folded in: closeness is a
     // ratio over their sum, so the unit shows in the answer
@@ -1169,7 +1209,7 @@ pub(crate) fn closeness_values(
         .into_iter()
         .map(|(a, b, w)| (a, b, w.map(|w| w * scale)))
         .collect();
-    let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
+    let edges = quarb_lib_graph::Edges::fold_lightest(nodes.len(), triples);
     Ok(
         quarb_lib_graph::closeness(&edges, spec.weight.is_some(), harmonic)
             .map_err(|e| format!("graph:closeness: {e}"))?
@@ -1188,7 +1228,7 @@ pub(crate) fn communities_values(
     resolution: f64,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     if let Some(w) = triples.iter().find_map(|(_, _, w)| w.filter(|w| *w < 0.0)) {
         return Err(format!("graph:communities takes no negative weight ({w})"));
     }
@@ -1209,7 +1249,7 @@ pub(crate) fn triangles_values(
     coefficient: bool,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
     Ok(if coefficient {
         quarb_lib_graph::clustering(&edges)
@@ -1235,7 +1275,7 @@ pub(crate) fn modularity_value(
     part: &[usize],
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Value, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     if let Some(w) = triples.iter().find_map(|(_, _, w)| w.filter(|w| *w < 0.0)) {
         return Err(format!("graph:modularity takes no negative weight ({w})"));
     }
@@ -1271,7 +1311,14 @@ pub(crate) fn edge_weights(
         Weight::Unit(unit) => {
             let (bv, base, mag, written) =
                 crate::value::quantity::parse_unit_text(&format!("1 {}", unit.replace('_', " ")))
-                    .ok_or_else(|| format!("'{unit}' is no unit the run knows (--weight=km)"))?;
+                    .ok_or_else(|| {
+                    format!(
+                        "'--weight' names the unit the edges' declared weights are read \
+                             in, as in '--weight=km', and '{unit}' is no unit the run knows; a \
+                             property of an edge is made its weight in the model, \
+                             'weights(::hours<_h>)'"
+                    )
+                })?;
             let b = BudgetBounds {
                 floor: None,
                 ceiling: None,
@@ -1280,6 +1327,8 @@ pub(crate) fn edge_weights(
                 scale: bv / mag,
                 written: unit.clone(),
                 function: crate::syntax::ast::CostFunction::Sum,
+                brace: String::new(),
+                met: Default::default(),
             };
             rows.iter()
                 .map(|r| {
@@ -1293,7 +1342,8 @@ pub(crate) fn edge_weights(
                             Value::Quantity {
                                 value: w,
                                 base: b.base.clone(),
-                                written: Some((w / b.scale, b.unit.clone())),
+                                written: Some((w / b.scale, b.unit.clone().into())),
+                                glued: false,
                             },
                             Some(w),
                         ),
@@ -1405,6 +1455,9 @@ fn index_edges(
     nodes: &[NodeId],
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
+    // whether the measure walks from somewhere: an edge a `<-` step
+    // found is then taken against its stored direction
+    walked: bool,
 ) -> Result<(Vec<(usize, usize, Option<f64>)>, Vec<Value>, bool), String> {
     let (rows, directed) = collect_rows(adapter, nodes, spec, trace);
     let idx: HashMap<NodeId, usize> = nodes.iter().enumerate().map(|(i, &n)| (n, i)).collect();
@@ -1428,6 +1481,7 @@ fn index_edges(
             },
             None => None,
         };
+        let (a, b) = if walked && r.back { (b, a) } else { (a, b) };
         triples.push((a, b, w));
         if !directed {
             triples.push((b, a, w));
@@ -1448,8 +1502,8 @@ pub(crate) fn distance_values(
     seeds: &[NodeId],
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _cells, _) = index_edges(adapter, nodes, spec, trace)?;
-    let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
+    let (triples, _cells, _) = index_edges(adapter, nodes, spec, trace, true)?;
+    let edges = quarb_lib_graph::Edges::fold_lightest(nodes.len(), triples);
     let seeds: Vec<usize> = seeds
         .iter()
         .filter_map(|s| nodes.iter().position(|n| n == s))
@@ -1468,7 +1522,8 @@ pub(crate) fn distance_values(
                 Value::Quantity {
                     value: d,
                     base,
-                    written: Some((d / (bv / mag), written)),
+                    written: Some((d / (bv / mag), written.into())),
+                    glued: false,
                 }
             }
         }
@@ -1488,7 +1543,7 @@ pub(crate) fn kcore_values(
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
     Ok(quarb_lib_graph::kcore(&edges)
         .into_iter()
@@ -1509,8 +1564,8 @@ pub(crate) fn betweenness_values(
     normalized: bool,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, directed) = index_edges(adapter, nodes, spec, trace)?;
-    let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
+    let (triples, _, directed) = index_edges(adapter, nodes, spec, trace, false)?;
+    let edges = quarb_lib_graph::Edges::fold_lightest(nodes.len(), triples);
     let cb = quarb_lib_graph::betweenness(&edges, spec.weight.is_some())
         .map_err(|e| format!("graph:betweenness: {e}"))?;
     let n = nodes.len() as f64;
@@ -1538,7 +1593,7 @@ pub(crate) fn conncomp_values(
     spec: &EdgesSpec,
     trace: &crate::graph::correlate::Trace,
 ) -> Result<Vec<Value>, String> {
-    let (triples, _, _) = index_edges(adapter, nodes, spec, trace)?;
+    let (triples, _, _) = index_edges(adapter, nodes, spec, trace, false)?;
     let edges = quarb_lib_graph::Edges::fold(nodes.len(), triples);
     Ok(quarb_lib_graph::conncomp(&edges)
         .into_iter()

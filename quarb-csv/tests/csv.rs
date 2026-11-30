@@ -85,17 +85,25 @@ fn aggregation() {
 }
 
 /// Keyed aggregates over rows: node-preserving, with missing keys
-/// not competing.
+/// not competing. A CSV cell is a text, and a keyed command takes a
+/// text as a text (the user's ruling of 2026-11-29): the keys are
+/// read as numbers by the type on the read, `::salary<int>`.
 #[test]
 fn keyed_aggregates() {
-    assert_eq!(values("/row @| max_by(::salary) | ::name"), vec!["Ada"]);
+    assert_eq!(
+        values("/row @| max_by(::salary<int>) | ::name"),
+        vec!["Ada"]
+    );
     // Dee's missing salary does not compete for the minimum
-    assert_eq!(values("/row @| min_by(::salary) | ::name"), vec!["Bo"]);
-    assert_eq!(values("/row @| top(2, ::age) | ::name"), vec!["Cy", "Dee"]);
-    assert_eq!(values("/row @| bottom(1, ::age) | ::name"), vec!["Bo"]);
+    assert_eq!(values("/row @| min_by(::salary<int>) | ::name"), vec!["Bo"]);
+    assert_eq!(
+        values("/row @| top(2, ::age<int>) | ::name"),
+        vec!["Cy", "Dee"]
+    );
+    assert_eq!(values("/row @| bottom(1, ::age<int>) | ::name"), vec!["Bo"]);
     // sort_by sends missing keys last
     assert_eq!(
-        values("/row @| sort_by(::salary) | ::name"),
+        values("/row @| sort_by(::salary<int>) | ::name"),
         vec!["Bo", "Cy", "Ada", "Dee"]
     );
     assert_eq!(
@@ -104,11 +112,11 @@ fn keyed_aggregates() {
     );
     // keyed commands compose with selection by ordinal and projection
     assert_eq!(
-        values("/row @| sort_by(::age) @| [..2] | ::name"),
+        values("/row @| sort_by(::age<int>) @| [..2] | ::name"),
         vec!["Bo", "Ada"]
     );
     // ... and preserve node identity: a node result stays one
-    assert_eq!(nodes("/row @| max_by(::age)"), vec!["/row[3]"]);
+    assert_eq!(nodes("/row @| max_by(::age<int>)"), vec!["/row[3]"]);
 }
 
 /// record(...) builds a record per row; records display as strict
@@ -128,7 +136,7 @@ fn records_and_json() {
     assert_eq!(values("/row[-1]::salary | json"), vec!["null"]);
     // composes with keyed aggregates: top earner as a record
     assert_eq!(
-        values("/row @| max_by(::salary) | %(::name; ::salary)"),
+        values("/row @| max_by(::salary<int>) | %(::name; ::salary)"),
         vec!["%(name = \"Ada\"; salary = \"120000\")"]
     );
 }
@@ -181,7 +189,7 @@ fn group_members() {
     // so Dee's partition (salary null) yields no thread
     assert_eq!(
         values(
-            "/row | .dept(::dept) @|{.dept} top(1, ::salary) \
+            "/row | .dept(::dept) @|{.dept} top(1, ::salary<int>) \
              | %($.dept; ::name; ::salary)"
         ),
         vec![
@@ -192,21 +200,24 @@ fn group_members() {
     // the surviving thread carries its value on, so a reduction
     // after the keyed command sees the trimmed partition
     assert_eq!(
-        values("/row::salary | .dept(::dept) @|{.dept} top(1, $_) | sum | %($.dept; max = $_)"),
+        values(
+            "/row | ::salary<int> | .dept(::dept) @|{.dept} top(1, $_) | sum \
+             | %($.dept; max = $_)"
+        ),
         vec![
             "%(dept = \"eng\"; max = 120000)",
             "%(dept = \"sales\"; max = 45000)"
         ]
     );
-    // ungroup restores the pre-group typing: an unprojected
-    // context comes back as nodes
+    // the fold keeps the context's typing: an unprojected one comes
+    // back as nodes
     assert_eq!(
-        nodes("/row | .dept(::dept) @|{.dept} top(1, ::age)"),
+        nodes("/row | .dept(::dept) @|{.dept} top(1, ::age<int>)"),
         vec!["/row[3]", "/row[2]", "/row[4]"]
     );
     // ... and a projected one as its values
     assert_eq!(
-        values("/row::name | .dept(::dept) @|{.dept} top(1, ::age)"),
+        values("/row::name | .dept(::dept) @|{.dept} top(1, ::age<int>)"),
         vec!["Cy", "Bo", "Dee"]
     );
     // a keyed command on the plain pipe with no group before it is
@@ -214,7 +225,7 @@ fn group_members() {
     // thread's single value against itself and pass everything
     // through, silently.
     let adapter = CsvAdapter::parse(DOC).unwrap();
-    let e = quarb::run("/row | top(1, ::age) @| ungroup @| count", &adapter).unwrap_err();
+    let e = quarb::run("/row | top(1, ::age<int>) @| count", &adapter).unwrap_err();
     assert!(e.to_string().contains("ranks a context"), "{e}");
 }
 
@@ -225,7 +236,7 @@ fn group_members() {
 fn ordinal() {
     // a computed rank column after a sort
     assert_eq!(
-        values("/row @| sort_by(::age) | %($THREAD; ::name)"),
+        values("/row @| sort_by(::age<int>) | %($THREAD; ::name)"),
         vec![
             "%(THREAD = 1; name = \"Bo\")",
             "%(THREAD = 2; name = \"Ada\")",
@@ -252,56 +263,73 @@ fn ordinal() {
     assert_eq!(values("/row[$ord mod 2 = 1]::name"), vec!["Ada", "Cy"]);
 }
 
-/// `@| window(span[, key])` — each thread gains its neighbors at
-/// ordinal offsets within the span as members (partial near the
-/// edges), so the per-thread aggregate machinery rolls. Ages in
-/// context order: 36, 17, 64, 41.
+/// `@| window(span[, key])` is retired (0.75, the user's ruling of
+/// 2026-11-29): the windowed push reads each thread's neighbours at
+/// ordinal offsets within the span, partial near the edges, and
+/// files its body's answer under a name. Ages in context order: 36,
+/// 17, 64, 41. (The push has its own tests in qua's
+/// windowed_push.rs; these are the window's old cases, each as the
+/// push that answers it.)
 #[test]
 fn windows() {
+    let adapter = CsvAdapter::parse(DOC).unwrap();
+    let retired = |q: &str| quarb::run(q, &adapter).unwrap_err().to_string();
+    for q in [
+        "/row | ::age @| window(-1..0) | sum",
+        "/row | ::age @| window(2) | sum",
+        "/row | ::age | window(-1..0)",
+        "/row @| window(2..1)",
+    ] {
+        let e = retired(q);
+        assert!(
+            e.contains(
+                "'@| window' is retired: the windowed push reads a thread's neighbours, \
+                 '| .name@[span](body)'"
+            ),
+            "{q}: {e}"
+        );
+    }
+    let e = retired("/row | ::age @| window(2) @| ungroup");
+    assert!(e.contains("'@| window' is retired"), "{e}");
+    let e = retired("/row @| ungroup");
+    assert!(
+        e.contains("'@| ungroup' is retired: it handed a window's members back"),
+        "{e}"
+    );
     // rolling sum of 2 (self + predecessor); partial at row 1
     assert_eq!(
-        values("/row | ::age @| window(-1..0) | sum"),
-        vec!["36", "53", "81", "105"]
-    );
-    // `window(n)` is the trailing-count sugar
-    assert_eq!(
-        values("/row | ::age @| window(2) | sum"),
+        values("/row | ::age | .w@[-1..0](sum) | $.w"),
         vec!["36", "53", "81", "105"]
     );
     // expanding window: cumulative sum
     assert_eq!(
-        values("/row | ::age @| window(..0) | sum"),
+        values("/row | ::age | .w@[..0](sum) | $.w"),
         vec!["36", "53", "117", "158"]
     );
     // centered window: partial at both edges
     assert_eq!(
-        values("/row @| window(-1..1) | count"),
+        values("/row | ::age | .w@[-1..1](count) | $.w"),
         vec!["2", "3", "3", "2"]
     );
     // leading window
     assert_eq!(
-        values("/row | ::age @| window(0..1) | max"),
+        values("/row | ::age | .w@[0..1](max) | $.w"),
         vec!["36", "64", "64", "41"]
     );
     // a span past the edge leaves an empty window
     assert_eq!(
-        values("/row @| window(..-1) | count"),
+        values("/row | ::age | .w@[..-1](count) | $.w"),
         vec!["0", "1", "2", "3"]
     );
     // keyed: neighbors are the nearest same-key threads, original
     // order preserved (eng, sales, eng, ops)
     assert_eq!(
-        values("/row | ::age @| window(-1..0, ::dept) | sum"),
+        values("/row | ::age | .k(::dept) | .w@{.k}[-1..0](sum) | $.w"),
         vec!["36", "17", "100", "41"]
     );
-    // members ride the keyed `|` machinery: rolling max
+    // the thread keeps its own topic and its registers
     assert_eq!(
-        values("/row | ::age @| window(-1..0) | top(1, $_) | sum"),
-        vec!["36", "36", "64", "64"]
-    );
-    // window is thread-preserving: registers stay the thread's own
-    assert_eq!(
-        values("/row | ::age | .a @| window(-1..0) | sum | $_ - $.a"),
+        values("/row | ::age | .a | .w@[-1..0](sum) | $.w - $.a"),
         vec!["0", "36", "17", "64"]
     );
 }
@@ -422,34 +450,26 @@ fn data_aware_macros() {
     );
 }
 
-/// `window` / `shift` argument and pipe shapes are checked at parse
-/// time.
+/// `shift`'s argument and pipe shapes are checked at parse time.
 #[test]
 fn window_shapes() {
     let err = |q: &str| {
         let adapter = CsvAdapter::parse(DOC).unwrap();
         quarb::run(q, &adapter).unwrap_err().to_string()
     };
-    // whole-context only: they read neighbors
-    assert!(
-        err("/row | ::age | window(-1..0)")
-            .contains("'window' takes the whole context: write '@| window'")
-    );
     // `| shift(n)` stands on a value (a list, a record, an indexed
     // table move their values, draft 166); a number has none to move
     assert!(
         err("/row | ::age | shift(1)")
             .contains("shift moves the values of a list, a record or a table")
     );
-    // an empty span, a zero count, a missing distance
-    assert!(err("/row @| window(2..1)").contains("start <= end"));
-    assert!(err("/row @| window(0)").contains("offset range or a count"));
+    // a missing distance
     assert!(err("/row @| shift()").contains("integer distance"));
-    // a range argument is window's span or a rank band on the
+    // a range argument is `substr`'s span or a rank band on the
     // commands that select by rank; a reduction takes none
     assert!(err("/row @| sum(1..2)").contains("no range operand"));
     let adapter = CsvAdapter::parse(DOC).unwrap();
-    assert!(quarb::run("/row @| top(1..2; ::age)", &adapter).is_ok());
+    assert!(quarb::run("/row @| top(1..2; ::age<int>)", &adapter).is_ok());
 }
 
 /// `%.` — the register as a record: the named view, one field per
@@ -517,7 +537,7 @@ fn fragments() {
     assert_eq!(
         values(
             "def &cols: | .name(::name) | .dept(::dept) | %.; \
-             /row @| top(1, ::salary) | &cols"
+             /row @| top(1, ::salary<int>) | &cols"
         ),
         vec!["%(name = \"Ada\"; dept = \"eng\")"]
     );

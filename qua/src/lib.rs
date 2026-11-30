@@ -38,7 +38,9 @@ use quarb_mysql::MysqlAdapter;
 #[cfg(feature = "adapters")]
 use quarb_open::*;
 #[cfg(feature = "adapters")]
-pub use quarb_open::{Mounted, OpenOpts, SourceCtx, open_target, split_database_url};
+pub use quarb_open::{
+    Mounted, OpenOpts, SourceCtx, open_target, split_database_url, target_options,
+};
 #[cfg(feature = "adapters")]
 use quarb_oracle::OracleAdapter;
 #[cfg(feature = "adapters")]
@@ -154,8 +156,9 @@ struct Cli {
     /// The notation of the document on standard input, which is
     /// read as JSON by default and never sniffed: one of json jsonl
     /// yaml toml xml html markdown text csv tsv fb2 conllu kaiv quarb,
-    /// an atrep extension (atd atk usfm), or a source grammar's name
-    /// (rust, python, …). The flags --yaml --toml --xml --html
+    /// an atrep extension (atd atk usfm), or a source language's word
+    /// (rs or rust, py or python, js or javascript, c, …). The flags
+    /// --yaml --toml --xml --html
     /// --markdown --text --fb2 name the common ones directly.
     #[arg(long = "format", value_name = "NOTATION")]
     stdin_format: Option<String>,
@@ -272,6 +275,14 @@ struct Cli {
     /// raised, round by round.
     #[arg(long, conflicts_with = "diagnostics")]
     debug: bool,
+
+    /// End with status 3 where the run answered and raised a
+    /// warning. The answer is printed whole and the warnings beside
+    /// it, as ever: the status alone says there were some, where 0
+    /// is an answer with none and 1 an error. A warning counts as
+    /// raised whatever `--diagnostics` shows.
+    #[arg(long)]
+    fail_on_warning: bool,
 
     /// Colour on stderr: the severity word of a diagnostic (error
     /// red, warning yellow, info green, debug blue) and the `Error` of
@@ -640,7 +651,9 @@ pub fn cli_main() -> anyhow::Result<()> {
     let r = cli_main_with(Profile::Qua);
     #[cfg(feature = "alloc-stats")]
     alloc_stats::report();
-    report_top_error(r)
+    report_top_error(r)?;
+    fail_on_warning();
+    Ok(())
 }
 
 /// `qua` hosted (the `quarb-full` wheel: a console script whose
@@ -648,8 +661,9 @@ pub fn cli_main() -> anyhow::Result<()> {
 /// [`Invocation`]). The host names the invocation, the command runs
 /// as it does as a program, and the answer is the exit status the
 /// program would end with: 0, 1 for an error that is told (the
-/// teller ends the process itself, as it does in the program), 101
-/// for a panic, whose message the runtime has printed. What the
+/// teller ends the process itself, as it does in the program, and so
+/// does the 3 of `--fail-on-warning`), 101 for a panic, whose
+/// message the runtime has printed. What the
 /// command wrote is flushed before the host has the status back,
 /// since the host's own exit does not flush this library's buffers.
 pub fn cli_main_hosted(invocation: Invocation) -> i32 {
@@ -691,54 +705,21 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
         let rest = line.strip_prefix("error").unwrap_or(line);
         format!("{pre}error{post}{rest}")
     };
-    let engine = |cause: &(dyn std::error::Error + 'static)| {
-        cause.downcast_ref::<quarb::QuarbError>().map(engine_line)
-    };
-    // the stack, when it was asked for by name (RUST_LIB_BACKTRACE):
-    // after the refusal, as the runtime lays it out
-    let stack = || {
+    if let Some(Told(line)) = e.downcast_ref::<Told>() {
+        // a translator's refusal is told the same way
+        eprintln!("{}", coded(line));
+    } else if let Some(line) = engine_told(&e) {
+        // the engine's error, alone or under a host's context: its
+        // one line, the context in front of the message (it was laid
+        // out as `Error: CONTEXT` with the line under `Caused by:`)
+        eprintln!("{}", coded(&line));
+        // the stack, when it was asked for by name
+        // (RUST_LIB_BACKTRACE): after the refusal, as the runtime
+        // lays it out
         let b = e.backtrace();
         if b.status() == std::backtrace::BacktraceStatus::Captured {
             eprintln!("\nStack backtrace:\n{b}");
         }
-    };
-    if let Some(Told(line)) = e.downcast_ref::<Told>() {
-        // a translator's refusal is told the same way
-        eprintln!("{}", coded(line));
-    } else if let Some(line) = engine(e.as_ref()) {
-        eprintln!("{}", coded(&line));
-        stack();
-    } else if e.chain().skip(1).any(|c| engine(c).is_some()) {
-        // the host's context, then the causes as the runtime lays
-        // them out, the engine's among them as its line
-        eprintln!("{pre}Error{post}: {e}");
-        let causes: Vec<String> = e
-            .chain()
-            .skip(1)
-            .map(|c| {
-                engine(c)
-                    .map(|l| coded(&l))
-                    .unwrap_or_else(|| c.to_string())
-            })
-            .collect();
-        eprintln!("\nCaused by:");
-        // every line of a cause stands under its first, as the
-        // runtime indents a cause of several lines (a drawing inside
-        // an expansion's error): four columns, or seven under a
-        // cause's number
-        let lay = |first: String, rest: &str, text: &str| {
-            let mut lines = text.split('\n');
-            eprintln!("{first}{}", lines.next().unwrap_or_default());
-            lines.for_each(|l| eprintln!("{rest}{l}"));
-        };
-        match causes.as_slice() {
-            [one] => lay("    ".to_string(), "    ", one),
-            many => many
-                .iter()
-                .enumerate()
-                .for_each(|(i, c)| lay(format!("{i: >5}: "), "       ", c)),
-        }
-        stack();
     } else {
         eprintln!("{pre}Error{post}: {e:?}");
     }
@@ -773,15 +754,21 @@ fn put_before_query(text: &str) {
     BEFORE_QUERY.with(|b| b.set(b.get() + text.chars().count() + 1));
 }
 
-/// An engine error's line, its position told in the query as it was
-/// written: with a definitions file the position counted the file
-/// (`/works/*::title | foo` was refused "at character 19" alone and
-/// "at character 63" with `--defs`).
-fn engine_line(q: &quarb::QuarbError) -> String {
+/// An engine error's diagnostic, its position told in the query as
+/// it was written: with a definitions file the position counted the
+/// file (`/works/*::title | foo` was refused "at character 19" alone
+/// and "at character 63" with `--defs`).
+fn engine_diagnostic(q: &quarb::QuarbError) -> quarb::Diagnostic {
     q.clone()
         .in_text_after(BEFORE_QUERY.with(|b| b.get()))
         .diagnostic()
-        .line()
+}
+
+/// A failure as the one line the engine's error is told by, wherever
+/// it stands in the chain ([`quarb::diagnostic::told`]), its position
+/// counted in the query as written.
+fn engine_told(e: &anyhow::Error) -> Option<String> {
+    quarb::diagnostic::told_as(e.as_ref(), engine_diagnostic)
 }
 
 /// The notes raised with no run to report them under (a lenient
@@ -810,7 +797,7 @@ fn told_line(e: &anyhow::Error) -> Option<String> {
     if let Some(Told(line)) = e.downcast_ref::<Told>() {
         return Some(line.clone());
     }
-    e.downcast_ref::<quarb::QuarbError>().map(engine_line)
+    engine_told(e)
 }
 
 /// A translator's error as the run's refusal: its one line where it
@@ -848,7 +835,9 @@ pub fn calc_main() -> anyhow::Result<()> {
     let r = cli_main_with(Profile::Calc);
     #[cfg(feature = "alloc-stats")]
     alloc_stats::report();
-    report_top_error(r)
+    report_top_error(r)?;
+    fail_on_warning();
+    Ok(())
 }
 
 /// `--color=auto|always|never`, qua's and quai's alike.
@@ -1137,6 +1126,17 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         }
         Some("man") => {
             let args: Vec<&str> = argv[2..].iter().map(String::as_str).collect();
+            // a linked library and its commands, which the language's
+            // inventory does not list
+            if let Some(page) = library_page(&args) {
+                return match page {
+                    Ok(text) => {
+                        println!("{text}");
+                        Ok(())
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{e}")),
+                };
+            }
             return match quarb::man::man(&args) {
                 Ok(text) => {
                     println!("{text}");
@@ -1347,11 +1347,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // (a model brings its own mounts and definitions: its
         // expansion waits until the model is read, below)
         if cli.paths.is_empty() && cli.model.is_none() {
-            println!(
-                "{}",
-                quarb::expand(&cli.query, &quarb::Defs::default())
-                    .context("expanding the query")?
-            );
+            println!("{}", quarb::expand(&cli.query, &quarb::Defs::default())?);
             tell_notes_early(&cli);
             return Ok(());
         }
@@ -1362,9 +1358,7 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // as for `--expand`: this guard did not ask for the model,
         // and `--expand-1` of a model's fragment was "unknown")
         if cli.paths.is_empty() && cli.model.is_none() {
-            for t in quarb::expand_first(&cli.query, &quarb::Defs::default())
-                .context("expanding the query")?
-            {
+            for t in quarb::expand_first(&cli.query, &quarb::Defs::default())? {
                 println!("{t}");
             }
             tell_notes_early(&cli);
@@ -1464,20 +1458,14 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // --expand with a model that mounts nothing: the pure
         // expansion, now with the model's definitions in scope.
         if cli.expand && cli.paths.is_empty() {
-            println!(
-                "{}",
-                quarb::expand(&cli.query, &quarb::Defs::default())
-                    .context("expanding the query")?
-            );
+            println!("{}", quarb::expand(&cli.query, &quarb::Defs::default())?);
             tell_notes_early(&cli);
             return Ok(());
         }
         // --expand-1 likewise: one ledger step, the model's
         // definitions in scope
         if cli.expand_1 && cli.paths.is_empty() {
-            for t in quarb::expand_first(&cli.query, &quarb::Defs::default())
-                .context("expanding the query")?
-            {
+            for t in quarb::expand_first(&cli.query, &quarb::Defs::default())? {
                 println!("{t}");
             }
             tell_notes_early(&cli);
@@ -1496,10 +1484,17 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         quarb_tree_sitter::set_cache(Some(quarb_tree_sitter::Cache::new(dir)));
     }
 
+    FAIL_ON_WARNING.store(cli.fail_on_warning, std::sync::atomic::Ordering::Relaxed);
     if cli.resident || cli.resident_serve {
         anyhow::ensure!(
             !cli.kaiv && cli.save.is_none() && !cli.expand && !cli.expand_1,
             "--resident does not combine with --kaiv/--save/--expand"
+        );
+        // the warnings are raised in the session's process, and the
+        // status is the client's
+        anyhow::ensure!(
+            !cli.fail_on_warning,
+            "--resident does not combine with --fail-on-warning"
         );
         anyhow::ensure!(
             !cli.paths.is_empty(),
@@ -1624,7 +1619,7 @@ fn calc_check_options(cli: &mut Cli) -> anyhow::Result<Option<String>> {
     let body = q.strip_prefix('=').unwrap_or(q).trim_start();
     // `-l`: one thread per line of the input — the head's text topic
     // split by `lines`, the query running over the lines as after
-    // an iteration pipe. A body that opens with a pipe joins as it
+    // a map pipe. A body that opens with a pipe joins as it
     // stands; any other body is a command of its own.
     // A body that opens with a pipe stands for `$_ | …`: the topic
     // (the input) is what it pipes from.
@@ -1776,6 +1771,9 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         in_text: _,
         in_fb2: _,
         retired_table: _,
+        // (`--fail-on-warning`: the warnings are raised in the
+        // session's process and the status is the client's)
+        fail_on_warning: _,
         expand: _,
         expand_1: _,
         highlight: _,
@@ -2541,6 +2539,33 @@ thread_local! {
     static DEBUG_NOTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `--fail-on-warning` (the user's ruling of 2026-11-25: a switch
+/// that makes a warning a failing exit status): whether the switch
+/// is on, and whether a warning was raised, noted where the
+/// diagnostics are reported ([`raised`]) whatever level shows them.
+static FAIL_ON_WARNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A diagnostic the tool is about to report was raised.
+fn raised(d: &quarb::Diagnostic) {
+    if matches!(d.severity, quarb::Severity::Warning) {
+        WARNED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The end of a run that answered, under `--fail-on-warning`: status
+/// 3 where a warning was raised. What the run wrote is flushed
+/// first, the program ending itself as the teller of an error does.
+fn fail_on_warning() {
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering::Relaxed;
+    if FAIL_ON_WARNING.load(Relaxed) && WARNED.load(Relaxed) {
+        std::io::stdout().flush().ok();
+        std::io::stderr().flush().ok();
+        std::process::exit(3);
+    }
+}
+
 fn note(d: quarb::Diagnostic) {
     NOTES.with(|n| n.borrow_mut().push(d));
 }
@@ -2723,6 +2748,109 @@ fn preflight(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<bool> {
         return Err(quarb::QuarbError::refused(why).into());
     }
     Ok(false)
+}
+
+/// `man LIB` and `man LIB:name` for a command library linked into
+/// this binary: the library's requirement and the commands it
+/// declares, or one command's signature with what its operands and
+/// options say of themselves (a wrapped package's defaults among
+/// them). `None` where the word names no linked library, or the
+/// language's inventory has the page (the graph library's rows).
+///
+/// The commands of a library that wraps a package showed their
+/// signature only through a refusal and their defaults nowhere:
+/// `man sp:describe` was "no command 'sp:describe'; the nearest:
+/// describe" (the articles' review of 2026-11-26, A33).
+fn library_page(args: &[&str]) -> Option<Result<String, String>> {
+    use quarb::library::Pipe;
+    let words: Vec<&str> = args.iter().copied().filter(|a| *a != "--ru").collect();
+    let [word] = words.as_slice() else {
+        return None;
+    };
+    let (prefix, name) = match word.split_once(':') {
+        Some((prefix, name)) => (prefix, Some(name)),
+        None => (*word, None),
+    };
+    let libraries = linked_libraries();
+    let lib = libraries.iter().find(|l| l.prefix() == prefix)?;
+    // the inventory's own page wins where it has one
+    if quarb::man::man(&[word]).is_ok() {
+        return None;
+    }
+    let requires = match lib.requirements() {
+        [] => String::new(),
+        packages => format!(" (requires {})", packages.join(", ")),
+    };
+    let row = |s: &mut String, label: &str, text: &str| {
+        if !text.is_empty() {
+            s.push_str(&format!("  {label:<9} {text}\n"));
+        }
+    };
+    let Some(name) = name else {
+        let mut s = format!("{prefix} — a command library{requires}\n");
+        let declared = lib.commands();
+        let width = declared.iter().map(|c| c.name.len()).max().unwrap_or(0) + prefix.len() + 1;
+        for c in declared {
+            let written = format!("{prefix}:{}", c.name);
+            s.push_str(&format!("  {written:<width$}  {}\n", c.doc));
+        }
+        row(
+            &mut s,
+            "note",
+            &match lib.wraps() {
+                Some(package) => format!(
+                    "'man {prefix}:NAME' prints a command's page; every other function of \
+                     the package {package} is a command under its own name, and its page is \
+                     the signature the package declares"
+                ),
+                None => format!("'man {prefix}:NAME' prints a command's page"),
+            },
+        );
+        return Some(Ok(s.trim_end().to_string()));
+    };
+    if let Err(why) = lib.available() {
+        return Some(Err(format!("library '{prefix}' is not usable here: {why}")));
+    }
+    let syn = match lib.resolve(name) {
+        Ok(syn) => syn,
+        Err(why) => return Some(Err(why)),
+    };
+    let line = if syn.doc.is_empty() {
+        format!("a command of the library '{prefix}'")
+    } else {
+        syn.doc.to_string()
+    };
+    let mut s = format!("{prefix}:{name} — {line}\n");
+    row(&mut s, "synopsis", &syn.render(prefix));
+    row(
+        &mut s,
+        "pipes",
+        match syn.pipes {
+            Pipe::Plain => "|",
+            Pipe::Agg => "@|",
+            Pipe::Both => "| @|",
+        },
+    );
+    let said = |name: &str, doc: &str| match doc {
+        "" => name.to_string(),
+        doc => format!("{name}: {doc}"),
+    };
+    let operands: Vec<String> = syn
+        .operands
+        .iter()
+        .filter(|o| o.name != "...")
+        .map(|o| said(o.name, o.doc))
+        .collect();
+    row(&mut s, "operands", &operands.join("; "));
+    let options: Vec<String> = syn
+        .options
+        .iter()
+        .filter(|o| o.long != "*")
+        .map(|o| said(&format!("--{}", o.long), o.doc))
+        .collect();
+    row(&mut s, "options", &options.join("; "));
+    row(&mut s, "library", &format!("{prefix}{requires}"));
+    Some(Ok(s.trim_end().to_string()))
 }
 
 /// The command libraries compiled into this binary, by feature.
@@ -3036,213 +3164,21 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("mssql://")
     {
-        if let Some(plan) = pushdown_plan(cli, query, Some(quarb_sql::Dialect::Mssql), Door::PLAIN)
-        {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = MssqlAdapter::connect(s).context("connecting to SQL Server")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            match quarb_mssql::raw_query(
-                s,
-                &plan.sql,
-                plan.order_table.as_deref(),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Mssql), true)
-            .filter(|pl| !columns_compared_unchecked("prefilter", &pl.column_types))
-        {
-            Some(pl) => {
-                let a = MssqlAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to SQL Server")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        MssqlAdapter::connect(s).context("connecting to SQL Server")?
-                    }
-                }
-            }
-            None => MssqlAdapter::connect(s).context("connecting to SQL Server")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&MssqlSource(s), cli, query, ctx, oc);
     }
 
     // An Oracle database: oracle://USER:PASS@HOST[:PORT]/SERVICE.
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("oracle://")
     {
-        if let Some(plan) = pushdown_plan(cli, query, Some(quarb_sql::Dialect::Oracle), Door::PLAIN)
-        {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = OracleAdapter::connect(s).context("connecting to Oracle")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            match quarb_oracle::raw_query(
-                s,
-                &plan.sql,
-                plan.order_table.as_deref(),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Oracle), true)
-            .filter(|pl| !columns_compared_unchecked("prefilter", &pl.column_types))
-        {
-            Some(pl) => {
-                let a = OracleAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to Oracle")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        OracleAdapter::connect(s).context("connecting to Oracle")?
-                    }
-                }
-            }
-            None => OracleAdapter::connect(s).context("connecting to Oracle")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&OracleSource(s), cli, query, ctx, oc);
     }
 
     // A BigQuery target connects and introspects the dataset.
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("bigquery://")
     {
-        if let Some(plan) = pushdown_plan(cli, query, None, Door::PLAIN) {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = BigqueryAdapter::connect(s).context("connecting to BigQuery")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            match quarb_bigquery::raw_query(
-                s,
-                &plan.sql,
-                plan.order_table.as_deref(),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    // The plan can fail catalog-side checks (e.g. the
-                    // witness-JOIN uniqueness obligation): fall back to
-                    // the scan, but never silently under --diagnostics=info.
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan(cli, query, None) {
-            Some(pl) => {
-                let a = BigqueryAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to BigQuery")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        BigqueryAdapter::connect(s).context("connecting to BigQuery")?
-                    }
-                }
-            }
-            None => BigqueryAdapter::connect(s).context("connecting to BigQuery")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&BigquerySource(s), cli, query, ctx, oc);
     }
 
     // Athena: the S3 datalake's query layer. Billed by bytes
@@ -3251,153 +3187,14 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("athena:")
     {
-        if let Some(plan) = pushdown_plan(cli, query, None, Door::PLAIN) {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = AthenaAdapter::connect(s).context("connecting to Athena")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            match quarb_athena::raw_query(
-                s,
-                &plan.sql,
-                plan.order_table.as_deref(),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan(cli, query, None) {
-            Some(pl) => {
-                let a = AthenaAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to Athena")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        AthenaAdapter::connect(s).context("connecting to Athena")?
-                    }
-                }
-            }
-            None => AthenaAdapter::connect(s).context("connecting to Athena")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&AthenaSource(s), cli, query, ctx, oc);
     }
 
     // A MySQL/MariaDB URL connects and introspects the database.
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && s.starts_with("mysql://")
     {
-        if let Some(plan) =
-            pushdown_plan(cli, query, Some(quarb_sql::Dialect::MySql), Door::CHECKED).filter(
-                |plan| {
-                    column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
-                        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                        Ok(quarb_mysql::column_catalog(s, &tables)?)
-                    })
-                },
-            )
-        {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = MysqlAdapter::connect(s).context("connecting to MySQL")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            match quarb_mysql::raw_query(
-                s,
-                &plan.sql,
-                &plan_order(&plan),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    // The plan can fail catalog-side checks (e.g. the
-                    // witness-JOIN uniqueness obligation): fall back to
-                    // the scan, but never silently under --diagnostics=info.
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::MySql), true)
-            .filter(|pl| {
-                column_types_hold("prefilter", &pl.column_types, None, || {
-                    Ok(quarb_mysql::column_catalog(s, &[pl.table.as_str()])?)
-                })
-            }) {
-            Some(pl) => {
-                let a = MysqlAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to MySQL")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        MysqlAdapter::connect(s).context("connecting to MySQL")?
-                    }
-                }
-            }
-            None => MysqlAdapter::connect(s).context("connecting to MySQL")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&MysqlSource(s), cli, query, ctx, oc);
     }
 
     // A PostgreSQL connection string connects and materializes the
@@ -3406,89 +3203,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     if let Some(s) = path.as_ref().and_then(|p| p.to_str())
         && is_pg_config(s)
     {
-        if let Some(plan) = pushdown_plan(
-            cli,
-            query,
-            Some(quarb_sql::Dialect::Postgres),
-            Door::CHECKED,
-        )
-        .filter(|plan| {
-            column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
-                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                Ok(quarb_postgres::column_catalog(s, &tables)?)
-            })
-        }) {
-            crosslinks_named(ctx, "the database", || {
-                let mut a = PostgresAdapter::connect(s).context("connecting to PostgreSQL")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            let sql =
-                with_ordered_sums(&plan, |sums| quarb_postgres::float_sum_forms(s, sums).ok());
-            match quarb_postgres::raw_query(
-                s,
-                &sql,
-                &plan_order(&plan),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    // The plan can fail catalog-side checks (e.g. the
-                    // witness-JOIN uniqueness obligation): fall back to
-                    // the scan, but never silently under --diagnostics=info.
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Postgres), true)
-            .filter(|pl| {
-                column_types_hold("prefilter", &pl.column_types, None, || {
-                    Ok(quarb_postgres::column_catalog(s, &[pl.table.as_str()])?)
-                })
-            }) {
-            Some(pl) => {
-                let a = PostgresAdapter::connect_filtered(s, &pl.table, &pl.where_sql)
-                    .context("connecting to PostgreSQL")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        PostgresAdapter::connect(s).context("connecting to PostgreSQL")?
-                    }
-                }
-            }
-            None => PostgresAdapter::connect(s).context("connecting to PostgreSQL")?,
-        };
-        // the mount's `crosslinks=`, written in the URL's query
-        // string: the references of these labels held in memory
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("the database: {e}"))?;
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(s),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&PostgresSource(s), cli, query, ctx, oc);
     }
 
     // DuckDB databases, by extension.
@@ -3497,84 +3212,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
-        if let Some(plan) = pushdown_plan(cli, query, None, Door::CHECKED).filter(|plan| {
-            column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
-                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                Ok(quarb_duckdb::column_catalog(p, &tables)?)
-            })
-        }) {
-            crosslinks_named(ctx, &p.display().to_string(), || {
-                let mut a = DuckdbAdapter::open(p).context("opening DuckDB database")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            let sql = with_ordered_sums(&plan, |sums| quarb_duckdb::float_sum_forms(p, sums).ok());
-            match quarb_duckdb::raw_query(
-                p,
-                &sql,
-                &plan_order(&plan),
-                plan.join_left
-                    .as_ref()
-                    .map(|(t, c)| (t.as_str(), c.as_slice())),
-            ) {
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    // The plan can fail catalog-side checks (e.g. the
-                    // witness-JOIN uniqueness obligation): fall back to
-                    // the scan, but never silently under --diagnostics=info.
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        // The leading conditions the database can take go ahead of
-        // the scan, as on the other doors (0.71: this door opened
-        // the file whole). No dialect: the conditions are the
-        // portable ones, and a regex narrows by `strpos`.
-        let adapter = match partial_plan_with(cli, query, None, true).filter(|pl| {
-            column_types_hold("prefilter", &pl.column_types, None, || {
-                Ok(quarb_duckdb::column_catalog(p, &[pl.table.as_str()])?)
-            })
-        }) {
-            Some(pl) => {
-                let a = DuckdbAdapter::open_filtered(p, &pl.table, &pl.where_sql)
-                    .context("opening DuckDB database")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        DuckdbAdapter::open(p).context("opening DuckDB database")?
-                    }
-                }
-            }
-            None => DuckdbAdapter::open(p).context("opening DuckDB database")?,
-        };
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-        let src = p.display().to_string();
-        return run_relational(
-            adapter,
-            cli.no_graft,
-            query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(src.as_str()),
-            ctx,
-            oc,
-        );
+        return run_sql_source(&DuckdbSource(p), cli, query, ctx, oc);
     }
 
     // SQLite databases are binary: dispatch before the text read
@@ -3582,117 +3220,13 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     if let Some(p) = &path
         && is_sqlite(p)
     {
-        if let Some(plan) =
-            pushdown_plan(cli, query, Some(quarb_sql::Dialect::Sqlite), Door::CHECKED).filter(
-                |plan| {
-                    column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
-                        let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
-                        Ok(quarb_sqlite::column_catalog(
-                            p,
-                            &tables,
-                            &plan.column_types.numeric,
-                        )?)
-                    })
-                },
-            )
-        {
-            crosslinks_named(ctx, &p.display().to_string(), || {
-                let mut a = SqliteAdapter::open_with_refs(p, &relational_refs(&cli.refs)?)
-                    .context("opening SQLite database")?;
-                Ok(a.hold_crosslinks(&ctx.crosslinks()))
-            })?;
-            // A sum is the engine's on SQLite from 3.43, which adds
-            // floats by the careful sum; a build linked against an
-            // older library would get that library's plain total,
-            // so such a plan is not run there.
-            let ran = match quarb_sqlite::plain_sum_refusal().filter(|_| !plan.sums.is_empty()) {
-                Some(refusal) => Err(refusal),
-                None => quarb_sqlite::raw_query(
-                    p,
-                    &plan.sql,
-                    &plan_order(&plan),
-                    plan.join_left
-                        .as_ref()
-                        .map(|(t, c)| (t.as_str(), c.as_slice())),
-                ),
-            };
-            // SQLite has no nan: its sum of +inf and -inf is NULL,
-            // which is also its answer for no number at all. A sum
-            // that came back NULL is the scan's to answer (it was
-            // printed: `/t/*::f @| sum` answered null for nan).
-            let sums: Vec<&str> = plan.sums.iter().map(|s| s.text.as_str()).collect();
-            match ran {
-                Ok((_, rows)) if quarb_sqlite::sum_answered_null(&plan.sql, &sums, &rows) => {
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan's answer was not taken (a sum came back NULL, which is \
-                             SQLite's answer for no number and for the sum of +inf and -inf \
-                             alike); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-                Ok((cols, rows)) => {
-                    print_raw(&cols, rows, plan.record, plan.properties, oc)?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    // The plan can fail catalog-side checks (e.g. the
-                    // witness-JOIN uniqueness obligation): fall back to
-                    // the scan, but never silently under --diagnostics=info.
-                    note_info(
-                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                        "query",
-                        format!(
-                            "the plan was not executed ({e}); scanning — the plan: {}",
-                            plan.sql
-                        ),
-                    );
-                }
-            }
-        }
-        let refs = relational_refs(&cli.refs)?;
-        let adapter = match partial_plan_with(cli, query, Some(quarb_sql::Dialect::Sqlite), true)
-            .filter(|pl| {
-                column_types_hold("prefilter", &pl.column_types, None, || {
-                    Ok(quarb_sqlite::column_catalog(
-                        p,
-                        &[pl.table.as_str()],
-                        &pl.column_types.numeric,
-                    )?)
-                })
-            }) {
-            Some(pl) => {
-                let a = SqliteAdapter::open_filtered_with_refs(p, &pl.table, &pl.where_sql, &refs)
-                    .context("opening SQLite database")?;
-                match a.prefetch(&pl.table) {
-                    Ok(()) => a,
-                    Err(e) => {
-                        note_info(
-                            quarb::diagnostic::STATEMENT_NOT_PUSHED,
-                            "prefilter",
-                            format!("the prefilter was rejected ({e}); scanning"),
-                        );
-                        SqliteAdapter::open_with_refs(p, &refs)
-                            .context("opening SQLite database")?
-                    }
-                }
-            }
-            None => SqliteAdapter::open_with_refs(p, &refs).context("opening SQLite database")?,
-        };
-        let mut adapter = adapter;
-        adapter
-            .hold_crosslinks(&ctx.crosslinks())
-            .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
-        let src = p.display().to_string();
-        return run_relational(
-            adapter,
-            cli.no_graft,
+        return run_sql_source(
+            &SqliteSource {
+                path: p,
+                refs: &cli.refs,
+            },
+            cli,
             query,
-            |a, n| a.locator(n),
-            cli.kaiv.then_some(src.as_str()),
             ctx,
             oc,
         );
@@ -3799,6 +3333,10 @@ fn stdin_notation(cli: &Cli) -> anyhow::Result<String> {
             "ndjson" => "jsonl".to_string(),
             "txt" | "plain" => "text".to_string(),
             "htm" => "html".to_string(),
+            // a source language's long name is its word
+            "rust" => "rs".to_string(),
+            "python" => "py".to_string(),
+            "javascript" => "js".to_string(),
             other => other.to_string(),
         },
         (None, Some(n)) => n.to_string(),
@@ -3877,6 +3415,11 @@ fn stdin_dispatch(
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
         }
         "atd" | "atk" | "usfm" | "sfm" | "atrep" => {
+            // (USFM text here met the native atrep parser and was
+            // told of a dialektos declaration in `<memory>.atd`)
+            if matches!(notation, "usfm" | "sfm") && !quarb_open::is_atrep(text) {
+                anyhow::bail!(quarb_open::usfm_stdin_wants_a_reading(notation));
+            }
             let adapter =
                 AtrepAdapter::parse_str(text, Path::new(".")).context("parsing atrep document")?;
             run(query, &adapter, |n| adapter.locator(n), kaiv, ctx, oc)
@@ -3888,8 +3431,9 @@ fn stdin_dispatch(
         }
         other => anyhow::bail!(
             "--format {other}: no such notation; standard input reads as one of {}, conllu, \
-             kaiv, quarb, an atrep extension (atd atk usfm) or a source grammar's name",
-            quarb_compose::NOTATIONS.join(", ")
+             kaiv, quarb, an atrep extension (atd atk usfm) or a source language's word ({})",
+            quarb_compose::NOTATIONS.join(", "),
+            quarb_compose::source_words_listed()
         ),
     }
 }
@@ -3938,20 +3482,6 @@ fn pushdown_off(cli: &Cli) -> Option<&'static str> {
     }
 }
 
-/// The partial-pushdown plan (a WHERE for one table's fetch), with
-/// --diagnostics=info commentary. Tried only after full pushdown refused.
-#[cfg(feature = "adapters")]
-fn partial_plan(
-    cli: &Cli,
-    query: &str,
-    dialect: Option<quarb_sql::Dialect>,
-) -> Option<quarb_sql::Partial> {
-    // (BigQuery's and Athena's doors: no catalog is asked, so a
-    // partial plan that compares two columns is not used)
-    partial_plan_with(cli, query, dialect, false)
-        .filter(|pl| !columns_compared_unchecked("prefilter", &pl.column_types))
-}
-
 /// Whether a plan's column-type assumptions hold in the driver's
 /// catalog. SQLite and MySQL coerce a mixed comparison by rules of
 /// their own, Quarb compares by value: a plan that compares a
@@ -3973,13 +3503,34 @@ fn column_types_hold(
     let unmet = match &read {
         Ok(c) => types.unmet(c),
         Err(_) => types
-            .numeric
+            .asked()
             .iter()
             .chain(&types.text)
             .chain(&types.json)
+            .chain(&types.unread)
             .cloned()
             .collect(),
     };
+    // A column the query names and no table read has, under a count
+    // whose statement reads no column: the database would answer
+    // the count and say nothing of the name, where the scan tells
+    // of it (`/employees/*::nosuch @| count` was `SELECT COUNT(*)
+    // FROM employees`, 7 and no word).
+    if let Ok(c) = &read {
+        let unlisted = types.unlisted(c);
+        if !unlisted.is_empty() {
+            note_info(
+                quarb::diagnostic::STATEMENT_NOT_PUSHED,
+                site,
+                format!(
+                    "the query names {}, which the catalog does not list and the count's \
+                     statement would not read; scanning",
+                    unlisted.join(", ")
+                ),
+            );
+            return false;
+        }
+    }
     if !unmet.is_empty() {
         // a prefilter the types decline is not used: the note that
         // told of it is taken back, so the account says one thing
@@ -4007,19 +3558,24 @@ fn column_types_hold(
         }
         // A sort, a fold or a distinct count by a column that is not
         // numeric is told under its own word: the database would run
-        // it, by its collation or its own grouping of the texts.
+        // it, by its collation. To the engine a text keys as it is
+        // written (the rule of 2026-11-29), so what differs is the
+        // collation alone. (The lines said that two texts that read
+        // as one number are one key to the engine, which they were
+        // until that rule.)
         match keyed_by.filter(|(_, column)| unmet.contains(column)) {
             Some((word, column)) => {
                 let reason = match word {
                     quarb_sql::Refusal::Sort => "ORDER BY collations differ per engine".to_string(),
                     quarb_sql::Refusal::Fold => format!(
-                        "a fold by {column}, which is no numeric column: two texts that read \
-                         as one number are one key to the engine and two to GROUP BY"
+                        "a fold by {column}, which is no numeric column: GROUP BY keys a \
+                         text by the column's collation, the engine by the text as it is \
+                         written"
                     ),
                     _ => format!(
                         "a count of the distinct values of {column}, which is no numeric \
-                         column: two texts that read as one number are one value to the \
-                         engine and two to DISTINCT"
+                         column: DISTINCT tells two texts apart by the column's collation, \
+                         the engine by the texts as they are written"
                     ),
                 };
                 if let Some(code) = word.code() {
@@ -4117,8 +3673,10 @@ fn columns_compared_unchecked(site: &str, types: &quarb_sql::ColumnTypes) -> boo
     true
 }
 
-/// [`partial_plan`]; `keyed_steps` for an adapter that reads steps by
-/// key, where crosslinks and resolutions keep the prefilter.
+/// The partial-pushdown plan (a WHERE for one table's fetch), with
+/// --diagnostics=info commentary. Tried only after full pushdown
+/// refused. `keyed_steps` for an adapter that reads steps by key,
+/// where crosslinks and resolutions keep the prefilter.
 #[cfg(feature = "adapters")]
 fn partial_plan_with(
     cli: &Cli,
@@ -4147,7 +3705,7 @@ fn partial_plan_with(
             Some(p)
         }
         Err(e) => {
-            note_not_pushed("prefilter", &e);
+            note_not_pushed("prefilter", &e, None);
             None
         }
     }
@@ -4161,12 +3719,25 @@ fn partial_plan_with(
 /// just told under, and a query the planner could not parse (it
 /// reads with the engine's own parser, and the engine's error says
 /// it once).
+///
+/// A line closes on what the run does instead. Where the query keeps
+/// a head of the context right after its last step (`head`, the
+/// engine's own account: [`quarb::kept_prefix`]) the engine answers
+/// it and asks the source for that many rows with the step, and the
+/// line says so: it said "scanning" of `/rows/* @| [..3]`, which
+/// reads three rows of the table and no more (lang's finding, the
+/// manual's review).
 #[cfg(feature = "adapters")]
-fn note_not_pushed(site: &str, e: &quarb_sql::SqlError) {
+fn note_not_pushed(site: &str, e: &quarb_sql::SqlError, head: Option<usize>) {
+    let closing = match head {
+        Some(1) => "the engine answers it, asking the source for the first row".to_string(),
+        Some(n) => format!("the engine answers it, asking the source for the first {n} rows"),
+        None => "scanning".to_string(),
+    };
     match e.not_pushed() {
         Some((word, reason)) => {
             if let Some(code) = word.code() {
-                let message = format!("{reason}; scanning");
+                let message = format!("{reason}; {closing}");
                 // the partial plan refused for the whole plan's own
                 // reason says nothing new
                 let said = NOTES.with(|n| {
@@ -4186,7 +3757,7 @@ fn note_not_pushed(site: &str, e: &quarb_sql::SqlError) {
         None => note_info(
             quarb::diagnostic::OPERATOR_NOT_PUSHED,
             site,
-            format!("{e}; scanning"),
+            format!("{e}; {closing}"),
         ),
     }
 }
@@ -4199,17 +3770,878 @@ fn target_grafts_json2(cli: &Cli) -> bool {
     let Some(p) = cli.paths.first() else {
         return false;
     };
-    if p.exists() {
-        return false;
-    }
     p.to_str()
-        .and_then(|s| s.rsplit_once('?'))
+        .and_then(quarb_open::target_options)
         .is_some_and(|(_, query)| {
-            query
-                .split('&')
+            quarb_open::option_pairs(query)
                 .filter_map(|pair| pair.strip_prefix("graft="))
                 .any(|label| quarb_compose::DataGraft::parse(label).is_ok_and(|g| g.json))
         })
+}
+
+/// One relational source as `execute` drives it (the review of
+/// 2026-11-23, front ends R5: the eight doors were written out one
+/// after another, some seventy lines each and alike, so a change to
+/// the ladder was made eight times and a door left out of one was not
+/// seen for six weeks). The ladder is one, [`run_sql_source`]; a
+/// source says what differs: its adapter, the dialect its plans are
+/// written in, what it checks before a plan runs, and how a plan is
+/// run.
+#[cfg(feature = "adapters")]
+trait SqlSource {
+    type Adapter: AstAdapter;
+    /// The connection a plan's questions go over, held for the length
+    /// of the plan (a `PlanDoor`); `()` for a source that is asked
+    /// nothing but its statement.
+    type Plan;
+
+    /// What the door does with a plan beyond running its statement.
+    const KIND: Door;
+    /// The dialect a plan is written in.
+    const DIALECT: Option<quarb_sql::Dialect>;
+    /// The adapter reads steps by key, so crosslinks and resolutions
+    /// are safe beside a prefilter (`partial_plan_with`'s `keyed`).
+    const KEYED: bool;
+
+    /// The source as a message names it: "the database", or a file's
+    /// path.
+    fn shown(&self) -> String;
+    /// The target as `--kaiv` records it.
+    fn target(&self) -> String;
+    /// What must hold before a scan is opened, checked ahead of the
+    /// prefilter's account (the declared references' file).
+    fn scan_ready(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn connect(&self) -> anyhow::Result<Self::Adapter>;
+    /// The adapter with one table's fetch filtered by a WHERE clause.
+    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter>;
+    fn hold_crosslinks(adapter: &mut Self::Adapter, labels: &[String]) -> Result<(), String>;
+    fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String>;
+    fn locator(adapter: &Self::Adapter, node: NodeId) -> String;
+
+    /// Open the connection a plan's questions go over.
+    fn open_plan(&self) -> anyhow::Result<Self::Plan>;
+    /// The catalog a plan's column types are held against, where the
+    /// door checks them ([`Door::catalog`]).
+    fn column_catalog(
+        door: &Self::Plan,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>;
+    /// Whether the door asks its catalog's slow questions beside the
+    /// plan's statement: a plan is then held against
+    /// [`column_catalog_ahead`](Self::column_catalog_ahead) before
+    /// its statement runs and against the whole catalog after it,
+    /// before its rows are used. (SQLite: whether a numeric column
+    /// holds a text is a read of the table.)
+    const ASKS_AHEAD: bool = false;
+    /// The catalog as the door has it before its slow questions are
+    /// answered, each taken as answered well; the whole catalog where
+    /// the door has no such question.
+    fn column_catalog_ahead(
+        door: &Self::Plan,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Self::column_catalog(door, tables, numeric)
+    }
+    /// Whether a statement answers a row: a question a plan's door is
+    /// asked before the plan runs ([`json_keys_found`]). `None` for a
+    /// door that is asked nothing but its statement.
+    fn any_row(_door: &Self::Plan, _sql: &str) -> Option<anyhow::Result<bool>> {
+        None
+    }
+    /// Run a whole plan: its rows, or why its answer is not taken.
+    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran>;
+}
+
+/// What a whole plan answered.
+#[cfg(feature = "adapters")]
+enum Ran {
+    /// The column names and the rows.
+    Rows(Vec<String>, Vec<Vec<Value>>),
+    /// The statement ran and its answer is the scan's to give: the
+    /// note's text.
+    NotTaken(String),
+}
+
+/// A plan's connection, opened at the first question asked of it
+/// and held for the rest (the review of 2026-11-23, adapters R4): the
+/// catalog the plan's column types are held against, the forms of
+/// its float sums, the statement itself, and the prefilter's catalog
+/// where the plan did not run. (Each question connected again: three
+/// connections and two reads of the whole catalog for one pushed sum
+/// on PostgreSQL.) A door that could not be opened is tried again by
+/// the next question, which tells the error as its own.
+#[cfg(feature = "adapters")]
+struct PlanOf<'a, S: SqlSource + ?Sized> {
+    source: &'a S,
+    door: std::cell::OnceCell<S::Plan>,
+}
+
+#[cfg(feature = "adapters")]
+impl<'a, S: SqlSource + ?Sized> PlanOf<'a, S> {
+    fn new(source: &'a S) -> Self {
+        PlanOf {
+            source,
+            door: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn get(&self) -> anyhow::Result<&S::Plan> {
+        if self.door.get().is_none() {
+            let opened = self.source.open_plan()?;
+            let _ = self.door.set(opened);
+        }
+        Ok(self.door.get().expect("the door was just opened"))
+    }
+}
+
+/// The table and the columns a plan's JOIN binds the joined side by,
+/// as the doors take them.
+#[cfg(feature = "adapters")]
+fn join_of(plan: &quarb_sql::Pushdown) -> Option<(&str, &[String])> {
+    plan.join_left
+        .as_ref()
+        .map(|(t, c)| (t.as_str(), c.as_slice()))
+}
+
+/// A plan's fold in its text form, where the catalog says the fold's
+/// key, and nothing else the plan assumes, is no numeric column: the
+/// statement grouped under the binary collation with the key among
+/// its columns, and the plan held to its other assumptions alone.
+/// `None` where the plan has no such fold, where the key is numeric
+/// (the plan runs as it is), and where another assumption fails (the
+/// plan is told of as it always was).
+#[cfg(feature = "adapters")]
+fn text_fold_plan(
+    plan: &quarb_sql::Pushdown,
+    catalog: impl FnOnce(&[&str], &[String]) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>,
+) -> Option<(quarb_sql::Pushdown, quarb_sql::TextFold)> {
+    let fold = plan.text_fold.as_ref()?;
+    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+    let facts = catalog(&tables, &plan.column_types.asked()).ok()?;
+    if plan.column_types.unmet(&facts) != [fold.column.clone()] {
+        return None;
+    }
+    let mut text = plan.clone();
+    text.sql = fold.sql.clone();
+    text.column_types.numeric.retain(|c| *c != fold.column);
+    text.keyed_by = None;
+    text.text_fold = None;
+    Some((text, fold.clone()))
+}
+
+/// A plan's count of distinct values held to a text column: where
+/// the catalog says the count's column, and nothing else the plan
+/// assumes, is no numeric column and is a text the database compares
+/// exactly, the same statement answers what the scan answers, a text
+/// being told apart by what is written on both sides. `None` where
+/// the plan has no such count, where the column is numeric (the plan
+/// runs as it is), where the database compares its text by a
+/// collation, and where another assumption fails (the plan is told
+/// of as it always was).
+#[cfg(feature = "adapters")]
+fn text_unique_plan(
+    plan: &quarb_sql::Pushdown,
+    catalog: impl FnOnce(&[&str], &[String]) -> anyhow::Result<Vec<quarb_sql::ColumnFact>>,
+) -> Option<(quarb_sql::Pushdown, String)> {
+    let column = plan.text_unique.as_ref()?;
+    let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+    let facts = catalog(&tables, &plan.column_types.asked()).ok()?;
+    if plan.column_types.unmet(&facts) != [column.clone()] {
+        return None;
+    }
+    let mut text = plan.clone();
+    text.column_types.numeric.retain(|c| c != column);
+    text.column_types.text.push(column.clone());
+    if !text.column_types.unmet(&facts).is_empty() {
+        return None;
+    }
+    text.keyed_by = None;
+    text.text_unique = None;
+    Some((text, column.clone()))
+}
+
+/// What a plan keyed by a text column cannot say (the user's ruling
+/// of 2026-11-29, relayed by lang: push, and say so): the engine
+/// tells where the texts a command tells apart write numbers
+/// (NUMBERS_AS_TEXT), and a statement the database answered read no
+/// value to judge. One line, beside the statement's own.
+#[cfg(feature = "adapters")]
+fn note_text_key(column: &str) {
+    note_info(
+        PUSHED,
+        "query",
+        format!(
+            "the plan is keyed by {column}, which is no numeric column, and reads no value: \
+             where its texts write numbers the scan says so (NUMBERS_AS_TEXT) and a plan \
+             cannot; '--no-pushdown' scans"
+        ),
+    );
+}
+
+/// Whether every JSON key a plan tests as a property is in some row
+/// the plan would read; where one is in none the plan is not the
+/// scan's, and the reason is told under CONDITION_NOT_PUSHED.
+///
+/// A JSON value declares nothing, so its names are judged by the run:
+/// a property that no node read has is told when the run ends
+/// (UNKNOWN_PROPERTY; spec: Names that are not there). A statement
+/// reads no node. A condition on a misspelled key that the database
+/// answered whole found nothing and said nothing
+/// (`/orders/*[/payload::citty = "Lyon"]` on SQLite, where
+/// `--no-pushdown` told of the name: the articles' review of
+/// 2026-11-26, A24), and a prefilter that keeps the rows with the key
+/// left the scan no row to judge it by (`[/payload::citty]`).
+///
+/// So the door is asked first, one row at most a question
+/// ([`quarb_sql::json_key_questions`]): is the key in any row, of
+/// those the query's other leading conditions keep? Where it is in
+/// none and some row has the node the key is read on, the conditions
+/// on JSON stay with the engine (the caller plans again with no
+/// dialect): it reads the rows under the other conditions and tells
+/// the name with its count and its list, as the scan does. Where no
+/// row has that node either, nothing is read on either road and
+/// nothing is to tell: the plan runs. A door that cannot be asked,
+/// and a question that fails, leave the plan as it was.
+#[cfg(feature = "adapters")]
+fn json_keys_found<S: SqlSource>(
+    door: &PlanOf<'_, S>,
+    query: &str,
+    site: &str,
+    table: &str,
+    keys: &[(String, Vec<String>)],
+) -> bool {
+    let Some(dialect) = S::DIALECT else {
+        return true;
+    };
+    if keys.is_empty() {
+        return true;
+    }
+    // the rows the scan reads where the database takes no condition
+    // on JSON: those its other leading conditions keep
+    let narrowed = if S::KEYED {
+        quarb_sql::partial_pushdown_keyed(query, None)
+    } else {
+        quarb_sql::partial_pushdown_explained(query, None)
+    }
+    .ok()
+    .filter(|p| p.table == table)
+    .map(|p| p.where_sql);
+    for (column, path) in keys {
+        let Some((has_key, has_node)) =
+            quarb_sql::json_key_questions(dialect, table, column, path, narrowed.as_deref())
+        else {
+            continue;
+        };
+        let Ok(door) = door.get() else {
+            return true;
+        };
+        let ask = |sql: &str| S::any_row(door, sql).and_then(Result::ok);
+        if ask(&has_key) != Some(false) || ask(&has_node) != Some(true) {
+            continue;
+        }
+        let Some((key, owner)) = path.split_last() else {
+            continue;
+        };
+        let at: Vec<&str> = std::iter::once(column.as_str())
+            .chain(owner.iter().map(String::as_str))
+            .collect();
+        // the prefilter that was just told of is not the one that runs
+        if site == "prefilter" {
+            NOTES.with(|n| {
+                let mut n = n.borrow_mut();
+                if n.last()
+                    .is_some_and(|d| d.code == PUSHED && d.site == "prefilter")
+                {
+                    n.pop();
+                }
+            });
+        }
+        note_info(
+            quarb::diagnostic::CONDITION_NOT_PUSHED,
+            site,
+            format!(
+                "no row the plan would read has the key '{key}' under /{}, and a name that is \
+                 nowhere is the run's to tell: the conditions on JSON stay with the engine; \
+                 scanning",
+                at.join("/")
+            ),
+        );
+        return false;
+    }
+    true
+}
+
+/// The ladder of a relational source: the whole plan where the query
+/// has one and the door's checks hold, else the leading conditions
+/// ahead of a scan, else the scan.
+#[cfg(feature = "adapters")]
+fn run_sql_source<S: SqlSource>(
+    source: &S,
+    cli: &Cli,
+    query: &str,
+    ctx: &SourceCtx,
+    oc: &OutputCtx,
+) -> anyhow::Result<()> {
+    let door = PlanOf::new(source);
+    // A plan's column types against the door's catalog: the one the
+    // door has before its slow questions are answered (`ahead`), or
+    // the whole of it.
+    let types_hold = |plan: &quarb_sql::Pushdown, ahead: bool| {
+        !S::KIND.catalog
+            || column_types_hold("query", &plan.column_types, plan.keyed_by.as_ref(), || {
+                let tables: Vec<&str> = plan.tables.iter().map(String::as_str).collect();
+                let numeric = &plan.column_types.asked();
+                if ahead {
+                    S::column_catalog_ahead(door.get()?, &tables, numeric)
+                } else {
+                    S::column_catalog(door.get()?, &tables, numeric)
+                }
+            })
+    };
+    // The dialect the plans are written in: the source's, until a
+    // JSON key that a plan tests is found in no row the plan would
+    // read ([`json_keys_found`]); from there none, and the conditions
+    // on JSON stay with the engine.
+    let dialect = std::cell::Cell::new(S::DIALECT);
+    // A fold by a key the catalog says is no numeric column runs in
+    // its text form, and its keys are held apart when the rows are
+    // in ([`quarb_sql::TextFold`]).
+    // A count of the distinct values of a text the database compares
+    // exactly runs as it is, the column held to that
+    // ([`text_unique_plan`]). `text_key` is the column either form
+    // is keyed by, for the line that says what such a plan cannot.
+    let text_key = std::cell::RefCell::new(None::<String>);
+    let planned = pushdown_plan(cli, query, dialect.get(), S::KIND).map(|plan| {
+        let text = S::KIND
+            .catalog
+            .then(|| {
+                text_fold_plan(&plan, |tables, numeric| {
+                    S::column_catalog_ahead(door.get()?, tables, numeric)
+                })
+            })
+            .flatten();
+        if let Some((text_plan, fold)) = text {
+            *text_key.borrow_mut() = Some(fold.column.clone());
+            return (text_plan, Some(fold));
+        }
+        let counted = S::KIND
+            .catalog
+            .then(|| {
+                text_unique_plan(&plan, |tables, numeric| {
+                    S::column_catalog_ahead(door.get()?, tables, numeric)
+                })
+            })
+            .flatten();
+        match counted {
+            Some((text_plan, column)) => {
+                *text_key.borrow_mut() = Some(column);
+                (text_plan, None)
+            }
+            None => (plan, None),
+        }
+    });
+    // What the plan takes of its columns is held against the catalog,
+    // and then a JSON key it tests against the rows.
+    let held = planned
+        .filter(|(plan, _)| types_hold(plan, S::ASKS_AHEAD))
+        .filter(|(plan, _)| {
+            let found = json_keys_found(
+                &door,
+                query,
+                "query",
+                &plan.tables[0],
+                &plan.column_types.json_keys,
+            );
+            if !found {
+                dialect.set(None);
+            }
+            found
+        });
+    if let Some((plan, text_fold)) = held {
+        crosslinks_named(ctx, &source.shown(), || {
+            let mut a = source.connect()?;
+            Ok(S::hold_crosslinks(&mut a, &ctx.crosslinks()))
+        })?;
+        match source.run_plan(&door, &plan) {
+            // A fold by a text key: every group is a group of the
+            // scan's where no two of the keys that came back are one
+            // key to the engine. Where two are, the rows are dropped
+            // and the query scans.
+            Ok(Ran::Rows(mut cols, mut rows))
+                if text_fold.is_some() && (!S::ASKS_AHEAD || types_hold(&plan, false)) =>
+            {
+                let fold = text_fold.as_ref().expect("checked by the guard");
+                match quarb::Value::first_keys_that_meet(
+                    rows.iter().filter_map(|row| row.get(fold.key_at)),
+                ) {
+                    Some((a, b)) => {
+                        // the statement that ran is not the answer's
+                        quarb_relational::take_executed();
+                        note_info(
+                            quarb::diagnostic::FOLD_NOT_PUSHED,
+                            "query",
+                            format!(
+                                "a fold by {}: the keys {} and {} are one key to the engine \
+                                 and two to GROUP BY; scanning",
+                                fold.column,
+                                rows[a][fold.key_at].to_quarb(),
+                                rows[b][fold.key_at].to_quarb(),
+                            ),
+                        );
+                    }
+                    None => {
+                        if fold.hidden {
+                            cols.remove(fold.key_at);
+                            for row in &mut rows {
+                                row.remove(fold.key_at);
+                            }
+                        }
+                        print_raw(&cols, rows, plan.record, plan.properties, oc)?;
+                        note_text_key(&fold.column);
+                        return Ok(());
+                    }
+                }
+            }
+            // A door that asked beside the statement has its answers
+            // now, and the plan is held against the whole catalog
+            // before its rows are used: what was held before the
+            // statement ran, where the door asks first. A column that
+            // does hold a text is told as it always was, the rows are
+            // dropped and the query scans.
+            Ok(Ran::Rows(cols, rows)) if !S::ASKS_AHEAD || types_hold(&plan, false) => {
+                print_raw(&cols, rows, plan.record, plan.properties, oc)?;
+                if let Some(column) = text_key.borrow().as_deref() {
+                    note_text_key(column);
+                }
+                return Ok(());
+            }
+            Ok(Ran::Rows(..)) => {}
+            Ok(Ran::NotTaken(why)) => {
+                note_info(quarb::diagnostic::STATEMENT_NOT_PUSHED, "query", why);
+            }
+            Err(e) => {
+                // The plan can fail catalog-side checks (e.g. the
+                // witness-JOIN uniqueness obligation): fall back to
+                // the scan, but never silently under --diagnostics=info.
+                note_info(
+                    quarb::diagnostic::STATEMENT_NOT_PUSHED,
+                    "query",
+                    format!(
+                        "the plan was not executed ({e}); scanning — the plan: {}",
+                        plan.sql
+                    ),
+                );
+            }
+        }
+    }
+    source.scan_ready()?;
+    // The leading conditions the database can take go ahead of the
+    // scan. A door that checks its catalog holds the prefilter's
+    // column types against it; one that does not takes no prefilter
+    // that compares two columns.
+    let prefilter_holds = |pl: &quarb_sql::Partial| {
+        if S::KIND.catalog {
+            column_types_hold("prefilter", &pl.column_types, None, || {
+                S::column_catalog(door.get()?, &[pl.table.as_str()], &pl.column_types.asked())
+            })
+        } else {
+            !columns_compared_unchecked("prefilter", &pl.column_types)
+        }
+    };
+    let prefilter = partial_plan_with(cli, query, dialect.get(), S::KEYED)
+        .filter(|pl| prefilter_holds(pl))
+        .and_then(|pl| {
+            // a prefilter that keeps the rows with a key no row has
+            // gives way to the one of the query's other conditions
+            if json_keys_found(
+                &door,
+                query,
+                "prefilter",
+                &pl.table,
+                &pl.column_types.json_keys,
+            ) {
+                Some(pl)
+            } else {
+                partial_plan_with(cli, query, None, S::KEYED).filter(|pl| prefilter_holds(pl))
+            }
+        });
+    // the plan's door is shut before the scan opens its own
+    drop(door);
+    let adapter = match prefilter {
+        Some(pl) => {
+            let a = source.connect_filtered(&pl.table, &pl.where_sql)?;
+            match S::prefetch(&a, &pl.table) {
+                Ok(()) => a,
+                Err(e) => {
+                    note_info(
+                        quarb::diagnostic::STATEMENT_NOT_PUSHED,
+                        "prefilter",
+                        format!("the prefilter was rejected ({e}); scanning"),
+                    );
+                    source.connect()?
+                }
+            }
+        }
+        None => source.connect()?,
+    };
+    // the mount's `crosslinks=`, written in the target's query
+    // string: the references of these labels held in memory
+    let mut adapter = adapter;
+    S::hold_crosslinks(&mut adapter, &ctx.crosslinks())
+        .map_err(|e| anyhow::anyhow!("{}: {e}", source.shown()))?;
+    let target = source.target();
+    run_relational(
+        adapter,
+        cli.no_graft,
+        query,
+        |a, n| S::locator(a, n),
+        cli.kaiv.then_some(target.as_str()),
+        ctx,
+        oc,
+    )
+}
+
+/// The three things every relational adapter does under its own
+/// name.
+#[cfg(feature = "adapters")]
+macro_rules! sql_adapter_methods {
+    () => {
+        fn hold_crosslinks(adapter: &mut Self::Adapter, labels: &[String]) -> Result<(), String> {
+            adapter.hold_crosslinks(labels)
+        }
+        fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String> {
+            adapter.prefetch(table)
+        }
+        fn locator(adapter: &Self::Adapter, node: NodeId) -> String {
+            adapter.locator(node)
+        }
+    };
+}
+
+/// A server that is asked nothing before its statement
+/// ([`Door::PLAIN`]): the plan's statement with the FROM table's key
+/// for its order, and no connection held between questions.
+#[cfg(feature = "adapters")]
+macro_rules! plain_sql_source {
+    ($source:ident, $adapter:ty, $krate:ident, $dialect:expr, $keyed:expr, $connecting:literal) => {
+        #[cfg(feature = "adapters")]
+        struct $source<'a>(&'a str);
+
+        #[cfg(feature = "adapters")]
+        impl SqlSource for $source<'_> {
+            type Adapter = $adapter;
+            type Plan = ();
+            const KIND: Door = Door::PLAIN;
+            const DIALECT: Option<quarb_sql::Dialect> = $dialect;
+            const KEYED: bool = $keyed;
+            fn shown(&self) -> String {
+                "the database".to_string()
+            }
+            fn target(&self) -> String {
+                self.0.to_string()
+            }
+            fn connect(&self) -> anyhow::Result<Self::Adapter> {
+                <$adapter>::connect(self.0).context($connecting)
+            }
+            fn connect_filtered(
+                &self,
+                table: &str,
+                where_sql: &str,
+            ) -> anyhow::Result<Self::Adapter> {
+                <$adapter>::connect_filtered(self.0, table, where_sql).context($connecting)
+            }
+            sql_adapter_methods!();
+            fn open_plan(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn column_catalog(
+                _door: &(),
+                _tables: &[&str],
+                _numeric: &[String],
+            ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+                // (never asked: the door checks no catalog)
+                Ok(Vec::new())
+            }
+            fn run_plan(
+                &self,
+                _door: &PlanOf<'_, Self>,
+                plan: &quarb_sql::Pushdown,
+            ) -> anyhow::Result<Ran> {
+                let (cols, rows) = $krate::raw_query(
+                    self.0,
+                    &plan.sql,
+                    plan.order_table.as_deref(),
+                    join_of(plan),
+                )?;
+                Ok(Ran::Rows(cols, rows))
+            }
+        }
+    };
+}
+
+// A SQL Server database, an Oracle database: their partial plans are
+// keyed. BigQuery and Athena: no catalog is asked and no key is
+// assumed.
+#[cfg(feature = "adapters")]
+plain_sql_source!(
+    MssqlSource,
+    MssqlAdapter,
+    quarb_mssql,
+    Some(quarb_sql::Dialect::Mssql),
+    true,
+    "connecting to SQL Server"
+);
+#[cfg(feature = "adapters")]
+plain_sql_source!(
+    OracleSource,
+    OracleAdapter,
+    quarb_oracle,
+    Some(quarb_sql::Dialect::Oracle),
+    true,
+    "connecting to Oracle"
+);
+#[cfg(feature = "adapters")]
+plain_sql_source!(
+    BigquerySource,
+    BigqueryAdapter,
+    quarb_bigquery,
+    None,
+    false,
+    "connecting to BigQuery"
+);
+#[cfg(feature = "adapters")]
+plain_sql_source!(
+    AthenaSource,
+    AthenaAdapter,
+    quarb_athena,
+    None,
+    false,
+    "connecting to Athena"
+);
+
+/// MySQL and MariaDB: the plan's column types held against the
+/// catalog, the order composed by the driver; no form of its own for
+/// a float sum.
+#[cfg(feature = "adapters")]
+struct MysqlSource<'a>(&'a str);
+
+#[cfg(feature = "adapters")]
+impl SqlSource for MysqlSource<'_> {
+    type Adapter = MysqlAdapter;
+    type Plan = quarb_mysql::PlanDoor;
+    const KIND: Door = Door::CHECKED;
+    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::MySql);
+    const KEYED: bool = true;
+    fn shown(&self) -> String {
+        "the database".to_string()
+    }
+    fn target(&self) -> String {
+        self.0.to_string()
+    }
+    fn connect(&self) -> anyhow::Result<Self::Adapter> {
+        MysqlAdapter::connect(self.0).context("connecting to MySQL")
+    }
+    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
+        MysqlAdapter::connect_filtered(self.0, table, where_sql).context("connecting to MySQL")
+    }
+    sql_adapter_methods!();
+    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
+        Ok(quarb_mysql::PlanDoor::connect(self.0)?)
+    }
+    fn column_catalog(
+        door: &Self::Plan,
+        tables: &[&str],
+        _numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Ok(door.column_catalog(tables)?)
+    }
+    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
+        let (cols, rows) = door
+            .get()?
+            .raw_query(&plan.sql, &plan_order(plan), join_of(plan))?;
+        Ok(Ran::Rows(cols, rows))
+    }
+}
+
+/// PostgreSQL: as MySQL, and a float sum in the form that adds in key
+/// order.
+#[cfg(feature = "adapters")]
+struct PostgresSource<'a>(&'a str);
+
+#[cfg(feature = "adapters")]
+impl SqlSource for PostgresSource<'_> {
+    type Adapter = PostgresAdapter;
+    type Plan = quarb_postgres::PlanDoor;
+    const KIND: Door = Door::CHECKED;
+    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::Postgres);
+    const KEYED: bool = true;
+    fn shown(&self) -> String {
+        "the database".to_string()
+    }
+    fn target(&self) -> String {
+        self.0.to_string()
+    }
+    fn connect(&self) -> anyhow::Result<Self::Adapter> {
+        PostgresAdapter::connect(self.0).context("connecting to PostgreSQL")
+    }
+    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
+        PostgresAdapter::connect_filtered(self.0, table, where_sql)
+            .context("connecting to PostgreSQL")
+    }
+    sql_adapter_methods!();
+    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
+        Ok(quarb_postgres::PlanDoor::connect(self.0)?)
+    }
+    fn column_catalog(
+        door: &Self::Plan,
+        tables: &[&str],
+        _numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Ok(door.column_catalog(tables)?)
+    }
+    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
+        let sql = with_ordered_sums(plan, |sums| door.get().ok()?.float_sum_forms(sums).ok());
+        let (cols, rows) = door
+            .get()?
+            .raw_query(&sql, &plan_order(plan), join_of(plan))?;
+        Ok(Ran::Rows(cols, rows))
+    }
+}
+
+/// A DuckDB file: as PostgreSQL. No dialect: the conditions are the
+/// portable ones, and a regex narrows by `strpos`.
+#[cfg(feature = "adapters")]
+struct DuckdbSource<'a>(&'a Path);
+
+#[cfg(feature = "adapters")]
+impl SqlSource for DuckdbSource<'_> {
+    type Adapter = DuckdbAdapter;
+    type Plan = quarb_duckdb::PlanDoor;
+    const KIND: Door = Door::CHECKED;
+    const DIALECT: Option<quarb_sql::Dialect> = None;
+    const KEYED: bool = true;
+    fn shown(&self) -> String {
+        self.0.display().to_string()
+    }
+    fn target(&self) -> String {
+        self.0.display().to_string()
+    }
+    fn connect(&self) -> anyhow::Result<Self::Adapter> {
+        DuckdbAdapter::open(self.0).context("opening DuckDB database")
+    }
+    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
+        DuckdbAdapter::open_filtered(self.0, table, where_sql).context("opening DuckDB database")
+    }
+    sql_adapter_methods!();
+    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
+        Ok(quarb_duckdb::PlanDoor::open(self.0)?)
+    }
+    fn column_catalog(
+        door: &Self::Plan,
+        tables: &[&str],
+        _numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Ok(door.column_catalog(tables)?)
+    }
+    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
+        let sql = with_ordered_sums(plan, |sums| door.get().ok()?.float_sum_forms(sums).ok());
+        let (cols, rows) = door
+            .get()?
+            .raw_query(&sql, &plan_order(plan), join_of(plan))?;
+        Ok(Ran::Rows(cols, rows))
+    }
+}
+
+/// A SQLite file, with the references declared beside it (`--refs`).
+#[cfg(feature = "adapters")]
+struct SqliteSource<'a> {
+    path: &'a Path,
+    refs: &'a Option<PathBuf>,
+}
+
+#[cfg(feature = "adapters")]
+impl SqlSource for SqliteSource<'_> {
+    type Adapter = SqliteAdapter;
+    type Plan = quarb_sqlite::PlanDoor;
+    const KIND: Door = Door::CHECKED;
+    const DIALECT: Option<quarb_sql::Dialect> = Some(quarb_sql::Dialect::Sqlite);
+    const KEYED: bool = true;
+    const ASKS_AHEAD: bool = true;
+    fn shown(&self) -> String {
+        self.path.display().to_string()
+    }
+    fn target(&self) -> String {
+        self.path.display().to_string()
+    }
+    fn scan_ready(&self) -> anyhow::Result<()> {
+        relational_refs(self.refs).map(|_| ())
+    }
+    fn connect(&self) -> anyhow::Result<Self::Adapter> {
+        SqliteAdapter::open_with_refs(self.path, &relational_refs(self.refs)?)
+            .context("opening SQLite database")
+    }
+    fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
+        SqliteAdapter::open_filtered_with_refs(
+            self.path,
+            table,
+            where_sql,
+            &relational_refs(self.refs)?,
+        )
+        .context("opening SQLite database")
+    }
+    sql_adapter_methods!();
+    fn open_plan(&self) -> anyhow::Result<Self::Plan> {
+        Ok(quarb_sqlite::PlanDoor::open(self.path)?)
+    }
+    fn column_catalog(
+        door: &Self::Plan,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Ok(door.column_catalog(tables, numeric)?)
+    }
+    fn column_catalog_ahead(
+        door: &Self::Plan,
+        tables: &[&str],
+        numeric: &[String],
+    ) -> anyhow::Result<Vec<quarb_sql::ColumnFact>> {
+        Ok(door.column_catalog_ahead(tables, numeric)?)
+    }
+    fn any_row(door: &Self::Plan, sql: &str) -> Option<anyhow::Result<bool>> {
+        Some(door.any_row(sql).map_err(Into::into))
+    }
+    fn run_plan(&self, door: &PlanOf<'_, Self>, plan: &quarb_sql::Pushdown) -> anyhow::Result<Ran> {
+        // A sum is the engine's on SQLite from 3.43, which adds
+        // floats by the careful sum; a build linked against an
+        // older library would get that library's plain total,
+        // so such a plan is not run there.
+        if let Some(refusal) = quarb_sqlite::plain_sum_refusal().filter(|_| !plan.sums.is_empty()) {
+            return Err(refusal.into());
+        }
+        // whether a numeric column holds a text is asked beside the
+        // statement, and answered when the plan's rows are in
+        let door = door.get()?;
+        door.ask_ahead();
+        let (cols, rows) = door.raw_query(&plan.sql, &plan_order(plan), join_of(plan))?;
+        // SQLite has no nan: its sum of +inf and -inf is NULL,
+        // which is also its answer for no number at all. A sum
+        // that came back NULL is the scan's to answer (it was
+        // printed: `/t/*::f @| sum` answered null for nan).
+        let sums: Vec<&str> = plan.sums.iter().map(|s| s.text.as_str()).collect();
+        if quarb_sqlite::sum_answered_null(&plan.sql, &sums, &rows) {
+            return Ok(Ran::NotTaken(format!(
+                "the plan's answer was not taken (a sum came back NULL, which is \
+                 SQLite's answer for no number and for the sum of +inf and -inf \
+                 alike); scanning — the plan: {}",
+                plan.sql
+            )));
+        }
+        Ok(Ran::Rows(cols, rows))
+    }
 }
 
 /// What a database's door does with a plan beyond running its
@@ -4402,7 +4834,7 @@ fn pushdown_plan(
             Some(plan)
         }
         Err(e) => {
-            note_not_pushed("query", &e);
+            note_not_pushed("query", &e, quarb::kept_prefix(query));
             None
         }
     }
@@ -4553,6 +4985,7 @@ fn copy_to_clipboard(text: &str, rendering: &str) -> anyhow::Result<()> {
             human_size(size)
         ),
     );
+    raised(&d);
     // the output's stand-in: shown whatever the diagnostics level,
     // through the resident server's sink when one is set
     let sunk = DIAG_SINK.with(|s| {
@@ -4698,11 +5131,16 @@ fn take_output_encoding(query: &str) -> anyhow::Result<(String, OutputEncoding)>
         return Ok((query.to_string(), None));
     };
     let label = label[1..].trim().trim_matches('"');
+    // (the engine's parse error, so the tool prints it as every
+    // refusal of a query: its code and its place. It was a bare
+    // "Error:", where the same label after the plain pipe is
+    // "error SYNTAX (query): parse error: encoding: unknown label";
+    // lang's finding of 2026-11-29.)
     quarb::source::encoding_for_label(label).ok_or_else(|| {
-        anyhow::anyhow!(
+        quarb::QuarbError::parse(format!(
             "encoding: unknown label {label:?} (labels are the Encoding Standard's: utf-8, \
              windows-1251, koi8-r, iso-8859-2, …)"
-        )
+        ))
     })?;
     let rest = rest.trim_end();
     let escape = match rest.rsplit("@|").next().map(str::trim) {
@@ -4817,13 +5255,8 @@ fn run_web_store<S: quarb_web::db::SqlStore + 'static>(
 /// path; None otherwise.
 #[cfg(feature = "adapters")]
 fn units_target(p: &Path) -> Option<PathBuf> {
-    let s = p.to_str()?;
-    if p.exists() {
-        return None;
-    }
-    let (_, query) = s.rsplit_once('?')?;
-    query
-        .split('&')
+    let (_, query) = quarb_open::target_options(p.to_str()?)?;
+    quarb_open::option_pairs(query)
         .any(|pair| {
             pair == "autounits"
                 || pair == "autounit"
@@ -4848,12 +5281,8 @@ fn rooted_target(p: &Path, flag: Option<&str>) -> Option<PathBuf> {
         let sep = if s.contains('?') { '&' } else { '?' };
         return Some(PathBuf::from(format!("{s}{sep}root={root}")));
     }
-    if p.exists() {
-        return None;
-    }
-    let (_, query) = s.rsplit_once('?')?;
-    query
-        .split('&')
+    let (_, query) = quarb_open::target_options(s)?;
+    quarb_open::option_pairs(query)
         .any(|pair| pair.starts_with("root="))
         .then(|| p.to_path_buf())
 }
@@ -5059,6 +5488,8 @@ impl OutputCtx {
             .into_iter()
             .chain(take_notes())
             .chain(diagnostics.iter().cloned())
+            // (raised, whatever the level shows: `--fail-on-warning`)
+            .inspect(raised)
             .filter(|d| d.severity.shown_at(level))
             .collect();
         if shown.is_empty() {
@@ -5138,9 +5569,7 @@ fn run_wrapped<A: AstAdapter>(
     // --expand with an input: expansion with the dataset at hand,
     // so data-aware macros (&name!) can read it.
     if oc.expand_1 {
-        for t in quarb::expand_first_with(query, &quarb::Defs::default(), adapter, &run)
-            .context("expanding the query")?
-        {
+        for t in quarb::expand_first_with(query, &quarb::Defs::default(), adapter, &run)? {
             println!("{t}");
         }
         return Ok(());
@@ -5148,8 +5577,7 @@ fn run_wrapped<A: AstAdapter>(
     if oc.expand {
         println!(
             "{}",
-            quarb::expand_with(query, &quarb::Defs::default(), adapter, &run)
-                .context("expanding the query")?
+            quarb::expand_with(query, &quarb::Defs::default(), adapter, &run)?
         );
         return Ok(());
     }
@@ -5205,11 +5633,17 @@ fn run_wrapped<A: AstAdapter>(
     // Buffered: one flush at the end, not a syscall per line.
     let out = OutSink::new(oc.encoding.clone(), oc.copy);
     let mode = oc.output;
-    // Under an output locale a closing `@| csv` / `@| pretty` is the
-    // tool's to render: the rows come back as they stand before it.
-    let outcome = match oc.locale.map(|(l, _)| l) {
-        Some(_) if mode == Output::Quarb => run_query(&parsed.for_rendering())?,
-        _ => run_query(&parsed)?,
+    // A closing `@| csv` / `@| pretty` is the tool's to draw: the rows
+    // come back as they stand before it, and the tool tabulates them,
+    // in its locale's cells where it prints under one. (Without a
+    // locale the engine drew the table, and could name a bare node
+    // only by its reference's own text, `/row` for the tool's
+    // `/row[1]`: the command and the flag then differed on a CSV and
+    // on a folder. One drawing for both, in every case.)
+    let outcome = if mode == Output::Quarb {
+        run_query(&parsed.for_rendering())?
+    } else {
+        run_query(&parsed)?
     };
     let quarb::Outcome {
         result,
@@ -5235,29 +5669,33 @@ fn print_result(
 ) -> anyhow::Result<()> {
     use std::io::Write as _;
     let mode = oc.output;
-    if let (Some(t), Some(l)) = (&closing, oc.locale.map(|(l, _)| l)) {
-        let rows = match result {
-            QueryResult::Values(values) => values,
+    if let Some(t) = &closing {
+        let locale = oc.locale.map(|(l, _)| l);
+        let cell: Box<dyn Fn(&Value) -> String + '_> = match &locale {
+            Some(l) => Box::new(|v: &Value| l.cell(v)),
+            None => Box::new(plain_cell),
+        };
+        let delimiter = t
+            .delimiter
+            .unwrap_or(locale.as_ref().map_or(b',', |l| l.csv_delimiter));
+        let rows: Vec<Value> = match result {
+            // (a bare node under the closing command is its locator,
+            // as a node among the plain values is)
+            QueryResult::Values(values) => values
+                .into_iter()
+                .map(|v| match v {
+                    Value::Node(n) => Value::Str(render(NodeId(n.id))),
+                    v => v,
+                })
+                .collect(),
             QueryResult::Nodes(nodes) => nodes.into_iter().map(|n| Value::Str(render(n))).collect(),
         };
         let columns = (!t.columns.is_empty()).then_some(t.columns.as_slice());
         let text = match t.pretty {
             // `@| pretty`: floats to the digits, numeric columns
             // right-aligned (spec: Output Commands, draft 166)
-            Some(precision) => quarb::tabulate_pretty(
-                &rows,
-                columns,
-                t.delimiter.unwrap_or(l.csv_delimiter),
-                &|v| l.cell(v),
-                precision,
-            ),
-            None => quarb::tabulate_in(
-                &rows,
-                columns,
-                t.csv,
-                t.delimiter.unwrap_or(l.csv_delimiter),
-                &|v| l.cell(v),
-            ),
+            Some(precision) => quarb::tabulate_pretty(&rows, columns, delimiter, &*cell, precision),
+            None => quarb::tabulate_in(&rows, columns, t.csv, delimiter, &*cell),
         };
         writeln!(out, "{text}")?;
         return out.finish();
@@ -5358,6 +5796,17 @@ fn emit_values(
     Ok(())
 }
 
+/// A cell of a table drawn with no output locale, as the engine's
+/// own grid writes it: null empty, a text bare, anything else in its
+/// Quarb form.
+fn plain_cell(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::Str(s) => s.clone(),
+        other => other.display_form(),
+    }
+}
+
 /// Records as columns, as the `@| pretty` and `@| csv` commands print
 /// them: `--pretty` and `--csv` are the query with the command appended.
 fn write_table(
@@ -5366,14 +5815,23 @@ fn write_table(
     csv: bool,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
-    match oc.locale.map(|(l, _)| l) {
-        Some(l) => writeln!(
-            out,
-            "{}",
-            quarb::tabulate_in(values, None, csv, l.csv_delimiter, &|v| l.cell(v))
-        )?,
-        None => writeln!(out, "{}", quarb::tabulate(values, None, csv))?,
-    }
+    // `--pretty` prints what `@| pretty` prints (the user's ruling of
+    // 2026-11-26, "the flag follows the command"; spec: Output
+    // Commands): a float to the session's digits, a numeric column
+    // right-aligned on its decimal point, a text column left. It
+    // drew the plain grid, every column left, so a column of numbers
+    // read differently under the flag and after the command.
+    let precision = oc.session.borrow().precision;
+    let plain = plain_cell;
+    let text = match (oc.locale.map(|(l, _)| l), csv) {
+        (Some(l), true) => quarb::tabulate_in(values, None, true, l.csv_delimiter, &|v| l.cell(v)),
+        (Some(l), false) => {
+            quarb::tabulate_pretty(values, None, l.csv_delimiter, &|v| l.cell(v), precision)
+        }
+        (None, true) => quarb::tabulate(values, None, true),
+        (None, false) => quarb::tabulate_pretty(values, None, b',', &plain, precision),
+    };
+    writeln!(out, "{text}")?;
     Ok(())
 }
 
@@ -5884,6 +6342,7 @@ mod tests {
                                     value: 4025440.0,
                                     base: "B".into(),
                                     written: None,
+                                    glued: false,
                                 },
                             ),
                         ]),

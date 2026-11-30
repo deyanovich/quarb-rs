@@ -145,7 +145,8 @@ fn kib(v: Value) -> Value {
         Value::Int(n) => Value::Quantity {
             value: n as f64 * 8192.0,
             base: "b".to_string(),
-            written: Some((n as f64, "KiB".to_string())),
+            written: Some((n as f64, "KiB".into())),
+            glued: false,
         },
         other => other,
     }

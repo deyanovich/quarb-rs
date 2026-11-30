@@ -378,3 +378,160 @@ fn the_index_backed_store_carries_roles_and_resources() {
     assert_eq!(lines(&db, "//resource<pdf> @| count"), ["1"]);
     assert_eq!(lines(&db, "//page[->pdf]::title"), ["The spec"]);
 }
+
+/// Four pages whose links meet every case of the page graph: A
+/// links to its own section, to its own fragment that no node bears,
+/// into two sections of B, to C twice, to another host and to a page
+/// that is not there; B links back to A; D links into A's section
+/// and to A by the name no node bears. Both stores.
+fn linked(name: &str) -> (WebAdapter<MemoryStore>, WebAdapter<SqliteStore>) {
+    let fs = vec![
+        PageFile {
+            path: "a.html".into(),
+            html: page(
+                "A",
+                "",
+                "<h2 id=\"own\">Own</h2><p><a href=\"#own\">this section</a>, <a href=\"#nowhere\">a name no node bears</a>, <a href=\"b.html#part\">a part of B</a>, <a href=\"b.html#part-two\">another part of B</a>, <a href=\"c.html\">C</a>, <a href=\"c.html\">C again</a>, <a href=\"https://other.example/x\">elsewhere</a> and <a href=\"/gone.html\">a page that is not there</a>.</p>",
+            ),
+        },
+        PageFile {
+            path: "b.html".into(),
+            html: page(
+                "B",
+                "",
+                "<h2 id=\"part\">Part</h2><p>One.</p><h2 id=\"part-two\">Part two</h2><p>Back to <a href=\"a.html\">A</a>.</p>",
+            ),
+        },
+        PageFile {
+            path: "c.html".into(),
+            html: page("C", "", "<p>Nothing leaves here.</p>"),
+        },
+        PageFile {
+            path: "d.html".into(),
+            html: page(
+                "D",
+                "",
+                "<p><a href=\"a.html#own\">A's own section</a> and <a href=\"a.html#nowhere\">A by a name no node bears</a>.</p>",
+            ),
+        },
+    ];
+    let mem = WebAdapter::new(MemoryStore::build(
+        SiteInput {
+            base_url: "https://example.org/".into(),
+            snapshot: None,
+        },
+        fs,
+    ));
+    let path = tmp(&format!("{name}.db"));
+    let db = WebAdapter::new(SqliteStore::create(&path, mem.store()).unwrap());
+    (mem, db)
+}
+
+/// A link to the page's own fragment lands on the node bearing the
+/// name, and where no node bears it, nowhere: a page is no link of
+/// its own. (It landed on the page, which then listed itself under
+/// `->link`, where `<-link` never lists a page under itself: on a
+/// site of 91 pages seven did, by an id their text keeps on no
+/// node.) From another page the same fragment lands on the page, as
+/// the Readings say of a name no node bears.
+#[test]
+fn a_link_to_the_pages_own_fragment_that_no_node_bears_is_no_edge() {
+    let (mem, db) = linked("own-fragment");
+    let at = |p: &str| format!("/sites/example.org/pages/{p}");
+    let checks: Vec<(String, Vec<&str>)> = vec![
+        // A's own section, B's two sections, C and the resource;
+        // never A
+        (format!("{}->link @| count", at("a.html")), vec!["5"]),
+        (
+            format!("{}->link | :kind @| sort", at("a.html")),
+            vec!["page", "resource", "section", "section", "section"],
+        ),
+        (
+            format!("{}->link<page>::path", at("a.html")),
+            vec!["c.html"],
+        ),
+        (
+            format!("{}<-link::path", at("a.html")),
+            vec!["b.html", "d.html"],
+        ),
+        (
+            format!("{}->link | :kind @| sort", at("d.html")),
+            vec!["page", "section"],
+        ),
+        (
+            format!("{}->link<page>::path", at("d.html")),
+            vec!["a.html"],
+        ),
+    ];
+    for (q, want) in &checks {
+        assert_eq!(&lines(&mem, q), want, "memory: {q}");
+        assert_eq!(&lines(&db, q), want, "sqlite: {q}");
+    }
+}
+
+/// The degree columns are the page graph's, in both stores (the
+/// user's ruling of 2026-11-26 on the articles' review A14; spec:
+/// Quarb Readings, the web reading): the number of other pages a
+/// page links to and is linked from, a link into a section counted
+/// to the page that holds it, a link written twice once, and a
+/// resource, a redlink and the page itself not at all. The link axis
+/// reaches a link's exact target and its count is no degree; the
+/// queries below fold it to the page graph and so reproduce the
+/// columns. (On a site of 91 pages twelve escaped
+/// `->link<page> @| count`: five linked only into another page's
+/// sections, and seven listed themselves.) Two cautions on the
+/// folding query, neither met here: `\\page` is every page above a
+/// node, so where a page stands under a page it wants the nearest;
+/// and a category with a document of its own is a node of the graph
+/// that is no `page`.
+#[test]
+fn the_degree_columns_are_the_page_graphs() {
+    let (mem, db) = linked("degrees");
+    let at = |p: &str| format!("/sites/example.org/pages/{p}");
+    let columns = "%(i = ::in_degree; o = ::out_degree; m = ::mutual_degree; r = ::redlinks)";
+    // the page a link lands in: the node itself where it is a page,
+    // else the page above it
+    let reached = r#"->link<!resource> | (:kind = "page" ? :id : (\\page:id)) @| unique"#;
+    let checks: Vec<(String, Vec<&str>)> = vec![
+        // A links to B (twice, into two sections) and to C (twice):
+        // two pages; itself, the resource and the redlink are none
+        (
+            format!("{} | {columns}", at("a.html")),
+            vec!["%(i = 2; o = 2; m = 1; r = 1)"],
+        ),
+        (
+            format!("{} | {columns}", at("b.html")),
+            vec!["%(i = 1; o = 1; m = 1; r = 0)"],
+        ),
+        (
+            format!("{} | {columns}", at("c.html")),
+            vec!["%(i = 1; o = 0; m = 0; r = 0)"],
+        ),
+        (
+            format!("{} | {columns}", at("d.html")),
+            vec!["%(i = 0; o = 1; m = 0; r = 0)"],
+        ),
+        // the columns against the axis folded to the page graph: no
+        // page differs
+        (
+            format!(
+                "//page | .me(:id) | [::out_degree != ({reached} @| [$_ != $.me] @| count)] @| count"
+            ),
+            vec!["0"],
+        ),
+        (
+            "//page[::in_degree != (<-link @| count)] @| count".to_string(),
+            vec!["0"],
+        ),
+        (
+            format!(
+                "//page | .o({reached} @| @) | [::mutual_degree != (<-link[:id <<= $.o] @| count)] @| count"
+            ),
+            vec!["0"],
+        ),
+    ];
+    for (q, want) in &checks {
+        assert_eq!(&lines(&mem, q), want, "memory: {q}");
+        assert_eq!(&lines(&db, q), want, "sqlite: {q}");
+    }
+}

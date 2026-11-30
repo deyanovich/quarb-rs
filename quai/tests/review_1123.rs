@@ -128,6 +128,12 @@ fn the_repl_prints_under_the_sessions_pretty_setting() {
         "session(--pretty=always)\n/works/* @| [1] | %(::title; ::books)\n:quit\n",
     );
     assert_eq!(said, [r#"%(title = "Iliad";"#, "  books = 24)"], "{err}");
+    // The cell that sets the session is a cell like another: nothing
+    // is told of it. (Pin 48 told "&1 is not referenceable": every
+    // cell is made a definition, and a refusal meant for a command's
+    // call, `def &t: upper(::title);`, took the session statement
+    // for one by its shape, a name and a parenthesis.)
+    assert!(!err.contains("not referenceable"), "{err}");
 }
 
 /// A parse error's position is told in the line as it was written,

@@ -803,7 +803,7 @@ impl<'a> Lower<'a> {
                     onym: onym.clone(),
                     family: Some(*family),
                     margin: false,
-                    at: Some(*at),
+                    at: Some(quarb_text::trimmed_offset(&para.text, *at as usize) as u32),
                 }),
                 Apparatus::Ref(target, text, internal) => self.out.push(Block::Ref {
                     target: target.clone(),

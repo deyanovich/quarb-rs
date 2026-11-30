@@ -39,12 +39,26 @@ fn division_by_zero_and_the_three_spellings() {
 
 #[test]
 fn nan_equals_nothing_and_orders_last() {
-    // `[::x = ::x]` drops the nan
-    assert_eq!(run("/v/*[::x = ::x]::x"), ["3", "1", "inf", "-inf"]);
+    // the float read from the text: `[x = x]` drops the nan. The
+    // texts themselves are equal as texts (the rule of 2026-11-29,
+    // two texts compare as texts): the bare read keeps every row,
+    // where it dropped the nan by reading both sides as numbers.
+    assert_eq!(
+        run("/v/*[::x<float> = ::x<float>]::x"),
+        ["3", "1", "inf", "-inf"]
+    );
+    assert_eq!(run("/v/*[::x = ::x]::x"), ["3", "nan", "1", "inf", "-inf"]);
     assert_eq!(run("= 0 div 0 | [$_ = $_]"), Vec::<String>::new());
     assert_eq!(run("= 1 div 0 | [$_ = $_]"), ["inf"]);
     // the order: -inf first, nan after every number
-    assert_eq!(run("/v/*::x @| sort"), ["-inf", "1", "3", "inf", "nan"]);
+    assert_eq!(
+        run("/v/*::x<float> @| sort"),
+        ["-inf", "1.0", "3.0", "inf", "nan"]
+    );
+    assert_eq!(
+        run("/v/*::x @| sort(--as=number)"),
+        ["-inf", "1", "3", "inf", "nan"]
+    );
     // JSON has no spelling: null
     assert_eq!(run("= @(1; 1 div 0; 0 div 0) | json"), ["[1, null, null]"]);
 }

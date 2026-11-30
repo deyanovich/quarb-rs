@@ -31,7 +31,7 @@
 //! `store.json!/books/1`.
 
 use quarb::source::SourceDecoding;
-use quarb::{AstAdapter, NodeId, Value};
+use quarb::{AstAdapter, GraftRefusal, NodeId, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -227,6 +227,55 @@ pub const NOTATIONS: &[&str] = &[
     "json", "jsonl", "yaml", "toml", "xml", "html", "markdown", "text", "csv", "tsv", "fb2",
 ];
 
+/// The source languages' words in that vocabulary (`<rs>`,
+/// `?format=py`, `graft(c)`): the syntax adapter's extensions, none
+/// where this build reads no source.
+pub fn source_words() -> &'static [&'static str] {
+    #[cfg(feature = "source")]
+    {
+        quarb_tree_sitter::EXTENSIONS
+    }
+    #[cfg(not(feature = "source"))]
+    {
+        &[]
+    }
+}
+
+/// The source languages' words as a refusal lists them: each with
+/// its long name where it has one (`rs or rust`), in the syntax
+/// adapter's order; empty where this build reads no source.
+pub fn source_words_listed() -> String {
+    source_words()
+        .iter()
+        .map(|w| match LONG_NAMES.iter().find(|(_, ext)| ext == w) {
+            Some((long, _)) => format!("{w} or {long}"),
+            None => w.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A source language's long name beside the word it is a synonym of
+/// (`graft(rust)`, `?format=python`): the syntax adapter's own list,
+/// held here too so that a build without the source reading says
+/// the same words are notations' names.
+pub const LONG_NAMES: &[(&str, &str)] = &[("rust", "rs"), ("python", "py"), ("javascript", "js")];
+
+/// The vocabulary as a refusal lists it: the notations, then the
+/// source languages' words where this build reads source. (A refusal
+/// said "or a source language" and named none, of a writer who had
+/// written `rust` where the word is `rs`.)
+pub fn vocabulary_listed() -> String {
+    let notations = NOTATIONS.join(", ");
+    match source_words() {
+        [] => notations,
+        _ => format!(
+            "{notations}, or a source language's word ({})",
+            source_words_listed()
+        ),
+    }
+}
+
 /// The canonical notation a name declares by its extension (`.json`,
 /// `.yml`, `.htm`, `.ndjson`), a source language by its grammar's
 /// extension; None for no extension or one no reader takes.
@@ -280,8 +329,27 @@ pub fn canonical_notation(name: &str) -> String {
         "ndjson" => "jsonl".into(),
         "txt" | "plain" => "text".into(),
         "htm" => "html".into(),
-        _ => n,
+        // a source language's long name is its word (the user's
+        // ruling of 2026-11-29: `graft(rust)` and `?format=rust`
+        // were refused, the word being `rs`)
+        _ => match LONG_NAMES.iter().find(|(long, _)| *long == n) {
+            Some((_, ext)) => (*ext).to_string(),
+            None => n,
+        },
     }
+}
+
+/// Whether a trait at a step asserts a notation: a notation's own
+/// word, a source language's by its extension. A language's LONG
+/// name there is the trait a source file bears already, by its
+/// extension and with nothing read (the filesystem's, the name the
+/// code level's `:::lang` answers): `//*<rust>` is the Rust files,
+/// where `<rs>` reads a text as Rust. (Whether the long name asserts
+/// at a step too waits for the user's word; this is the one place
+/// that decides it.)
+fn asserted_by_trait(name: &str) -> bool {
+    let n = name.trim().to_ascii_lowercase();
+    is_notation(name) && !LONG_NAMES.iter().any(|(long, _)| *long == n)
 }
 
 /// The notation a text declares about itself in its first bytes
@@ -313,6 +381,22 @@ pub fn self_declared(content: &str) -> Option<&'static str> {
 /// Parse `content` as `notation` (canonical): the reader that
 /// notation names, at the mount's graft levels. None when the text
 /// does not parse as it, or no reader here takes the notation.
+/// Whether the notation's reader may refuse a text: a text handed
+/// to [`parse_as`] under such a name that comes back unread is not
+/// written in it. The marked-up notations and plain text read
+/// whatever is written.
+fn refusing_notation(name: &str) -> bool {
+    let n = canonical_notation(name);
+    #[cfg(feature = "source")]
+    if quarb_tree_sitter::supported(&n) {
+        return true;
+    }
+    matches!(
+        n.as_str(),
+        "json" | "jsonl" | "xml" | "fb2" | "yaml" | "toml" | "csv" | "tsv"
+    )
+}
+
 fn parse_as(
     notation: &str,
     content: &str,
@@ -376,7 +460,13 @@ fn parse_as(
         "markdown" => {
             return Some(match doc {
                 DocumentGraft::Dom => Inner::Html(quarb_markdown::parse(content)),
-                DocumentGraft::Text => Inner::Text(quarb_text_markdown::parse(content)),
+                // (a member of an archive, a cell: no file of its
+                // own whose bytes a place could count)
+                DocumentGraft::Text => {
+                    let mut model = quarb_text_markdown::parse(content);
+                    model.forget_source_offsets();
+                    Inner::Text(model)
+                }
             });
         }
         // Plain text grafts at the text level (blank-line
@@ -414,7 +504,12 @@ fn parse_as(
 fn text_reading_native(notation: &str, text: &str) -> Option<Inner> {
     let model = match notation {
         "text" | "plain" => quarb_text::TextModel::parse_plain(text),
-        "markdown" | "md" => quarb_text_markdown::parse(text),
+        // (a string is no file: no place in one)
+        "markdown" | "md" => {
+            let mut model = quarb_text_markdown::parse(text);
+            model.forget_source_offsets();
+            model
+        }
         "html" | "htm" => quarb_text_html::parse(text),
         "rtf" => quarb_text_rtf::parse(text.as_bytes()).ok()?,
         "conllu" => quarb_text::TextModel::parse_conllu_text(text).ok()?,
@@ -572,6 +667,16 @@ pub struct ComposeAdapter<A: AstAdapter> {
     /// composing layer to answer from, the leaves otherwise as they
     /// were).
     on_demand_only: bool,
+    /// The documents grafted from a text property a step named
+    /// under a notation, by node, property and notation: one free
+    /// root each, the same every time the step asks.
+    property_grafts: RefCell<HashMap<(NodeId, String, String), NodeId>>,
+    /// Where each of those documents came from, by graft: the node
+    /// and the property's name. Its root answers to that name under
+    /// that node, as a grafted leaf keeps its name and its parent,
+    /// so the way up, the locator and the provenance cross the
+    /// boundary as they do at a leaf.
+    property_origin: RefCell<HashMap<usize, (NodeId, String)>>,
 }
 
 impl<A: AstAdapter> ComposeAdapter<A> {
@@ -598,6 +703,8 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             free: RefCell::new(std::collections::HashSet::new()),
             string_reader: None,
             on_demand_only: false,
+            property_grafts: RefCell::new(HashMap::new()),
+            property_origin: RefCell::new(HashMap::new()),
         }
     }
 
@@ -736,12 +843,27 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     /// A combined locator: `outer_locator(leaf)!inner-path` for
     /// grafted nodes.
     pub fn locator(&self, node: NodeId, outer_locator: impl Fn(NodeId) -> String) -> String {
+        self.locator_of(node, &outer_locator)
+    }
+
+    /// (by reference: the locator of a named property's document
+    /// asks for its node's, which may lie in a graft itself)
+    fn locator_of(&self, node: NodeId, outer_locator: &dyn Fn(NodeId) -> String) -> String {
         match self.split(node) {
             None => outer_locator(node),
             Some((g, inner)) => {
                 let grafts = self.grafts.borrow();
                 let graft = &grafts[g];
                 if self.free.borrow().contains(&g) {
+                    // a property a step named: the node, the name,
+                    // and the path inside the document
+                    if let Some((at, name)) = self.property_origin.borrow().get(&g).cloned() {
+                        return format!(
+                            "{}/{name}!{}",
+                            self.locator_of(at, outer_locator),
+                            graft.inner.locator(inner)
+                        );
+                    }
                     // A graft on demand has no outer leaf: the text
                     // it was parsed from stands for the source.
                     return format!("graft({})!{}", graft.notation, graft.inner.locator(inner));
@@ -767,10 +889,12 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     /// text otherwise; no operand takes the default reading of a
     /// self-declaring string and refuses one that declares nothing.
     /// The parsed document becomes a free root, parentless in the
-    /// arbor, that a path walks into; `Err` names what did not parse
-    /// or what the operand did not name. The `web` reading reads a
-    /// crawl, not a lone string, and refuses.
-    pub fn graft_text(&self, text: &str, operand: Option<&str>) -> Result<NodeId, String> {
+    /// arbor, that a path walks into. A text that is not written in
+    /// the notation named is `NotWritten`, which the command answers
+    /// with null and tells; `Refused` names what the operand did not
+    /// name. The `web` reading reads a crawl, not a lone string, and
+    /// refuses.
+    pub fn graft_text(&self, text: &str, operand: Option<&str>) -> Result<NodeId, GraftRefusal> {
         let shown_operand = operand;
         // A property reading names its notation and the reading at
         // once (`graft(json2)`: JSON, scalars as properties), the
@@ -799,9 +923,9 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         };
         let shown = shown_operand.unwrap_or("").trim();
         if reading == Some("web") {
-            return Err(format!(
+            return Err(GraftRefusal::Refused(format!(
                 "graft({shown}): the web reading reads a crawl, not a lone string"
-            ));
+            )));
         }
         let declared = self_declared(text).map(str::to_string);
         let notation = match (reading, named) {
@@ -810,9 +934,9 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             (None, None) => declared.ok_or_else(|| {
                 format!(
                     "graft: the text declares no notation (no XML declaration or DOCTYPE); \
-                     name one, graft(NOTATION), with NOTATION one of {}, or a reading, \
+                     name one, graft(NOTATION), with NOTATION one of {}; or a reading, \
                      graft(text), graft(corpus:markdown)",
-                    NOTATIONS.join(", ")
+                    vocabulary_listed()
                 )
             })?,
         };
@@ -825,13 +949,13 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         let inner = match reading {
             None => {
                 if !is_notation(&notation) {
-                    return Err(format!(
-                        "graft({shown}): '{notation}' names no notation; one of {} (or a \
-                         source language), a property reading, {}, or a reading over a \
-                         notation, graft(text:markdown)",
-                        NOTATIONS.join(", "),
+                    return Err(GraftRefusal::Refused(format!(
+                        "graft({shown}): '{notation}' names no notation; one of {}; a \
+                         property reading, {}; or a reading over a notation, \
+                         graft(text:markdown)",
+                        vocabulary_listed(),
                         DATA_GRAFTS.join(", ")
-                    ));
+                    )));
                 }
                 // The notation's default reading: the DOM for the
                 // marked-up ones, plain text for `text`.
@@ -847,18 +971,21 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                         self.csv.clone(),
                     )
                 };
+                // a text that is not written in the notation: null
+                // and a warning, the command's (spec: Grafting)
                 parse(&notation)
                     .or_else(|| (shown == "json2").then(|| parse("jsonl")).flatten())
-                    .ok_or_else(|| {
-                        format!("graft({shown}): the text does not parse as {notation}")
+                    .ok_or_else(|| GraftRefusal::NotWritten {
+                        notation: shown.to_string(),
+                        text: text.to_string(),
                     })?
             }
             Some("code") => {
                 if named_is_text(&label) {
-                    return Err(
+                    return Err(GraftRefusal::Refused(
                         "graft(code): name the language, graft(code:rust), graft(code:py)"
                             .to_string(),
-                    );
+                    ));
                 }
                 code_graft(text, &notation).ok_or_else(|| {
                     format!(
@@ -877,19 +1004,21 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                     .and_then(|read| read(r, &notation, text));
                 match host {
                     Some(Ok(model)) => Inner::Text(model),
-                    Some(Err(m)) => return Err(format!("graft({shown}): {m}")),
+                    Some(Err(m)) => {
+                        return Err(GraftRefusal::Refused(format!("graft({shown}): {m}")));
+                    }
                     None => match (r, text_reading_native(&notation, text)) {
                         ("text", Some(inner)) => inner,
                         _ if self.string_reader.is_none() => {
-                            return Err(format!(
+                            return Err(GraftRefusal::Refused(format!(
                                 "graft({shown}): the '{r}:' reading of a string is not available \
                                  in this host"
-                            ));
+                            )));
                         }
                         _ => {
-                            return Err(format!(
+                            return Err(GraftRefusal::Refused(format!(
                                 "graft({shown}): the '{r}:' reading does not read {notation}"
-                            ));
+                            )));
                         }
                     },
                 }
@@ -911,6 +1040,32 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         self.grafts.borrow_mut()[g].outer = id;
         self.free.borrow_mut().insert(g);
         Ok(id)
+    }
+
+    /// The node and the property a graft's root was read from, where
+    /// `inner` is the root of the document a step grafted from a
+    /// named property.
+    fn property_root(&self, g: usize, inner: NodeId) -> Option<(NodeId, String)> {
+        let origin = self.property_origin.borrow().get(&g).cloned()?;
+        (inner == self.grafts.borrow()[g].inner.adapter().root()).then_some(origin)
+    }
+
+    /// The text an outer leaf holds, as the probe reads it: through
+    /// its path under the mount's rule where it has one, its value
+    /// otherwise. `None` for a leaf that holds no text.
+    fn leaf_text(&self, node: NodeId) -> Option<String> {
+        let name = self.outer.name(node)?;
+        match self
+            .source_path
+            .and_then(|path_of| path_of(&self.outer, node))
+            .and_then(|p| std::fs::read(p).ok())
+        {
+            Some(bytes) => Some(self.decoding.decode(&name, &bytes).ok()?.text),
+            None => match self.outer.default_value(node)? {
+                Value::Str(s) => Some(s),
+                _ => None,
+            },
+        }
     }
 
     /// The graft's fill for a node inside a grafted document: the
@@ -998,10 +1153,20 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     }
 
     fn graft_probe(&self, node: NodeId, requested: Option<&str>) -> Option<usize> {
+        // A leaf the query read under a notation, at a step or by
+        // `graft`, stays grafted for the walk that follows: the
+        // layer that grafts on demand only probes nothing of its
+        // own, and what was asked of it is there. (It answered that
+        // nothing was grafted before it looked, so the step kept the
+        // leaf and the next step found no children under it.)
+        let known = self.probed.borrow().get(&node).copied();
+        if let Some(Some(g)) = known {
+            return Some(g);
+        }
         if self.on_demand_only && requested.is_none() {
             return None;
         }
-        if let Some(&g) = self.probed.borrow().get(&node) {
+        if let Some(g) = known {
             return g;
         }
         let g = (|| {
@@ -1166,7 +1331,11 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
         self.outer.root()
     }
 
-    fn graft_text(&self, text: &str, notation: Option<&str>) -> Option<Result<NodeId, String>> {
+    fn graft_text(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
         Some(ComposeAdapter::graft_text(self, text, notation))
     }
 
@@ -1250,7 +1419,14 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
 
     fn name(&self, node: NodeId) -> Option<String> {
         match self.split(node) {
-            Some((g, inner)) => self.grafts.borrow()[g].inner.adapter().name(inner),
+            Some((g, inner)) => {
+                // the document of a named property answers to the
+                // property's name
+                if let Some((_, name)) = self.property_root(g, inner) {
+                    return Some(name);
+                }
+                self.grafts.borrow()[g].inner.adapter().name(inner)
+            }
             None => self.outer.name(node),
         }
     }
@@ -1258,6 +1434,10 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         match self.split(node) {
             Some((g, inner)) => {
+                // and stands under the node that holds the property
+                if let Some((at, _)) = self.property_root(g, inner) {
+                    return Some(at);
+                }
                 let p = self.grafts.borrow()[g].inner.adapter().parent(inner)?;
                 Some(self.wrap(g, p))
             }
@@ -1483,6 +1663,16 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
             // grafted document's root may (`:::level`, a reader's
             // own key, on the file that holds the document).
             None => self.outer.metadata(node, key).or_else(|| {
+                // (to leave in 0.77) the names the kinds of the
+                // documents under this root bore: asked of the root
+                // after a run, and answered by any document the run
+                // opened (`lit:DIR`, a folder of editions)
+                if key == quarb::adapter::KINDS_RENAMED && node == self.outer.root() {
+                    return self.grafts.borrow().iter().find_map(|g| {
+                        let a = g.inner.adapter();
+                        a.metadata(a.root(), key)
+                    });
+                }
                 let g = self.graft_at(node)?;
                 if matches!(key, "encoding" | "replaced") {
                     // A leaf the host's reader read by path has no
@@ -1566,6 +1756,11 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                     )
                 };
                 if self.free.borrow().contains(&g) {
+                    if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
+                        let mut fill = self.provenance(at).as_source_rung();
+                        fill.path = Some(inner_path);
+                        return inner_prov.or(fill);
+                    }
                     return inner_prov.or(Self::free_fill(inner_path));
                 }
                 inner_prov.or(self.graft_fill(outer_leaf, inner_path))
@@ -1587,6 +1782,11 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                     )
                 };
                 if self.free.borrow().contains(&g) {
+                    if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
+                        let mut fill = self.provenance(at).as_source_rung();
+                        fill.path = Some(inner_path);
+                        return inner_list.or(fill);
+                    }
                     return inner_list.or(Self::free_fill(inner_path));
                 }
                 inner_list.or(self.graft_fill(outer_leaf, inner_path))
@@ -1619,7 +1819,7 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
             None => {
                 // `<json>` on a step reads the leaf as JSON (spec:
                 // Grafting): the trait holds when it grafts as such
-                if is_notation(name) && self.outer.children(node).is_empty() {
+                if asserted_by_trait(name) && self.outer.children(node).is_empty() {
                     return self.graft_as(node, name) || self.outer.has_trait(node, name);
                 }
                 self.outer.has_trait(node, name)
@@ -1630,6 +1830,99 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                     })
             }
         }
+    }
+
+    /// An outer leaf that holds a text which the notation `name`
+    /// was asked to read and does not (spec: Grafting): the trait
+    /// test above read it and no graft came of it. A leaf that is
+    /// read in another notation is left out, as a null and a leaf
+    /// with no text are; a notation that has no reader to refuse a
+    /// text (`markdown`, `html`, `text` read whatever is written)
+    /// never answers.
+    fn not_in_notation(&self, node: NodeId, name: &str) -> Option<String> {
+        if self.split(node).is_some() || !asserted_by_trait(name) || !refusing_notation(name) {
+            return None;
+        }
+        if !self.outer.children(node).is_empty() || self.graft_as(node, name) {
+            return None;
+        }
+        // probed under the request and nothing grafted: what was
+        // read, the same way the probe reads it
+        if !matches!(self.probed.borrow().get(&node), Some(None)) {
+            return None;
+        }
+        self.leaf_text(node)
+    }
+
+    /// A leaf grafts where it lies under a notation's plain name, or
+    /// under what it declares where none is named, and the thread
+    /// stays on it; any other operand (a reading, a property
+    /// reading) reads the leaf's text as a text topic's is read, a
+    /// free root. A node inside a graft, or one with children, has
+    /// only its value to read, which the command takes.
+    fn graft_node(
+        &self,
+        node: NodeId,
+        notation: Option<&str>,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
+        if self.split(node).is_some() || !self.outer.children(node).is_empty() {
+            return None;
+        }
+        let named = match notation.map(str::trim) {
+            Some(op) if is_notation(op) && !DATA_GRAFTS.contains(&op) => {
+                Some(canonical_notation(op))
+            }
+            Some(_) => None,
+            None => self
+                .outer
+                .declared_notation(node)
+                .map(|n| canonical_notation(&n))
+                .or_else(|| self.default_notation.clone())
+                .or_else(|| self.outer.name(node).and_then(|n| notation_of_name(&n))),
+        };
+        if let Some(n) = named {
+            if self.graft_as(node, &n) {
+                return Some(Ok(node));
+            }
+            if let Some(text) = self.not_in_notation(node, &n) {
+                return Some(Err(GraftRefusal::NotWritten {
+                    notation: notation.map_or(n, |op| op.trim().to_string()),
+                    text,
+                }));
+            }
+        }
+        let text = self.leaf_text(node)?;
+        Some(ComposeAdapter::graft_text(self, &text, notation))
+    }
+
+    /// A text property a step names under a notation: its document,
+    /// a free root, kept by node, property and notation.
+    fn graft_property(
+        &self,
+        node: NodeId,
+        name: &str,
+        notation: &str,
+    ) -> Option<Result<NodeId, GraftRefusal>> {
+        if !asserted_by_trait(notation) {
+            return None;
+        }
+        let key = (node, name.to_string(), canonical_notation(notation));
+        if let Some(&root) = self.property_grafts.borrow().get(&key) {
+            return Some(Ok(root));
+        }
+        let Value::Str(text) = self.property(node, name)? else {
+            return None;
+        };
+        let root = ComposeAdapter::graft_text(self, &text, Some(notation));
+        if let Ok(root) = root {
+            if let Some((g, _)) = self.split(root) {
+                self.property_origin
+                    .borrow_mut()
+                    .insert(g, (node, name.to_string()));
+            }
+            self.property_grafts.borrow_mut().insert(key, root);
+        }
+        Some(root)
     }
 
     fn ref_property(&self, node: NodeId) -> Option<String> {
@@ -1987,6 +2280,30 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
         }
     }
 
+    fn judged_by_the_run(&self, node: NodeId, name: &str) -> bool {
+        match self.split(node) {
+            Some((g, inner)) => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .judged_by_the_run(inner, name),
+            // The graft root IS the outer leaf (see `property_names`):
+            // a key the grafted document's root lacks is judged as
+            // the document judges it, whatever the leaf's own source
+            // says of its cells. (A misspelled key was told one level
+            // down inside a JSON cell and was silent at the cell
+            // itself: `/orders/1/payload::citty` answered null with
+            // no word. The articles' review of 2026-11-26, A24.)
+            None => match self.graft_at(node) {
+                Some(g) => {
+                    let grafts = self.grafts.borrow();
+                    let a = grafts[g].inner.adapter();
+                    a.judged_by_the_run(a.root(), name)
+                }
+                None => self.outer.judged_by_the_run(node, name),
+            },
+        }
+    }
+
     fn intrinsic(&self, node: NodeId) -> NodeId {
         match self.split(node) {
             Some((g, inner)) => {
@@ -2014,8 +2331,10 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 .adapter()
                 .may_hold_below(inner, name, traits),
             None => {
+                // (a leaf grafted on demand holds its document)
                 self.outer.may_hold_below(node, name, traits)
                     || (!self.on_demand_only && self.outer.children(node).is_empty())
+                    || matches!(self.probed.borrow().get(&node), Some(Some(_)))
             }
         }
     }
@@ -2190,6 +2509,31 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 .adapter()
                 .link_property(src, label, tgt, name),
             (None, None) => self.outer.link_property(source, label, target, name),
+            _ => None,
+        }
+    }
+
+    /// Two positions of one text stand on one side of the graft
+    /// boundary, in one graft (`text:span`).
+    fn prose_between(
+        &self,
+        start: NodeId,
+        start_at: Option<i64>,
+        end: Option<NodeId>,
+        end_at: Option<i64>,
+    ) -> Option<String> {
+        match (self.split(start), end.map(|end| self.split(end))) {
+            (Some((g, from)), None) => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .prose_between(from, start_at, None, end_at),
+            (Some((g, from)), Some(Some((h, to)))) if g == h => self.grafts.borrow()[g]
+                .inner
+                .adapter()
+                .prose_between(from, start_at, Some(to), end_at),
+            (None, None) | (None, Some(None)) => {
+                self.outer.prose_between(start, start_at, end, end_at)
+            }
             _ => None,
         }
     }

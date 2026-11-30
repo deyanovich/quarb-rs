@@ -7,9 +7,20 @@ name: "Publish quarb-calc to PyPI (dist: quarb-calc)"
 # publishing.
 #
 # No Python is embedded (the Python command libraries stay a cargo
-# feature), so one wheel serves every Python 3 on its platform:
-# the Linux wheels build in maturin's manylinux containers and are
-# audited as usual.
+# feature), so one wheel serves every Python 3 on its platform.
+#
+# Linux: from 0.75 the wheels build in the manylinux2014 container
+# (glibc 2.17), the floor of the quarb library's wheels and the
+# setting of its workflow (`manylinux: auto` in publish-pypi.yml).
+# Through 0.74 the step named no `manylinux`, the build ran on the
+# runner and the wheels took its glibc (manylinux_2_39 on PyPI).
+# The calculator's one native dependency is the bundled SQLite,
+# which the library's wheel compiles in that container at every
+# release. Should the container build fail all the same, the next
+# step builds on the runner (Ubuntu 22.04, glibc 2.35) and the wheel
+# is tagged manylinux_2_35, audited: a release then carries the
+# higher floor and loses no wheel. Read the run to know which tag a
+# release has.
 #
 # The tag pattern is distinct from quarb-py's `py/v*`, quai's
 # `quai-py/v*` and quarb-full's `pyfull/v*`, so each tag triggers
@@ -59,9 +70,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The 22.04 runners (glibc 2.35): the container build does
+          # not read the runner's glibc, the fallback on the host
+          # does.
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
           - os: macos-15
             target: aarch64-apple-darwin
@@ -87,7 +101,12 @@ jobs:
         shell: bash
         run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
 
+      # `manylinux` is read on Linux alone: there it puts the build
+      # in the manylinux2014 container. On Linux a failure of this
+      # step does not fail the job: the next step answers it.
       - name: Build wheel
+        id: build
+        continue-on-error: ${{ runner.os == 'Linux' }}
         uses: PyO3/maturin-action@v1
         with:
           target: ${{ matrix.target }}
@@ -96,6 +115,20 @@ jobs:
             --strip
             --manifest-path quarb-calc/Cargo.toml
             --out dist
+          manylinux: auto
+
+      - name: Build wheel on the runner (Linux, the container build failed)
+        if: ${{ runner.os == 'Linux' && steps.build.outcome == 'failure' }}
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: >-
+            --release
+            --strip
+            --manifest-path quarb-calc/Cargo.toml
+            --out dist
+          manylinux: "2_35"
+          container: "off"
 
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4

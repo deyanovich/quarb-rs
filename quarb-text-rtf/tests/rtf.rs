@@ -51,23 +51,29 @@ fn the_fixture_reads_as_its_markdown_source_does() {
     // pandoc declares no header row: positional, lemmaless.
     assert_eq!(values(&m, "//*<cell> @| count"), ["6"]);
     assert_eq!(values(&m, "//*<cell>[::lemma] @| count"), ["0"]);
-    assert_eq!(values(&m, "//footnote<deixis> @| count"), ["2"]);
+    assert_eq!(values(&m, "//*<noteref>->footnote @| count"), ["2"]);
     assert_eq!(
-        values(&m, "//footnote<note>::"),
+        values(&m, "*//footnote<note>::"),
         ["The first call.", "The second call, with emphasis."]
     );
     assert_eq!(
-        values(&m, "//footnote<deixis>[1]->footnote::"),
+        values(&m, "//*<noteref>->footnote:: @| first"),
         ["The first call."]
     );
-    assert_eq!(values(&m, "//footnote<deixis>[1]:::at"), ["10"]);
+    // (in characters: two curly quotes stand before it, ten bytes)
+    assert_eq!(
+        values(&m, "//*<noteref>->footnote | $-::at @| first"),
+        ["6"]
+    );
     assert_eq!(
         values(&m, "//ref::target"),
         ["https://www.gutenberg.org/ebooks/74"]
     );
     assert_eq!(values(&m, "//ref::"), ["Gutenberg text"]);
-    assert_eq!(values(&m, "//emphasis::"), ["through", "emphasis"]);
-    assert_eq!(values(&m, "//code::"), ["code"]);
+    // (a span stands outside the tree; the second is a note's)
+    assert_eq!(values(&m, "//emphasis @| count"), ["0"]);
+    assert_eq!(values(&m, "*//emphasis::"), ["through", "emphasis"]);
+    assert_eq!(values(&m, "*//code::"), ["code"]);
     // pandoc declares `\ansi` and no code page.
     assert_eq!(declared_encoding(RTF).as_deref(), Some("windows-1252"));
 }
@@ -113,8 +119,8 @@ fn header_rows_deletions_marks_bookmarks_and_an_endnote() {
     assert_eq!(values(&m, "//paragraph[1]::onym"), ["later"]);
     assert_eq!(values(&m, "//anchor::onym"), ["point"]);
     assert_eq!(values(&m, "//index-mark::term"), ["Aunt Polly"]);
-    assert_eq!(values(&m, "//endnote<deixis> @| count"), ["1"]);
-    assert_eq!(values(&m, "//endnote<note>::"), ["An endnote."]);
+    assert_eq!(values(&m, "//*<noteref>->endnote @| count"), ["1"]);
+    assert_eq!(values(&m, "*//endnote<note>::"), ["An endnote."]);
     assert_eq!(
         values(&m, "//paragraph[2]::"),
         ["A note here, back up and on."]
@@ -177,4 +183,25 @@ fn a_date_is_read_at_the_precision_its_group_writes() {
 #[test]
 fn not_rtf_is_refused() {
     assert!(parse(b"plain text").is_err());
+}
+
+/// A callout's place counts characters of the paragraph's prose as it
+/// reads, its white space folded.
+/// (the user's words of 2026-11-27 on a callout's place: "make sure it
+/// is the same offset that substr uses")
+#[test]
+fn a_callouts_place_counts_characters_after_folding() {
+    let rtf = br#"{\rtf1\ansi
+\pard \u8220?Tom!\u8221?  she said{\footnote\pard A call.\par} again.\par
+}"#;
+    let m = parse(rtf).unwrap();
+    assert_eq!(values(&m, "//paragraph[1]::"), ["“Tom!” she said again."]);
+    assert_eq!(values(&m, "//*<noteref>->footnote | $-::at"), ["15"]);
+    assert_eq!(
+        values(
+            &m,
+            "//*<noteref> | .t(::) | ->footnote | .at($-::at) | $.t | substr(..($.at))"
+        ),
+        ["“Tom!” she said"]
+    );
 }

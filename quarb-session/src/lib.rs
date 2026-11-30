@@ -1,6 +1,6 @@
 //! The backend-agnostic interactive Quarb session.
 //!
-//! The session logic — the `&N` / `&N!` / `&N#` fragment history, its
+//! The session logic — the `&N` / `&N!` / `&N=` fragment history, its
 //! resolution, and rendering coordination — is pure and depends on
 //! two pluggable seams:
 //!
@@ -70,7 +70,9 @@ impl MountSpec {
     }
 }
 pub use local::LocalExecutor;
-pub use session::{Session, history_head};
+pub use session::{
+    Read, Reader, Session, embedded_ref, history_head, remount_cell, retired_suffix,
+};
 
 /// What this build of the session reads, by the features it was
 /// built with: the words a host's `version` says. (The browser's
@@ -173,7 +175,7 @@ pub trait Executor {
     /// live reading. The default re-runs against the standing arbor
     /// (an immutable source never drifts); executors that can re-open
     /// the source override it so a live reading sees current data,
-    /// diverging from the frozen `&N#`.
+    /// diverging from the frozen `&N=`.
     fn run_fresh(&self, query: &str) -> anyhow::Result<Vec<Cell>> {
         self.run(query)
     }

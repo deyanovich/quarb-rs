@@ -176,9 +176,12 @@ fn a_range_heads_a_pipe_item() {
     // with a computed end, and an expression after it
     assert_eq!(lines("= 3 | .n | 1..($.n)"), ["1", "2", "3"]);
     assert_eq!(lines("= 0 | 1..3 | $_ * 10"), ["10", "20", "30"]);
-    // a number glued to letters is still a word that names no command
-    let err = refusal("= 1 | 12h");
-    assert!(err.contains("'12h' is not a command"), "{err}");
+    // a number glued to letters that name no unit is still a word
+    // that names no command; glued to a built-in unit it is the
+    // literal (ruling 2026-11-29), and heads the expression
+    let err = refusal("= 1 | 12x");
+    assert!(err.contains("'12x' is not a command"), "{err}");
+    assert_eq!(lines("= 1 | 12h"), ["12h"]);
 }
 
 #[test]

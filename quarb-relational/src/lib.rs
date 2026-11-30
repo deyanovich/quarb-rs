@@ -80,6 +80,25 @@ pub fn parse_refs(text: &str) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
+/// The references a table's foreign keys declare, from the catalog's
+/// rows: one row a column of a key, each beside the key it belongs
+/// to. A key of one column declares a reference. A key of several
+/// columns declares none (the user's ruling of 2026-11-29, relayed by
+/// lang: "R1 now"; spec: a table with foreign keys): no one column of
+/// it names the row the whole key names, so each column read as a
+/// reference of its own answered a row of the target by half its key,
+/// a wrong row, in silence.
+pub fn one_column_keys<K: PartialEq, T>(rows: Vec<(K, T)>) -> Vec<T> {
+    let alone: Vec<bool> = rows
+        .iter()
+        .map(|(key, _)| rows.iter().filter(|(other, _)| other == key).count() == 1)
+        .collect();
+    rows.into_iter()
+        .zip(alone)
+        .filter_map(|((_, reference), alone)| alone.then_some(reference))
+        .collect()
+}
+
 /// One table's shape, as introspected by an engine adapter.
 pub struct TableSpec {
     pub name: String,
@@ -87,8 +106,10 @@ pub struct TableSpec {
     /// The single-column primary key's index, if any — it names the
     /// rows. `None` (absent or composite) falls back to the row id.
     pub pk: Option<usize>,
-    /// Declared foreign keys: (column index, target table, target
-    /// column; an empty target column means the target's key).
+    /// Declared foreign keys of one column: (column index, target
+    /// table, target column; an empty target column means the
+    /// target's key). A key of several columns is not among them
+    /// ([`one_column_keys`]).
     pub fks: Vec<(usize, String, String)>,
     /// The columns the schema types json or jsonb: their cells
     /// declare the JSON notation and graft as JSON (spec: Grafting).
@@ -1787,12 +1808,21 @@ impl AstAdapter for RelationalModel {
             return None;
         };
         let spec = &self.tables[t].spec;
-        let mut labels = spec.fk_labels();
+        // the table's own keys leave its rows; the keys that point
+        // at the table, its own among them, reach them
+        let leaving = spec.fk_labels();
+        let mut labels = leaving.clone();
+        let mut reaching: Vec<String> = Vec::new();
         for other in &self.tables {
             let theirs = other.spec.fk_labels();
             for (i, (_, target, _)) in other.spec.fks.iter().enumerate() {
-                if *target == spec.name && !labels.contains(&theirs[i]) {
-                    labels.push(theirs[i].clone());
+                if *target == spec.name {
+                    if !labels.contains(&theirs[i]) {
+                        labels.push(theirs[i].clone());
+                    }
+                    if !reaching.contains(&theirs[i]) {
+                        reaching.push(theirs[i].clone());
+                    }
                 }
             }
         }
@@ -1800,7 +1830,15 @@ impl AstAdapter for RelationalModel {
             container: format!("/{}", spec.name),
             properties: Some(spec.columns.clone()),
             labels: Some(labels),
+            leaving,
+            reaching,
         })
+    }
+
+    /// A database declares its rows' surfaces: a table and a cell
+    /// are no members, and what they lack is no evidence.
+    fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
+        false
     }
 
     /// Each declared FK column with a non-null value is an outgoing

@@ -288,6 +288,9 @@ pub fn blocks(html: &str) -> Vec<Block> {
 fn blocks_of(document: &Html) -> Vec<Block> {
     let mut out = Vec::new();
     let mut run = String::new();
+    // The callouts met in the run, each with its place in it: they
+    // are emitted after the run's block ([`flush`]).
+    let mut met: Vec<(String, u32)> = Vec::new();
     // Synthetic pairing onyms for id-less marginalia asides.
     let mut aside_seq = 0usize;
 
@@ -298,19 +301,19 @@ fn blocks_of(document: &Html) -> Vec<Block> {
     while let Some(work) = stack.pop() {
         match work {
             Work::Text(text) => run.push_str(&text),
-            Work::Flush => flush(&mut run, &mut out),
+            Work::Flush => flush(&mut run, &mut met, &mut out),
             Work::Open { kind, lemma } => {
-                flush(&mut run, &mut out);
+                flush(&mut run, &mut met, &mut out);
                 out.push(Block::Open { kind, lemma });
             }
             Work::Close { hypograph } => {
-                flush(&mut run, &mut out);
+                flush(&mut run, &mut met, &mut out);
                 out.push(Block::Close { hypograph });
             }
-            Work::El(el) => element(el, &mut run, &mut out, &mut stack, &mut aside_seq),
+            Work::El(el) => element(el, &mut run, &mut met, &mut out, &mut stack, &mut aside_seq),
         }
     }
-    flush(&mut run, &mut out);
+    flush(&mut run, &mut met, &mut out);
     out
 }
 
@@ -436,21 +439,22 @@ const P_LIKE: &[&str] = &[
 fn element<'a>(
     el: ElementRef<'a>,
     run: &mut String,
+    met: &mut Vec<(String, u32)>,
     out: &mut Vec<Block>,
     stack: &mut Vec<Work<'a>>,
     aside_seq: &mut usize,
 ) {
     let tag = el.value().name();
     if let Some(kind) = note_kind(el) {
-        flush(run, out);
         match kind {
-            NoteKind::Ref(onym) => out.push(Block::NoteRef {
-                onym,
-                family: None,
-                margin: false,
-                at: None,
-            }),
+            // A callout in a run of bare text stands in the run, at
+            // the place the text read so far ends, and is emitted
+            // after the run's block. (It closed the run where it
+            // stood: `<div>word<a role="doc-noteref">1</a>, more</div>`
+            // read as two paragraphs, `word` and `, more`.)
+            NoteKind::Ref(onym) => met.push((onym, run.len() as u32)),
             NoteKind::Body(mut onym, family) => {
+                flush(run, met, out);
                 // An aside's flow position IS its anchor: emit
                 // the insertion-point deixis here, the body goes
                 // to the document end like every family's
@@ -485,9 +489,12 @@ fn element<'a>(
     match tag {
         _ if SKIP.contains(&tag) || aria_chrome(el) => {}
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-            flush(run, out);
+            flush(run, met, out);
             let mut notes = Vec::new();
-            let lemma = quarb_text::normalize_ws(&text_and_notes_raw(el, &mut notes));
+            // (handed as read: the lowering folds its white space,
+            // and a callout's place with it)
+            let lemma = text_and_notes_raw(el, &mut notes);
+            let placed = !lemma.trim().is_empty();
             out.push(Block::Heading {
                 level: tag[1..].parse().unwrap(),
                 lemma,
@@ -495,20 +502,21 @@ fn element<'a>(
             // A heading's id labels the section it opens — the
             // block-style bearer.
             emit_label(el, out);
-            emit_notes(notes, out, aside_seq);
+            emit_notes(notes, placed, out, aside_seq);
         }
         _ if P_LIKE.contains(&tag) => {
-            flush(run, out);
+            flush(run, met, out);
             let mut notes = Vec::new();
-            let text = quarb_text::normalize_ws(&text_and_notes_raw(el, &mut notes));
+            let text = text_and_notes_raw(el, &mut notes);
+            let placed = !text.trim().is_empty();
             out.push(Block::Paragraph { text });
             // A block element's own id names the block — the
             // html-id / attached-\label parity rule.
             emit_label(el, out);
-            emit_notes(notes, out, aside_seq);
+            emit_notes(notes, placed, out, aside_seq);
         }
         "blockquote" => {
-            flush(run, out);
+            flush(run, met, out);
             out.push(Block::Open {
                 kind: Container::Blockquote,
                 lemma: None,
@@ -519,7 +527,7 @@ fn element<'a>(
             push_children(children, stack);
         }
         "figure" => {
-            flush(run, out);
+            flush(run, met, out);
             let quote = child_by_tag(el, "blockquote");
             let caption = child_by_tag(el, "figcaption");
             match (quote, caption) {
@@ -542,17 +550,17 @@ fn element<'a>(
                 }
             }
         }
-        "ul" => open_list(el, Container::UnorderedList, stack, run, out),
+        "ul" => open_list(el, Container::UnorderedList, stack, run, met, out),
         "ol" => {
             let start = el
                 .value()
                 .attr("start")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1);
-            open_list(el, Container::OrderedList { start }, stack, run, out);
+            open_list(el, Container::OrderedList { start }, stack, run, met, out);
         }
         "dl" => {
-            flush(run, out);
+            flush(run, met, out);
             out.push(Block::Open {
                 kind: Container::UnorderedList,
                 lemma: None,
@@ -571,7 +579,7 @@ fn element<'a>(
             }
         }
         "li" => {
-            flush(run, out);
+            flush(run, met, out);
             out.push(Block::Open {
                 kind: Container::Item,
                 lemma: None,
@@ -580,18 +588,31 @@ fn element<'a>(
             push_children(el.children().collect(), stack);
         }
         "pre" => {
-            flush(run, out);
+            flush(run, met, out);
+            // (a note marked in the block is the block's, with no
+            // place: it was dropped with the markup)
+            let mut notes = Vec::new();
+            let text = text_and_notes_raw(el, &mut notes);
+            let notes = cell_notes(notes, &text);
             out.push(Block::Verbatim {
                 lang: verbatim_lang(el),
-                text: text_of_raw(el),
+                text,
             });
+            emit_notes(notes, false, out, aside_seq);
             emit_label(el, out);
         }
         "table" => {
-            flush(run, out);
-            out.push(table_block(el));
+            flush(run, met, out);
+            let (table, noted) = table_block(el);
+            out.push(table);
+            // the callouts of its cells, each filed on its cell (row 0:
+            // on the table, where the cell is no node)
+            for (row, cell, notes) in noted {
+                out.push(Block::AtCell { row, cell });
+                emit_notes(notes, row > 0, out, aside_seq);
+            }
         }
-        "hr" => flush(run, out),
+        "hr" => flush(run, met, out),
         "br" => run.push(' '),
         _ if TRANSPARENT.contains(&tag) => {
             stack.push(Work::Flush);
@@ -706,9 +727,10 @@ fn open_list<'a>(
     kind: Container,
     stack: &mut Vec<Work<'a>>,
     run: &mut String,
+    met: &mut Vec<(String, u32)>,
     out: &mut Vec<Block>,
 ) {
-    flush(run, out);
+    flush(run, met, out);
     out.push(Block::Open { kind, lemma: None });
     stack.push(Work::Close { hypograph: None });
     push_children(el.children().collect(), stack);
@@ -747,15 +769,32 @@ fn verbatim_lang(el: ElementRef) -> Option<String> {
 ///
 /// Cell text is flattened; the nested-list denormalization is
 /// `quarb-text`'s.
-fn table_block(el: ElementRef) -> Block {
+fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
     let mut lemma = None;
     let mut headers: Option<Vec<String>> = None;
     let mut rows: Vec<Vec<Cell>> = Vec::new();
+    // The notes met in a cell (a callout, an inline body: a cell's
+    // links and ids are not read), by the cell's row among the rows
+    // handed over and its place in the row, both from one; row 0
+    // where the cell is no node, a header's or the title's. (They
+    // were dropped with the cell's markup: the note stood cited by
+    // nothing.)
+    let mut met: Vec<(usize, usize, Vec<Note>)> = Vec::new();
 
     let mut table_rows: Vec<(ElementRef, bool)> = Vec::new();
     for child in el.children().filter_map(ElementRef::wrap) {
         match child.value().name() {
-            "caption" => lemma = Some(text_of(child)),
+            // (the title's notes are the table's, with no place:
+            // they were dropped with its markup)
+            "caption" => {
+                let mut notes = Vec::new();
+                let read = text_and_notes_raw(child, &mut notes);
+                let notes = cell_notes(notes, &read);
+                if !notes.is_empty() {
+                    met.push((0, 0, notes));
+                }
+                lemma = Some(quarb_text::normalize_ws(&read));
+            }
             "tr" => table_rows.push((child, false)),
             "thead" | "tbody" | "tfoot" => {
                 let in_head = child.value().name() == "thead";
@@ -771,29 +810,50 @@ fn table_block(el: ElementRef) -> Block {
 
     let mut first = true;
     for (tr, in_head) in table_rows {
-        // (is_th, text) per cell, in order.
+        // (is_th, text) per cell, in order, and each cell's notes,
+        // their places moved to the text as folded.
+        let mut noted: Vec<Vec<Note>> = Vec::new();
         let cells: Vec<(bool, String)> = tr
             .children()
             .filter_map(ElementRef::wrap)
-            .filter_map(|cell| match cell.value().name() {
-                "th" => Some((true, text_of(cell))),
-                "td" => Some((false, text_of(cell))),
-                _ => None,
+            .filter_map(|cell| {
+                let th = match cell.value().name() {
+                    "th" => true,
+                    "td" => false,
+                    _ => return None,
+                };
+                let mut notes = Vec::new();
+                let read = text_and_notes_raw(cell, &mut notes);
+                noted.push(cell_notes(notes, &read));
+                Some((th, quarb_text::normalize_ws(&read)))
             })
             .collect();
         if cells.is_empty() {
             continue;
         }
+        // file a cell's notes: on the cell at `place` of the row just
+        // handed over, or on the table
+        let file = |met: &mut Vec<(usize, usize, Vec<Note>)>,
+                    row: usize,
+                    place: usize,
+                    notes: Vec<Note>| {
+            if !notes.is_empty() {
+                met.push((row, place, notes));
+            }
+        };
         let all_th = cells.iter().all(|(th, _)| *th);
         // A leading lone th is the table's title.
         if first && all_th && cells.len() == 1 {
+            let notes = noted.pop().unwrap_or_default();
             if lemma.is_none() {
                 lemma = Some(cells[0].1.clone());
+                file(&mut met, 0, 0, notes);
             } else {
                 rows.push(vec![Cell {
                     label: None,
                     text: cells[0].1.clone(),
                 }]);
+                file(&mut met, rows.len(), 1, notes);
             }
             first = false;
             continue;
@@ -801,12 +861,11 @@ fn table_block(el: ElementRef) -> Block {
         first = false;
         // A th row of two or more cells before any data row is the
         // header row.
-        if all_th && cells.len() > 1 && headers.is_none() && rows.is_empty() {
+        if (all_th && cells.len() > 1 || in_head) && headers.is_none() && rows.is_empty() {
             headers = Some(cells.into_iter().map(|(_, t)| t).collect());
-            continue;
-        }
-        if in_head && headers.is_none() && rows.is_empty() {
-            headers = Some(cells.into_iter().map(|(_, t)| t).collect());
+            for notes in noted {
+                file(&mut met, 0, 0, notes);
+            }
             continue;
         }
         // A row-label row: th first, td values follow — the label
@@ -815,6 +874,11 @@ fn table_block(el: ElementRef) -> Block {
         if cells.len() > 1 && cells[0].0 && cells[1..].iter().all(|(th, _)| !th) {
             let label = &cells[0].1;
             let mut out = Vec::new();
+            let mut noted = noted.into_iter();
+            // (the label's notes: the first cell's where the label
+            // stands as its text, the table's where it is its lemma)
+            let of_the_label = noted.next().unwrap_or_default();
+            let mut label_is_text = false;
             for (i, (_, t)) in cells[1..].iter().enumerate() {
                 if i == 0 && !label.is_empty() && !t.is_empty() {
                     out.push(Cell {
@@ -822,6 +886,7 @@ fn table_block(el: ElementRef) -> Block {
                         text: t.clone(),
                     });
                 } else if i == 0 && !label.is_empty() {
+                    label_is_text = true;
                     out.push(Cell {
                         label: None,
                         text: label.clone(),
@@ -834,6 +899,14 @@ fn table_block(el: ElementRef) -> Block {
                 }
             }
             rows.push(out);
+            if label_is_text {
+                file(&mut met, rows.len(), 1, of_the_label);
+            } else {
+                file(&mut met, 0, 0, of_the_label);
+            }
+            for (i, notes) in noted.enumerate() {
+                file(&mut met, rows.len(), i + 1, notes);
+            }
             continue;
         }
         rows.push(
@@ -845,13 +918,37 @@ fn table_block(el: ElementRef) -> Block {
                 })
                 .collect(),
         );
+        for (i, notes) in noted.into_iter().enumerate() {
+            file(&mut met, rows.len(), i + 1, notes);
+        }
     }
 
-    Block::Table {
-        lemma,
-        headers,
-        rows,
-    }
+    // the table's own first, then each cell's in reading order
+    met.sort_by_key(|(row, _, _)| *row != 0);
+    (
+        Block::Table {
+            lemma,
+            headers,
+            rows,
+        },
+        met,
+    )
+}
+
+/// The notes of a table cell that are read: its callouts and inline
+/// note bodies, each place moved from the cell's text as read to the
+/// text as folded ([`quarb_text::normalized_offset`]), which is what
+/// a cell hands over.
+fn cell_notes(notes: Vec<Note>, read: &str) -> Vec<Note> {
+    let folded = |at: u32| quarb_text::normalized_offset(read, at as usize) as u32;
+    notes
+        .into_iter()
+        .filter_map(|n| match n {
+            Note::Ref(onym, at) => Some(Note::Ref(onym, folded(at))),
+            Note::Body(onym, family, text, at) => Some(Note::Body(onym, family, text, folded(at))),
+            Note::Link(..) | Note::Point(..) => None,
+        })
+        .collect()
 }
 
 /// Subtree text, whitespace-normalized.
@@ -879,12 +976,12 @@ fn text_and_notes_raw(el: ElementRef, notes: &mut Vec<Note>) -> String {
         if let Some(child) = ElementRef::wrap(node) {
             match note_kind(child) {
                 Some(NoteKind::Ref(onym)) => {
-                    notes.push(Note::Ref(onym));
+                    notes.push(Note::Ref(onym, out.len() as u32));
                     continue;
                 }
                 Some(NoteKind::Body(onym, family)) => {
                     let text = text_of_raw(child);
-                    notes.push(Note::Body(onym, family, text));
+                    notes.push(Note::Body(onym, family, text, out.len() as u32));
                     continue;
                 }
                 None => {}
@@ -918,12 +1015,13 @@ fn text_and_notes_raw(el: ElementRef, notes: &mut Vec<Note>) -> String {
 }
 
 /// A note met inside flow text, for the caller to emit after its
-/// block: a callout's onym, or an inline body's (onym, text) —
-/// plus the reference vocabulary met the same way: an in-prose
-/// link's (href, text) and an inline id's point anchor.
+/// block: a callout's onym, or an inline body's (onym, text),
+/// each with its place, the length of the flow text read before
+/// it — plus the reference vocabulary met the same way: an
+/// in-prose link's (href, text) and an inline id's point anchor.
 enum Note {
-    Ref(String),
-    Body(String, NoteFamily, String),
+    Ref(String, u32),
+    Body(String, NoteFamily, String, u32),
     Link(String, String),
     Point(String),
 }
@@ -940,14 +1038,21 @@ fn emit_label(el: ElementRef, out: &mut Vec<Block>) {
     }
 }
 
-fn emit_notes(notes: Vec<Note>, out: &mut Vec<Block>, aside_seq: &mut usize) {
+/// Emit what was met inside a block's flow text, after the block:
+/// the marks first, in source order, each callout at its place where
+/// the block has text of its own (`placed`), then the bodies of the
+/// inline notes. (A body opens its note at the document end, and what
+/// follows a body in the stream is filed on it: a callout met after
+/// an inline body in one paragraph was the body's.)
+fn emit_notes(notes: Vec<Note>, placed: bool, out: &mut Vec<Block>, aside_seq: &mut usize) {
+    let mut bodies: Vec<(String, NoteFamily, String)> = Vec::new();
     for note in notes {
         match note {
-            Note::Ref(onym) => out.push(Block::NoteRef {
+            Note::Ref(onym, at) => out.push(Block::NoteRef {
                 onym,
                 family: None,
                 margin: false,
-                at: None,
+                at: placed.then_some(at),
             }),
             Note::Link(target, text) => {
                 let internal = target.starts_with('#');
@@ -958,7 +1063,7 @@ fn emit_notes(notes: Vec<Note>, out: &mut Vec<Block>, aside_seq: &mut usize) {
                 });
             }
             Note::Point(onym) => out.push(Block::Anchor { onym }),
-            Note::Body(mut onym, family, text) => {
+            Note::Body(mut onym, family, text, at) => {
                 // Inline aside bodies anchor where they stood —
                 // same synthesis as the element path.
                 if family == NoteFamily::Aside {
@@ -970,30 +1075,52 @@ fn emit_notes(notes: Vec<Note>, out: &mut Vec<Block>, aside_seq: &mut usize) {
                         onym: onym.clone(),
                         family: Some(NoteFamily::Aside),
                         margin: false,
-                        at: None,
+                        at: placed.then_some(at),
                     });
                 }
-                out.push(Block::Open {
-                    kind: Container::Note {
-                        onym,
-                        family,
-                        margin: false,
-                    },
-                    lemma: None,
-                });
-                let text = quarb_text::normalize_ws(&text);
-                if !text.is_empty() {
-                    out.push(Block::Text { text });
-                }
-                out.push(Block::Close { hypograph: None });
+                bodies.push((onym, family, text));
             }
         }
     }
+    for (onym, family, text) in bodies {
+        out.push(Block::Open {
+            kind: Container::Note {
+                onym,
+                family,
+                margin: false,
+            },
+            lemma: None,
+        });
+        let text = quarb_text::normalize_ws(&text);
+        if !text.is_empty() {
+            out.push(Block::Text { text });
+        }
+        out.push(Block::Close { hypograph: None });
+    }
 }
 
-fn flush(run: &mut String, out: &mut Vec<Block>) {
-    if !run.trim().is_empty() {
+/// Emit the run of bare text as its block, and after it the
+/// callouts met in it, each at its place. A run of no text has no
+/// block: a callout met in it is a block by itself, and the run is
+/// handed over empty to say so (the lowering reads the callout as
+/// closing the block before it, or as the container's where one has
+/// just opened).
+fn flush(run: &mut String, met: &mut Vec<(String, u32)>, out: &mut Vec<Block>) {
+    let text = !run.trim().is_empty();
+    if text {
         out.push(Block::Text { text: run.clone() });
+    } else if !met.is_empty() {
+        out.push(Block::Text {
+            text: String::new(),
+        });
+    }
+    for (onym, at) in met.drain(..) {
+        out.push(Block::NoteRef {
+            onym,
+            family: None,
+            margin: false,
+            at: text.then_some(at),
+        });
     }
     run.clear();
 }

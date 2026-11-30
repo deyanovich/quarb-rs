@@ -39,6 +39,22 @@ fn whole_projection<A: AstAdapter>(
     Some((Value::list(items), Prov::list(provs)))
 }
 
+/// Whether a read from where the thread stands has no node to read:
+/// the thread's own node where it has no place, and anything at all
+/// from a neighbour that is not there.
+///
+/// A reduction's answer is a value and has no place (spec:
+/// Aggregation pipe; the user's ruling of 2026-11-25, "bare ::name -
+/// null"): a read of the thread's node, `::name` with no path before
+/// it, is null, as `:name` and `$$_::name` are. It read the root's
+/// property in silence. A path with steps is another matter, and
+/// goes on from the root as the spec says. An absent neighbour (a
+/// windowed push's body at the context's edge) has no root to go on
+/// from either.
+fn reads_no_node(ext: &GraphExt, steps: &[PathElem], anchor: &Anchor) -> bool {
+    matches!(anchor, Anchor::Current) && (ext.absent || (ext.unplaced && steps.is_empty()))
+}
+
 impl<A: AstAdapter> Host for A {
     type Ext = GraphExt;
     type Trace = Correlation;
@@ -48,6 +64,9 @@ impl<A: AstAdapter> Host for A {
     }
     fn unplaced_ext(&self) -> GraphExt {
         GraphExt::unplaced(self.root())
+    }
+    fn absent_ext(&self) -> GraphExt {
+        GraphExt::absent(self.root())
     }
     fn placed(&self, ext: &GraphExt) -> bool {
         !ext.unplaced
@@ -103,6 +122,27 @@ impl<A: AstAdapter> Host for A {
         }
         self.form_of(ext.node)
     }
+    fn prose_between(&self, start: &GraphExt, end: Option<&GraphExt>) -> Option<String> {
+        if start.unplaced || end.is_some_and(|e| e.unplaced) {
+            return None;
+        }
+        // the place the one edge that reached the node carries
+        // (`$-::at`: a span's end where the reading holds no tokens)
+        let place = |ext: &GraphExt| match ext.arrived.as_slice() {
+            [edge] => match edge.property(self, "at") {
+                Some(Value::Int(at)) => Some(at),
+                _ => None,
+            },
+            _ => None,
+        };
+        AstAdapter::prose_between(
+            self,
+            start.node,
+            place(start),
+            end.map(|e| e.node),
+            end.and_then(place),
+        )
+    }
     fn witnessed(&self, ext: &GraphExt) -> bool {
         !ext.bindings.is_empty()
     }
@@ -132,6 +172,12 @@ impl<A: AstAdapter> Host for A {
     ) -> Vec<Value> {
         if let Some((list, _)) = whole_projection(self, steps, anchor, projection, &scope) {
             return vec![list];
+        }
+        // the neighbour that is not there is read as nothing (a
+        // body fed no neighbours read the empty list, above), and so
+        // is the node of a thread that has no place
+        if reads_no_node(ext, steps, anchor) {
+            return Vec::new();
         }
         let nodes = rel_nodes(
             self,
@@ -177,6 +223,9 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> bool {
+        if reads_no_node(ext, steps, anchor) {
+            return false;
+        }
         // nodes alone are read: a walk expands by node (spec:
         // Expansion paths)
         let nodes = rel_nodes(
@@ -222,18 +271,40 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> Vec<(GraphExt, Option<Value>, Prov)> {
+        self.rel_threads_captured(ext, steps, anchor, projection, trace, scope)
+            .into_iter()
+            .map(|(x, topic, prov, _)| (x, topic, prov))
+            .collect()
+    }
+    fn rel_threads_captured(
+        &self,
+        ext: &GraphExt,
+        steps: &[PathElem],
+        anchor: &Anchor,
+        projection: Option<&Projection>,
+        trace: &Correlation,
+        scope: Scope<'_, GraphExt>,
+    ) -> Vec<(
+        GraphExt,
+        Option<Value>,
+        Prov,
+        Option<crate::pipeline::Captured>,
+    )> {
         // at the head of a subcontext fed its context as a whole: one
         // thread, the list its topic, so `(::n | sum)` sums it as
         // `(:n | sum)` sums a field of the records
         if let Some((list, prov)) = whole_projection(self, steps, anchor, projection, &scope) {
-            return vec![(self.restate(&scope, ext), Some(list), prov)];
+            return vec![(self.restate(&scope, ext), Some(list), prov, None)];
+        }
+        if reads_no_node(ext, steps, anchor) {
+            return Vec::new();
         }
         // the operand's path goes on from the thread's count of
         // steps, and each node it reaches carries its own (`$STEPS`
         // in the operand's pipe)
-        let (nodes, counts) = crate::pipeline::gather_operand_steps(|| {
+        let (reached, counts) = crate::pipeline::gather_operand_steps(|| {
             crate::pipeline::with_steps_base(ext.steps, || {
-                rel_nodes(
+                rel_arrived_captured(
                     self,
                     ext.node,
                     steps,
@@ -245,17 +316,26 @@ impl<A: AstAdapter> Host for A {
                 )
             })
         });
-        nodes
+        reached
             .into_iter()
-            .map(|n| {
+            .map(|(reached, captured)| {
+                let n = reached.node;
                 let topic = projection.map(|p| project(self, n, p));
                 let mut at = GraphExt::continuing(n);
                 at.steps = counts.get(&n.0).copied().or(ext.steps);
-                (
-                    self.restate(&scope, &at),
-                    topic,
-                    Prov::at(n.into(), command_now()),
-                )
+                let mut at = self.restate(&scope, &at);
+                // A path that took a step arrived by its own edges,
+                // and they are the thread's in the operand's pipe
+                // (`(--tie | $-::scenes @| sum)`), as in a
+                // subcontext's body. (The thread was given the
+                // arrival of the thread the operand is written on,
+                // and `$-` after the step read null.) A path of no
+                // step stands where that thread stood, and keeps its
+                // arrival.
+                if !steps.is_empty() {
+                    at.arrived = reached.arrived;
+                }
+                (at, topic, Prov::at(n.into(), command_now()), captured)
             })
             .collect()
     }
@@ -353,24 +433,33 @@ impl<A: AstAdapter> Host for A {
         vec![v]
     }
     fn capsae(&self, scope: Scope<'_, GraphExt>, projection: Option<&Projection>) -> Vec<Value> {
-        let Some(peers) = scope.peers else {
+        let Some(peers) = scope.context() else {
             return vec![Value::Null];
         };
+        let Some(proj) = projection else {
+            // the topics: the snapshot's list, built once
+            // ([`crate::pipeline::Peers::whole`])
+            return vec![peers.whole(crate::pipeline::Whole::Topics, || {
+                Value::list(
+                    peers
+                        .caps
+                        .iter()
+                        .map(|p| {
+                            self.note_peer(p, crate::pipeline::Whole::Topics);
+                            crate::pipeline::effective_topic(p, self)
+                        })
+                        .collect(),
+                )
+            })];
+        };
+        // a property of every peer's node: read on each, each read the
+        // evidence of its name, so it is read as often as it is asked
         let vs: Vec<Value> = peers
             .caps
             .iter()
-            .map(|p| match projection {
-                None => {
-                    match &p.topic {
-                        Some(_) => note_all(&p.prov.origins),
-                        None => note(p.ext.node.into()),
-                    }
-                    crate::pipeline::effective_topic(p, self)
-                }
-                Some(proj) => {
-                    note(p.ext.node.into());
-                    project(self, p.ext.node, proj)
-                }
+            .map(|p| {
+                note(p.ext.node.into());
+                project(self, p.ext.node, proj)
             })
             .collect();
         vec![Value::list(vs)]
@@ -379,19 +468,30 @@ impl<A: AstAdapter> Host for A {
         match projection {
             Some(_) => self.capsae(scope, projection),
             None => {
-                let Some(peers) = scope.peers else {
+                let Some(peers) = scope.context() else {
                     return vec![Value::Null];
                 };
-                let vs: Vec<Value> = peers
-                    .caps
-                    .iter()
-                    .map(|p| {
-                        note(p.ext.node.into());
-                        node_ref(self, p.ext.node)
-                    })
-                    .collect();
-                vec![Value::list(vs)]
+                vec![peers.whole(crate::pipeline::Whole::Positions, || {
+                    Value::list(
+                        peers
+                            .caps
+                            .iter()
+                            .map(|p| {
+                                self.note_peer(p, crate::pipeline::Whole::Positions);
+                                node_ref(self, p.ext.node)
+                            })
+                            .collect(),
+                    )
+                })]
             }
+        }
+    }
+    fn note_peer(&self, peer: &Thread<GraphExt>, which: crate::pipeline::Whole) {
+        match which {
+            // a topic's origins are the value's; a thread that never
+            // projected stands at its node
+            crate::pipeline::Whole::Topics if peer.topic.is_some() => note_all(&peer.prov.origins),
+            _ => note(peer.ext.node.into()),
         }
     }
     fn operand_keys(
@@ -410,12 +510,30 @@ impl<A: AstAdapter> Host for A {
             bindings: scope.ext.bindings.clone(),
             arrived: scope.ext.arrived.clone(),
             unplaced: at.unplaced,
+            absent: at.absent,
             walk: None,
             trail: at.trail.clone(),
         }
     }
-    fn graft(&self, text: &str, notation: Option<&str>) -> Option<Result<GraphExt, String>> {
+    fn graft(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<GraphExt, crate::GraftRefusal>> {
         Some(self.graft_text(text, notation)?.map(GraphExt::continuing))
+    }
+    fn graft_at(
+        &self,
+        ext: &GraphExt,
+        notation: Option<&str>,
+    ) -> Option<Result<GraphExt, crate::GraftRefusal>> {
+        if ext.unplaced {
+            return None;
+        }
+        Some(
+            self.graft_node(ext.node, notation)?
+                .map(GraphExt::continuing),
+        )
     }
     fn exists_binding(
         &self,
@@ -424,6 +542,17 @@ impl<A: AstAdapter> Host for A {
         trace: &Correlation,
         scope: Scope<'_, GraphExt>,
     ) -> bool {
+        // A thread with no place has no node for a witness to be
+        // searched from: its conditions hold or do not, and a read
+        // of its node in them is null ([`reads_no_node`]). (The
+        // search began at the root its attachment keeps as a
+        // placeholder, and `@| count | [::title]` held where the
+        // root had a title.)
+        if ext.unplaced {
+            return conds
+                .iter()
+                .all(|e| eval_pred_expr(self, ext, e, trace, scope));
+        }
         exists_binding(self, ext.node, conds, trace, &mut Vec::new(), scope)
     }
     fn subcontext_traced(
@@ -984,7 +1113,12 @@ fn in_run<R>(
 ) -> R {
     let _run = enter(options);
     crate::graph::threads::begin(query);
-    crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), evaluate)
+    // (the places of the arbor's nodes, for the comparisons that
+    // order nodes: read as they are asked for, kept for the run)
+    let places = crate::graph::place::Places::of(adapter);
+    crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), || {
+        crate::value::ambient::with_node_place(&|id| places.place(id), evaluate)
+    })
 }
 
 /// A run's threads as the traced doors hand them: each with the node
@@ -1093,6 +1227,7 @@ impl Host for Calc {
 
     fn root_ext(&self) {}
     fn unplaced_ext(&self) {}
+    fn absent_ext(&self) {}
     fn placed(&self, _: &()) -> bool {
         false
     }
@@ -1128,6 +1263,9 @@ impl Host for Calc {
         None
     }
     fn node_form(&self, _: &()) -> Option<crate::syntax::expand::Form> {
+        None
+    }
+    fn prose_between(&self, _: &(), _: Option<&()>) -> Option<String> {
         None
     }
     fn witnessed(&self, _: &()) -> bool {
@@ -1185,20 +1323,27 @@ impl Host for Calc {
         vec![Value::Null]
     }
     fn capsae(&self, scope: Scope<'_, ()>, _: Option<&Projection>) -> Vec<Value> {
-        let Some(peers) = scope.peers else {
+        let Some(peers) = scope.context() else {
             return vec![Value::Null];
         };
-        let vs: Vec<Value> = peers
-            .caps
-            .iter()
-            .map(|p| {
-                if let Some(_) = &p.topic {
-                    note_all(&p.prov.origins);
-                }
-                p.topic.clone().unwrap_or(Value::Null)
-            })
-            .collect();
-        vec![Value::list(vs)]
+        vec![peers.whole(crate::pipeline::Whole::Topics, || {
+            Value::list(
+                peers
+                    .caps
+                    .iter()
+                    .map(|p| {
+                        self.note_peer(p, crate::pipeline::Whole::Topics);
+                        p.topic.clone().unwrap_or(Value::Null)
+                    })
+                    .collect(),
+            )
+        })]
+    }
+    fn note_peer(&self, peer: &Thread<()>, _: crate::pipeline::Whole) {
+        // (a calculation has no node: a topic's origins or none)
+        if peer.topic.is_some() {
+            note_all(&peer.prov.origins);
+        }
     }
     fn positions(&self, _: Scope<'_, ()>, _: Option<&Projection>) -> Vec<Value> {
         record_refusal(no_arbor("the positions '@@_'"));
@@ -1209,7 +1354,10 @@ impl Host for Calc {
         Vec::new()
     }
     fn restate(&self, _: &Scope<'_, ()>, _: &()) {}
-    fn graft(&self, _: &str, _: Option<&str>) -> Option<Result<(), String>> {
+    fn graft(&self, _: &str, _: Option<&str>) -> Option<Result<(), crate::GraftRefusal>> {
+        None
+    }
+    fn graft_at(&self, _: &(), _: Option<&str>) -> Option<Result<(), crate::GraftRefusal>> {
         None
     }
     fn exists_binding(

@@ -30,6 +30,8 @@ pub(crate) mod operand;
 mod register;
 mod run;
 mod template;
+pub(crate) mod textlib;
+pub(crate) mod window;
 
 // The arith helpers are reached by path outside the tests.
 #[cfg(test)]
@@ -50,13 +52,172 @@ pub use run::*;
 /// `#_`): the snapshot. (An index of who stands where served the
 /// location read, retired for the node read of spec: Attached
 /// Regulae, which goes by the node's identity.)
+///
+/// What a read of the whole context answers is the snapshot's, built
+/// at the first read and shared by the command's threads: the list of
+/// `@_`, the list of `@@_`, the table of `#.` and its kin, a column of
+/// such a table. Each read built its own (the threads walked, every
+/// topic cloned, a list allocated, and one item taken out of it), so
+/// a read of one item on every thread cost the square of the context:
+/// `| (@_[$THREAD])` over 16,000 threads took 9 s where `| ($_)`
+/// takes 0.04, and `#.:x[$THREAD]` 54 s, the table of the whole
+/// context built for each. A list and a table are reference-counted,
+/// so a read of a kept one is a pointer.
 pub(crate) struct Peers<X: Attachment> {
     pub(crate) caps: Vec<Thread<X>>,
+    /// The lists of `@_` and `@@_` ([`Whole`]), each with the origins
+    /// a read of it notes into an empty frame.
+    wholes: [std::cell::OnceCell<(Value, Origins)>; 2],
+    /// What a read of each list notes, one by one: recorded when a
+    /// read first needs them (its frame holds an origin already).
+    whole_notes: [std::cell::OnceCell<Vec<Noted>>; 2],
+    /// The context's tables, by [`matrix_slot`].
+    tables: [std::cell::OnceCell<Value>; 4],
+    /// The columns read of those tables, by slot and name.
+    columns: std::cell::RefCell<Vec<(usize, String, Value)>>,
+    /// The reductions of the whole context that read nothing of the
+    /// thread ([`Peers::reduction`]), by their text, each with the
+    /// origins its evaluation notes into an empty frame.
+    reductions: std::cell::RefCell<Vec<Reduction>>,
+}
+
+/// A kept reduction: its text, its value, the origins its evaluation
+/// notes into an empty frame, and the notes one by one.
+type Reduction = (String, Vec<Value>, Origins, std::rc::Rc<[Noted]>);
+
+/// A list a read of the whole context answers.
+#[derive(Clone, Copy)]
+pub(crate) enum Whole {
+    /// `@_`: the threads' topics.
+    Topics = 0,
+    /// `@@_`: the threads' nodes.
+    Positions = 1,
+}
+
+/// Where a context table is kept: `#.`, `#.*`, `##.`, `##.*`.
+pub(crate) fn matrix_slot(node: bool, full: bool) -> usize {
+    usize::from(node) * 2 + usize::from(full)
 }
 
 impl<X: Attachment> Peers<X> {
     fn new(caps: Vec<Thread<X>>) -> Peers<X> {
-        Peers { caps }
+        Peers {
+            caps,
+            wholes: Default::default(),
+            whole_notes: Default::default(),
+            tables: Default::default(),
+            columns: Default::default(),
+            reductions: Default::default(),
+        }
+    }
+
+    /// As many reductions as one snapshot keeps: a command writes a
+    /// few, and a text that differs from thread to thread (a quarq's
+    /// template filled anew) is not to pile up.
+    const KEPT_REDUCTIONS: usize = 32;
+
+    /// A reduction of the whole context that reads nothing of the
+    /// thread, `sum(@_)`, `(@_ | count)`, `mean(@@_::price)`: one
+    /// value for the command, where it was evaluated on every thread,
+    /// the square of the context for a share of the total
+    /// (`$_ * 100 div sum(@_)`: 13 s over 16,000 threads). `eval`
+    /// evaluates it; `key` is its text.
+    ///
+    /// It is ONE evaluation for the command, and tells what one
+    /// evaluation tells: `sum` over a context that holds a list says
+    /// "1 value is a list", as `@| sum` says it, where it said the
+    /// number of the threads (spec, Counting and reducing: "once for
+    /// the command when the run ends, with the count of the lists";
+    /// lang's reading of 2026-11-26, as for the nodes of
+    /// UNKNOWN_PROPERTY).
+    ///
+    /// Its origins are what that evaluation noted: kept as an empty
+    /// frame holds them, which a read whose frame is empty takes
+    /// whole, and note by note ([`capture_noted`]), which a read
+    /// whose frame holds an origin already replays; either way the
+    /// frame is as if the reduction had been evaluated there.
+    pub(crate) fn reduction(&self, key: &str, eval: impl Fn() -> Vec<Value>) -> Vec<Value> {
+        let listening = with_run(|s| s.reads.last().map(Origins::is_empty));
+        let kept = self
+            .reductions
+            .borrow()
+            .iter()
+            .find(|r| r.0 == key)
+            .map(|r| (r.1.clone(), r.2.clone(), r.3.clone()));
+        let (values, origins, notes) = match kept {
+            Some(kept) => kept,
+            None => {
+                let (values, origins, notes) = capture_noted(&eval);
+                let notes: std::rc::Rc<[Noted]> = notes.into();
+                if self.reductions.borrow().len() < Self::KEPT_REDUCTIONS {
+                    self.reductions.borrow_mut().push((
+                        key.to_string(),
+                        values.clone(),
+                        origins.clone(),
+                        notes.clone(),
+                    ));
+                }
+                (values, origins, notes)
+            }
+        };
+        match listening {
+            // no frame is listening
+            None => {}
+            Some(true) => note_all(&origins),
+            Some(false) => replay(&notes),
+        }
+        values
+    }
+
+    /// The list of `@_` or `@@_`: built by `build` at the first read,
+    /// kept for the rest. `build` notes what a read of the list reads
+    /// (every peer's origins, in the peers' order), and a read notes
+    /// the same whether it built the list or found it kept: the
+    /// origins `build` noted into an empty frame are kept beside the
+    /// list, and a read whose own frame is empty takes them whole,
+    /// which is the same set in the same order with the same count
+    /// past the eighth. A read whose frame already holds an origin
+    /// takes the notes one by one, peer by peer as it always did
+    /// (added in one piece, the count past the eighth could differ):
+    /// they are recorded the first time such a read comes
+    /// ([`capture_noted`]) and replayed from then on.
+    pub(crate) fn whole(&self, which: Whole, build: impl Fn() -> Value) -> Value {
+        let (list, origins) = self.wholes[which as usize].get_or_init(|| capture(&build));
+        match with_run(|s| s.reads.last().map(Origins::is_empty)) {
+            // no frame is listening
+            None => {}
+            Some(true) => note_all(origins),
+            Some(false) => {
+                replay(self.whole_notes[which as usize].get_or_init(|| capture_noted(&build).2))
+            }
+        }
+        list.clone()
+    }
+
+    /// The context's table in `slot`, where one is kept.
+    pub(crate) fn table(&self, slot: usize) -> Option<Value> {
+        self.tables[slot].get().cloned()
+    }
+
+    /// Keep the context's table in `slot`.
+    pub(crate) fn keep_table(&self, slot: usize, table: &Value) {
+        let _ = self.tables[slot].set(table.clone());
+    }
+
+    /// The column `name` of the table in `slot`, where one is kept.
+    pub(crate) fn column(&self, slot: usize, name: &str) -> Option<Value> {
+        self.columns
+            .borrow()
+            .iter()
+            .find(|(s, n, _)| *s == slot && n == name)
+            .map(|(_, _, v)| v.clone())
+    }
+
+    /// Keep the column `name` of the table in `slot`.
+    pub(crate) fn keep_column(&self, slot: usize, name: &str, column: &Value) {
+        self.columns
+            .borrow_mut()
+            .push((slot, name.to_string(), column.clone()));
     }
 }
 
@@ -97,7 +258,7 @@ impl<X: Attachment> Thread<X> {
         peers: Option<&'a Peers<X>>,
         outer: Option<&'a Scope<'a, X>>,
     ) -> Scope<'a, X> {
-        // an item of an iteration pipe (ruling 2026-11-23): the
+        // an item of a map pipe (ruling 2026-11-23): the
         // number its command counts is the item's, `$ord`, and
         // `$THREAD` stays the ordinal of the thread that holds the list
         // (a run of commands handed one thread of a context counts
@@ -164,12 +325,12 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// from the scope of the thread that entered.
     pub(crate) thread_ordinal: Option<usize>,
     /// The ordinal within the construct this scope judges for
-    /// (`$ord`, ruling 2026-11-23): a condition in brackets, or an
-    /// iteration pipe's command. `None` where it judges for neither;
+    /// (`$ord`, ruling 2026-11-23): a condition in brackets, or a
+    /// map pipe's command. `None` where it judges for neither;
     /// the read then goes outward ([`Scope::nearest_local_ordinal`]).
     pub(crate) local_ordinal: Option<usize>,
     /// The thread's place in the list its command was handed: its
-    /// ordinal, or under an iteration pipe the item's number. It
+    /// ordinal, or under a map pipe the item's number. It
     /// seats a random draw (spec: Random Values), so a draw keeps
     /// its seat whatever `$THREAD` reads.
     pub(crate) seat: Option<usize>,
@@ -258,6 +419,20 @@ impl<'a, X: Attachment> Scope<'a, X> {
         self.walks().iter().map(|w| w.rounds().len()).sum()
     }
 
+    /// Whether the read stands in a body fed its context as a whole:
+    /// this scope is one, or a scope it is written in (a pipeline
+    /// inside the body).
+    pub(crate) fn in_whole_body(&self) -> bool {
+        let mut at = Some(self);
+        while let Some(s) = at {
+            if s.whole {
+                return true;
+            }
+            at = s.outer;
+        }
+        false
+    }
+
     /// This scope as the one a body fed `members` as a whole is read
     /// in ([`Scope::whole`]).
     pub(crate) fn whole_of(mut self, members: &'a [Thread<X>]) -> Scope<'a, X> {
@@ -278,6 +453,33 @@ impl<'a, X: Attachment> Scope<'a, X> {
             at = s.outer;
         }
         None
+    }
+
+    /// The context a context accessor reads here (`@_`, `@@_`, `#_`,
+    /// `#.` and its kin; spec: Context Accessors, the snapshot rule).
+    /// On a thread's scope it is the input of the thread's command.
+    /// A predicate's scope has no thread of its own and no context:
+    /// there the accessors read as the topic reads there (the user's
+    /// ruling of 2026-11-26, "It should mirror $_ behavior"), the
+    /// context of the command the path stands in, the peers of the
+    /// thread whose topic `$_` is in the predicate; on the main path
+    /// no command stands around it, and they read null, as `$_`
+    /// does. (They read null in every predicate, so
+    /// `(^/books/*[::pages = @_[$THREAD]]::title)` in a record's
+    /// field was refused, "null has no index".)
+    pub(crate) fn context(&self) -> Option<&'a Peers<X>> {
+        let mut at = self;
+        loop {
+            if at.peers.is_some() {
+                return at.peers;
+            }
+            // a thread's scope (it has the topic's provenance) has
+            // its command's context or none
+            if at.prov.is_some() {
+                return None;
+            }
+            at = at.outer?;
+        }
     }
 
     /// The empty scope at an attachment: no thread exists yet.
@@ -321,6 +523,10 @@ pub(crate) trait Host {
     /// The attachment of a thread with no position (spec:
     /// Aggregating Pipe): what a reduction leaves.
     fn unplaced_ext(&self) -> Self::Ext;
+    /// The position of a neighbour that is not there (a windowed
+    /// push's body at the context's edge): unplaced, and read as
+    /// nothing.
+    fn absent_ext(&self) -> Self::Ext;
     /// Whether the thread stands somewhere: false after a reduction
     /// and at the calculator.
     fn placed(&self, ext: &Self::Ext) -> bool;
@@ -353,6 +559,11 @@ pub(crate) trait Host {
     /// is a reflected query (design paper: the quasiquote): what a
     /// template expansion reaching the node grafts.
     fn node_form(&self, ext: &Self::Ext) -> Option<crate::syntax::expand::Form>;
+    /// The prose of a text between two positions (`text:span`): the
+    /// threads' nodes, each with the place the edge that reached it
+    /// carried; no `end` where the start alone is given. Null where
+    /// the source reads no text there.
+    fn prose_between(&self, start: &Self::Ext, end: Option<&Self::Ext>) -> Option<String>;
     /// Whether a correlation witness admitted the thread.
     fn witnessed(&self, ext: &Self::Ext) -> bool;
     /// The thread's position as a scalar (its name, text or value).
@@ -402,6 +613,26 @@ pub(crate) trait Host {
         trace: &Self::Trace,
         scope: Scope<'_, Self::Ext>,
     ) -> Vec<(Self::Ext, Option<Value>, Prov)>;
+    /// [`Host::rel_threads`] with the captures the path's last step
+    /// made at each node, where a pattern comparison among its
+    /// predicates made any: the thread made of the node reads them
+    /// as `$1`… and `%+`, in an operand's pipe as after a step of the
+    /// query's own path (spec: the pattern comparison). A host with
+    /// no walk has none.
+    fn rel_threads_captured(
+        &self,
+        ext: &Self::Ext,
+        steps: &[PathElem],
+        anchor: &Anchor,
+        projection: Option<&Projection>,
+        trace: &Self::Trace,
+        scope: Scope<'_, Self::Ext>,
+    ) -> Vec<(Self::Ext, Option<Value>, Prov, Option<Captured>)> {
+        self.rel_threads(ext, steps, anchor, projection, trace, scope)
+            .into_iter()
+            .map(|(x, topic, prov)| (x, topic, prov, None))
+            .collect()
+    }
     /// A context reach (`$*k…`): the witness's node, or the served
     /// one, navigated and projected.
     fn ctx(
@@ -424,6 +655,11 @@ pub(crate) trait Host {
     /// reference, or projected over (`@@_::prop`).
     fn positions(&self, scope: Scope<'_, Self::Ext>, projection: Option<&Projection>)
     -> Vec<Value>;
+    /// Note what one peer gives a read of the context: the origins of
+    /// its topic (`@_`) or its node (`@@_`). The whole list notes
+    /// this of every peer, and its item at an ordinal of that peer
+    /// alone.
+    fn note_peer(&self, peer: &Thread<Self::Ext>, which: Whole);
     /// The keys (positions) an operand names, for a peer read.
     fn operand_keys(
         &self,
@@ -439,8 +675,23 @@ pub(crate) trait Host {
     /// `graft(NOTATION)`: the text parsed as the notation (or as it
     /// declares itself), the attachment standing on the parsed
     /// document's root. `None` where the host has no arbor or no
-    /// composing layer; `Some(Err)` the refusal's text.
-    fn graft(&self, text: &str, notation: Option<&str>) -> Option<Result<Self::Ext, String>>;
+    /// composing layer; `Some(Err)` a text that is not written in
+    /// the notation, or the refusal's text.
+    fn graft(
+        &self,
+        text: &str,
+        notation: Option<&str>,
+    ) -> Option<Result<Self::Ext, crate::GraftRefusal>>;
+    /// `graft` on a thread that stands on a node with no value in
+    /// hand: the node's own text, read where it lies. The attachment
+    /// to stand on afterwards, the node itself where the leaf
+    /// grafted in place. `None` where nothing reads the node so,
+    /// and the node's value is the text to graft.
+    fn graft_at(
+        &self,
+        ext: &Self::Ext,
+        notation: Option<&str>,
+    ) -> Option<Result<Self::Ext, crate::GraftRefusal>>;
     fn exists_binding(
         &self,
         ext: &Self::Ext,

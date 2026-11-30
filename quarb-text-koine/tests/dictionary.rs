@@ -102,9 +102,19 @@ fn entries_senses_and_the_apparatus_answer_the_spec_queries() {
         ["Liberal"]
     );
     assert_eq!(values(&m, "//citation<block> @| count"), ["0"]);
-    // The secondary text is a span of kind `secondary`.
+    // The secondary text is a node named `secondary`.
     assert_eq!(
-        values(&m, "//span[::kind = \"secondary\"]::"),
+        values(&m, "//secondary | %(k = :kind; t = :traits; f = ::kind)"),
+        [r#"%(k = "secondary"; t = @("secondary"); f = null)"#]
+    );
+    // A part of an entry is of the kind its own name says and stays
+    // in the tree: no node of a dictionary wears `span`, in the tree
+    // or outside it.
+    assert_eq!(values(&m, "//citation | :kind @| unique"), ["citation"]);
+    assert_eq!(values(&m, "//*<span> @| count"), ["0"]);
+    assert_eq!(values(&m, "*//*<span> @| count"), ["0"]);
+    assert_eq!(
+        values(&m, "//secondary::"),
         ["Syn. — Generous; bountiful; munificent; ample; profuse; free."]
     );
 }
@@ -115,7 +125,11 @@ fn the_sorting_form_is_a_hidden_inflection_on_the_entry() {
     // `{to} bank`: the unsorted part stays in the lemma, the
     // sorted remainder is a lookup key, hidden, on the entry
     // itself (met in the headword line).
-    assert_eq!(values(&m, "//inflection"), ["/entry[3]/span"]);
+    assert_eq!(values(&m, "//inflection"), ["/entry[3]/inflection"]);
+    assert_eq!(
+        values(&m, "//inflection | %(k = :kind; t = :traits)"),
+        [r#"%(k = "inflection"; t = @("inflection"; "hidden"))"#]
+    );
     assert_eq!(values(&m, "//inflection::"), ["bank"]);
     assert_eq!(values(&m, "//inflection::kind"), ["sort"]);
     assert_eq!(values(&m, "//inflection<hidden> @| count"), ["1"]);
@@ -179,7 +193,7 @@ fn a_russian_dictionary_keeps_its_stress_and_citations() {
     // (atrep 0.3.9).
     assert_eq!(values(&m, "//equivalent::"), ["penna"]);
     assert_eq!(values(&m, "//equivalent::lang"), ["la"]);
-    assert_eq!(values(&m, "//ref<dangling> @| count"), ["0"]);
+    assert_eq!(values(&m, "//ref<undef-ref> @| count"), ["0"]);
     assert_eq!(values(&m, "//ref-->::lemma"), ["КНИ́ГА"]);
     assert_eq!(
         values(&m, "//entry[//citation:: = \"Записная книжка.\"]::lemma"),
@@ -256,4 +270,33 @@ fn the_abbreviations_sim_declares_the_list() {
     let m = parse_dsl_file(&fixture("webster.dsl")).unwrap();
     assert_eq!(values(&m, "//unordered-list::kind"), ["abbreviations"]);
     assert_eq!(values(&m, "//label-->::lemma"), ["Obs."]);
+}
+
+/// The names the route files a dictionary node's fields under are
+/// names of the text level's vocabulary (the user's ruling of
+/// 2026-11-25: a name of the level's own vocabulary is never told
+/// of as unknown; a usage label has `::kind` where the dictionary
+/// types it and null where it does not, which is data).
+#[test]
+fn the_fields_the_route_files_are_the_levels_vocabulary() {
+    let source = include_str!("../src/lib.rs");
+    let table = source
+        .split("fn dict_inline(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("the dictionary vocabulary's table");
+    let mut filed: Vec<&str> = table
+        .split("Some(\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    filed.sort_unstable();
+    filed.dedup();
+    assert_eq!(filed, ["kind", "lang"], "the table's keys moved: {table}");
+    for key in filed {
+        assert!(
+            quarb_text::VOCABULARY.contains(&key),
+            "the koine route files '{key}', which quarb_text::VOCABULARY lacks"
+        );
+    }
 }

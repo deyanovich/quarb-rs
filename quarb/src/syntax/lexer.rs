@@ -70,10 +70,14 @@ pub enum Token {
     /// `^` — root anchor; or its rounded spelling, the empty double
     /// pair `(())`.
     Caret,
+    /// `^\` — the metadata step: from the root to what stands beyond
+    /// it, the nodes outside the tree. The two characters with
+    /// nothing between.
+    RootOut,
     /// `#(` — the table literal's sigil (spec: The Table Kind).
     Hash,
     /// `$` — the sigil of what a thread holds (`$.`, `$_`, `$THREAD`),
-    /// and the head of the iteration pipe, `$|`. (After a step it was the
+    /// and the head of the map pipe, `$|`. (After a step it was the
     /// leaf anchor, retired in 0.74.)
     Dollar,
     /// `::` — property projection.
@@ -139,6 +143,16 @@ pub enum Token {
     NotWithin,
     /// `!>>=` — the negated containment, does not enclose.
     NotEncloses,
+    /// `!<` — a negated ordering (the user's ruling of 2026-11-29:
+    /// "all comparison operators should have a negative form as
+    /// well"; `a !op b` is `!(a op b)`), as `!<=`, `!>` and `!>=`.
+    NotLt,
+    /// `!<=` — see [`Token::NotLt`].
+    NotLe,
+    /// `!>` — see [`Token::NotLt`].
+    NotGt,
+    /// `!>=` — see [`Token::NotLt`].
+    NotGe,
     /// `==` — the pattern comparison: a regex literal, a pattern
     /// literal, or a path evaluated as a dynamic pattern.
     MatchEq,
@@ -244,6 +258,10 @@ pub enum Token {
     /// (spec: The Pipeline, the fold by a regula), its text as
     /// written; `glued` is false when a space stood before it.
     FoldSel { text: String, glued: bool },
+    /// `[span]` glued after an aggregate push's sigil: the windowed
+    /// push's span, its text between the brackets (`-1..1`, `..0`,
+    /// `-1`).
+    PushSpan(String),
     /// `{;100_km}` / `{10_km;100_km}` / `{2_h;}` — a budget
     /// quantifier: the floor and the ceiling as written (spec: The
     /// budget quantifier), each a signed quantity; or the star unit
@@ -294,6 +312,32 @@ pub enum Token {
 pub enum InterpPart {
     Text(String),
     Hole(String),
+    /// `$word` where the word is no accessor and some definition's
+    /// header above it wrote that name with a dollar: a parameter
+    /// if one of that name is in scope where the string stands,
+    /// which the parser knows and the lexer does not (the user's
+    /// ruling of 2026-11-29: "only "$col" and "${col}" should
+    /// remain"). The word is all the lexer read; the parser takes
+    /// the longest head of it that is a parameter
+    /// ([`parameter_head`]).
+    Word(String),
+}
+
+/// The longest head of a `$word` in a string that `is_param` knows,
+/// cut at a hyphen: `"$col-1"` is the parameter `col` and the text
+/// `-1` where `col-1` is no parameter, as `"$first-name"` is the
+/// parameter `first-name` where there is one.
+pub(crate) fn parameter_head<'a>(
+    word: &'a str,
+    is_param: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    let mut head = word;
+    loop {
+        if is_param(head) {
+            return Some(head);
+        }
+        head = &head[..head.rfind('-')?];
+    }
 }
 
 /// Whether a word so far is the head of a quantity literal: digits
@@ -384,6 +428,35 @@ fn paren_unit(chars: &[char], i: usize) -> Option<(Vec<Token>, usize)> {
     // for the macro marker.
     if !double && matches!(chars.get(j), Some('=') | Some(',')) {
         j += 1;
+    }
+    // `(.=t)` / `((=m))` — the read of a private binder and of a
+    // private mark, rounded (rulings 2026-11-25): `=` is the fragment
+    // sigil's rounded spelling, here after the dot of a read and at
+    // the head of a mark's name.
+    let private = if double {
+        chars.get(j) == Some(&'=') && chars.get(j + 1).is_some_and(|c| c.is_alphabetic())
+    } else {
+        chars.get(j) == Some(&'.')
+            && chars.get(j + 1) == Some(&'=')
+            && chars.get(j + 2).is_some_and(|c| c.is_alphabetic())
+    };
+    if private {
+        let from = if double { j + 1 } else { j + 2 };
+        let mut k = from;
+        while chars.get(k).is_some_and(|&c| is_name_char(c)) {
+            k += 1;
+        }
+        let closes = chars.get(k) == Some(&')') && (!double || chars.get(k + 1) == Some(&')'));
+        if !closes {
+            return None;
+        }
+        let written: String = chars[from..k].iter().collect();
+        let marked = format!("{}{written}", crate::syntax::ast::PRIVATE);
+        return Some(if double {
+            (vec![Token::MarkOpen, name(&marked), Token::RParen], k + 2)
+        } else {
+            (vec![Token::Dollar, name(&format!(".{marked}"))], k + 1)
+        });
     }
     while chars.get(j).is_some_and(|&c| is_name_char(c) || c == '@') {
         j += 1;
@@ -512,6 +585,7 @@ impl Token {
             Token::Coalesce => spelled("??"),
             Token::Bang => spelled("!"),
             Token::Caret => spelled("^"),
+            Token::RootOut => spelled("^\\"),
             Token::Hash => spelled("#("),
             Token::Dollar => spelled("$"),
             Token::ColonColon => spelled("::"),
@@ -537,6 +611,10 @@ impl Token {
             Token::Encloses => spelled(">>="),
             Token::NotWithin => spelled("!<<="),
             Token::NotEncloses => spelled("!>>="),
+            Token::NotLt => spelled("!<"),
+            Token::NotLe => spelled("!<="),
+            Token::NotGt => spelled("!>"),
+            Token::NotGe => spelled("!>="),
             Token::MatchEq => spelled("=="),
             Token::NotMatchEq => spelled("!=="),
             Token::Contains => spelled("*="),
@@ -570,6 +648,7 @@ impl Token {
             Token::ReverseResolve => spelled("<--"),
             Token::Quant { .. } => "a quantifier".to_string(),
             Token::FoldSel { text, .. } => spelled(&format!("{{{text}}}")),
+            Token::PushSpan(text) => spelled(&format!("[{text}]")),
             Token::Budget { .. } => "a budget quantifier".to_string(),
             // (as it is written: `~(…)` is no regex since draft 166)
             Token::Regex(body) => spelled(&format!("(/{body}/)")),
@@ -649,6 +728,11 @@ fn after_push_dot(chars: &[char], i: usize) -> bool {
     while k > 0 && is_name_char(chars[k - 1]) && chars[k - 1] != '.' {
         k -= 1;
     }
+    // a private binder's sigil between the dot and the name
+    // (`.&r%(…)`, `.=r%(…)`, ruling 2026-11-25)
+    if k > 1 && k < i && matches!(chars[k - 1], '&' | '=') && chars[k - 2] == '.' {
+        k -= 1;
+    }
     k > 0 && chars[k - 1] == '.' && !(k > 1 && chars[k - 2] == '.')
 }
 
@@ -663,6 +747,32 @@ fn is_digit_run(text: &str) -> bool {
         && !text.ends_with(['_', '.', ','])
 }
 
+/// Whether a `>` after `tokens` closes a trait filter: the tokens
+/// since a glued `<` are a trait expression's and nothing else (a
+/// name, a namespace's colon, the algebra's `!`, `&&`, `||` and its
+/// parentheses), at least one of them. What the parser asks of a
+/// filter ([`Parser::try_trait`]), asked here of the tokens, so that
+/// the closer is one character whatever follows it.
+fn closes_a_trait(tokens: &[Token]) -> bool {
+    let mut words = 0;
+    for t in tokens.iter().rev() {
+        match t {
+            Token::Lt { spaced: false, .. } => return words > 0,
+            Token::Name { .. }
+            | Token::Field
+            | Token::Colon { spaced: false }
+            | Token::Bang
+            | Token::AmpAmp
+            | Token::PipePipe
+            | Token::LParen
+            | Token::RParen => words += 1,
+            Token::Capsa(c) if c == "." => words += 1,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn after_axis(tokens: &[Token]) -> bool {
     let axis = |t: &Token| {
         matches!(
@@ -671,6 +781,7 @@ fn after_axis(tokens: &[Token]) -> bool {
                 | Token::SlashSlash
                 | Token::Backslash
                 | Token::BackslashBackslash
+                | Token::RootOut
                 | Token::Gt { .. }
                 | Token::Lt { .. }
                 | Token::NextSibling
@@ -801,9 +912,21 @@ fn regex_designator(chars: &[char], i: usize) -> Result<(String, usize)> {
 /// group. Returns the body and the index past the
 /// paren, or `None` when no such closer exists (the parens are then
 /// ordinary).
+///
+/// A closing parenthesis that closes nothing the body opened ends
+/// the search with `None`: the parentheses are then a group's, which
+/// opens with a child step, `(/*)*/book[::id == (/^b/)]`. The search
+/// looked for a `/)` anywhere on the line, so a group at a query's
+/// head before a regex literal was read as one regex whose body
+/// reached the later literal's closer, and the query was a parse
+/// error (lang's finding of 2026-11-28: the XPath bridge writes that
+/// form for `//book[starts-with(@id, "b")][1]`). A parenthesis in a
+/// character class is a character and is not counted.
 fn regex_paren(chars: &[char], i: usize, mods: bool) -> Option<(String, usize)> {
     let mut body = String::new();
     let mut j = i + 2;
+    let mut depth = 0usize;
+    let mut in_class = false;
     while let Some(&c) = chars.get(j) {
         match c {
             // A regex literal sits on one line: the closer search
@@ -839,6 +962,39 @@ fn regex_paren(chars: &[char], i: usize, mods: bool) -> Option<(String, usize)> 
                     return Some((body, k + 1));
                 }
                 body.push('/');
+                j += 1;
+            }
+            // a character class: its first `]` is a character
+            // (`[]a]`, `[^]a]`), and so is every parenthesis in it
+            '[' if !in_class => {
+                in_class = true;
+                body.push(c);
+                j += 1;
+                if chars.get(j) == Some(&'^') {
+                    body.push('^');
+                    j += 1;
+                }
+                if chars.get(j) == Some(&']') {
+                    body.push(']');
+                    j += 1;
+                }
+            }
+            ']' if in_class => {
+                in_class = false;
+                body.push(c);
+                j += 1;
+            }
+            '(' if !in_class => {
+                depth += 1;
+                body.push(c);
+                j += 1;
+            }
+            ')' if !in_class => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                body.push(c);
                 j += 1;
             }
             _ => {
@@ -971,6 +1127,96 @@ fn binary(op: &str, glued: bool, next: Option<char>) -> Result<()> {
 }
 
 /// Tokenize `input` into the subset's token stream.
+/// The name the tokens end with, as it is written, where a
+/// parenthesis glued to it would open an argument list: a push's
+/// (`.x`, `."x"`, the aggregate `.n@`, `.n@{.g}`), a fragment's or a
+/// macro's (`&f`), a command's (`round`, a bare `count` too), a
+/// library's or an environment's (`u:tr`). A comment glued there
+/// (`.x(!!0)`, `round(!!0)`) is refused: the reader wrote a double
+/// negation as an argument, the parentheses held a comment, and the
+/// push filed its topic, the command ran on its default, with no
+/// word said (the user's ruling of 2026-11-28, relayed by lang:
+/// "Agreed, refuse at parse time"). Anything else keeps the rule of
+/// 2026-11-06, a comment wherever it stands: a step's name
+/// (`/row(!! … )[…]`), a property's, a field's, a trait's, a
+/// recall's, a number, a text, and a bare word that is no command.
+fn takes_arguments(tokens: &[Token]) -> Option<String> {
+    // the name read off a node or a value, never a callee: a step's,
+    // a property's, a label's, a trait's, an option's, a sigil's
+    fn reads(t: Option<&Token>) -> bool {
+        matches!(
+            t,
+            Some(
+                Token::Slash
+                    | Token::SlashSlash
+                    | Token::Backslash
+                    | Token::BackslashBackslash
+                    | Token::RootOut
+                    | Token::ArrowOut
+                    | Token::ArrowIn { .. }
+                    | Token::ColonColon
+                    | Token::ColonColonColon
+                    | Token::Field
+                    | Token::Lt { .. }
+                    | Token::Gt { .. }
+                    | Token::DashDash
+                    | Token::Dollar
+                    | Token::At
+                    | Token::AtAt
+                    | Token::MarkOpen
+            )
+        )
+    }
+    let before = |back: usize| tokens.len().checked_sub(back).and_then(|i| tokens.get(i));
+    match before(1)? {
+        // `.n@(…)`, `.n@{.g}(…)`
+        Token::PushAt => Some("@".to_string()),
+        Token::FoldSel { text, .. } if matches!(before(2), Some(Token::PushAt)) => {
+            Some(format!("@{{{text}}}"))
+        }
+        // `."x"(…)`
+        Token::Name {
+            text, quoted: true, ..
+        } if matches!(before(2), Some(Token::Name { text: dot, quoted: false, .. }) if dot == ".")
+            && !reads(before(3)) =>
+        {
+            Some(format!(".\"{text}\""))
+        }
+        Token::Name {
+            text,
+            quoted: false,
+            ..
+        } => {
+            // `.x(…)`: a push, where no sigil makes it a recall
+            if text.starts_with('.') {
+                return (!reads(before(2))).then(|| text.clone());
+            }
+            match before(2) {
+                // `&f(…)`
+                Some(Token::Amp) => Some(format!("&{text}")),
+                // `u:tr(…)`: the alias stands where a command does
+                Some(Token::Field) => match before(3) {
+                    Some(Token::Name {
+                        text: alias,
+                        quoted: false,
+                        ..
+                    }) if !alias.starts_with('.') && !reads(before(4)) => {
+                        Some(format!("{alias}:{text}"))
+                    }
+                    _ => None,
+                },
+                // a command's own name, where it is no read
+                other if !reads(other) => {
+                    crate::syntax::registry::spec(crate::syntax::registry::canonical(text))
+                        .map(|_| text.clone())
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The end of the block comment opening at `open` (`(!!`): the
 /// index past the `)` that balances it, every `(` inside counted,
 /// strings and all — the rule every rounded bracket follows. An
@@ -998,11 +1244,23 @@ pub fn lex(input: &str) -> Result<Vec<Token>> {
     lex_spanned(input).map(|(tokens, _)| tokens)
 }
 
+/// [`lex`] for a text that stands inside a definition's body and is
+/// lexed apart from it (a hole's source): `scope` names the
+/// parameters in scope there, so a string in it splices one as
+/// `"$col"` though no header stands in this text.
+pub(crate) fn lex_in(input: &str, scope: &[String]) -> Result<Vec<Token>> {
+    lex_spanned_in(input, scope).map(|(tokens, _)| tokens)
+}
+
 /// [`lex`] with each token's span — the character offsets
 /// `(start, end)` of the input it came from — so a parse error can
 /// say where it stopped. Tokens produced together (one glued
 /// sequence) share a span.
 pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
+    lex_spanned_in(input, &[])
+}
+
+fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
     let chars: Vec<char> = input.chars().collect();
     let mut tokens = Vec::new();
     let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -1031,6 +1289,17 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
         // (comments nest, commented-out code works), refused at the
         // opener when no `)` balances it, as an unterminated string is.
         if c == '(' && at(i + 1) == Some('!') && at(i + 2) == Some('!') {
+            // glued to the name of a push, of a command or of a
+            // fragment, it stands where the argument list would
+            // open: refused (the user's ruling of 2026-11-28)
+            if !spaced && let Some(name) = takes_arguments(&tokens) {
+                return Err(QuarbError::lex(format!(
+                    "'(!!' opens a comment, so the parentheses after '{name}' hold no \
+                     argument: a double negation there is written '(!(!x))', and a comment \
+                     after the name takes a space before it"
+                ))
+                .at(i));
+            }
             i = skip_comment(&chars, i)?;
             spaced = true;
             continue;
@@ -1183,7 +1452,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             // `__` — the pipe, lying down: a standalone
             // double underscore is `|`; glued to name characters it
             // stays a name (`x__y`, `__init__`). `*__` and `,__` are
-            // the aggregation and iteration pipes
+            // the aggregation and map pipes
             // — whole spellings, since `@` and `$` are not on the
             // layouts that lack `|`.
             // `_%`: the suffix form of the percent unit (`<_%>`,
@@ -1486,6 +1755,25 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 });
                 i += 1;
             }
+            // A trait filter's closing `>` ends the filter wherever it
+            // stands, at the top level and inside a predicate alike,
+            // and the character after it is read anew (the user's
+            // ruling of 2026-11-29, relayed by lang: "A trait's
+            // closing `>` ends the trait everywhere"; spec: Spacing):
+            // `//token<word>>token<word>` is a filtered step, the
+            // next-sibling step and a filtered step. The two `>`
+            // made one token, the following siblings, so the filter
+            // was never closed and the query read as a previous
+            // sibling `word` and the siblings after it: an answer of
+            // nothing, in silence, and the printer's own spelling of
+            // two such steps.
+            '>' if matches!(at(i + 1), Some('>' | '=')) && closes_a_trait(&tokens) => {
+                tokens.push(Token::Gt {
+                    spaced: false,
+                    before: !glued,
+                });
+                i += 1;
+            }
             '>' if at(i + 1) == Some('>') && at(i + 2) == Some('=') => {
                 binary(">>=", glued && !opens, at(i + 3))?;
                 tokens.push(Token::Encloses);
@@ -1577,6 +1865,40 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 tokens.push(Token::NotContains);
                 i += 3;
             }
+            // `!<`, `!<=`, `!>`, `!>=` — the negated orderings (the
+            // user's ruling of 2026-11-29: "all comparison operators
+            // should have a negative form as well"; "having !> as
+            // syntactic sugar ... (a !op b) === !(a op b)"), each one
+            // operator with a space on both sides, as the orderings
+            // themselves are spaced, or opening a bracket or a
+            // parenthesis as the short comparison does (`[!> 10]`).
+            // `!<=` and `!>=` are nothing else, so a missing space
+            // beside one is told as beside `!=` (`!<=>`, a negated
+            // correlation, is not one of them).
+            '!' if matches!(at(i + 1), Some('<' | '>'))
+                && at(i + 2) == Some('=')
+                && at(i + 3) != Some('>') =>
+            {
+                let less = at(i + 1) == Some('<');
+                binary(if less { "!<=" } else { "!>=" }, glued && !opens, at(i + 3))?;
+                tokens.push(if less { Token::NotLe } else { Token::NotGe });
+                i += 3;
+            }
+            // `!<` and `!>` glued to what follows stay what the two
+            // characters were: the negation, then a sibling step
+            // (`[!>next]`, no following sibling); the parser tells a
+            // comparison that lacks a space on one side.
+            '!' if matches!(at(i + 1), Some('<' | '>'))
+                && (!glued || opens)
+                && at(i + 2).is_none_or(char::is_whitespace) =>
+            {
+                tokens.push(if at(i + 1) == Some('<') {
+                    Token::NotLt
+                } else {
+                    Token::NotGt
+                });
+                i += 2;
+            }
             '!' if at(i + 1) == Some('~') => {
                 return Err(QuarbError::lex(
                     "'!~' is retired: the pattern comparison is '!==' ('!== (/…/)')",
@@ -1585,6 +1907,14 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             '!' => {
                 tokens.push(Token::Bang);
                 i += 1;
+            }
+            // `^\` — the metadata step, one token: the root, and
+            // beyond it. `^ \name` with a space and the rounded
+            // `^/..name` are the root's parent, as they were (and
+            // answer nothing, the root having none).
+            '^' if at(i + 1) == Some('\\') => {
+                tokens.push(Token::RootOut);
+                i += 2;
             }
             '^' => {
                 tokens.push(Token::Caret);
@@ -1672,7 +2002,12 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 i = j;
             }
             '$' if at(i + 1) == Some('$') && at(i + 2) == Some('.') => {
-                let mut k = i + 3;
+                // `$$.&m` — the read of a private mark (ruling
+                // 2026-11-25): the sigil is the name's private mark
+                let private =
+                    at(i + 3) == Some('&') && at(i + 4).is_some_and(|c| c.is_alphabetic());
+                let from = if private { i + 4 } else { i + 3 };
+                let mut k = from;
                 // A hyphen belongs to the name unless it opens an
                 // arrow glued to the anchor (`$$.e->boss`,
                 // `$$.e-->ref`, `$$.e--`).
@@ -1681,7 +2016,10 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 {
                     k += 1;
                 }
-                let spec: String = chars[i + 3..k].iter().collect();
+                let mut spec: String = chars[from..k].iter().collect();
+                if private {
+                    spec.insert(0, crate::syntax::ast::PRIVATE);
+                }
                 // `$$.` the latest mark, `$$..` the penultimate.
                 let body = match spec.as_str() {
                     "" => ".".to_string(),
@@ -1781,6 +2119,28 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 });
                 i += 2;
             }
+            // `.:&name` / `.:=name` — the attaching push under a
+            // private name (ruling 2026-11-25): the colon of the
+            // attaching push, then the name with its private mark,
+            // as `.&name` reads it into a push's.
+            ':' if i > 0
+                && chars[i - 1] == '.'
+                && matches!(at(i + 1), Some('&' | '='))
+                && at(i + 2).is_some_and(|c| c.is_alphabetic()) =>
+            {
+                let mut k = i + 2;
+                while at(k).is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    k += 1;
+                }
+                let written: String = chars[i + 2..k].iter().collect();
+                tokens.push(Token::Field);
+                tokens.push(Token::Name {
+                    text: format!("{}{written}", crate::syntax::ast::PRIVATE),
+                    quoted: false,
+                    glued: true,
+                });
+                i = k;
+            }
             // `:name` — a record's field, or on a node the core
             // property (`/a:name`, draft 157: the ladder counts
             // from the core): a single colon glued to a name on
@@ -1844,10 +2204,24 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 } else if at(j) == Some('-') && at(j + 1).is_some_and(|c| c.is_ascii_digit()) {
                     j += 1;
                 }
+                // `X:.&name` — the read of a private attached
+                // regula (ruling 2026-11-25)
+                let private = j == start + 1
+                    && at(j) == Some('&')
+                    && at(j + 1).is_some_and(|c| c.is_alphabetic());
+                if private {
+                    j += 1;
+                }
+                let named = j;
                 while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
                     j += 1;
                 }
-                tokens.push(Token::Capsa(chars[start..j].iter().collect()));
+                tokens.push(Token::Capsa(if private {
+                    let name: String = chars[named..j].iter().collect();
+                    format!(".{}{name}", crate::syntax::ast::PRIVATE)
+                } else {
+                    chars[start..j].iter().collect()
+                }));
                 i = j;
             }
             // `:.name`, `:%.` with nothing glued on the left — the
@@ -1855,15 +2229,31 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             // `%(l = :.l)`). The dot must open a name: `:.5` after
             // a conditional's `?` is still the else of `.5`.
             ':' if (at(i + 1) == Some('.')
-                && at(i + 2).is_some_and(|c| c.is_alphabetic() || c == '_'))
+                && (at(i + 2).is_some_and(|c| c.is_alphabetic() || c == '_')
+                    || (at(i + 2) == Some('&')
+                        && at(i + 3).is_some_and(|c| c.is_alphabetic()))))
                 || (at(i + 1) == Some('%') && at(i + 2) == Some('.')) =>
             {
                 let start = i + 1;
-                let mut j = if at(i + 1) == Some('%') { i + 3 } else { i + 2 };
+                // (`:.&name`: the private one, as above)
+                let private = at(i + 1) == Some('.') && at(i + 2) == Some('&');
+                let named = if private {
+                    i + 3
+                } else if at(i + 1) == Some('%') {
+                    i + 3
+                } else {
+                    i + 2
+                };
+                let mut j = named;
                 while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
                     j += 1;
                 }
-                tokens.push(Token::Capsa(chars[start..j].iter().collect()));
+                tokens.push(Token::Capsa(if private {
+                    let name: String = chars[named..j].iter().collect();
+                    format!(".{}{name}", crate::syntax::ast::PRIVATE)
+                } else {
+                    chars[start..j].iter().collect()
+                }));
                 i = j;
             }
             ':' => i = lex_colons(&chars, i, glued, &mut tokens)?,
@@ -1922,6 +2312,23 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                 }
                 tokens.push(Token::Eq);
                 i += 1;
+            }
+            // `.n@[span](body)` / `.n*[span](body)` — the windowed
+            // push's span (ruling 2026-11-25), glued to the push's
+            // sigil: the offsets of the neighbours, read by the parser
+            '[' if matches!(
+                tokens.as_slice(),
+                [.., Token::PushAt] | [.., Token::PushAt, Token::FoldSel { .. }]
+            ) =>
+            {
+                let Some(len) = chars[i + 1..].iter().position(|&c| c == ']') else {
+                    return Err(QuarbError::lex(
+                        "'[' after a push's '@' opens the windowed push's span and needs its ']'",
+                    ));
+                };
+                let text: String = chars[i + 1..i + 1 + len].iter().collect();
+                tokens.push(Token::PushSpan(text));
+                i += len + 2;
             }
             '[' => {
                 openers.push(Opener::Bracket);
@@ -2090,6 +2497,23 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             {
                 tokens.push(Token::Regex(body));
                 i = next;
+            }
+            // `.n*(?-1..1)(body)` — the windowed push's span in the
+            // rounded bracket, after the push's sigil or its selector
+            '(' if at(i + 1) == Some('?')
+                && matches!(
+                    tokens.as_slice(),
+                    [.., Token::PushAt] | [.., Token::PushAt, Token::FoldSel { .. }]
+                ) =>
+            {
+                let Some(len) = chars[i + 2..].iter().position(|&c| c == ')') else {
+                    return Err(QuarbError::lex(
+                        "'(?' after a push's sigil opens the windowed push's span and needs its ')'",
+                    ));
+                };
+                let text: String = chars[i + 2..i + 2 + len].iter().collect();
+                tokens.push(Token::PushSpan(text));
+                i += len + 3;
             }
             '(' if at(i + 1) == Some('?') && at(i + 2) != Some('?') => {
                 openers.push(Opener::RoundedPredicate);
@@ -2423,6 +2847,7 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
             }
             '"' => {
                 let (parts, next) = read_interpolated(&chars, i + 1)?;
+                let parts = settle_words(parts, &tokens, scope);
                 match parts.as_slice() {
                     [] => tokens.push(Token::Name {
                         text: String::new(),
@@ -2469,12 +2894,29 @@ pub fn lex_spanned(input: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>)> {
                     && text.starts_with('.')
                     && text.len() >= 2
                     && text.ends_with('*')
-                    && at(i) == Some('(')
+                    && matches!(at(i), Some('(' | '['))
                     && !after_sigil
                 {
                     text.pop();
                     tokens.push(Token::PushAt);
                 }
+            }
+            // `.n@[..0]{.g}(body)` — the selector written after the
+            // span: it stands before it (the partition first, the
+            // offsets counted inside it)
+            '{' if matches!(tokens.as_slice(), [.., Token::PushSpan(_)]) => {
+                let Some(Token::PushSpan(span)) = tokens.last() else {
+                    unreachable!("matched above");
+                };
+                let sel: String = chars[i..]
+                    .iter()
+                    .take_while(|&&c| c != '}')
+                    .chain(std::iter::once(&'}'))
+                    .collect();
+                return Err(QuarbError::lex(format!(
+                    "a windowed push's selector stands before its span: write '@{sel}[{span}]', \
+                     the partition first and the offsets counted inside it"
+                )));
             }
             // `@|{.g}` — the fold's selector on the aggregation pipe
             // (`*__{.g}` after the rounded pipe); glued to the pipe's
@@ -2545,6 +2987,30 @@ fn lex_name(chars: &[char], mut i: usize, glued: bool, tokens: &mut Vec<Token>) 
     let at = |j: usize| chars.get(j).copied();
     let mut text = String::new();
     while let Some(ch) = at(i) {
+        // `.&name` — a private binder (ruling 2026-11-25): the
+        // fragment sigil after a binder's dot is read into the name
+        // as its private mark, for a push, a mark and a read alike
+        // (`.&t`, `.&t(…)`, `$.&t`). Only where the name so far is
+        // the dot alone and a letter follows the sigil: `$.&$.f`
+        // stays the latest regula glued to a held quarq.
+        if ch == '&' && text == "." && at(i + 1).is_some_and(|c| c.is_alphabetic()) {
+            text.push(crate::syntax::ast::PRIVATE);
+            i += 1;
+            continue;
+        }
+        // `.=name` — the same binder under the sigil's rounded
+        // spelling, for a push and a mark (`.=t`, `.=t(…)`). The
+        // read's rounded spelling is the parenthesized `(.=t)`, so
+        // the dot of a read, which follows its `$`, takes no `=`.
+        if ch == '='
+            && text == "."
+            && at(i + 1).is_some_and(|c| c.is_alphabetic())
+            && !matches!(tokens.last(), Some(Token::Dollar))
+        {
+            text.push(crate::syntax::ast::PRIVATE);
+            i += 1;
+            continue;
+        }
         // `-` ends the name if it starts a `->` or `--`
         // crosslink. A name with a literal double hyphen
         // stays reachable quoted, as with `->`.
@@ -3190,6 +3656,65 @@ fn read_shell_paren(chars: &[char], start: usize) -> Result<(Vec<char>, usize)> 
     ))
 }
 
+/// What a `$` at `chars[i]` of a double-quoted string opens without
+/// braces, as in the shell (the user's ruling of 2026-11-29: "yes,
+/// "$.n" without braces, "$_" as well as "$THREAD" etc"): the hole's
+/// text and the index past it.
+///
+/// - `$.name`, a regula: the name runs over letters, digits and
+///   underscores, a hyphen counting only between two of them, so
+///   `"$.mean-age."` is the regula `mean-age` and a full stop. The
+///   hole is `.name`, the form the braces take too (`${.name}`).
+/// - `$_`, the topic, where no letter, digit or underscore follows.
+/// - `$word`, where the word is an accessor: `$THREAD`, `$thread`,
+///   `$ord`, `$STEPS` and a quantifier's facts, `$iter`, `$steps`,
+///   `$total` with their numbers.
+///
+/// A `$` before anything else is literal (a digit, any other word, a
+/// mark), so a price and a shell's own text stand as written. The
+/// printer asks here which `$` of a text it must escape, so the two
+/// never part.
+pub(crate) fn bare_expansion(chars: &[char], i: usize) -> Option<(String, usize)> {
+    let at = |j: usize| chars.get(j).copied();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    match at(i + 1)? {
+        '.' if at(i + 2).is_some_and(|c| c.is_alphabetic() || c == '_') => {
+            let mut k = i + 2;
+            loop {
+                match at(k) {
+                    Some(c) if word(c) => k += 1,
+                    Some('-') if at(k + 1).is_some_and(word) => k += 1,
+                    _ => break,
+                }
+            }
+            Some((chars[i + 1..k].iter().collect(), k))
+        }
+        c if c.is_alphabetic() || c == '_' => {
+            let mut k = i + 1;
+            while at(k).is_some_and(word) {
+                k += 1;
+            }
+            let w: String = chars[i + 1..k].iter().collect();
+            // the topic keeps its dollar in the braces too (`${$_}`);
+            // an accessor's word stands there alone (`${THREAD}`), and
+            // the hole is what the braces hold
+            if w == "_" {
+                return Some(("$_".to_string(), k));
+            }
+            is_accessor_word(&w).then_some((w, k))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a word is an accessor's, as a string and an expansion's
+/// braces take it: `THREAD`, `thread`, `ord`, `STEPS`, and a
+/// quantifier's facts with their numbers (`iter`, `steps`, `total`).
+pub(crate) fn is_accessor_word(w: &str) -> bool {
+    matches!(w, "THREAD" | "thread" | "ord" | "STEPS")
+        || matches!(crate::syntax::ast::WalkFact::of_name(w), Ok(Some(_)))
+}
+
 fn read_interpolated_until(
     chars: &[char],
     start: usize,
@@ -3282,6 +3807,46 @@ fn read_interpolated_until(
                 i = next;
                 parts.push(InterpPart::Hole(hole));
             }
+            // a mark is literal, both its signs (`$$.m` holds no
+            // regula `m`)
+            '$' if chars.get(i + 1) == Some(&'$') => {
+                text.push_str("$$");
+                i += 2;
+            }
+            // `$.name`, `$_`, `$THREAD` — the expansions without
+            // braces
+            '$' if bare_expansion(chars, i).is_some() => {
+                let (hole, next) = bare_expansion(chars, i).expect("asked above");
+                if !text.is_empty() {
+                    parts.push(InterpPart::Text(std::mem::take(&mut text)));
+                }
+                parts.push(InterpPart::Hole(hole));
+                i = next;
+            }
+            // `$word`, any other word: a parameter's splice if one
+            // of that name is in scope (the caller asks the tokens so
+            // far, the parser the scope), the text it is otherwise.
+            // The word runs as a regula's name does, a hyphen
+            // counting between two of its characters.
+            '$' if chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_alphabetic() || *c == '_') =>
+            {
+                let word = |c: &char| c.is_alphanumeric() || *c == '_';
+                let mut k = i + 1;
+                loop {
+                    match chars.get(k) {
+                        Some(c) if word(c) => k += 1,
+                        Some('-') if chars.get(k + 1).is_some_and(word) => k += 1,
+                        _ => break,
+                    }
+                }
+                if !text.is_empty() {
+                    parts.push(InterpPart::Text(std::mem::take(&mut text)));
+                }
+                parts.push(InterpPart::Word(chars[i + 1..k].iter().collect()));
+                i = k;
+            }
             _ => {
                 text.push(ch);
                 i += 1;
@@ -3289,6 +3854,40 @@ fn read_interpolated_until(
         }
     }
     Err(QuarbError::lex("unterminated quoted name (\"…)"))
+}
+
+/// A string's parts with each `$word` settled as far as the lexer
+/// can: a word no header so far wrote with a dollar, nor the scope
+/// the caller lexes in holds, is the text it was written as, and
+/// the texts beside it are one text again. So a string without a
+/// parameter's name is the token it always was.
+fn settle_words(parts: Vec<InterpPart>, tokens: &[Token], scope: &[String]) -> Vec<InterpPart> {
+    if !parts.iter().any(|p| matches!(p, InterpPart::Word(_))) {
+        return parts;
+    }
+    let written = |name: &str| {
+        scope.iter().any(|p| p == name)
+            || tokens.windows(2).any(|w| {
+                matches!(
+                    w,
+                    [Token::Dollar, Token::Name { text, quoted: false, .. }] if text == name
+                )
+            })
+    };
+    let mut out: Vec<InterpPart> = Vec::new();
+    for part in parts {
+        let part = match part {
+            InterpPart::Word(w) if parameter_head(&w, written).is_none() => {
+                InterpPart::Text(format!("${w}"))
+            }
+            other => other,
+        };
+        match (out.last_mut(), part) {
+            (Some(InterpPart::Text(before)), InterpPart::Text(t)) => before.push_str(&t),
+            (_, part) => out.push(part),
+        }
+    }
+    out
 }
 
 /// Read a `${…}` hole's text after the opening brace at `start`:
@@ -3407,6 +4006,53 @@ mod comment_tests {
 
     #[test]
     fn a_double_negation_is_written_with_two_groups() {
+        // glued to a push's, a command's or a fragment's name it is
+        // refused (the user's ruling of 2026-11-28): the reader
+        // wrote a double negation as the argument
+        for (query, name) in [
+            ("= 5 | .x(!!0) | $.x", ".x"),
+            ("= 5 | .\"x\"(!!0)", ".\"x\""),
+            ("= 5 | .1(!!0)", ".1"),
+            ("= 5 | .n@(!!0)", "@"),
+            ("/a | .x@{.g}(!!sum)", "@{.g}"),
+            ("= 5.7 | round(!!0)", "round"),
+            ("= upper(trim(!!::x))", "trim"),
+            ("/a | count(!! the rows )", "count"),
+            ("/a | u:tr(!!a; b)", "u:tr"),
+            ("/a | text:span(!!->start; ->end)", "text:span"),
+            ("/a | &f(!!1)", "&f"),
+            ("/a[::n = round(!!::m)]", "round"),
+        ] {
+            let e = lex(query).unwrap_err().to_string();
+            assert!(
+                e.contains(&format!(
+                    "'(!!' opens a comment, so the parentheses after '{name}' hold no argument"
+                )),
+                "{query}: {e}"
+            );
+        }
+        // with a space it is a comment, as anywhere else
+        assert_eq!(texts("= 5 | .x (!! none ) | $.x"), texts("= 5 | .x | $.x"));
+        assert_eq!(texts("/a | count (!! the rows )"), texts("/a | count"));
+        // and what takes no argument list keeps its glued comment: a
+        // step's name, a property's, a field's, a trait's, a
+        // label's, a recall's, a number, a text, a bare word that is
+        // no command, a step named as a command is
+        for (glued, plain) in [
+            ("/row(!! every row )[::a = 1]", "/row[::a = 1]"),
+            ("/a(!! one )/b", "/a/b"),
+            ("/count(!! a step )", "/count"),
+            ("/a::price(!! in EUR )", "/a::price"),
+            ("= $_:name(!! its field )", "= $_:name"),
+            ("/a<verse(!! a trait )>", "/a<verse >"),
+            ("/a->label(!! an edge )", "/a->label"),
+            ("/a | $.x(!! a recall )", "/a | $.x"),
+            ("= 2(!! two ) + 1", "= 2 + 1"),
+            ("= \"x\"(!! a text )", "= \"x\""),
+            ("/a[::lang = en(!! english )]", "/a[::lang = en]"),
+        ] {
+            assert_eq!(texts(glued), texts(plain), "{glued}");
+        }
         // `(!!x)` opens a comment now; `(!(!x))` negates twice
         assert_eq!(texts("= (!!x)"), texts("="));
         assert!(lex("= (!(!x))").is_ok());
@@ -4208,6 +4854,38 @@ mod glued_operator_tests {
     }
 
     #[test]
+    fn a_group_before_a_regex_is_a_group() {
+        // A group at a query's head opens with a child step, and its
+        // own closing parenthesis ends the search for a regex's
+        // closer: the search ran on to the later literal's `/)`, and
+        // the group with all between was one regex (lang's finding
+        // of 2026-11-28, the XPath bridge's own output).
+        let toks = lex("(/*)*/book[::id == (/^b/)]").unwrap();
+        assert!(
+            matches!(toks.as_slice(), [Token::LParen, Token::Slash, ..]),
+            "{toks:?}"
+        );
+        assert!(
+            matches!(toks.as_slice(), [.., Token::Regex(r), Token::RBracket] if r == "^b"),
+            "{toks:?}"
+        );
+        // a parenthesis the body opens is its own to close, one in a
+        // character class is a character, an escaped one too
+        for (text, body) in [
+            ("[::a == (/^(b|c)1/)]", "^(b|c)1"),
+            ("[::a == (/^b[)(]?1/)]", "^b[)(]?1"),
+            ("[::a == (/[]\\)]x/)]", "[]\\)]x"),
+            ("[::a == (/a\\)b/)]", "a\\)b"),
+        ] {
+            let toks = lex(text).unwrap();
+            assert!(
+                matches!(toks.as_slice(), [.., Token::Regex(r), Token::RBracket] if r == body),
+                "{text}: {toks:?}"
+            );
+        }
+    }
+
+    #[test]
     fn regex_literal_in_parens_lexes() {
         // name position: strict `/)` closer, flags inline
         assert_eq!(lex("//(/^foo/)").unwrap(), lex("//(/^foo/)").unwrap());
@@ -4532,6 +5210,44 @@ mod glued_operator_tests {
         assert_eq!(hole("\"${(/a){2}::v}\""), "(/a){2}::v");
         // A `}` inside a single-quoted string is literal, not a close.
         assert_eq!(hole("\"${(::t = '}' ? 1 : 0)}\""), "(::t = '}' ? 1 : 0)");
+    }
+
+    #[test]
+    fn a_word_after_a_dollar_is_a_part_where_a_header_wrote_it() {
+        // a string that names no parameter is the token it always
+        // was, whatever its dollars stand before
+        for q in [r#""costs $USD and $col""#, r#"$n | "costs $USD""#] {
+            let t = lex(q).unwrap();
+            assert!(
+                matches!(t.last(), Some(Token::Name { quoted: true, text, .. }) if text.contains("$USD")),
+                "{q}: {t:?}"
+            );
+        }
+        // after a header that wrote the name, the word is a part,
+        // read whole (the parser cuts it at a hyphen); the texts
+        // beside a word of no header are one text
+        let parts = |q: &str| match lex(q).unwrap().last() {
+            Some(Token::Interp(parts)) => parts.clone(),
+            other => panic!("{q}: {other:?}"),
+        };
+        assert_eq!(
+            parts(r#"def &f($col): | "a $col-1 $USD \$col b""#),
+            [
+                InterpPart::Text("a ".to_string()),
+                InterpPart::Word("col-1".to_string()),
+                InterpPart::Text(" $USD $col b".to_string()),
+            ]
+        );
+        // a text lexed apart from its definition is told the scope
+        assert!(matches!(
+            lex_in(r#""$col!""#, &["col".to_string()]).unwrap().as_slice(),
+            [Token::Interp(parts)] if parts[0] == InterpPart::Word("col".to_string())
+        ));
+        assert_eq!(
+            parameter_head("first-name-2", |n| n == "first-name"),
+            Some("first-name")
+        );
+        assert_eq!(parameter_head("first", |n| n == "first-name"), None);
     }
 
     #[test]

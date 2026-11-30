@@ -160,6 +160,20 @@ impl Environment {
         }
     }
 
+    /// Whether the command `name` is one the environment can be
+    /// asked for, where that is known before anything runs: a
+    /// directory of programs has the program or does not. (An
+    /// unknown program of an `exec:` mount was refused when its
+    /// command was reached, after the commands before it had run:
+    /// `| u:touch(f) | u:nosuchprogram` left the file behind. The
+    /// review of 2026-11-26, A17.)
+    pub(crate) fn known(&self, name: &str) -> crate::Result<()> {
+        match self.kind {
+            EnvKind::Exec => self.resolve(name).map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+
     /// The program the command `name` denotes, or the refusal that
     /// names the environment.
     fn resolve(&self, name: &str) -> crate::Result<Program> {
@@ -392,12 +406,18 @@ pub fn literal_options(call: &FnCall) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The text one value takes on a text environment's standard input
-/// after `@|`: a scalar as its text, a record or a list as its JSON
-/// on one line.
+/// The text one value takes where it reaches a text environment's
+/// program, on its standard input after either pipe or as one of
+/// its argument words (the user's ruling of 2026-11-28, relayed by
+/// lang: "OK, JSON into shell tools by default for record, list, or
+/// table"): a scalar as its text, a record, a list or a table as its
+/// JSON on one line, a table as the rows `| json` prints for it.
+/// (A table was handed in Quarb's own notation, `#(@(title; pages);
+/// %("Emma"; 474); …)`, and so was a record or a list given as an
+/// operand.)
 pub fn line_of(v: &Value) -> String {
     match v {
-        Value::Record(_) | Value::List(_) => v.to_json(),
+        Value::Record(_) | Value::List(_) | Value::Table(_) => v.to_json(),
         other => other.to_string(),
     }
 }

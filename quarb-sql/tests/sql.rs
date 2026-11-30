@@ -18,7 +18,7 @@ fn translations() {
     assert_eq!(t("SELECT COUNT(*) FROM tracks"), "/tracks/* @| count");
     assert_eq!(
         t("SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer HAVING total > 1"),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %. @| #"
+        "/invoices/* | ::qty @|{.::customer} sum | .total @| [$_ > 1] | %. @| #"
     );
     assert_eq!(
         t(
@@ -62,7 +62,7 @@ fn translations() {
             "SELECT customer, SUM(qty) AS total FROM invoices GROUP BY customer \
            HAVING SUM(qty) > 1"
         ),
-        "/invoices/* | .customer(::customer) | ::qty @|{.customer} sum | .total @| [$_ > 1] | %. @| #"
+        "/invoices/* | ::qty @|{.::customer} sum | .total @| [$_ > 1] | %. @| #"
     );
     // An aliased group key names the key field.
     assert_eq!(
@@ -403,6 +403,14 @@ fn the_plan_follows_the_scan_over_nulls() {
         "/t/*[::a < ::b]::id",
         "/t/*[::a <= ::b]::id",
         "/t/*[!(::a < ::b)] @| count",
+        // the negated orderings, each the negation of its ordering:
+        // a NULL on a side is among the rows they keep
+        "/t/*[::a !> 1]::id",
+        "/t/*[::a !>= 2]::id",
+        "/t/*[::a !< ::b]::id",
+        "/t/*[::a !<= ::b]::id",
+        "/t/*[::a !> 1 && ::b !< 2]::id",
+        "/t/*[::a !< ::b] @| count",
         // a substring test, by bytes and by case: SQLite's instr
         "/t/*[::s *= \"x\"]::id",
         "/t/*[::s *= \"X\"] @| count",
@@ -499,10 +507,62 @@ fn a_pushed_reducer_reads_its_options() {
     assert_eq!(pushed("/tracks/* | ::price @| sum(--of=::artist_id)"), None);
 }
 
-use quarb_sql::export;
+use quarb_sql::{export, export_lenient};
 
+/// The statement the exporter shows, the forms that answer otherwise
+/// admitted (`--lenient`): what each refuses without the option is
+/// held by `the_exporter_refuses_what_answers_otherwise`.
 fn x(quarb: &str) -> String {
-    export(quarb).unwrap().query
+    export_lenient(quarb).unwrap().query
+}
+
+/// A construct whose SQL answers otherwise is refused by its code,
+/// the refusal naming `--lenient`, and written under the option with
+/// a warning that names what differs (the user, 2026-11-24: "other
+/// exporters: yes, use jq as a model for assumed --lenient"). They
+/// were written with a note.
+#[test]
+fn the_exporter_refuses_what_answers_otherwise() {
+    use quarb_sql::SqlError;
+    for (quarb, code, sql, warned) in [
+        (
+            "/albums/* <=> /tracks/*[::album_id = $$0::id] | %($$1::title)",
+            "CORRELATION_NOT_TRANSLATED",
+            "SELECT tracks.title FROM albums JOIN tracks ON tracks.album_id = albums.id",
+            "JOIN: a correlation, '<=>', keeps one row for each driving node",
+        ),
+        (
+            "/tracks/*[::album_id]::title",
+            "FLAG_NOT_TRANSLATED",
+            "SELECT title FROM tracks WHERE album_id IS NOT NULL",
+            "IS NOT NULL: a flag predicate, '[::c]', keeps a row whose value is there and truthy",
+        ),
+    ] {
+        match export(quarb) {
+            Err(SqlError::Lenient(c, reason)) => {
+                assert_eq!(c, code, "{quarb}");
+                assert!(reason.starts_with(warned), "{quarb}: {reason}");
+            }
+            other => panic!("{quarb}: expected the refusal, got {other:?}"),
+        }
+        let t = export_lenient(quarb).unwrap();
+        assert_eq!(t.query, sql, "{quarb}");
+        assert_eq!(t.warnings.len(), 1, "{quarb}: {:?}", t.warnings);
+        assert!(
+            t.warnings[0].starts_with(warned),
+            "{quarb}: {:?}",
+            t.warnings
+        );
+    }
+    // an every-witness join is the JOIN as SQL means it, and a
+    // comparison is exact: neither is told of
+    for quarb in [
+        "/albums/* <=>* /tracks/*[::album_id = $$0::id] | %($$1::title)",
+        "/tracks/*[::secs != 400]::title",
+    ] {
+        let t = export(quarb).unwrap();
+        assert!(t.warnings.is_empty(), "{quarb}: {:?}", t.warnings);
+    }
 }
 
 #[test]
@@ -567,9 +627,7 @@ fn export_translations() {
 fn export_refusals() {
     let err = |q: &str| export(q).unwrap_err().to_string();
     assert!(err("/tracks/* | %(::album_id-->::title)").contains("schema"));
-    assert!(
-        err("/tracks/* | ::price @| window(3) | mean").contains("the 'window' command after '@|'")
-    );
+    assert!(err("/tracks/* | ::price @| zscore").contains("the 'zscore' command after '@|'"));
     assert!(err("/a/*[::x == (/y/)]").contains("regex"));
     assert!(err("//tracks/*::title").contains("/table/*"));
     // SUM(*) is not SQL: bare-row aggregates beyond count refuse.
@@ -814,7 +872,7 @@ fn pushdown_gate() {
     assert!(pushdown("/tracks/*[::title *= \"o\"] | ::title").is_none()); // LIKE folding
     assert!(pushdown("/tracks/*[::album_id] | ::title").is_none()); // truthiness
     assert!(pushdown("/t/* | ::p @| unique").is_none()); // distinct order
-    assert!(pushdown("/t/* | ::p @| window(3) | mean").is_none()); // quarb-side
+    assert!(pushdown("/t/* | ::p @| zscore").is_none()); // quarb-side
     // a sort by an expression, by two keys or under a collation is
     // the engine's; so is a fold over a join, and a reducer over the
     // rows a selection kept
@@ -1065,7 +1123,7 @@ fn pushdown_refuses_keyword_aliases() {
 
 #[test]
 fn a_former_placeholder_in_a_joins_literal_is_text() {
-    use quarb_sql::export;
+    use quarb_sql::export_lenient as export;
     // `__LEFT__` was the placeholder for the join's left table; the
     // join names its tables by themselves now, and the literal
     // stays in its quotes
@@ -1100,6 +1158,69 @@ fn join_projections_qualify_by_operand_index() {
         pushdown_explained("/albums/* <=> /tracks/*[::album_id = $$0::id] | %(x = $$2::title)")
             .is_err()
     );
+}
+
+/// A count of the rows is COUNT(*) whatever its input read, so the
+/// statement holds none of the columns the query named and no
+/// database refuses one that is not there (finding 2026-11-25:
+/// `/employees/*::nosuch @| count` was `SELECT COUNT(*) FROM
+/// employees`, 7 and no word, where the scan tells of the name). The
+/// plan leaves the names for the catalog, and is the scan's only
+/// where every one is listed.
+#[test]
+fn a_count_leaves_the_columns_it_does_not_read_for_the_catalog() {
+    let catalog = vec![
+        ("id".to_string(), true, false, true),
+        ("Title".to_string(), false, false, true),
+        ("genre".to_string(), false, false, true),
+    ];
+    for q in [
+        "/books/*::titel @| count",
+        "/books/* | ::titel @| count",
+        "/books/* | %(::title; ::titel) @| count",
+        "/books/* | ::titel + 1 @| count",
+        "/books/*[::genre = 'epic']::titel @| count",
+    ] {
+        let plan = quarb_sql::pushdown(q, None).unwrap();
+        assert!(
+            plan.sql.starts_with("SELECT COUNT(*) FROM books"),
+            "{q}: {}",
+            plan.sql
+        );
+        assert!(plan.column_types.unread.iter().any(|c| c == "titel"), "{q}");
+        assert!(!plan.column_types.is_empty(), "{q}");
+        assert_eq!(plan.column_types.unlisted(&catalog), ["titel"], "{q}");
+        assert!(
+            plan.column_types
+                .unmet(&catalog)
+                .contains(&"titel".to_string()),
+            "{q}"
+        );
+    }
+    // a column the catalog lists, in whatever case: nothing unmet
+    let plan = quarb_sql::pushdown("/books/*::title @| count", None).unwrap();
+    assert_eq!(plan.column_types.unread, ["title"]);
+    assert!(plan.column_types.unlisted(&catalog).is_empty());
+    assert!(plan.column_types.unmet(&catalog).is_empty());
+    // the grouped count reads none of its input either
+    let plan = quarb_sql::pushdown("/books/* | .g(::genre) | ::titel @|{.g} count", None).unwrap();
+    assert_eq!(plan.column_types.unlisted(&catalog), ["titel"]);
+    // a statement that reads what the query read leaves nothing:
+    // the database refuses the name itself
+    for q in [
+        "/books/* @| count",
+        "/books/*[::genre = 'epic'] @| count",
+        "/books/*::titel",
+        "/books/* | ::titel @| count(--values)",
+        "/books/* | ::titel @| max",
+    ] {
+        let plan = quarb_sql::pushdown(q, None).unwrap();
+        assert!(
+            plan.column_types.unread.is_empty(),
+            "{q}: {:?}",
+            plan.column_types.unread
+        );
+    }
 }
 
 /// Quarb compares by value, SQL by the column's type: a plan
@@ -1185,11 +1306,16 @@ fn a_plan_records_the_column_types_it_assumes() {
         )
         .is_none()
     );
-    // a column against a column assumes both numeric: the engine
-    // compares two values by what they read as, SQL two text
-    // columns as texts (it assumed nothing, and was pushed so)
+    // a column against a column is a pair, which the catalog holds
+    // to one class: two numbers, or two texts compared exactly (it
+    // assumed nothing at first, and was pushed so; then both
+    // numeric, while the engine read two texts by what they write)
     let plan = quarb_sql::pushdown("/books/*[::pages = ::leaves] | ::title", None).unwrap();
-    assert_eq!(plan.column_types.numeric, ["pages", "leaves"]);
+    assert_eq!(
+        plan.column_types.pairs,
+        [("pages".to_string(), "leaves".to_string())]
+    );
+    assert!(plan.column_types.numeric.is_empty());
     assert!(plan.column_types.columns_compared);
 }
 
@@ -1289,6 +1415,109 @@ fn a_whole_plan_never_answers_row_nodes() {
     }
 }
 
+/// The exporter's pipeline is a state machine over what stands in
+/// the thread (the review's adapters R1): a command met where it has
+/// no plan is refused, in the plan and in the shown translation
+/// alike, and each refusal names the command and where it stands.
+#[test]
+fn a_command_is_refused_where_the_thread_does_not_hold_what_it_takes() {
+    let reason = |q: &str| {
+        let Err(refused) = quarb_sql::pushdown_explained(q, Some(quarb_sql::Dialect::Sqlite))
+        else {
+            panic!("{q} was planned");
+        };
+        assert!(export(q).is_err(), "{q} was shown");
+        refused
+            .not_pushed()
+            .expect("a refusal with a word")
+            .1
+            .to_string()
+    };
+    let fold = "/t/* | .k(::a) @|{.k} count";
+    for (q, says) in [
+        // a record is the thread's value: the column read before it
+        // is gone
+        (
+            "/t/* | ::a | %(n = ::b) @| sum".to_string(),
+            "'sum' over row nodes",
+        ),
+        (
+            "/t/* | ::a | %(n = ::b) @| count(--values)".to_string(),
+            "'count(--values)' over row nodes",
+        ),
+        // after a reducer the one thread is one group
+        (
+            "/t/* @| count | .k(::a) @|{.k} count".to_string(),
+            "'@|{.k} count' after a reducer (a plan reduces once)",
+        ),
+        (
+            "/t/* | .k(::a) @| count @|{.k} count".to_string(),
+            "'@|{.k} count' after a reducer (a plan reduces once)",
+        ),
+        // after a fold each group is one value
+        (
+            format!("{fold} | count"),
+            "'| count' after a fold (each group is one value there)",
+        ),
+        (
+            format!("{fold} | sum"),
+            "'| sum' after a fold (each group is one value there)",
+        ),
+        // after `%.` the topic is the record, and a push holds it
+        (
+            format!("{fold} | .n | %. | [$_ > 1]"),
+            "HAVING after '%.' compares the name the aggregate was pushed under",
+        ),
+        (
+            format!("{fold} | .n | %. | .m | %."),
+            "a push (Quarb-side state)",
+        ),
+        // a second name is a second field of the record
+        (
+            format!("{fold} | .n | .m | %."),
+            "a push (Quarb-side state)",
+        ),
+    ] {
+        let told = reason(&q);
+        assert!(told.contains(says), "{q}: {told}");
+    }
+    // outside a fold the plain-pipe reducer says what it said
+    assert!(reason("/t/* | count").contains("'| count' outside a group (use '@| count')"));
+    // what is planned stays planned, statement for statement
+    let plan = |q: &str| {
+        quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite))
+            .unwrap_or_else(|| panic!("{q} was not planned"))
+            .sql
+    };
+    assert_eq!(
+        plan(&format!("{fold} | .n | %. | [$.n > 1]")),
+        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a HAVING COUNT(*) > 1"
+    );
+    assert_eq!(
+        plan(&format!("{fold} | .n | .n | %.")),
+        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a"
+    );
+    assert_eq!(
+        plan(&format!("{fold} | .n | %. | .m")),
+        "SELECT a AS k, COUNT(*) AS n FROM t GROUP BY a"
+    );
+    assert_eq!(plan("/t/* @| count | .k(::a)"), "SELECT COUNT(*) FROM t");
+    assert_eq!(
+        plan("/t/* | ::a | .k(::b) @|{.k} sum"),
+        "SELECT SUM(a) FROM t GROUP BY b"
+    );
+    // the shown translation of a record made distinct is the
+    // record's (it was the column's read before the record)
+    assert_eq!(
+        export("/t/* | ::a | %(n = ::b) @| unique").unwrap().query,
+        "SELECT DISTINCT b AS n FROM t"
+    );
+    assert_eq!(
+        export("/t/* | ::a @| unique").unwrap().query,
+        "SELECT DISTINCT a FROM t"
+    );
+}
+
 /// `| %` over the rows of one table is the SELECT * plan: the record
 /// of each row's properties, its NULL cells left out by the printer
 /// (`properties`).
@@ -1325,16 +1554,48 @@ fn the_whole_row_record_is_the_select_star_plan() {
 #[test]
 fn compared_and_computed_columns_are_assumed_numeric() {
     let plan = |q: &str| quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Sqlite)).expect(q);
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    // two plain columns compared are a PAIR, held to one class by
+    // the catalog: both numeric, or both text compared exactly (the
+    // rule of 2026-11-29: the engine compares two texts as texts,
+    // as SQL does). Both were assumed numeric.
     let p = plan("/t/*[::a = ::b]::id");
-    assert_eq!(p.column_types.numeric, ["a", "b"]);
+    assert_eq!(p.column_types.pairs, [pair("a", "b")]);
+    assert!(p.column_types.numeric.is_empty());
     assert!(p.column_types.columns_compared);
+    assert_eq!(p.column_types.asked(), ["a", "b"]);
     let p = plan("/t/*[::a < ::b && ::c = 'x']::id");
-    assert_eq!(p.column_types.numeric, ["a", "b"]);
+    assert_eq!(p.column_types.pairs, [pair("a", "b")]);
     assert_eq!(p.column_types.text, ["c"]);
     // a join's key equality is such a comparison
     let p = plan("/t/* <=>* /u/*[::t_id = $$0::id] | %(a = ::id; b = $$1::id)");
-    assert_eq!(p.column_types.numeric, ["t_id", "id"]);
+    assert_eq!(p.column_types.pairs, [pair("t_id", "id")]);
     assert!(p.column_types.columns_compared);
+    // the pair against a catalog: two numbers, two exact texts, and
+    // a text beside a number, which stays with the scan
+    let p = plan("/t/*[::a = ::b]::id");
+    let fact = |name: &str, numeric: bool, exact: bool| (name.to_string(), numeric, false, exact);
+    assert!(
+        p.column_types
+            .unmet(&[fact("a", true, true), fact("b", true, true)])
+            .is_empty()
+    );
+    assert!(
+        p.column_types
+            .unmet(&[fact("a", false, true), fact("b", false, true)])
+            .is_empty()
+    );
+    assert_eq!(
+        p.column_types
+            .unmet(&[fact("a", false, true), fact("b", true, true)]),
+        ["a", "b"]
+    );
+    // a text column the database does not compare exactly
+    assert_eq!(
+        p.column_types
+            .unmet(&[fact("a", false, false), fact("b", false, true)]),
+        ["a", "b"]
+    );
     // a column against a literal is not: a typed engine holds it
     let p = plan("/t/*[::a > 3]::id");
     assert_eq!(p.column_types.numeric, ["a"]);
@@ -1650,4 +1911,75 @@ fn sql_with_no_translation_is_not_a_syntax_error() {
         quarb_sql::translate("SELECT a FROM t WHERE b FOO 1"),
         Err(quarb_sql::SqlError::Syntax(_))
     ));
+}
+
+/// One of the bridge's programs run on a query: whether it answered,
+/// what it wrote, what it told.
+fn program(exe: &str, args: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(exe)
+        .env("QUARB_LOCALE", "C")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+/// The program tells a refusal and a lenient translation's warning by
+/// the lines `qua` prints for them.
+#[test]
+fn the_program_tells_by_the_coded_lines() {
+    let q = "/tracks/*[::album_id]::title";
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_quarb2sql"), &[q]);
+    assert!(!ok, "{out}");
+    assert!(
+        err.starts_with("error FLAG_NOT_TRANSLATED (sql): IS NOT NULL: a flag predicate")
+            && err
+                .trim_end()
+                .ends_with("Or pass --lenient: qua man FLAG_NOT_TRANSLATED"),
+        "{err}"
+    );
+    let (ok, out, err) = program(env!("CARGO_BIN_EXE_quarb2sql"), &["--lenient", q]);
+    assert!(ok, "{err}");
+    assert_eq!(out, "SELECT title FROM tracks WHERE album_id IS NOT NULL\n");
+    assert!(
+        err.starts_with("warning LENIENT_TRANSLATION (sql): IS NOT NULL: a flag predicate")
+            && err
+                .trim_end()
+                .ends_with("The strict form: qua man LENIENT_TRANSLATION"),
+        "{err}"
+    );
+}
+
+/// Two texts compared (spec: Bridges; the user's rulings of
+/// 2026-11-29). SQL compares two texts as written and so does the
+/// translation, since two texts compare as texts: nothing is told of
+/// a text literal that writes a number, of two columns, or of a
+/// join's key. (For a day a note told a sixth difference there.)
+#[test]
+fn two_texts_compared_say_nothing() {
+    for sql in [
+        "SELECT title FROM books WHERE pages = '512'",
+        "SELECT title FROM books WHERE pages > '400'",
+        "SELECT title FROM books WHERE weight <> '5 kg'",
+        "SELECT title FROM books WHERE a = b",
+        "SELECT title FROM books WHERE shelf = 'm'",
+        "SELECT title FROM books WHERE pages = 512",
+        "SELECT b.title FROM books b JOIN authors a ON b.author_id = a.id",
+    ] {
+        let t = translate(sql).unwrap();
+        assert!(
+            !t.notes.iter().any(|n| n.contains("two texts")),
+            "{sql}: {:?}",
+            t.notes
+        );
+    }
+    assert_eq!(
+        t("SELECT title FROM books WHERE pages = '512'"),
+        "/books/*[::pages = \"512\"] | ::title"
+    );
 }

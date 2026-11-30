@@ -210,16 +210,28 @@ fn a_label_is_found_as_a_value() {
 }
 
 /// The keyed join and the value match offer every candidate `=`
-/// would pick: two unit texts of one magnitude were keyed by their
-/// spelling and missed each other.
+/// would pick. Two unit texts are two texts (the user's ruling of
+/// 2026-11-29): they meet by their spelling, in the join as under
+/// `=`, and by magnitude where one side of the condition is read
+/// under its unit.
 #[test]
-fn the_keyed_join_meets_unit_text_by_magnitude() {
+fn the_keyed_join_meets_unit_text_as_the_comparison_does() {
     let d = fixture("join");
     assert_eq!(
         ok(
             &d,
             &[
                 "/orders/* <=> /customers/*[::d = $$0::km] | ::id",
+                "legs.json"
+            ]
+        ),
+        "4"
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &[
+                "/orders/* <=> /customers/*[::d<_m> = $$0::km] | ::id",
                 "legs.json"
             ]
         ),
@@ -230,6 +242,6 @@ fn the_keyed_join_meets_unit_text_by_magnitude() {
             &d,
             &["/orders/*::km=>(/customers/*::d) | ::name", "legs.json"]
         ),
-        "Xenophon\nCyrus\nClearchus"
+        "Clearchus"
     );
 }
