@@ -10,10 +10,10 @@
 //! anchor; literal, glob, and `~(...)` regex name matching;
 //! `<trait>` filters), scalar projection (`::` properties, `:` core
 //! metadata, `:::` adapter metadata), `[...]` predicates (comparisons,
-//! `and`/`or`/`not`/`!`, structural conditions, index selection),
+//! `&&`/`||`/`!`, structural conditions, index selection),
 //! `||` union, `->` / `<-` crosslink navigation, `~` / `~~` the navop
 //! star over every edge touching a node, path patterns
-//! (`(...)` groups with subpath alternation and `+`/`*`/`{m,n}`
+//! (`(...)` groups with subpath alternation and `+`/`*`/`{m;n}`
 //! quantifiers — expansion under the adapter's
 //! [quantifier bound](AstAdapter::quantifier_bound) and
 //! [frontier bound](AstAdapter::frontier_bound)), and the register
@@ -48,6 +48,7 @@ pub mod rich;
 mod stdlib;
 mod syntax;
 pub use graph::reflect::QueryArbor;
+pub use syntax::dotquai::{QuaiBlock, quai_blocks};
 pub use syntax::expand::Form;
 pub use value::QUARQ_TEXT_FIELD;
 mod thread;
@@ -57,6 +58,11 @@ pub use graph::complete;
 pub use graph::edges::GraphDeclaration;
 pub use graph::host::{QueryResult, Traced, resolved_provenance};
 pub use graph::identity::{canonical_identity, canonical_identity_at_open, is_url, name_path};
+pub use graph::mount_string::{
+    MountString, format_word, read_mount_string, read_mount_string_with, requoted_target,
+    split_mount_strings, target_and_options, unquoted_target,
+};
+pub use graph::mounting;
 pub use graph::run::{Run, inherited};
 pub use graph::tabula::{Scientific, table_node_records, table_rows_of};
 pub use graph::{
@@ -64,7 +70,9 @@ pub use graph::{
 };
 #[cfg(feature = "kaiv")]
 pub use pipeline::kaiv_out;
-pub use pipeline::{PrettyMode, SessionMemory, SessionStore, session_memory};
+pub use pipeline::{
+    HostNames, PrettyMode, SessionMemory, SessionStore, next_arbor, session_memory,
+};
 pub use pipeline::{env, library};
 pub use quarb_time::{calendar, calnames, datenames, durnames, regional};
 /// The temporal fragment (the `quarb-time` crate, at its old paths).
@@ -93,6 +101,26 @@ pub use graph::adapter::{
 
 pub use pipeline::env::{EnvKind, Environment};
 pub use pipeline::library::CommandLibrary;
+
+/// Run `f` with the units `units` declares as the run's own (a model
+/// laid over a bare root: `qc --model rack.model '3U + 2in'`). A run
+/// over an arbor installs its adapter's units itself; the
+/// calculator's run has no adapter, knows the built-in units, and is
+/// given a model's by this. Nothing else of the adapter reaches it:
+/// the run and its refusals stay the calculator's own.
+pub fn with_units_of<R>(units: &impl AstAdapter, f: impl FnOnce() -> R) -> R {
+    value::ambient::with_unit_scale(&|e| units.unit_scale(e), f)
+}
+
+/// The graph library's commands, by name (`pagerank`, `betweenness`,
+/// …): what a model's `graph` statement may declare as a measure.
+pub fn graph_measures() -> Vec<&'static str> {
+    graph::library::GRAPH
+        .commands()
+        .iter()
+        .map(|s| s.name)
+        .collect()
+}
 pub use syntax::parser::{Defs, parse_scope_path, parse_value_expr};
 /// The invocation instant, pinned once by the tool layer (`qua
 /// --now`, or the clock read once at startup) and read by
@@ -1103,6 +1131,115 @@ pub fn kept_prefix(query: &str) -> Option<usize> {
     let tokens = lexer::lex(query).ok()?;
     let parsed = parser::parse(&tokens).ok()?;
     graph::correlate::prefix_limit(&parsed)
+}
+
+/// Whether a bare path step spells `name`: whether `/NAME` reads
+/// as one child step by that literal name, and still does with a
+/// step after it. Asked of the lexer and the parser themselves, so
+/// the answer cannot drift from the language: `data`, `a.b`, `x-y`,
+/// `v1.2.3`, `2026-12-01` and `日本` are spelled bare; a name with a
+/// space, a slash, a bracket or a colon is not, nor one a step
+/// reads as something else (`a*b` a glob, `a--b` an edge, `5_km` a
+/// quantity, `..` the parent, `_` and `-` alone). What a bare step
+/// cannot spell a quoted one can (`/"my data"/…`).
+///
+/// A mount's name is held to it (the user's ruling of 2026-12-01:
+/// a mount point is a name, and one a bare step spells).
+pub fn bare_step_spells(name: &str) -> bool {
+    use syntax::ast::{Axis, Matcher, PathElem};
+    // the characters no bare name holds, before the parser is asked:
+    // white space would let a second word through as trailing input
+    // of another reading, and an empty name is no step
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '/') {
+        return false;
+    }
+    let reads_as_the_name = |text: &str, steps: usize| -> bool {
+        let Ok(tokens) = lexer::lex(text) else {
+            return false;
+        };
+        let Ok(query) = parser::parse(&tokens) else {
+            return false;
+        };
+        if !query.correlations.is_empty() || !query.pipeline.is_empty() {
+            return false;
+        }
+        let [branch] = query.branches.as_slice() else {
+            return false;
+        };
+        if branch.projection.is_some() || branch.steps.len() != steps {
+            return false;
+        }
+        match &branch.steps[0] {
+            PathElem::Step(step) => {
+                matches!(step.axis, Axis::Child)
+                    && matches!(&step.matcher, Matcher::Name(n) if n == name)
+                    && step.labels.is_empty()
+                    && step.traits.is_empty()
+                    && step.predicates.is_empty()
+            }
+            _ => false,
+        }
+    };
+    reads_as_the_name(&format!("/{name}"), 1) && reads_as_the_name(&format!("/{name}/x"), 2)
+}
+
+/// The refusal of a source mounted under a name the root holds
+/// already (NAME_TAKEN): two sources of one command line, or one of
+/// them and a model's mount (`from_model`). `written` is the mount
+/// string refused, `earlier` the one that holds the name. One
+/// sentence for every host that mounts a list at once, in the words
+/// of a model's own refusal of a container so named. (It read "input
+/// … mounts as …, colliding with an earlier input of the same name;
+/// give one an explicit alias", under no code: an input and an alias
+/// are no words of a mount.) A session's line is another matter: a
+/// mount under a name that stands there takes that mount's place.
+pub fn mount_name_taken(written: &str, name: &str, earlier: &str, from_model: bool) -> QuarbError {
+    let whose = if from_model {
+        "the model's mount"
+    } else {
+        "the source"
+    };
+    QuarbError::told(
+        diagnostic::NAME_TAKEN,
+        "mount",
+        format!(
+            "mount '{written}': the root holds '{name}' already, {whose} '{earlier}'; two \
+             sources do not share a name: mount one under another, 'NAME=TARGET'"
+        ),
+    )
+}
+
+/// The refusal of a command line's `NAME=TARGET` whose NAME is
+/// written in a plain name's characters (letters, digits, `_`, `-`)
+/// and is yet one no bare path step spells: `a--b=f.csv` (a step
+/// reads `a--b` as an edge), `5_km=f.csv` (a quantity), `_=f.csv`.
+/// A mount's name is held to what a bare step spells wherever it is
+/// written (the user's ruling of 2026-12-01, on a model's `mount`
+/// statement; the command line's form by the same rule): the source
+/// mounted, and `/a--b/…` never reached it. `None` for any other
+/// argument: a path, a target under a name that is spelled. A host
+/// asks for an argument that names no file that exists (a real file
+/// called `a--b=x.json` is a path).
+pub fn refused_mount_name(arg: &str) -> Option<QuarbError> {
+    let (name, target) = arg.split_once('=')?;
+    if name.is_empty()
+        || target.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+        || bare_step_spells(name)
+    {
+        return None;
+    }
+    Some(QuarbError::told(
+        diagnostic::MOUNT_NAME,
+        "mount",
+        format!(
+            "mount '{name}': no bare path step spells '{name}' (a step reads that text as \
+             something else); name the source in letters, digits and '-', '_' \
+             ('data={target}', read as '/data/…'): '{arg}'"
+        ),
+    ))
 }
 
 /// Parse `query` (expanding defs) and render it back to canonical

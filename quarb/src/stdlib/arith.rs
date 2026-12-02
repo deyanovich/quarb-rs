@@ -688,6 +688,25 @@ pub(crate) fn reads_as_an_operand(v: &Value, scale: UnitScale) -> bool {
     v.numeric_reading().is_some() || shaped_text(v, scale).is_some()
 }
 
+/// The letters of a text that is a number glued to letters which
+/// name no unit the run knows: `U` of `3U`, `abc` of `12abc`. Such a
+/// literal is a text, arithmetic reads nothing from it, and the run
+/// says so (UNKNOWN_UNIT, a warning; the user's rulings of
+/// 2026-12-01). `None` for a text arithmetic reads (a number, a
+/// quantity of a unit the run knows, an instant, a span) and for a
+/// text of any other shape.
+pub(crate) fn unknown_unit_of<'a>(text: &'a str, scale: UnitScale) -> Option<&'a str> {
+    if reads_as_an_operand(&Value::Str(text.to_string()), scale) {
+        return None;
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let end = unsigned.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+    let (number, letters) = unsigned.split_at(end);
+    let lettered = letters.chars().next().is_some_and(char::is_alphabetic)
+        && !letters.contains(char::is_whitespace);
+    (number.contains(|c: char| c.is_ascii_digit()) && lettered).then_some(letters)
+}
+
 /// What a text writes beside an arithmetic operator, where it is no
 /// number: the instant of ISO text, the quantity of unit text (so a
 /// one-component span, `2h`, keeps its written unit), the span of

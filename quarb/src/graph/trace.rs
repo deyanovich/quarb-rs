@@ -616,13 +616,14 @@ impl<'a, A: AstAdapter> Tracer<'a, A> {
             });
         }
         loop {
-            if let Some(max) = g.quant.max
-                && iter as usize >= max
-            {
-                break;
-            }
-            if iter as usize >= bound {
-                break;
+            // a written ceiling is the walk's own limit, above the
+            // bound as below it; the bound limits the open forms (the
+            // walk's rule, `Braces::resolve`: a trace cut at the
+            // bound would disagree with the answer)
+            match g.quant.max {
+                Some(max) if iter as usize >= max => break,
+                None if iter as usize >= bound => break,
+                _ => {}
             }
             // The next depth, per driver, in context order.
             let mut any = false;

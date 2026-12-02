@@ -180,14 +180,16 @@ fn a_push_still_moving_at_the_bound_is_the_bounds_refusal() {
         assert_eq!(
             err,
             "error QUANTIFIER_BOUND (the loop): refused: the push is still moving at the \
-             quantifier bound (32): 32 rounds ran and the last still changed the capsae; raise \
-             --quantifier-bound, or give the loop a ceiling '{1;n}' to stop there. Give a bound: \
-             qua man QUANTIFIER_BOUND",
+             quantifier bound (32): 32 rounds ran and the last still changed the capsae; give \
+             the loop a ceiling, '{1;n}', to stop there (a written ceiling stands above the \
+             bound), or raise --quantifier-bound. Give a bound: qua man QUANTIFIER_BOUND",
             "{q}"
         );
     }
-    // a ceiling within the bound, as the page's remedy has it
+    // a ceiling within the bound, as the page's remedy has it, and
+    // one above it: a written ceiling stands (ruling 2026-11-28)
     assert_eq!(quiet(&d, &["= 1 | .x | .x($.x + 1){1;20} | $.x"]), "21");
+    assert_eq!(quiet(&d, &["= 1 | .x | .x($.x + 1){1;700} | $.x"]), "701");
 }
 
 /// The books of the review's scratch file.
@@ -643,7 +645,9 @@ fn a_macros_recall_of_the_callers_regula_reads_it() {
 /// before anything runs, as an alias that is not mounted is. (It was
 /// refused when its command was reached: `| u:touch(f) |
 /// u:nosuchprogram` left the file behind, and the refusal had two
-/// heads, "refused: not yet supported: …".)
+/// heads, "refused: not yet supported: …". It then said "not yet
+/// supported" of a program that is not there; since the ruling of
+/// 2026-12-01 it is a refusal, under REFUSED.)
 #[test]
 fn a_program_the_mount_lacks_is_refused_before_the_run() {
     if !Path::new("/usr/bin/touch").exists() {
@@ -660,8 +664,8 @@ fn a_program_the_mount_lacks_is_refused_before_the_run() {
     assert!(!ran, "{out}");
     assert_eq!(
         err,
-        "error UNSUPPORTED (query): not yet supported: environment 'u' has no command \
-         'nosuchprogram' (exec:/usr/bin)"
+        "error REFUSED (query): refused: environment 'u' has no command 'nosuchprogram' \
+         (exec:/usr/bin)"
     );
     assert!(!d.join("ran.flag").exists(), "the command before it ran");
     // the program that is there runs

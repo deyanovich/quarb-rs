@@ -90,7 +90,7 @@ impl Session {
     }
 
     /// Swap the executor under a running session — an in-session
-    /// remount (`:mount`). History and the fragment table stay: `&N`
+    /// remount (a mount line). History and the fragment table stay: `&N`
     /// re-runs against the new source set.
     pub fn set_executor(&mut self, executor: Box<dyn Executor>) {
         self.executor = executor;
@@ -492,6 +492,32 @@ pub fn retired_suffix(n: usize) -> String {
     format!("'&{n}#' is retired: the stored result of line {n} is '&{n}='")
 }
 
+/// `remount` and `unmount NAME …`, each a line or a cell of its own.
+/// `remount` takes no operand in 0.76 (every source is read again),
+/// and one given is refused by name; `unmount` takes the names of the
+/// mounts that leave.
+fn remount_word(text: &str) -> Option<Read> {
+    let line = text.strip_suffix(';').unwrap_or(text).trim_end();
+    if let Some(rest) = line.strip_prefix("unmount")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return Some(Read::Unmount(
+            rest.split_whitespace().map(String::from).collect(),
+        ));
+    }
+    let rest = line.strip_prefix("remount")?;
+    if rest.is_empty() {
+        return Some(Read::Remount);
+    }
+    rest.starts_with(char::is_whitespace).then(|| {
+        Read::Refused(format!(
+            "'remount' reads every source again and takes no operand: '{}' was given; to read \
+             one source under other options, 'mount NAME=?options'",
+            rest.trim()
+        ))
+    })
+}
+
 /// What hands the session a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reader {
@@ -521,16 +547,21 @@ pub enum Read {
     /// `man WORD`, `version`: the page, or the manual's refusal of a
     /// word it does not have. No query: it takes no ordinal.
     Manual(std::result::Result<String, String>),
-    /// `mount NAME: ?options`: the sources read again under options,
-    /// as the statements of a model cell (`mount NAME: ?…;`, one a
-    /// line). The host has the sources.
-    Remount(String),
-    /// A mount line that names a target. A line re-reads a mounted
-    /// source and adds none; the host says how one is added.
-    MountTarget,
-    /// A model cell of a file: its text (the re-reads alone, as
-    /// [`Read::Remount`] has them, where the cell holds nothing
-    /// else).
+    /// A mount line, the mount statement as a session's line (the
+    /// user's rulings of 2026-12-01): `mount lib=shelf.json`, `mount
+    /// lib=?null=NA`, several mount strings, a `;` after it or none.
+    /// The host has the sources and applies it under the session's
+    /// rules ([`crate::mounting`]); a line the model's parser does
+    /// not read (the colon statement of 0.75) is the host's to
+    /// refuse, in the parser's words.
+    Mount(String),
+    /// `remount`: every source read again as it was mounted, target
+    /// and options. The host has the sources.
+    Remount,
+    /// `unmount NAME …`: the named mounts leave the session
+    /// ([`crate::mounting::unmount_from`]). The host has the sources.
+    Unmount(Vec<String>),
+    /// A model cell of a file: its text.
     Model(String),
     /// Refused before anything runs, in the session's own sentence.
     Refused(String),
@@ -543,31 +574,6 @@ pub enum Read {
     /// before the tail, a live reference as its `&N` and the tail.
     /// `fresh`: against the source read again.
     Query { text: String, fresh: bool },
-}
-
-/// A line or a cell that re-reads mounted sources under options, as
-/// a model cell the parser reads: `mount NAME: ?options`, the name
-/// left out where one source is mounted (`mount: ?null=NA`), a
-/// closing `;` or none. `None` for any other text: a query, or a
-/// model cell whose mounts name targets.
-pub fn remount_cell(text: &str) -> Option<String> {
-    let mut out = String::new();
-    for stmt in text.split(';') {
-        let stmt = stmt.trim();
-        if stmt.is_empty() {
-            continue;
-        }
-        let rest = stmt.strip_prefix("mount")?;
-        if !rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
-            return None;
-        }
-        let (name, target) = rest.split_once(':')?;
-        if !target.trim().starts_with('?') {
-            return None;
-        }
-        out.push_str(&format!("mount {}: {};\n", name.trim(), target.trim()));
-    }
-    (!out.is_empty()).then_some(out)
 }
 
 /// The line a history reference `&N` with `suffix` names where it
@@ -678,16 +684,14 @@ impl Session {
         let resolved;
         let text = match reader {
             Reader::Line => {
-                // `mount NAME: ?options`, and a mount line that is
-                // none
-                if let Some(cell) = remount_cell(text) {
-                    return Read::Remount(cell);
+                // the mount statement as a line, and `remount`
+                if text.strip_prefix("mount").is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':')
+                }) {
+                    return Read::Mount(text.to_string());
                 }
-                if text
-                    .strip_prefix("mount")
-                    .is_some_and(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == ':'))
-                {
-                    return Read::MountTarget;
+                if let Some(read) = remount_word(text) {
+                    return read;
                 }
                 // `&_`, `&-N`: the label they name, before anything
                 // else reads the line (a failed line takes no label,
@@ -726,11 +730,12 @@ impl Session {
                 if defs_alone {
                     return Read::Definitions(text.to_string());
                 }
-                // a model cell, or the re-read of the one source
-                // (the bare `mount:` is no keyword of the model's)
-                let re_read = remount_cell(text);
-                if (quarb_model::STATEMENTS.contains(&first) && !defines) || re_read.is_some() {
-                    return Read::Model(re_read.unwrap_or_else(|| text.to_string()));
+                if let Some(read) = remount_word(text) {
+                    return read;
+                }
+                // a model cell
+                if quarb_model::STATEMENTS.contains(&first) && !defines {
+                    return Read::Model(text.to_string());
                 }
                 text
             }

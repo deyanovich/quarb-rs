@@ -297,7 +297,7 @@ fn a_route_over_a_zero_weight_edge() {
     std::fs::write(dir.join("edges.csv"), "a,b,km\nA,B,0\nB,C,5\n").unwrap();
     std::fs::write(
         dir.join("z.model"),
-        "mount nodes: nodes.csv;\nmount edges: edges.csv;\n\
+        "mount nodes=nodes.csv;\nmount edges=edges.csv;\n\
          ref /edges/row::a --> /nodes/row[::id = $];\n\
          ref /edges/row::b --> /nodes/row[::id = $];\n\
          edge /edges/row: ::a -- ::b as e weights(::km<_km>);\n",

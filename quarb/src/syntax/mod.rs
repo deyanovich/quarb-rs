@@ -4,6 +4,7 @@
 //! literals it builds.
 pub mod ast;
 pub mod construct;
+pub mod dotquai;
 pub mod expand;
 pub mod highlight;
 pub mod lexer;

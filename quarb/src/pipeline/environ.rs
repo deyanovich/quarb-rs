@@ -280,7 +280,9 @@ fn lib_agg_command<H: Host>(
         }
     };
     let seed = seed_capsa(&caps, host);
-    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
+    let scope = seed
+        .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
+        .of_group();
     let ((operands, options), o) = capture(|| lib_values(call, host, &seed.ext, trace, scope));
     let mut origins = o;
     for c in &caps {
@@ -486,7 +488,9 @@ pub(crate) fn env_agg_command<H: Host>(
         return Vec::new();
     };
     let seed = seed_capsa(&caps, host);
-    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
+    let scope = seed
+        .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
+        .of_group();
     let ((operands, options), o) = capture(|| words(call, host, &seed.ext, trace, scope));
     let argv = Environment::argv(&operands, &options);
     let mut origins = o;

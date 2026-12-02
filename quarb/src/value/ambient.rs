@@ -318,6 +318,16 @@ pub(crate) struct Ambient {
     /// from another node (a union of two tables, a repetition's last
     /// round). By the step and the way.
     pub(crate) label_other_way: Vec<((usize, u8), Diagnostic)>,
+    /// The references each bare wildcard step passed over as
+    /// consumed by an edge declaration: told at the run's end where
+    /// the step walked no edge in the whole run
+    /// ([`Ambient::wild_hits`]).
+    pub(crate) wild_passed: Vec<WildPassed>,
+    /// The bare wildcard steps that walked an edge, each by its
+    /// place in the query; the last one kept beside the set, a step
+    /// being taken from node after node.
+    pub(crate) wild_hits: std::collections::HashSet<usize>,
+    pub(crate) last_wild_hit: usize,
     /// How deep the run stands in a flag predicate (`[::name]`,
     /// `[!::name]`): a name a surface lacks is the answer there, and
     /// a mistake only when nothing asked has it.
@@ -1216,6 +1226,109 @@ impl UnlikeDimensions {
     }
 }
 
+/// The references one bare wildcard step passed over (spec: Model
+/// Files, Edge rows: a bare wildcard skips the references an edge
+/// declaration consumed, and a label named still walks them). Where
+/// the step walked no edge at all nothing said why,
+/// `/flights/*->*` under `edge /flights/*: ::origin -- ::dest`
+/// (REFERENCES_SKIPPED; the user's ruling of 2026-11-29, relayed by
+/// lang: "Queue it for 0.76").
+pub(crate) struct WildPassed {
+    /// The step, by its place in the query.
+    step: usize,
+    /// The step as the query writes it, and its arrow.
+    written: String,
+    arrow: &'static str,
+    /// How many references, over every node the step was taken from.
+    count: usize,
+    /// Their labels, in the order met.
+    labels: Vec<String>,
+    /// The container of the rows that hold them, the first met.
+    container: String,
+}
+
+impl WildPassed {
+    fn warning(&self) -> Diagnostic {
+        let WildPassed {
+            written,
+            arrow,
+            count,
+            labels,
+            container,
+            ..
+        } = self;
+        let named: Vec<String> = labels.iter().map(|l| format!("'{arrow}{l}'")).collect();
+        let named = match named.split_last() {
+            Some((last, rest)) if !rest.is_empty() => {
+                format!("{} or {last}", rest.join(", "))
+            }
+            _ => named.concat(),
+        };
+        // (the sentence is lang's, in the spec's words: "an edge
+        // declaration consumes the references it is built on … only
+        // the bare wildcard skips it")
+        let (references, skips) = match count {
+            1 => ("1 reference".to_string(), "is consumed … skips it"),
+            n => (format!("{n} references"), "are consumed … skips them"),
+        };
+        let skips = skips.replace('…', "by an edge declaration, and the bare wildcard");
+        Diagnostic::warning(
+            crate::diagnostic::REFERENCES_SKIPPED,
+            written,
+            format!(
+                "the wildcard '{arrow}*' walked no edge: {references} from {container} \
+                 {skips}; name the reference, {named}"
+            ),
+        )
+    }
+}
+
+/// A bare wildcard step walked an edge: the step by its place. One
+/// comparison where the step is taken from node after node.
+pub(crate) fn wildcard_hit(step: usize) {
+    with_ambient(|a| {
+        if a.last_wild_hit != step {
+            a.last_wild_hit = step;
+            a.wild_hits.insert(step);
+        }
+    });
+}
+
+/// A bare wildcard step walked no edge from a node and passed over
+/// the references labelled `labels`, consumed by an edge
+/// declaration: kept for the run's end ([`Ambient::wild_passed`]).
+pub(crate) fn wildcard_passed(
+    step: usize,
+    arrow: &'static str,
+    labels: &[String],
+    written: impl FnOnce() -> String,
+    container: impl FnOnce() -> String,
+) {
+    with_ambient(|a| {
+        let at = match a.wild_passed.iter().position(|w| w.step == step) {
+            Some(at) => at,
+            None => {
+                a.wild_passed.push(WildPassed {
+                    step,
+                    written: written(),
+                    arrow,
+                    count: 0,
+                    labels: Vec::new(),
+                    container: container(),
+                });
+                a.wild_passed.len() - 1
+            }
+        };
+        let w = &mut a.wild_passed[at];
+        w.count += labels.len();
+        for l in labels {
+            if !w.labels.contains(l) {
+                w.labels.push(l.clone());
+            }
+        }
+    });
+}
+
 /// The lists one reducer or association skipped beside the values
 /// it takes (LISTS_SKIPPED, ruling 2026-11-22): `@(1; 2)`, `3` and `4`
 /// after `@| sum` answer 7, the list being no number.
@@ -1714,6 +1827,15 @@ impl Drop for AmbientGuard {
                     done.diagnostics.push(line);
                 }
             }
+            // a bare wildcard step that passed references over and
+            // walked no edge in the whole run
+            let passed: Vec<Diagnostic> = done
+                .wild_passed
+                .iter()
+                .filter(|w| !done.wild_hits.contains(&w.step))
+                .map(WildPassed::warning)
+                .collect();
+            done.diagnostics.extend(passed);
             // the verdict of the flag predicates: a name nothing
             // asked has is told of, container by container; one that
             // something has was the question the test put
@@ -2122,23 +2244,6 @@ pub fn refuse_omitted() {
 /// run's outcome. An error goes through [`record_refusal_coded`].
 pub fn record_diagnostic(d: Diagnostic) {
     with_ambient(|a| a.diagnostics.push(d));
-}
-
-/// Raise a warning that is told once however many times its command
-/// runs (a command inside parentheses runs once a thread): a
-/// diagnostic of the same code and the same message is already
-/// there. The message names the command as written, so two commands
-/// are two messages.
-pub(crate) fn record_diagnostic_once(d: Diagnostic) {
-    with_ambient(|a| {
-        if !a
-            .diagnostics
-            .iter()
-            .any(|k| k.code == d.code && k.message == d.message)
-        {
-            a.diagnostics.push(d);
-        }
-    });
 }
 
 /// Mark the run of commands started next as standing on a cell of a
@@ -2812,4 +2917,34 @@ pub(crate) fn refusal_pending() -> bool {
 /// the accompanying result as void.
 pub fn take_refusal() -> Option<String> {
     take_refusal_diagnostic().map(|d| d.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wildcard_s_skipped_references_are_counted_in_the_sentence() {
+        let passed = |count: usize, labels: &[&str]| WildPassed {
+            step: 1,
+            written: "<-*".to_string(),
+            arrow: "<-",
+            count,
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            container: "/flights".to_string(),
+        };
+        let one = passed(1, &["origin"]).warning();
+        assert_eq!(one.code, crate::diagnostic::REFERENCES_SKIPPED);
+        assert_eq!(
+            one.message,
+            "the wildcard '<-*' walked no edge: 1 reference from /flights is consumed by an edge \
+             declaration, and the bare wildcard skips it; name the reference, '<-origin'"
+        );
+        assert_eq!(
+            passed(7, &["dest", "origin", "via"]).warning().message,
+            "the wildcard '<-*' walked no edge: 7 references from /flights are consumed by an \
+             edge declaration, and the bare wildcard skips them; name the reference, '<-dest', \
+             '<-origin' or '<-via'"
+        );
+    }
 }

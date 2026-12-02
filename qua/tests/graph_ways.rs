@@ -23,7 +23,7 @@ fn road(tag: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("r.model"),
-        "mount nodes: nodes.csv;\nmount edges: edges.csv;\n\
+        "mount nodes=nodes.csv;\nmount edges=edges.csv;\n\
          ref /edges/row::a --> /nodes/row[::id = $];\n\
          ref /edges/row::b --> /nodes/row[::id = $];\n\
          edge /edges/row: ::a -- ::b as e weights(::km<_km>; ::h<_h>);\n",

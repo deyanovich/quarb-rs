@@ -582,6 +582,15 @@ impl<A: AstAdapter> Host for A {
         let mut before: Vec<usize> = vec![0];
         // (a run of commands handed one thread counts from its place)
         let first = crate::pipeline::ordinal_base();
+        // the threads that take the path's first step are the
+        // context's: their count, as its snapshot answers it
+        // (`$NTHREADS` in that step's condition)
+        let among = Some(match peers {
+            Some(peers) => peers
+                .counted()
+                .map_or(crate::pipeline::Count::Handed, crate::pipeline::Count::Of),
+            None => crate::pipeline::Count::of_context(caps.len()),
+        });
         for (k, c) in caps.iter().enumerate() {
             // The thread's own pockets; an unset anchor yields
             // nothing, like every anchor miss. `(@)` re-seeds
@@ -614,7 +623,7 @@ impl<A: AstAdapter> Host for A {
                             &c.register,
                             false,
                             c.ext.trail.clone(),
-                            crate::graph::steps::StepOrdinals::Across(&mut before),
+                            crate::graph::steps::StepOrdinals::Across(&mut before, among),
                         )
                     });
                 for (ext, register) in walked {
@@ -644,7 +653,7 @@ impl<A: AstAdapter> Host for A {
                         },
                         register,
                         topic,
-                        members: Vec::new(),
+                        members: crate::thread::Members::None,
                         captures: c.captures.clone(),
                         named: c.named.clone(),
                         ext: GraphExt {
@@ -1232,7 +1241,14 @@ impl Host for Calc {
         false
     }
     fn scale_of(&self, expr: &str) -> Option<(f64, String)> {
-        crate::value::quantity::scale_expr(expr)
+        // The units a model gave the run first (`qc --model`,
+        // installed by [`with_units_of`](crate::with_units_of)), as a
+        // run over an arbor reads them; the built-in ones otherwise.
+        // (It read the built-in table alone, so a unit the parser
+        // knew from the model was unknown to the run: `3_U + 2_in`
+        // answered the sum in metres under the name `U`.)
+        crate::value::ambient::unit_scale(expr)
+            .unwrap_or_else(|| crate::value::quantity::scale_expr(expr))
     }
     fn property_of(&self, _: &(), _: &str) -> Option<Value> {
         None

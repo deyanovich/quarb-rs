@@ -8,7 +8,7 @@
 //! the whole fleet behind it; this is its counterpart for a host
 //! that fetched the bytes itself, so that one notebook reads the
 //! same in both (ruling 2026-11-12: a mount line's options reach
-//! the browser's adapters as written; a `mount NAME: ?options`
+//! the browser's adapters as written; a `mount NAME=?options`
 //! line re-reads a source under them).
 
 use crate::doc::{Doc, Dyn};

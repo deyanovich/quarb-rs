@@ -5,7 +5,7 @@ re-exports every name listed below.
 """
 
 import os
-from typing import Any
+from typing import Any, Callable
 
 __version__: str
 
@@ -43,6 +43,18 @@ class Document:
     def nodes(self, query: str) -> list[str]:
         """A node result's pointers/locators; a value result
         raises ``TypeError``."""
+
+    def set_names(self, lookup: Callable[[str], Any] | None = None) -> None:
+        """The notebook's variables for the document's queries:
+        ``lookup(name)`` answers a variable's value and raises
+        ``KeyError`` where there is none. A query reads one as
+        ``$,name`` wherever the session memory holds no value under
+        the name. ``None`` takes the notebook away."""
+
+    def mount_namespace(self, alias: str, module: str) -> None:
+        """Mount the module registered as ``module`` in
+        ``sys.modules`` as an environment: its functions are the
+        commands ``| ALIAS:name``."""
 
 def loads(text: str, format: str) -> Document:
     """Parse ``text`` as ``format`` (``json``, ``yaml``, ``toml``,

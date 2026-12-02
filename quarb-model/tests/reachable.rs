@@ -6,11 +6,11 @@ use quarb_model::parse_model;
 #[test]
 fn refs_rels_and_trees_close_over_the_named_roots() {
     let model = parse_model(
-        "mount a: a.json;\n\
-         mount b: b.json;\n\
-         mount c: c.json;\n\
-         mount d: d.json;\n\
-         mount e: e.json;\n\
+        "mount a=a.json;\n\
+         mount b=b.json;\n\
+         mount c=c.json;\n\
+         mount d=d.json;\n\
+         mount e=e.json;\n\
          ref /a/*::k --> /b/items;\n\
          ref /b/items/*::k --> /c/rows;\n\
          rel /e/* -> /d/*[::x = $$0::x];\n\

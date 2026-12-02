@@ -508,7 +508,7 @@ fn a_projector_over_a_column_the_table_lacks_is_refused() {
 #[test]
 fn a_model_mounted_csv_keeps_the_file_order_too() {
     let d = fixture();
-    let model = format!("mount t: {};\n", d.join("order.csv").display());
+    let model = format!("mount t={};\n", d.join("order.csv").display());
     std::fs::write(d.join("m.model"), model).unwrap();
     let direct = ok(&d, &["/row @| # | header", "order.csv"]);
     assert_eq!(

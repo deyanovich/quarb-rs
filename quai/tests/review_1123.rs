@@ -101,7 +101,7 @@ fn a_models_definitions_stay_beside_a_definitions_files() {
 }
 
 /// A remount keeps the session's memory: a fresh one was made for
-/// every rebuilt executor, so `mount: ?null=NA` lost what the session
+/// every rebuilt executor, so `mount ?null=NA` lost what the session
 /// had pushed with `| ,name`.
 #[test]
 fn a_remount_keeps_what_the_session_pushed() {
@@ -109,11 +109,19 @@ fn a_remount_keeps_what_the_session_pushed() {
     let (said, err, _) = quai(
         &d,
         &["works.json"],
-        "= 5 | ,x\nmount: ?null=NA\n= $,x\n:quit\n",
+        "= 5 | ,x\nmount ?null=NA\n= $,x\n:quit\n",
     );
-    // (the push itself prints no line, ruling 2026-11-24: the one
-    // line is the read after the remount)
-    assert_eq!(said, ["5"], "{err}");
+    // (the push itself prints no line, ruling 2026-11-24; the mount
+    // line says where the sources stand, as every mount line does,
+    // and the read after it answers)
+    assert_eq!(
+        said,
+        [
+            "mounted: / (an apex mount: the one source is the root)",
+            "5"
+        ],
+        "{err}"
+    );
 }
 
 /// The REPL prints a cell under the session's `pretty` setting, as
@@ -233,22 +241,30 @@ fn a_model_cell_is_checked_where_it_is_applied() {
 
 /// In the REPL a word the manual does not know is an error, told on
 /// the error stream with its word (it went to the output with none),
-/// and a mount line that names a target is told what the line is for
-/// (it went to the parser: "expected a navigation operator before
-/// 'mount'").
+/// and a mount line that names a target is the mount statement (the
+/// user's rulings of 2026-12-01; it went to the parser, "expected a
+/// navigation operator before 'mount'", and then was told that the
+/// line only reads a source again).
 #[test]
-fn the_repl_tells_a_manual_miss_and_a_mount_with_a_target() {
+fn the_repl_tells_a_manual_miss_and_takes_a_mount_with_a_target() {
     let d = scratch("repl-lines");
     let (said, err, _) = quai(
         &d,
         &["works.json"],
-        "man nosuch\nmount lib: works.json\n/works/* @| count\n",
+        "man nosuch
+mount lib=works.json
+/lib/works/* @| count
+",
     );
-    assert_eq!(said, ["4"], "{err}");
-    assert!(err.contains("error: no command 'nosuch'"), "{err}");
     assert!(
-        err.contains("error: a mount line re-reads a mounted source under options"),
-        "{err}"
+        said.contains(&"mounted: /lib".to_string()),
+        "{said:?}\n{err}"
     );
+    assert_eq!(
+        said.last().map(String::as_str),
+        Some("4"),
+        "{said:?}\n{err}"
+    );
+    assert!(err.contains("error: no command 'nosuch'"), "{err}");
     assert!(!err.contains("navigation operator"), "{err}");
 }

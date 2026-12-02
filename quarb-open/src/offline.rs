@@ -183,7 +183,7 @@ fn after<'a>(target: &'a str, prefix: &str) -> &'a str {
 
 /// The value of a target's `endpoint=` option.
 fn endpoint(target: &str) -> Option<&str> {
-    let (_, query) = target.split_once('?')?;
+    let (_, query) = crate::target_options(target)?;
     // the option's value is a URL, and may carry a `#` of its own
     // only in a fragment after it
     query

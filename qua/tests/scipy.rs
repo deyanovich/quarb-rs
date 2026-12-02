@@ -11,6 +11,20 @@ use quarb::library::CommandLibrary;
 use quarb::{QueryResult, Value};
 use std::sync::Arc;
 
+/// One test at a time. Python refuses two threads that import modules
+/// which import each other ("deadlock detected by _ModuleLock"), and
+/// the scientific packages' submodules do; a test binary runs its
+/// tests on threads of one process, each importing as it goes. (The
+/// 0.76 candidate's gate went red on it once: scikit-learn's
+/// `metrics._dist_metrics`, two tests importing at the same moment.)
+static PYTHON: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn python() -> std::sync::MutexGuard<'static, ()> {
+    PYTHON
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
@@ -50,6 +64,7 @@ fn installed() -> bool {
 
 #[test]
 fn the_synopsis_is_checked_before_the_run() {
+    let _one_at_a_time = python();
     let e = refuse("/rows/* | ::mean @| sp:ttest(--tail=1)");
     assert!(
         e.contains("'sp:ttest' has no option '--tail'") && e.contains("--popmean="),
@@ -68,6 +83,7 @@ fn the_synopsis_is_checked_before_the_run() {
 
 #[test]
 fn a_stream_of_one_list_is_the_sample() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -80,6 +96,7 @@ fn a_stream_of_one_list_is_the_sample() {
 
 #[test]
 fn omit_drops_the_holes_pairwise() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -95,6 +112,7 @@ fn omit_drops_the_holes_pairwise() {
 
 #[test]
 fn the_requirement_is_refused_by_name_where_it_is_missing() {
+    let _one_at_a_time = python();
     if installed() {
         return;
     }
@@ -107,6 +125,7 @@ fn the_requirement_is_refused_by_name_where_it_is_missing() {
 
 #[test]
 fn a_sample_per_label_and_one_result_shape() {
+    let _one_at_a_time = python();
     if !installed() {
         eprintln!("scipy not importable; skipping");
         return;
@@ -134,6 +153,7 @@ fn a_sample_per_label_and_one_result_shape() {
 
 #[test]
 fn a_hole_is_refused_by_name() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -147,6 +167,7 @@ fn a_hole_is_refused_by_name() {
 
 #[test]
 fn rows_cluster_and_pairs_read_by_position() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -175,6 +196,7 @@ fn rows_cluster_and_pairs_read_by_position() {
 /// missing module does, so the test holds where they are installed.
 #[test]
 fn a_bare_python_is_told_the_librarys_own_package() {
+    let _one_at_a_time = python();
     let dir = std::env::temp_dir().join(format!("quarb-sp-bare-{}", std::process::id()));
     for m in ["numpy", "scipy"] {
         std::fs::create_dir_all(dir.join(m)).unwrap();
@@ -224,6 +246,7 @@ fn man(word: &str) -> (String, bool) {
 /// of 2026-11-26, A33.)
 #[test]
 fn the_library_and_its_commands_have_a_manual_page() {
+    let _one_at_a_time = python();
     // the library: its requirement, the commands it declares, and
     // what else answers under its prefix (no package is imported)
     let (page, ok) = man("sp");
@@ -289,6 +312,7 @@ fn the_library_and_its_commands_have_a_manual_page() {
 /// counted from zero: "item 2 (None)" for the third).
 #[test]
 fn a_null_in_the_stream_is_named_by_its_ordinal() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }

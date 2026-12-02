@@ -170,6 +170,12 @@ fn go<A: AstAdapter>(
 ) -> Result<Ran, quarb::Diagnostic> {
     let run = quarb::Run {
         now: Some((secs, nanos)),
+        // the playground mounts no environment
+        environment_pointer: Some(
+            "the playground mounts no environment: run the query with qua or quai, where \
+             '{alias}=exec:DIR' or '{alias}=shell:' mounts one"
+                .to_string(),
+        ),
         ..Default::default()
     };
     // `| copy` comes off the end: the host copies the lines it

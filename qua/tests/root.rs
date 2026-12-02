@@ -21,7 +21,7 @@ fn fixture(tag: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("rooted.model"),
-        "mount j: j.json?root=/a;\nmount whole: j.json;\n",
+        "mount j=j.json?root=/a;\nmount whole=j.json;\n",
     )
     .unwrap();
     dir

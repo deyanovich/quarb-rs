@@ -4076,7 +4076,19 @@ impl Value {
     /// keep their shape as a list of records. The flatness is read
     /// off the raw rows: `Table::new` would coerce the lists to text.
     pub fn table_or_records(header: Option<Vec<String>>, rows: Vec<Vec<Value>>) -> Value {
-        let raw = Table::assemble(header, rows, Vec::new(), 0, None);
+        Value::indexed_table_or_records(header, rows, 0)
+    }
+
+    /// [`Value::table_or_records`] of rows whose first `index` columns
+    /// are the labels of the rows: a frame's own index, which arrives
+    /// as the table's (the user's ruling of 2026-12-02). Rows that
+    /// keep their shape as records have no index to keep.
+    pub fn indexed_table_or_records(
+        header: Option<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+        index: usize,
+    ) -> Value {
+        let raw = Table::assemble(header, rows, Vec::new(), index, None);
         if raw.is_flat() {
             Value::table(
                 raw.retyped()
@@ -5095,6 +5107,19 @@ fn keyed_text(v: &Value) -> String {
         text.push_str(&format!("\u{0}{id:020}"));
     }
     text
+}
+
+impl Value {
+    /// The first node reference the value holds, at any depth of
+    /// lists and records.
+    pub fn first_node(&self) -> Option<&NodeRef> {
+        match self {
+            Value::Node(n) => Some(n),
+            Value::List(items) => items.iter().find_map(Value::first_node),
+            Value::Record(fields) => fields.iter().find_map(|(_, f)| f.first_node()),
+            _ => None,
+        }
+    }
 }
 
 /// The nodes of the references `v` holds, at any depth of lists and

@@ -358,7 +358,8 @@ codes! {
     /// A query text the lexer or the parser could not read.
     SYNTAX,
     /// An open walk or loop that reached the quantifier bound with
-    /// rounds still to take, or an explicit count beyond it.
+    /// rounds still to take, an open one whose minimum is above it,
+    /// or a written ceiling beyond the most one may ask.
     QUANTIFIER_BOUND,
     /// An exact walk whose expansion paths in flight exceeded the
     /// frontier bound.
@@ -371,13 +372,6 @@ codes! {
     /// answers for, on the left of `??` or in an interpolation with
     /// a default, is not refused.
     UNBOUND_REGULA,
-    /// Warning: `@| shift(n)` (the user's ruling of 2026-11-25): the
-    /// windowed push with a single offset, `| .name@[-n]($_)`,
-    /// replaces it. The command answers as before through 0.75 and
-    /// leaves in 0.76; one message per command, naming the push.
-    /// (`WINDOW_DEPRECATED` told the same of `@| window`, which was
-    /// retired in 0.75; the code left with the command.)
-    SHIFT_DEPRECATED,
     /// Debug: the walk engine's account of one round.
     WALK,
     /// Lone values of a kind a numeric command does not take (text with
@@ -451,6 +445,12 @@ codes! {
     /// showing the first. Where nothing is taken the command is
     /// refused instead.
     LISTS_SKIPPED,
+    /// Warning: a bare wildcard link step (`->*`, `<-*`, `--*`)
+    /// walked no edge in the whole run and passed over references an
+    /// edge declaration consumed (spec: Edge rows; the user's ruling
+    /// of 2026-11-29); one warning per step, counting them and naming
+    /// the labels a step still walks them by.
+    REFERENCES_SKIPPED,
     /// Warning: inside a parenthesized pipeline a command of the
     /// aggregation pipe was handed one thread whose topic is a list
     /// (ruling 2026-11-22: "yes inside parentheses"). It reads the
@@ -801,6 +801,63 @@ codes! {
     NAME_NOT_TRANSLATED,
     /// SQL: an aggregate.
     AGGREGATE_NOT_TRANSLATED,
+    /// The model's family (the user's rulings of 2026-12-01: one
+    /// word a reason a model is refused for, where every refusal of
+    /// a model printed as a plain `Error:` with no code).
+    /// A statement of a model not in the form its grammar gives it
+    /// (quarb-model).
+    MODEL_SYNTAX,
+    /// A name, or a file of declarations, a model gives twice
+    /// (quarb-model).
+    DECLARED_TWICE,
+    /// A name a model declares that something else bears already:
+    /// a notation, a built-in unit, the arbor's own trait
+    /// (quarb-model).
+    NAME_TAKEN,
+    /// A `use` statement that names a model still being read
+    /// (quarb-model).
+    USE_CYCLE,
+    /// A statement that names what the model declares only later
+    /// (quarb-model).
+    DECLARED_LATER,
+    /// A tree's path or a reference's target that names nothing
+    /// (quarb-model).
+    UNKNOWN_TARGET,
+    /// A unit a model types a property or a weight in and nothing
+    /// declares (quarb-model).
+    UNKNOWN_UNIT,
+    /// A graph declaration that names no measure (quarb-model).
+    UNKNOWN_MEASURE,
+    /// An edge whose field no reference declares (quarb-model).
+    EDGE_WITHOUT_REF,
+    /// A weight with no dimension, or two weights of one
+    /// (quarb-model).
+    WEIGHT_DIMENSION,
+    /// A weight potential that is neither an instant nor a quantity
+    /// (quarb-model).
+    NOT_A_POTENTIAL,
+    /// A label by a property that is no text (quarb-model).
+    LABEL_NOT_TEXT,
+    /// A mount's name that a bare path step cannot spell
+    /// (quarb-model; a mount string's `NAME=`).
+    MOUNT_NAME,
+    /// An apex mount, a source with no name, that has another
+    /// mount or source beside it where the set is read: in a model
+    /// a source has a name, or it is the apex and stands alone (the
+    /// user's rulings of 2026-12-01).
+    APEX_NOT_ALONE,
+    /// Warning: a mount in a session over an apex mount, which
+    /// leaves the session (the hosts).
+    APEX_DROPPED,
+    /// Warning: a mount in a session under a name that stands,
+    /// which takes that mount's place (the hosts).
+    MOUNT_REPLACED,
+    /// Info: a line of a session changed its sources, and the sources
+    /// that stay were read again (the hosts).
+    SOURCES_REMOUNTED,
+    /// Warning: a path's first step names no mounted source, under
+    /// named mounts.
+    UNKNOWN_SOURCE,
 }
 
 /// The one wording of [`OMITTED`], error and warning, naming no

@@ -62,6 +62,9 @@ pub struct QuarbError {
 struct DiagInfo {
     code: Option<String>,
     site: Option<String>,
+    /// The message stands with no banner before it
+    /// ([`QuarbError::told`]).
+    bare: bool,
 }
 
 impl QuarbError {
@@ -130,7 +133,13 @@ impl QuarbError {
         QuarbError::new(Kind::Parse, message.into())
     }
 
-    /// A construct the engine does not implement yet.
+    /// A construct the engine does not implement yet (the tracer's
+    /// limits). A refusal that promises nothing is
+    /// [`refused`](Self::refused): an environment that is not
+    /// mounted, a command a library lacks, an option a function
+    /// does not take were raised here and printed "not yet
+    /// supported" of what never will be (the user's ruling of
+    /// 2026-12-01, J1).
     pub fn unsupported(message: impl Into<String>) -> QuarbError {
         QuarbError::new(Kind::Unsupported, message.into())
     }
@@ -144,6 +153,26 @@ impl QuarbError {
     /// A refusal.
     pub fn refused(message: impl Into<String>) -> QuarbError {
         QuarbError::new(Kind::Refused, message.into())
+    }
+
+    /// A refusal under a code of its own, raised for `site`, whose
+    /// message stands as it is: no banner (`refused:`) goes before
+    /// it, the code saying what kind of refusal it is. What a layer
+    /// above the engine hands over with its own family of codes (a
+    /// model's refusals: `error DECLARED_TWICE (mount): mount 'x'
+    /// is already declared`).
+    pub fn told(
+        code: impl Into<String>,
+        site: impl Into<String>,
+        message: impl Into<String>,
+    ) -> QuarbError {
+        let mut e = QuarbError::new(Kind::Refused, message.into());
+        e.diag = Some(Box::new(DiagInfo {
+            code: Some(code.into()),
+            site: Some(site.into()),
+            bare: true,
+        }));
+        e
     }
 
     /// With the way out, printed right after the message.
@@ -207,7 +236,11 @@ impl QuarbError {
 
 impl fmt::Display for QuarbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.kind.banner(), self.message)?;
+        if self.diag.as_ref().is_some_and(|d| d.bare) {
+            f.write_str(&self.message)?;
+        } else {
+            write!(f, "{}: {}", self.kind.banner(), self.message)?;
+        }
         if let Some(hint) = &self.hint {
             write!(f, "{hint}")?;
         }

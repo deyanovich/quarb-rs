@@ -16,6 +16,17 @@ use std::sync::OnceLock;
 const GLUE: &str = r#"
 import math
 
+class Table(list):
+    """A table as an answer hands it to Python: its rows, a record (a
+    dict) each, or a list each where the table has no header. It is
+    a list and compares as one; beside its rows it knows the table's
+    `columns` (the header, None without one) and `index`, how many
+    of the leading columns are the table's index (0 on a plain
+    table)."""
+    __module__ = "quarb"
+    columns = None
+    index = 0
+
 def _mod(o):
     return type(o).__module__.split(".")[0]
 
@@ -87,11 +98,24 @@ def _rows(o):
         return [_plain(v) for v in o]
     raise TypeError(f"{_kind(o)} has no row reading")
 
+def _labels(index):
+    """An index of a frame as the leading columns of its table: the
+    names of its levels (pandas' own for a level with none, `index`
+    for the one level and `level_N` among several) and each row's
+    labels, a list."""
+    if index.nlevels == 1:
+        name = str(index.name) if index.name is not None else "index"
+        return [name], [[i] for i in index.tolist()]
+    names = [str(n) if n is not None else f"level_{k}" for k, n in enumerate(index.names)]
+    return names, [list(i) for i in index.tolist()]
+
 def _table(o):
     """A DataFrame or a 2-d ndarray as a table (header and rows, a
     null None), a 1-d ndarray or a Series on a RangeIndex as a sample
-    (one column, no header), None for anything else. A RangeIndex is left out; another index
-    is the first column, by its name or `index`."""
+    (one column, no header), None for anything else. A RangeIndex is
+    left out; another index is the table's index, `index` says of how
+    many leading columns: one by its name or `index`, or one for each
+    level of a MultiIndex."""
     m, t = _mod(o), type(o).__name__
     def cell(v):
         # null is the one missing value: None, NaT and pd.NA come back
@@ -116,19 +140,21 @@ def _table(o):
         import pandas as pd
         cols = [str(c) for c in o.columns]
         rows = [[cell(v) for v in r] for r in o.itertuples(index=False, name=None)]
-        if not isinstance(o.index, pd.RangeIndex):
-            name = str(o.index.name) if o.index.name is not None else "index"
-            cols = [name] + cols
-            rows = [[cell(i)] + r for i, r in zip(o.index.tolist(), rows)]
-        return {"header": cols, "rows": rows}
+        if isinstance(o.index, pd.RangeIndex):
+            return {"header": cols, "rows": rows}
+        names, labels = _labels(o.index)
+        return {"header": names + cols,
+                "rows": [[cell(i) for i in l] + r for l, r in zip(labels, rows)],
+                "index": len(names)}
     if m == "pandas" and t == "Series":
         import pandas as pd
         if isinstance(o.index, pd.RangeIndex):
             return {"header": None, "rows": [[cell(v)] for v in o.tolist()]}
         name = str(o.name) if o.name is not None else "value"
-        iname = str(o.index.name) if o.index.name is not None else "index"
-        return {"header": [iname, name],
-                "rows": [[cell(i), cell(v)] for i, v in zip(o.index.tolist(), o.tolist())]}
+        names, labels = _labels(o.index)
+        return {"header": names + [name],
+                "rows": [[cell(i) for i in l] + [cell(v)] for l, v in zip(labels, o.tolist())],
+                "index": len(names)}
     if m == "numpy" and hasattr(o, "ndim"):
         if o.ndim == 2:
             return {"header": None, "rows": [[cell(v) for v in r] for r in o.tolist()]}
@@ -235,6 +261,12 @@ pub(crate) fn register(py: Python<'_>) -> PyResult<()> {
     module(py).map(|_| ())
 }
 
+/// The class a table answer is handed to Python as: a list of its
+/// rows that knows the table's columns and its index (`quarb.Table`).
+pub fn table_class<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+    module(py)?.getattr("Table")
+}
+
 /// Whether a Python object is plain data for the engine (converted
 /// as it crosses) or a library value (kept as it is): the builtins
 /// and the standard containers convert, numpy scalars convert by
@@ -320,7 +352,14 @@ impl Foreign for PyForeign {
 
 /// A frame or an array out of the library as the engine's own
 /// table, a one-dimensional one as a list; `None` for an object of
-/// another kind (kept as a library value).
+/// another kind (kept as a library value). A frame's own index
+/// arrives as the table's index, a MultiIndex as a composite index
+/// by its levels (the user's rulings of 2026-12-02, "AS5: yes" and
+/// "AS12: (b), this round"): wherever the frame comes from, a
+/// notebook's variable, a function's answer or a library's
+/// (`pd:describe`, `pd:groupby.mean`). The labels are then the keys
+/// the table is looked up by (`t[[label]]`) and of its column
+/// reading.
 pub(crate) fn as_table(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
     let py = obj.py();
     let m = module(py)?;
@@ -346,8 +385,13 @@ pub(crate) fn as_table(obj: &Bound<'_, PyAny>) -> PyResult<Option<Value>> {
             rows.push(row);
         }
     }
+    // a frame's own index is the table's: that many leading columns
+    let index: usize = match d.get_item("index")? {
+        Some(n) => n.extract()?,
+        None => 0,
+    };
     // The engine's one rule for an implicit table: flat, it is the
     // table; a frame whose cells hold structures (an object column
     // of lists) keeps its shape as a list of records.
-    Ok(Some(Value::table_or_records(header, rows)))
+    Ok(Some(Value::indexed_table_or_records(header, rows, index)))
 }

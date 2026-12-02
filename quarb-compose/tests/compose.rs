@@ -451,3 +451,124 @@ fn graft_command_takes_the_property_readings() {
         "{e}"
     );
 }
+
+/// A table of a thousand rows that counts how often its listing is
+/// asked: root 0, the table `t` 1, the rows 2..=1001 (named by their
+/// number from one), and a childless leaf `empty` 1002. It prices a
+/// child step from its catalog and reads a prefix by key, as a
+/// relational source does.
+struct CountedTable {
+    listed: std::cell::Cell<usize>,
+}
+
+impl quarb::AstAdapter for CountedTable {
+    fn root(&self) -> quarb::NodeId {
+        quarb::NodeId(0)
+    }
+    fn children(&self, node: quarb::NodeId) -> Vec<quarb::NodeId> {
+        match node.0 {
+            0 => vec![quarb::NodeId(1), quarb::NodeId(1002)],
+            1 => {
+                self.listed.set(self.listed.get() + 1);
+                (2..=1001).map(quarb::NodeId).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+    fn name(&self, node: quarb::NodeId) -> Option<String> {
+        match node.0 {
+            0 => None,
+            1 => Some("t".to_string()),
+            1002 => Some("empty".to_string()),
+            n => Some((n - 1).to_string()),
+        }
+    }
+    fn parent(&self, node: quarb::NodeId) -> Option<quarb::NodeId> {
+        match node.0 {
+            0 => None,
+            1 | 1002 => Some(quarb::NodeId(0)),
+            _ => Some(quarb::NodeId(1)),
+        }
+    }
+    fn children_named(&self, node: quarb::NodeId, name: &str) -> Vec<quarb::NodeId> {
+        match (node.0, name) {
+            (0, "t") => vec![quarb::NodeId(1)],
+            (0, "empty") => vec![quarb::NodeId(1002)],
+            (1, row) => row
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=1000).contains(n))
+                .map(|n| vec![quarb::NodeId(n + 1)])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+    fn select(&self, from: quarb::NodeId, plan: &quarb::StepPlan<'_>) -> Option<quarb::Selection> {
+        // the prefix of the table's rows, read by key
+        if from.0 == 1
+            && plan.axis == quarb::PlanAxis::Child
+            && plan.name.is_none()
+            && plan.conjuncts.is_empty()
+        {
+            let k = plan.limit? as u64;
+            return Some(quarb::Selection {
+                nodes: (2..2 + k.min(1000))
+                    .map(|n| (quarb::NodeId(n), 1))
+                    .collect(),
+                applied: Vec::new(),
+            });
+        }
+        quarb::adapter::select_by_hooks(self, from, plan)
+    }
+    fn estimate(&self, scope: &[&str], _plan: &quarb::StepPlan<'_>) -> Option<quarb::Estimate> {
+        let nodes = match scope {
+            ["t"] => (1000, 1000),
+            _ => (0, 2),
+        };
+        Some(quarb::Estimate {
+            nodes,
+            bytes: None,
+            requests: None,
+            latency: quarb::Latency::Local,
+            confidence: quarb::Confidence::Exact,
+        })
+    }
+}
+
+#[test]
+fn a_plan_does_not_list_a_table_to_learn_it_has_rows() {
+    // The composed view prices a child step from a scope by the
+    // outer adapter's estimate, unless the scope names a childless
+    // leaf, which a child step would read into as a graft (the bound
+    // above is then open). To learn that a table is no such leaf its
+    // whole listing was asked: a plan over a database read the table
+    // it was pricing. It asks for one child, which the source reads
+    // by key.
+    let composed = ComposeAdapter::new(CountedTable {
+        listed: std::cell::Cell::new(0),
+    });
+    let child = |name: Option<&'static str>| quarb::StepPlan {
+        axis: quarb::PlanAxis::Child,
+        name,
+        conjuncts: Vec::new(),
+        traits: Vec::new(),
+        limit: None,
+        cap: quarb::Cap::NONE,
+        order: None,
+    };
+    use quarb::AstAdapter;
+    // a row by its name and every row: the table's own estimate
+    // stands, and the listing was not asked
+    for plan in [child(Some("7")), child(None)] {
+        let e = composed.estimate(&["t"], &plan).unwrap();
+        assert_eq!(e.nodes, (1000, 1000));
+        assert_eq!(e.confidence, quarb::Confidence::Exact);
+    }
+    assert_eq!(composed.outer().listed.get(), 0, "the table was listed");
+    // a childless leaf is still found so, by its (empty) listing:
+    // the adapter says nothing of it under a limit, and a child step
+    // from it may read into a graft, so the bound above is open
+    let e = composed.estimate(&["empty"], &child(None)).unwrap();
+    assert_eq!(e.nodes.1, u64::MAX);
+    assert_eq!(e.confidence, quarb::Confidence::Bound);
+}

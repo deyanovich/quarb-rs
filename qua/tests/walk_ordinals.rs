@@ -311,3 +311,46 @@ fn a_nested_groups_guard_reads_the_walk_that_entered() {
     assert_eq!(through(2), [r#"@("D"; "C")"#]);
     assert!(through(3).is_empty());
 }
+
+/// The counts in a group (the user's ruling of 2026-12-02): a group
+/// is an element of the path, so `$NTHREADS` in it is the number of
+/// threads taking it, as `$THREAD` is the thread that entered. The
+/// walks of a repetition are numbered as they are taken, and their
+/// count is not at hand while they are: `$nthreads` is refused there
+/// when the query is parsed.
+#[test]
+fn a_group_is_counted_by_the_threads_that_take_it() {
+    let d = fixture("counts");
+    let from_two = r#"/nodes/*[::name = "A" || ::name = "D"]"#;
+    // two threads enter: the walks of the second
+    assert_eq!(
+        lines(
+            &d,
+            "plain.model",
+            &format!("{from_two}(->*[$THREAD = $NTHREADS]){{1;1}}::name")
+        ),
+        ["E", "F"]
+    );
+    // one thread enters, whatever the repetition
+    assert_eq!(
+        lines(
+            &d,
+            "plain.model",
+            &format!("{FROM_A}(->* .t($NTHREADS)){{1;2}} | $.t")
+        ),
+        ["1", "1", "1", "1"]
+    );
+    for body in ["->*[$nthreads = 1]", "->* .t($nthreads)"] {
+        let (success, out, err) = qua(&d, "plain.model", &format!("{FROM_A}({body}){{1;3}}::name"));
+        assert!(!success, "{body} answered: {out}");
+        assert!(
+            err.starts_with(
+                "error SYNTAX (query): parse error: '$nthreads' counts the threads a subcontext \
+                 has in flight; in a repeated group of a path '$thread' numbers the walks of a \
+                 repetition as they are taken, and their count is not at hand until the \
+                 repetition is whole"
+            ),
+            "{body}: {err}"
+        );
+    }
+}

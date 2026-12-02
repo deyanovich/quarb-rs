@@ -85,32 +85,67 @@ def _routine(a):
     return inspect.isroutine(a) or (type(a).__module__ == "numpy" and type(a).__name__ == "ufunc")
 
 # A library command is pure (spec: Command Libraries): a reflected
-# name that reads or writes outside the query is withheld, by its
-# module (the packages' I/O trees), its name, or a parameter that
-# takes a file, a buffer or a connection.
+# name that reads or writes outside the query, runs a program or
+# executes a text as code is withheld, by its module (the packages'
+# I/O trees, their test and build tools), its name, a parameter that
+# takes a file, a buffer or a connection, or an option that names a
+# place on the disk or a module to load.
+#
+# The lists are a guard, not a proof: they name what an audit of the
+# four packages found (2026-12-02: `np:testing.measure` executed its
+# operand as Python, `np:f2py.run_main` read and wrote files; both
+# were reachable from a query). A name of a package's own (one that
+# opens with an underscore) is withheld whatever it is.
 _IO_MODULES = {
     "io", "_io", "npyio", "_npyio_impl", "_datasource", "memmap", "_memmap",
     "datasets", "_datasets", "externals", "pickle", "_pickle", "pytables",
     "clipboard", "sql", "parsers", "excel", "json", "formats", "feather_format",
     "parquet", "orc", "stata", "sas", "spss", "xml", "html", "gbq",
+    # the packages' tools: tests (they execute texts, run programs,
+    # build extensions), builders, foreign-function loaders, plots,
+    # version and compatibility helpers
+    "testing", "_testing", "tests", "conftest", "f2py", "distutils", "ctypeslib",
+    "_pyinstaller", "_configtool", "compat", "plotting", "misc", "util",
+    "discovery", "estimator_checks", "callback", "_precompute", "_build_utils",
 }
 _IO_NAMES = ("read_", "load", "save", "fetch", "dump", "open", "tofile", "fromfile",
-             "memmap", "to_clipboard", "to_sql", "to_gbq")
+             "memmap", "to_clipboard", "to_sql", "to_gbq", "export_graphviz")
+# Names that execute a text as code, run a program or the package's
+# own tests, print to the terminal or draw: withheld by the whole
+# name.
+_CODE_NAMES = {
+    "exec", "compile", "test", "measure", "runstring", "rundocs", "run_main", "main",
+    "show_versions", "show_config", "info", "source", "lookfor", "add_newdoc",
+    "LowLevelCallable", "plot", "hist", "boxplot", "plot_tree",
+}
+# pandas evaluates the text of these as an expression (a tree's
+# `query` is a search and stays).
+_PANDAS_CODE_NAMES = {"eval", "query"}
 _IO_PARAMS = {
     "path", "path_or_buf", "path_or_buffer", "filepath_or_buffer", "file", "fname",
     "filename", "file_name", "fid", "buf", "excel_writer", "con", "url", "io",
-    "data_home", "destination_table",
+    "data_home", "destination_table", "fp", "out_file", "fileobj", "handle",
+    "stream",
 }
+# Options that reach outside where a value is given them: a
+# directory an estimator caches in, a module a plot loads; and
+# `input`, which makes a text vectorizer read its documents as file
+# names.
+_IO_OPTIONS = {"memory", "cachedir", "cache_dir", "backend"}
 
 class Withheld(AttributeError):
     pass
 
 def _withheld(a, name):
     """Why `a` (reached as `name`) is withheld, or None."""
+    if name.startswith("_"):
+        return "a name of the package's own, which opens with an underscore"
     mod = a.__name__ if inspect.ismodule(a) else (getattr(a, "__module__", None) or "")
     if any(p in _IO_MODULES for p in mod.split(".")[1:]):
         return f"its module {mod}"
-    if name.startswith(_IO_NAMES):
+    if name.startswith(_IO_NAMES) or name in _CODE_NAMES:
+        return "its name"
+    if name in _PANDAS_CODE_NAMES and mod.split(".")[0] == "pandas":
         return "its name"
     if _routine(a) or inspect.isclass(a):
         ps, _ = _params(a, False)
@@ -123,6 +158,20 @@ def _withhold(a, name, path, root):
     if why is not None:
         qual = f"{root}.{path}" if not path.startswith(root) else path
         raise Withheld(f"'{path}' is withheld: {qual} reads or writes outside the query ({why}); a library command is pure, a file is a mount")
+
+def _guard(a, pos, kw, path):
+    """Refuse a call whose operands or options, as the callee binds
+    them, reach outside the query ([`_IO_OPTIONS`], a vectorizer's
+    `input`)."""
+    try:
+        bound = inspect.signature(a).bind_partial(*pos, **kw).arguments
+    except (TypeError, ValueError):
+        bound = dict(kw)
+    for k, v in bound.items():
+        out = (k in _IO_OPTIONS and v is not None) or (k == "input" and v in ("filename", "file"))
+        if out:
+            shown = f"{k}={v}" if isinstance(v, str) else k
+            raise Withheld(f"'{path}' with '{shown}' is withheld: it reads or writes outside the query; a library command is pure, a file is a mount")
 
 def _params(f, drop_self):
     try:
@@ -471,6 +520,17 @@ def _required(s, named=()):
 
 _plans = {}
 
+def _bound(root, path):
+    """The object a dotted name is bound to now, or None where it
+    leads nowhere: what a plan of a live namespace holds for."""
+    cur = importlib.import_module(root)
+    try:
+        for n in path.split("."):
+            cur = getattr(cur, n)
+    except AttributeError:
+        return None
+    return cur
+
 def _first_positional(s):
     if not s.params:
         return None
@@ -482,12 +542,18 @@ def _takes_data(s):
     first = _first_positional(s)
     return s.params is None or (first is not None and first.name in _DATA_NAMES)
 
-def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, pure=True):
+def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, pure=True, live=False):
     with contextlib.redirect_stdout(sys.stderr):
         key = (root, tuple(classes), path, pure)
-        if key not in _plans:
-            _plans[key] = _plan(root, classes, path, dynamic, pure)
-        start, segs = _plans[key]
+        # A plan is kept with the object the name was bound to. In a
+        # live namespace (a notebook's) a cell may bind the name
+        # again: the plan of the function that was would call that
+        # one, with the new one's operands.
+        bound = _bound(root, path) if live else None
+        kept = _plans.get(key)
+        if kept is None or kept[2] is not bound:
+            kept = _plans[key] = (*_plan(root, classes, path, dynamic, pure), bound)
+        start, segs = kept[0], kept[1]
         # Every operand keeps the kind its expression yields and a list
         # is read as the input is (the table rule): a list of records
         # a matrix or frame, numeric readings a vector, a library
@@ -568,12 +634,16 @@ def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, 
             elif s.kind == "class" and instance is not None and s is calls[0]:
                 cur = instance
             elif s.kind in ("class", "function", "method") or (s.kind == "unknown" and callable(a)):
+                if pure:
+                    _guard(a, pos[id(s)], kw[id(s)], path)
                 cur = a(*pos[id(s)], **kw[id(s)])
             elif pos[id(s)] or kw[id(s)]:
                 # An attribute given arguments: a callable instance
                 # (`stats.norm(0; 1)` freezes a distribution).
                 if not callable(a):
                     raise TypeError(f"{path}: '{s.name}' is an attribute and takes no arguments")
+                if pure:
+                    _guard(a, pos[id(s)], kw[id(s)], path)
                 cur = a(*pos[id(s)], **kw[id(s)])
             else:
                 cur = a
@@ -602,7 +672,20 @@ pub struct Reflective {
     /// withheld: a library is pure; a mounted module is an
     /// environment and keeps them.
     pure: bool,
-    cache: OnceLock<Mutex<HashMap<String, &'static Synopsis>>>,
+    /// Whether the names may be bound again while the process runs
+    /// (a notebook's namespace, where a cell defines a function a
+    /// second time): a synopsis then holds for the object it was
+    /// read from, and a name bound to another object is read again.
+    live: bool,
+    cache: OnceLock<Mutex<HashMap<String, Kept>>>,
+}
+
+/// A synopsis as it is kept: with the object it was read from where
+/// the names are live. The object is held, so its identity cannot
+/// pass to another while the entry stands.
+struct Kept {
+    of: Option<Py<PyAny>>,
+    synopsis: &'static Synopsis,
 }
 
 fn leak(s: String) -> &'static str {
@@ -623,6 +706,7 @@ impl Reflective {
             dynamic,
             first_slot: false,
             pure: true,
+            live: false,
             cache: OnceLock::new(),
         }
     }
@@ -639,8 +723,42 @@ impl Reflective {
             dynamic: false,
             first_slot: true,
             pure: false,
+            live: false,
             cache: OnceLock::new(),
         }
+    }
+
+    /// The reflection of a namespace that is still being written (a
+    /// notebook's, registered as a module under `root`): a module's
+    /// reading, with every name looked at again where it is bound
+    /// to another object than the one its synopsis was read from.
+    pub const fn namespace(root: &'static str) -> Reflective {
+        Reflective {
+            root,
+            classes: &[],
+            construct: "none",
+            dynamic: false,
+            first_slot: true,
+            pure: false,
+            live: true,
+            cache: OnceLock::new(),
+        }
+    }
+
+    /// The object a dotted name is bound to now, where the names
+    /// are live; `None` elsewhere, and where the name leads nowhere
+    /// (the synopsis's own reading then says what is missing).
+    fn bound(&self, name: &str) -> Option<Py<PyAny>> {
+        if !self.live {
+            return None;
+        }
+        Python::attach(|py| {
+            let mut cur = py.import(self.root).ok()?.into_any();
+            for part in name.split('.') {
+                cur = cur.getattr(part).ok()?;
+            }
+            Some(cur.unbind())
+        })
     }
 
     /// The package's name, for messages.
@@ -648,13 +766,29 @@ impl Reflective {
         self.root
     }
 
+    /// Whether the names may be bound again while the process runs
+    /// ([`Reflective::namespace`]).
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
     /// The synopsis of a dotted name, read from the package once
-    /// and kept for the process; `Err` is the refusal when the
-    /// package has no such name (its nearest names included).
+    /// and kept for the process (in a live namespace: kept while
+    /// the name is bound to the object it was read from); `Err` is
+    /// the refusal when the package has no such name (its nearest
+    /// names included).
     pub fn resolve(&self, name: &str) -> Result<&'static Synopsis, String> {
         let cache = self.cache.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(s) = cache.lock().expect("synopsis cache").get(name) {
-            return Ok(s);
+        let of = self.bound(name);
+        if let Some(kept) = cache.lock().expect("synopsis cache").get(name) {
+            let same = match (&kept.of, &of) {
+                (Some(was), Some(now)) => was.as_ptr() == now.as_ptr(),
+                (None, None) => !self.live,
+                _ => false,
+            };
+            if same {
+                return Ok(kept.synopsis);
+            }
         }
         let syn = Python::attach(|py| -> Result<Synopsis, String> {
             let m = PY.module(py).map_err(|e| e.to_string())?;
@@ -745,11 +879,15 @@ impl Reflective {
                 }),
             })
         })?;
+        // (A live name bound again leaves its earlier synopsis
+        // behind, as every synopsis is left for the process: a few
+        // hundred bytes for each time a cell defines a function
+        // anew.)
         let syn: &'static Synopsis = Box::leak(Box::new(syn));
         cache
             .lock()
             .expect("synopsis cache")
-            .insert(name.to_string(), syn);
+            .insert(name.to_string(), Kept { of, synopsis: syn });
         Ok(syn)
     }
 
@@ -777,6 +915,7 @@ impl Reflective {
                     kwargs,
                     input_at,
                     self.pure,
+                    self.live,
                 ))
                 .map_err(failed)?;
             let value = crate::py_to_value(&out).map_err(failed)?;

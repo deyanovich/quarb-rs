@@ -32,7 +32,7 @@ pub(crate) fn eval_bare<H: Host>(
             register: outer.map(|s| s.register.to_vec()).unwrap_or_default(),
             topic: None,
             prov: Prov::default(),
-            members: Vec::new(),
+            members: crate::thread::Members::None,
             captures: outer.map(|s| s.captures.to_vec()).unwrap_or_default(),
             named: outer.map(|s| s.named.to_vec()).unwrap_or_default(),
             ext: host.root_ext(),

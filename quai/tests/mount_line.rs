@@ -1,4 +1,4 @@
-//! The mount line (ruling 2026-11-12): `mount NAME: ?options`
+//! The mount line (ruling 2026-11-12): `mount NAME=?options`
 //! re-reads a source already mounted under the options a mount
 //! writes after `?`. A line of the session, and a model cell of a
 //! notebook, in every host; the browser's session, which cannot
@@ -50,19 +50,19 @@ fn a_notebook_cell_re_reads_a_source_under_options() {
     let d = dir("nb");
     std::fs::write(
         d.join("nb.quai"),
-        "    mount grain: grain.csv;\n\n    /grain/row | ::tons\n\n    mount grain: ?null=NA&decimal=comma;\n\n    \
-         /grain/row | ::tons\n\n    mount: ?;\n\n    /grain/row[1] | ::tons\n\n    mount grain: ?nulls=NA;\n\n    \
-         /grain/row[1] | ::tons\n\n    mount wheat: ?null=NA;\n",
+        "    mount grain=grain.csv;\n\n    /grain/row | ::tons\n\n    mount grain=?null=NA&decimal=comma;\n\n    \
+         /grain/row | ::tons\n\n    mount ?;\n\n    /grain/row[1] | ::tons\n\n    mount grain=?nulls=NA;\n\n    \
+         /grain/row[1] | ::tons\n\n    mount wheat=?null=NA;\n",
     )
     .unwrap();
     let (out, err) = quai(&d, &["--run", "nb.quai"], "");
-    let want = "&1  mount grain: grain.csv;\n\n\
+    let want = "&1  mount grain=grain.csv;\n\n\
                 &2  /grain/row | ::tons\n    NA\n    1,5\n\n\
-                &3  mount grain: ?null=NA&decimal=comma;\n\n\
+                &3  mount grain=?null=NA&decimal=comma;\n\n\
                 &4  /grain/row | ::tons\n    null\n    1.5\n\n\
-                &5  mount: ?;\n\n\
+                &5  mount ?;\n\n\
                 &6  /grain/row[1] | ::tons\n    NA\n\n\
-                &7  mount grain: ?nulls=NA;\n";
+                &7  mount grain=?nulls=NA;\n";
     assert!(out.starts_with(want), "{out}\n{err}");
     // the refused re-read names what the source takes, and the
     // source is as it was; a name that mounts nothing is told
@@ -72,14 +72,14 @@ fn a_notebook_cell_re_reads_a_source_under_options() {
         "{out}"
     );
     assert!(
-        out.contains("&9  mount wheat: ?null=NA;\n    error: no source is mounted as 'wheat'; the sources: grain"),
+        out.contains("&9  mount wheat=?null=NA;\n    error: no source is mounted as 'wheat'; the sources: grain"),
         "{out}"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A mount name is an identifier, and an identifier admits a dot:
-/// a notebook's `mount ports.json: …` and a `--model` file's are
+/// a notebook's `mount ports.json=…` and a `--model` file's are
 /// mounted under the name as written, as the browser's session
 /// mounts them. They were read back by the command line's narrower
 /// `NAME=TARGET` rule and taken for a file name.
@@ -88,21 +88,21 @@ fn a_stated_mount_keeps_a_name_with_a_dot() {
     let d = dir("dotted");
     std::fs::write(
         d.join("nb.quai"),
-        "    mount ports.json: ports.json;\n    mount grain-2.0: grain.csv;\n\n    /ports.json/n::\n\n    \
-         /grain-2.0/row[1]::port\n\n    mount ports.json: ?;\n\n    /* | :name\n",
+        "    mount ports.json=ports.json;\n    mount grain-2.0=grain.csv;\n\n    /ports.json/n::\n\n    \
+         /grain-2.0/row[1]::port\n\n    mount ports.json=?;\n\n    /* | :name\n",
     )
     .unwrap();
     let (out, err) = quai(&d, &["--run", "nb.quai"], "");
-    let want = "&1  mount ports.json: ports.json;\n    mount grain-2.0: grain.csv;\n\n\
+    let want = "&1  mount ports.json=ports.json;\n    mount grain-2.0=grain.csv;\n\n\
                 &2  /ports.json/n::\n    2\n\n\
                 &3  /grain-2.0/row[1]::port\n    Piraeus\n\n\
-                &4  mount ports.json: ?;\n\n\
+                &4  mount ports.json=?;\n\n\
                 &5  /* | :name\n    ports.json\n    grain-2.0\n";
     assert!(out.starts_with(want), "{out}\n{err}");
     // the same statements in a model file
     std::fs::write(
         d.join("ports.model"),
-        "mount ports.json: ports.json;\nmount grain-2.0: grain.csv;\n",
+        "mount ports.json=ports.json;\nmount grain-2.0=grain.csv;\n",
     )
     .unwrap();
     let (out, err) = quai(
@@ -123,10 +123,10 @@ fn a_stated_mount_keeps_a_name_with_a_dot() {
 fn a_line_of_the_session_re_reads_a_source() {
     let d = dir("line");
     let lines = "/row | ::tons\n\
-                 mount: ?null=NA&decimal=comma\n\
+                 mount ?null=NA&decimal=comma\n\
                  /row | ::tons\n\
                  &1\n\
-                 mount grain: ?nulls=NA\n\
+                 mount grain=?nulls=NA\n\
                  /row @| count\n\
                  :history\n";
     let (out, err) = quai(&d, &["grain.csv"], lines);
@@ -143,15 +143,349 @@ fn a_line_of_the_session_re_reads_a_source() {
     let (out, err) = quai(
         &d,
         &["grain.csv", "ports.json"],
-        "mount: ?null=NA\nmount grain: ?null=NA\n/grain/row[1] | ::tons\n",
+        "mount ?null=NA\nmount grain=?null=NA\n/grain/row[1] | ::tons\n",
     );
     assert!(
         err.contains(
-            "name the source to re-read, 'mount NAME: ?null=NA'; the sources: grain, ports"
+            "name the source to re-read, 'mount NAME=?null=NA'; the sources: grain, ports"
         ),
         "{err}"
     );
     assert!(out.contains("null"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A mount line says where the sources stand. A source
+/// alone with no name is the root, an apex mount (the line said
+/// "mounted: /grain" of it, a path that answers nothing there); a
+/// source mounted under a written name is a named mount even alone.
+#[test]
+fn a_mount_says_where_the_sources_stand() {
+    let d = dir("where");
+    let (out, err) = quai(&d, &[], "mount grain.csv\n/row @| count\n");
+    assert!(
+        out.contains("mounted: / (an apex mount: the one source is the root)\n2\n"),
+        "{out}\n{err}"
+    );
+    let (out, err) = quai(&d, &[], "mount g=grain.csv\n/g/row @| count\n");
+    assert!(out.contains("mounted: /g\n2\n"), "{out}\n{err}");
+    // the statement is the same act, with several strings in one
+    let (out, err) = quai(
+        &d,
+        &[],
+        "mount g=grain.csv ports.json;\n/g/row @| count\n/ports/n::\n",
+    );
+    assert!(out.contains("mounted: /g, /ports\n2\n2\n"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A mount over an apex mount drops it (the user's rulings of
+/// 2026-12-01: "any mount after an apex mount drops the apex with a
+/// warning"): the source leaves the session, what the new mount gives
+/// stands, and the warning spells the line that mounts both. (The
+/// first source was moved under its file's name behind every path
+/// the session had written.)
+#[test]
+fn a_mount_over_an_apex_mount_drops_it() {
+    let d = dir("apex");
+    let (out, err) = quai(
+        &d,
+        &["grain.csv"],
+        "/row @| count\nmount ports.json\n/n::\n/grain/row @| count\n",
+    );
+    assert!(
+        out.contains(
+            "2\nmounted: / (an apex mount: the one source is the root)\n\
+             warning APEX_DROPPED (ports.json): 'grain.csv' stood at the root with no name, an \
+             apex mount, and left the session: an apex mount stands alone, and 'ports.json' was \
+             mounted over it; to have both, 'mount grain=grain.csv ports=ports.json'. Mount \
+             both under names: man APEX_DROPPED\n2\n0\n"
+        ),
+        "{out}\n{err}"
+    );
+    // the line the warning spells: the source is back under its
+    // name, and the warning says where it stands
+    let (out, err) = quai(
+        &d,
+        &["grain.csv"],
+        "mount grain=grain.csv ports=ports.json\n/grain/row @| count\n/ports/n::\n",
+    );
+    assert!(
+        out.contains(
+            "mounted: /grain, /ports\n\
+             warning APEX_DROPPED (grain=grain.csv): 'grain.csv' stood at the root with no \
+             name, an apex mount, and an apex mount stands alone: it is mounted as /grain now, \
+             and the paths that opened at its root open at /grain. Mount both under names: man \
+             APEX_DROPPED\n2\n2\n"
+        ),
+        "{out}\n{err}"
+    );
+    // the apex mount's own source mounted again is read again: no
+    // drop, nothing said
+    let (out, err) = quai(&d, &["grain.csv"], "mount grain.csv\n/row @| count\n");
+    assert!(
+        out.contains("mounted: / (an apex mount: the one source is the root)\n2\n"),
+        "{out}\n{err}"
+    );
+    assert!(!out.contains("APEX_DROPPED"), "{out}");
+    // the statement in a notebook's cell follows the same rule
+    std::fs::write(
+        d.join("nb.quai"),
+        "    mount grain.csv;\n\n    /row @| count\n\n    mount more=ports.json;\n\n    \
+         /more/n::\n",
+    )
+    .unwrap();
+    let (out, err) = quai(&d, &["--run", "nb.quai"], "");
+    assert!(
+        out.contains(
+            "&3  mount more=ports.json;\n    warning APEX_DROPPED (more=ports.json): \
+             'grain.csv' stood at the root"
+        ),
+        "{out}\n{err}"
+    );
+    assert!(out.contains("&4  /more/n::\n    2\n"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Named mounts add up, a source with no name beside them takes its
+/// file's name, and a mount under a name that stands takes that
+/// mount's place and says so; one that leaves its target out is the
+/// source that stands, read again under the options, and says where
+/// the sources stand as any mount line does (it said nothing, and the
+/// others were read again with it all the same).
+#[test]
+fn named_mounts_add_up_and_a_standing_name_is_replaced() {
+    let d = dir("named");
+    let (out, err) = quai(
+        &d,
+        &[],
+        "mount g=grain.csv\nmount ports.json\n/g/row @| count\nmount g=ports.json\n/g/n::\n\
+         mount g=?\n/* | :name\n",
+    );
+    assert!(
+        out.contains(
+            "mounted: /g\nmounted: /g, /ports (read again: /g)\n2\n\
+             mounted: /g, /ports (read again: /ports)\n\
+             warning MOUNT_REPLACED (g=ports.json): /g was 'grain.csv' and is 'ports.json' now: \
+             a mount under a name that stands takes that mount's place; under another name both \
+             stand. Take another name: man MOUNT_REPLACED\n2\n\
+             mounted: /g, /ports (read again: /ports)\ng\nports\n"
+        ),
+        "{out}\n{err}"
+    );
+    assert_eq!(out.matches("warning ").count(), 1, "{out}");
+    // what stood and stays is read again with the line (the user's
+    // ruling of 2026-12-01): the session's own line says so, and at
+    // the info level a diagnostic does; sources one statement mounts
+    // together are not said to be read again, and `remount` says
+    // nothing of it, that being its work
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv"],
+        "= 1 | session(--diagnostics=info)\nmount ports.json\nmount g=?null=NA\nremount\n",
+    );
+    assert!(
+        out.contains(
+            "mounted: /g, /ports (read again: /g)\n\
+             info SOURCES_REMOUNTED (ports.json): /g read again: a line that changes the \
+             sources reads every source that stands\n\
+             mounted: /g, /ports (read again: /ports)\n\
+             info SOURCES_REMOUNTED (g=?null=NA): /ports read again: a line that changes the \
+             sources reads every source that stands\nremounted: /g, /ports\n"
+        ),
+        "{out}\n{err}"
+    );
+    let (out, err) = quai(&d, &[], "mount g=grain.csv ports.json\n");
+    assert!(out.contains("mounted: /g, /ports\n"), "{out}\n{err}");
+    assert!(!out.contains("read again"), "{out}");
+    // a refused line leaves the session as it was
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv"],
+        "mount ports=nosuch.json\n/* | :name\n",
+    );
+    assert!(err.contains("nosuch.json"), "{err}");
+    assert!(out.trim_end().ends_with("\ng"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `remount`, a line of its own: every source read again as it was
+/// mounted. The session's memory and its history stay; it takes no
+/// operand.
+#[test]
+fn remount_reads_every_source_again() {
+    let d = dir("remount");
+    let (out, err) = quai(
+        &d,
+        &["grain.csv"],
+        "= 5 | ,x\nremount\n= $,x\n/row @| count\nremount now\n",
+    );
+    assert!(
+        out.contains("remounted: / (an apex mount: the one source is the root)\n5\n2\n"),
+        "{out}\n{err}"
+    );
+    assert!(
+        err.contains(
+            "'remount' reads every source again and takes no operand: 'now' was given; to read \
+             one source under other options, 'mount NAME=?options'"
+        ),
+        "{err}"
+    );
+    let (out, err) = quai(
+        &d,
+        &["grain.csv", "ports.json"],
+        "mount grain=?null=NA\nremount\n/grain/row[1] | ::tons\n",
+    );
+    // the options a source was read again under are the mount's now
+    assert!(
+        out.contains("remounted: /grain, /ports\nnull\n"),
+        "{out}\n{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A node reference in the session memory belongs to the reading of
+/// the sources it was taken from (the user's ruling of 2026-12-01):
+/// read after the sources were mounted or read again it is refused by
+/// name, "push it again". (It answered, quietly, whatever node bore
+/// the same number in the arbor that stood: another team's name.) A
+/// value that holds no node stays through every change.
+#[test]
+fn a_node_reference_does_not_outlive_its_reading() {
+    let d = dir("stale");
+    std::fs::write(
+        d.join("live.json"),
+        r#"{"teams": [{"name": "core"}, {"name": "ops"}]}"#,
+    )
+    .unwrap();
+    let refused = "error REFUSED (query): refused: ',c' holds a reference to a node (/teams/2) of \
+                   the sources as they were read before: the session's sources were mounted or \
+                   read again since, and a node belongs to the reading it was taken from; push \
+                   it again";
+    let (out, err) = quai(
+        &d,
+        &["live.json"],
+        "/teams/*[2] | .t | $.t | ,c\n= 5 | ,k\n= $,c | ::name\nremount\n= $,c | ::name\n= %,\n\
+         = $,k\n/teams/*[1] | .t | $.t | ,c\n= $,c | ::name\n",
+    );
+    assert!(
+        out.contains("ops\nremounted: / (an apex mount: the one source is the root)\n5\ncore\n"),
+        "{out}\n{err}"
+    );
+    // the read by name and the read of the whole memory, each once
+    assert_eq!(err.matches(refused).count(), 2, "{err}");
+    // a mount, and a re-read under options, are changes of the
+    // sources too
+    let (out, err) = quai(
+        &d,
+        &["live.json"],
+        "/teams/*[2] | .t | $.t | ,c\nmount ?\n= $,c | ::name\nmount ports.json\n= $,c\n",
+    );
+    assert_eq!(err.matches(refused).count(), 2, "{out}\n{err}");
+    // a line read anew (`&N!`) reads an arbor of its own
+    let (_, err) = quai(
+        &d,
+        &["live.json"],
+        "/teams/*[2] | .t | $.t | ,c\n= $,c | ::name\n&2!\n",
+    );
+    assert_eq!(err.matches(refused).count(), 1, "{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `unmount NAME …` (the user's ruling of 2026-12-01): the named
+/// mounts leave the session, several in a line; a name that mounts
+/// nothing refuses the line and nothing leaves; an apex mount has no
+/// name and is not unmounted. The last one away leaves a session with
+/// no source, as one started with none, from which a source with no
+/// name is an apex mount again: the way back from named mounts.
+#[test]
+fn unmount_takes_named_mounts_away() {
+    let d = dir("unmount");
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv", "ports.json"],
+        "= 5 | ,k\nunmount g wheat\n/* | :name\nunmount g\n/* | :name\nunmount ports;\n= $,k + 1\n\
+         /nosuch @| count\nmount grain.csv\n/row @| count\nunmount grain\nunmount\n",
+    );
+    assert!(
+        out.contains(
+            "g\nports\nunmounted: /g; mounted: /ports (read again: /ports)\nports\n\
+             unmounted: /ports; nothing is mounted\n6\n0\n\
+             mounted: / (an apex mount: the one source is the root)\n2\n"
+        ),
+        "{out}\n{err}"
+    );
+    assert!(
+        err.contains("error: no source is mounted as 'wheat'; the sources: g, ports"),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches(
+            "error: the session's source is an apex mount and has no name; a mount over it \
+             takes its place ('mount NAME=TARGET')"
+        )
+        .count(),
+        2,
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `:mount` is retired in 0.76 (the user's ruling of 2026-12-01: the
+/// mount statement is a line of the session): the command is refused
+/// with the line that does its work, and the session is as it was.
+#[test]
+fn the_colon_mount_command_is_retired() {
+    let d = dir("colon");
+    let (out, err) = quai(
+        &d,
+        &["grain.csv"],
+        ":mount ports=ports.json\n/row @| count\n:mount\n",
+    );
+    assert!(
+        err.contains(
+            "error: ':mount' is retired in 0.76: the mount statement is a line of the session, \
+             'mount ports=ports.json'"
+        ),
+        "{err}"
+    );
+    assert!(err.contains("'mount NAME=TARGET'"), "{err}");
+    assert!(!out.contains("mounted:"), "{out}");
+    assert!(out.trim_end().ends_with("2"), "{out}\n{err}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The colon statement of 0.75 is refused at the prompt with the line
+/// that replaces it, and `:follow` over an apex mount says that it
+/// follows nothing from one.
+#[test]
+fn the_retired_statement_and_follow_over_an_apex() {
+    let d = dir("retired");
+    let (out, err) = quai(
+        &d,
+        &["grain.csv"],
+        "mount grain: grain.csv\nmount: ?null=NA\n:follow on\n",
+    );
+    assert!(
+        err.contains(
+            "error MODEL_SYNTAX (mount): the mount statement takes mount strings since 0.76, a \
+             name and its target joined by '=': write 'mount grain=grain.csv;' (it was 'mount \
+             grain: grain.csv;'). Correct the statement: man MODEL_SYNTAX"
+        ),
+        "{err}"
+    );
+    assert_eq!(
+        err.matches("error MODEL_SYNTAX (mount)").count(),
+        2,
+        "{err}"
+    );
+    assert!(
+        out.contains(
+            "note: the session's source is an apex mount, and nothing is followed from one: a \
+             followed page is a named mount; give the source a name first ('mount NAME=TARGET')"
+        ),
+        "{out}\n{err}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -177,16 +511,16 @@ fn an_options_file_is_found_beside_the_notebook() {
     .unwrap();
     std::fs::write(
         nb.join("nb.quai"),
-        "    mount play: corpus:play.md?sentences=play.sentences;\n\n    \
-         /play//sentence @| count\n\n    mount play: ?sentences=play.sentences&notes=omit;\n\n    \
+        "    mount play=corpus:play.md?sentences=play.sentences;\n\n    \
+         /play//sentence @| count\n\n    mount play=?sentences=play.sentences&notes=omit;\n\n    \
          /play//sentence[:::n = 2] | ::\n",
     )
     .unwrap();
     // run from the parent directory: neither file is in it
     let (out, err) = quai(&d, &["--run", "book/nb.quai"], "");
-    let want = "&1  mount play: corpus:play.md?sentences=play.sentences;\n\n\
+    let want = "&1  mount play=corpus:play.md?sentences=play.sentences;\n\n\
                 &2  /play//sentence @| count\n    4\n\n\
-                &3  mount play: ?sentences=play.sentences&notes=omit;\n\n\
+                &3  mount play=?sentences=play.sentences&notes=omit;\n\n\
                 &4  /play//sentence[:::n = 2] | ::\n    A word here. Another one!\n";
     assert!(out.starts_with(want), "{out}\n{err}");
     // and from the notebook's own directory, as before

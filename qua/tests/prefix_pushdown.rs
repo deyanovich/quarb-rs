@@ -18,7 +18,7 @@ fn fixture(tag: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("lib.model"),
-        format!("mount lib: {};\n", dir.join("lib.db").display()),
+        format!("mount lib={};\n", dir.join("lib.db").display()),
     )
     .unwrap();
     dir

@@ -185,7 +185,7 @@ impl Environment {
                     if p.is_file() {
                         return Ok(Program::Path(p));
                     }
-                    Err(crate::QuarbError::unsupported(format!(
+                    Err(crate::QuarbError::refused(format!(
                         "environment '{}' has no command '{name}' (exec:{})",
                         self.alias, self.target
                     )))
@@ -198,7 +198,7 @@ impl Environment {
                 {
                     Ok(Program::Path(path.to_path_buf()))
                 } else {
-                    Err(crate::QuarbError::unsupported(format!(
+                    Err(crate::QuarbError::refused(format!(
                         "environment '{}' has one command, '{}' (exec:{}), not '{name}'",
                         self.alias,
                         path.file_stem()
@@ -213,7 +213,7 @@ impl Environment {
             // alias, which the pipeline reaches before any
             // environment; a call landing here runs on a host that
             // did not bind it.
-            EnvKind::Python => Err(crate::QuarbError::unsupported(format!(
+            EnvKind::Python => Err(crate::QuarbError::refused(format!(
                 "environment '{}' (python:{}) needs a host built with the python feature \
                  (cargo install qua --features python); this one binds no Python module",
                 self.alias, self.target

@@ -42,6 +42,11 @@ pub struct LocalExecutor {
     /// The session memory (`| ,name`, `$,name`, `%,`): one per
     /// executor, outliving every query it runs.
     session: quarb::SessionMemory,
+    /// The standing arbor's number ([`quarb::next_arbor`]): a node
+    /// reference filed in the memory belongs to the arbor it was
+    /// read from, and the memory outlives this executor where a host
+    /// builds another over other sources (a mount, a re-read).
+    arbor: u64,
     /// The source spec, kept so a `&N!` reading can re-materialize.
     /// `None` when the source can't be re-opened (wasm pasted text,
     /// which never drifts anyway).
@@ -78,6 +83,7 @@ impl LocalExecutor {
             respec: None,
             model: None,
             session: quarb::session_memory(),
+            arbor: quarb::next_arbor(),
         }
     }
 
@@ -149,6 +155,7 @@ impl LocalExecutor {
             respec: Some((specs, opts)),
             model: None,
             session: quarb::session_memory(),
+            arbor: quarb::next_arbor(),
         }
     }
 }
@@ -194,12 +201,24 @@ fn run_doc_modeled(
     Ok((cells, out.refs, out.diagnostics, out.html))
 }
 
+/// How an environment is mounted, said by a session that runs in a
+/// browser: it is not.
+const BROWSER_ENVIRONMENTS: &str = "a browser's session mounts no environment: run the query \
+     with qua or quai, where '{alias}=exec:DIR' or '{alias}=shell:' mounts one";
+
 impl LocalExecutor {
     /// The options every query of this session runs under: the
     /// session's instant and shell gate, the registered reference
     /// targets, the ambient bonds.
     fn run_opts(&self) -> quarb::Run {
+        self.run_opts_over(self.arbor)
+    }
+
+    /// [`run_opts`](Self::run_opts) for a run over the arbor of this
+    /// number: the standing one's, or that of one read anew.
+    fn run_opts_over(&self, arbor: u64) -> quarb::Run {
         quarb::Run {
+            arbor: Some(arbor),
             now: Some(self.now),
             allow_shell: self.allow_shell,
             environments: self.environments.clone(),
@@ -207,6 +226,10 @@ impl LocalExecutor {
             ref_targets: self.url_roots.clone(),
             session: Some(self.session.clone()),
             debug: self.session.borrow().diagnostics == quarb::Severity::Debug,
+            // a browser's session has no command line and mounts
+            // no environment
+            environment_pointer: cfg!(target_arch = "wasm32")
+                .then(|| BROWSER_ENVIRONMENTS.to_string()),
             ..quarb::Run::ambient()
         }
     }
@@ -226,8 +249,8 @@ impl LocalExecutor {
     /// through the model where the session has one, and what the run
     /// left (its unresolved references, its diagnostics, its
     /// drawing) kept as the line's own.
-    fn run_on(&self, doc: &Doc, query: &str) -> anyhow::Result<Vec<Cell>> {
-        let run = self.run_opts();
+    fn run_on(&self, doc: &Doc, query: &str, arbor: u64) -> anyhow::Result<Vec<Cell>> {
+        let run = self.run_opts_over(arbor);
         let (cells, refs, diagnostics, drawing) = if let Some(model) = &self.model {
             run_doc_modeled(doc, query, &run, model)?
         } else {
@@ -245,7 +268,7 @@ impl Executor for LocalExecutor {
         Some(self.session.clone())
     }
     fn run(&self, query: &str) -> anyhow::Result<Vec<Cell>> {
-        self.run_on(&self.doc, query)
+        self.run_on(&self.doc, query, self.arbor)
     }
 
     fn drawing_html(&self) -> Option<String> {
@@ -293,7 +316,9 @@ impl Executor for LocalExecutor {
             // model's role answered 0; and it kept the cells alone,
             // so the diagnostics shown after it were the line
             // before's.
-            return self.run_on(&fresh, query);
+            // (an arbor of its own: a node reference the session
+            // filed from the standing one is none of this one's)
+            return self.run_on(&fresh, query, quarb::next_arbor());
         }
         self.run(query)
     }

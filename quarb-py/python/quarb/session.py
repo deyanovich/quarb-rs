@@ -6,30 +6,38 @@ served by a ``qua --resident`` daemon for arbors too large to
 rebuild per notebook (the CLI's own client logic handles daemon
 spawn/reuse; Python just runs ``qua``).
 
-:class:`QuarbResult` is the display side: record streams render
-as HTML tables, everything iterates as typed values, and pandas
-is two properties away.
+:class:`QuarbResult` is the display side: a result closing in
+``@| pretty`` renders as an HTML table (a table value as its grid
+on its own), everything iterates as typed values, and pandas is
+two properties away.
 """
 
 from __future__ import annotations
 
+import builtins
 import json
 import re
 import shlex
 import subprocess
-from pathlib import Path
+import sys
+import types
 
 from . import (
     TABLE_CSS,
     Document,
     Quantity,
+    Table,
     closes_with_table as _closes_with_table,
     closes_with_drawing as _closes_with_drawing,
     diagnostics_html as _diagnostics_html_ext,
     rich_css as _rich_css_ext,
     take_copy as _take_copy,
-    mount as _mount,
-    open as _open,
+    _model_cell,
+    _mount_statements,
+    _opens_model_cell,
+    _session_document,
+    _session_mount,
+    _session_unmount,
     defs_only as _defs_only,
     parse_defs as _parse_defs,
     resolve_previous_line as _resolve_previous_line,
@@ -50,6 +58,13 @@ class QuarbResult:
     def __init__(self, values, records, html=None, text=None, diagnostics=None, copy=None):
         self.values = values
         self._records = records
+        #: The table, where the answer is one table (``… | #``, ``@|
+        #: #(…)``): its rows, which know their columns and their
+        #: index (:class:`quarb.Table`). ``records`` are then its
+        #: rows and ``df`` the frame it is.
+        self.table = _lone_table(values)
+        if self.table is not None and not records:
+            self._records = [r for r in self.table if isinstance(r, dict)]
         self.html = html
         self.text = text
         #: The diagnostics the run raised beside its answer (spec:
@@ -108,24 +123,57 @@ class QuarbResult:
 
     @property
     def df(self):
-        import pandas as pd
-
-        if self._records:
-            return pd.DataFrame(self._records)
-        return pd.Series(self.values).to_frame("value")
+        """The answer as a DataFrame: a table as the frame it is, its
+        rows and its columns (an indexed table's labels the frame's
+        index); a stream of records one row a record; any other
+        answer one column, ``value``."""
+        return self._frame(lambda v: v)
 
     def df_magnitudes(self):
         """The DataFrame with quantities reduced to base magnitudes."""
+        return self._frame(lambda v: v.magnitude if isinstance(v, Quantity) else v)
+
+    def _frame(self, cell):
         import pandas as pd
 
-        def flat(v):
-            return v.magnitude if isinstance(v, Quantity) else v
-
+        table = self.table
+        if table is not None:
+            # A table answered one value, the list of its rows, and
+            # the frame was one cell that held them (the user's
+            # ruling of 2026-12-01: "that's not the expected
+            # behavior").
+            columns = list(table.columns) if table.columns else None
+            rows = list(table)
+            if columns is not None or (rows and all(isinstance(r, dict) for r in rows)):
+                # records: a header's columns in its order (an empty
+                # table keeps them); a header with levels gives none,
+                # and its rows carry the names
+                frame = pd.DataFrame(
+                    [{k: cell(v) for k, v in r.items()} for r in rows],
+                    columns=columns,
+                )
+                if columns and table.index:
+                    # the table's index is the frame's (the user's
+                    # ruling of 2026-12-02), a composite index its
+                    # levels
+                    frame = frame.set_index(columns[: table.index])
+                return frame
+            # no header: the rows are lists (a sample's are its values)
+            return pd.DataFrame(
+                [[cell(v) for v in r] if isinstance(r, list) else [cell(r)] for r in rows]
+            )
         if self._records:
             return pd.DataFrame(
-                [{k: flat(v) for k, v in r.items()} for r in self._records]
+                [{k: cell(v) for k, v in r.items()} for r in self._records]
             )
-        return pd.Series([flat(v) for v in self.values]).to_frame("value")
+        return pd.Series([cell(v) for v in self.values]).to_frame("value")
+
+
+def _lone_table(values):
+    """The table, where an answer is one table and nothing else."""
+    if len(values) == 1 and isinstance(values[0], Table):
+        return values[0]
+    return None
 
 
 def _diag_line(d) -> str:
@@ -256,18 +304,111 @@ def _lines_result(lines: list[str]) -> QuarbResult:
     return QuarbResult(lines, [])
 
 
+class Names:
+    """A notebook's variables as the names a query reads with ``$,x``.
+
+    The user's ruling of 2026-12-01: a Python variable is read as
+    ``$,x`` unless a pushed name shadows it. The engine asks only
+    where the session memory holds no value under the name, and asks
+    when the query reads it, so the value is the variable's as it
+    stands. A missing variable is a ``KeyError``; any other exception
+    is the refusal's sentence.
+
+    An earlier answer of a ``%quarb`` cell crosses as a session push
+    files it: one value as itself, several as their list. The table
+    of outputs itself (``Out``) is refused toward ``$,_5``: it is
+    keyed by cell number, and a bracket after a session read is an
+    ordinal, so ``$,Out[5]`` would be the fifth output and not the
+    output of cell 5.
+    """
+
+    def __init__(self, namespace):
+        self.namespace = namespace
+
+    def __call__(self, name: str):
+        value = self.namespace[name]
+        outputs = self.namespace.get("Out")
+        if isinstance(outputs, dict) and value is outputs:
+            raise ValueError(
+                f"'$,{name}' is the notebook's table of outputs, keyed by cell "
+                "number, where a bracket after a session read is an ordinal: "
+                "the output of cell 5 is '$,_5', the last one '$,_'"
+            )
+        if isinstance(value, QuarbResult):
+            values = list(value.values)
+            return values[0] if len(values) == 1 else values
+        return value
+
+
+class Namespace(types.ModuleType):
+    """A notebook's namespace as the module the engine walks for ``py:``.
+
+    A name is looked for in the namespace and then among Python's
+    builtins, as a cell resolves one (the user's ruling of
+    2026-12-01, "E2. yes"): ``| py:shout`` is the notebook's
+    function, ``| py:len`` the builtin where the notebook has no
+    ``len`` of its own. The callee is the object itself either way,
+    so one reading of its signature serves both.
+    """
+
+    def __init__(self, name: str, namespace):
+        super().__init__(name)
+        self.__dict__["_quarb_namespace"] = namespace
+
+    def __getattr__(self, name: str):
+        # reached only where the module's own few attributes
+        # (__name__, __doc__, ...) do not answer
+        try:
+            return self.__dict__["_quarb_namespace"][name]
+        except KeyError:
+            pass
+        try:
+            return getattr(builtins, name)
+        except AttributeError:
+            raise AttributeError(name) from None
+
+    def __dir__(self):
+        return sorted({*self.__dict__["_quarb_namespace"], *dir(builtins)})
+
+
 class Session:
-    """Named documents plus optional resident target sets."""
+    """One session, as quai holds one: a set of sources under one
+    root and one memory (the user's ruling of 2026-12-01). Resident
+    target sets stand beside it, each under a name of its own.
+
+    The sources are one **apex mount**, a source with no name whose
+    root is the session's root, or **named mounts**, each a child of
+    the one root. A mount over an apex mount drops it, with a
+    warning; named mounts add up; a mount under a name that stands
+    takes that mount's place. (Each mount line opened a document of
+    its own, and a cell chose among them by name.)
+    """
 
     def __init__(self, qua: str = "qua"):
-        self.docs: dict[str, Document] = {}
+        # The one document over the session's sources; None until a
+        # source is mounted.
+        self.doc: Document | None = None
+        # What stands: (name, target), the name None for an apex
+        # mount.
+        self.sources: list[tuple[str | None, str]] = []
+        # The graft flags of the mount lines (`--graft`, `--no-graft`).
+        self.flags: tuple[bool, bool] = (False, False)
+        # The model cells the session took, as written and in order:
+        # their declarations lie over the sources, every time the
+        # document is built (`model_cell`).
+        self.model_cells: list[str] = []
+        # The notebook the session stands in (`stand_in`): its
+        # variables, read as `$,name`, and its namespace as the
+        # environment `py` (`| py:shout`). None outside one. A
+        # resident target set is served by another process and sees
+        # neither.
+        self.names: Names | None = None
+        self.namespace: tuple[str, str] | None = None
         self.resident: dict[str, list[str]] = {}
+        # A resident target set chosen as the default (`connect`,
+        # `use`); None: the session's own sources.
         self.default: str | None = None
         self.qua = qua
-        # What each document was mounted from: its targets as
-        # written and the graft flags, so a mount line can read a
-        # source again under other options.
-        self.origins: dict[str, tuple[list[str], bool, bool]] = {}
         # The session's fragment table as definition text, prepended
         # to every query so `&name` refs resolve across cells — the
         # same text-level mechanism quai uses for its `&N` history.
@@ -276,9 +417,40 @@ class Session:
         # (`def &7: … ;`), prepended like the table above: `&7` is
         # the query of the cell labelled 7, `&_` the last of them,
         # `&-N` the N-th back (ruling 2026-11-11). The notebook
-        # kernel labels a cell by its execution count.
+        # kernel labels a cell by its execution count, and so do the
+        # IPython magics (ruling 2026-12-01).
         self.labels: list[int] = []
+        self._fragments: list[str] = []
         self.history_text = ""
+
+    # -- the notebook ----------------------------------------------
+    def stand_in(self, module, alias: str = "py") -> None:
+        """Stand in a notebook: ``module`` is the module whose
+        dictionary the cells write (IPython's ``user_module``).
+
+        Its variables are then read as ``$,name`` and its functions
+        are the commands ``| py:name`` (the user's rulings of
+        2026-12-01), whatever is mounted before or after.
+        """
+        # The engine reaches a module by its name in sys.modules;
+        # the notebook's is `__main__` there or is not there at all,
+        # so a module that looks names up in the notebook's
+        # dictionary, and then among the builtins, is registered
+        # under a name of the session's own.
+        registered = f"quarb_notebook_{id(module):x}"
+        sys.modules[registered] = Namespace(registered, module.__dict__)
+        self.names = Names(module.__dict__)
+        self.namespace = (alias, registered)
+        if self.doc is not None:
+            self._adopt(self.doc)
+
+    def _adopt(self, doc: Document) -> Document:
+        """Give a document what the notebook hosts."""
+        if self.names is not None:
+            doc.set_names(self.names)
+        if self.namespace is not None:
+            doc.mount_namespace(*self.namespace)
+        return doc
 
     # -- the cells that ran --------------------------------------
     def resolve_previous(self, query: str) -> str:
@@ -288,23 +460,39 @@ class Session:
         resolved = _resolve_previous_line(query, self.labels)
         return query if resolved is None else resolved
 
-    def remember(self, label: int, query: str) -> bool:
+    def remember(self, label: int, query: str, replace: bool = False) -> bool:
         """Keep a query that ran as the fragment `&label`.
 
         False, and nothing kept, where the query cannot stand as a
         fragment's body (it carries definitions of its own) or the
         label is not past the last one: such a cell has no label,
         and `&_` skips it.
+
+        Under `replace` the last label given again takes the new
+        query: several `%quarb` lines of one notebook cell share its
+        number, and the cell's fragment is the last of them that ran
+        (the value `Out[N]` holds). A query that names its own label
+        (`&_ | count` on a later line of the cell) leaves the earlier
+        one standing: a fragment cannot be made of itself.
         """
-        if self.labels and label <= self.labels[-1]:
+        again = replace and bool(self.labels) and label == self.labels[-1]
+        if self.labels and label <= self.labels[-1] and not again:
             return False
-        candidate = f"{self.history_text}def &{label}: {query.strip()} ;\n"
+        import re
+
+        if again and re.search(rf"&{label}(?!\d)", query):
+            return False
+        kept = self._fragments[:-1] if again else self._fragments
+        fragments = [*kept, f"def &{label}: {query.strip()} ;\n"]
+        candidate = "".join(fragments)
         try:
             _parse_defs(f"{self.defs_text}{candidate}")
         except ValueError:
             return False
+        self._fragments = fragments
         self.history_text = candidate
-        self.labels.append(label)
+        if not again:
+            self.labels.append(label)
         return True
 
     # -- definitions ---------------------------------------------
@@ -354,6 +542,15 @@ class Session:
 
     # -- mounting ------------------------------------------------
     def mount(self, line: str) -> str:
+        """Mount sources by their mount strings.
+
+        ``mount shelf.json`` (the one source at the root, an apex
+        mount), ``mount lib=shelf.json authors=authors.csv`` (named
+        mounts), ``mount lib=?null=NA`` (a mounted source read again
+        under options), as on a command line: quotes around an
+        operand that holds a space. ``--graft`` and ``--no-graft``
+        hold for the session from the line that gives one.
+        """
         args = shlex.split(line)
         # --descend, the pre-0.24 spelling of --graft, is refused
         # with the pointer, as qua refuses it.
@@ -362,119 +559,243 @@ class Session:
         graft = "--graft" in args
         no_graft = "--no-graft" in args
         flags = {"--graft", "--no-graft"}
-        paths = [a for a in args if a not in flags]
+        strings = [a for a in args if a not in flags]
         if graft and no_graft:
             raise ValueError("--graft and --no-graft conflict")
-        if not paths:
+        if not strings:
             raise ValueError(
-                "usage: mount PATH [PATH ...] [--graft | --no-graft]"
+                "usage: mount MOUNT-STRING [MOUNT-STRING ...] [--graft | --no-graft]"
             )
-        if len(paths) == 1:
-            name = Path(paths[0].removeprefix("git:")).stem or paths[0]
-            self.docs[name] = _open(paths[0], graft, no_graft)
-            self.origins[name] = (paths, graft, no_graft)
-            self.default = name
-            return f"mounted: {name}"
-        # Several paths mount together under one root, so a single
-        # query can join across them (/a/... <=> /b/...). Keyed by
-        # the joined stems.
-        stems = [Path(p.removeprefix("git:")).stem or p for p in paths]
-        name = "+".join(stems)
-        self.docs[name] = _mount(paths, graft, no_graft)
-        self.origins[name] = (paths, graft, no_graft)
-        self.default = name
-        return f"mounted: {name} (children: {', '.join('/' + s for s in stems)})"
+        return self._mount_strings(
+            strings, (graft, no_graft) if graft or no_graft else None
+        )
+
+    def _mount_strings(self, strings, flags=None) -> str:
+        """Apply mount strings under the session's rules.
+
+        The rules are the engine's, one writing for quai, the
+        browser's session and this one. The document over the new
+        sources is opened before anything is replaced, so a mount
+        that is refused leaves the session as it was; it runs with
+        the session's memory, so what the notebook pushed stays.
+        Returns what the line says: where the sources stand, with
+        those read again beside the line's own, and the warnings
+        (the drop of an apex mount, a mount that took another's
+        place).
+        """
+        sources, warnings, _brought, again = _session_mount(
+            self.sources, strings, self.doc
+        )
+        graft, no_graft = flags if flags is not None else self.flags
+        document = self._document(sources, (graft, no_graft))
+        self.doc = self._adopt(document)
+        self.sources = sources
+        self.flags = (graft, no_graft)
+        # the session's own sources answer the next query
+        self.default = None
+        # (a string that reads a source again under options says
+        # where the sources stand as one that brings a source does:
+        # every source is read again by it too, and it said nothing)
+        said = [f"mounted: {self.mounted()}{self._read_again(again)}"]
+        return "\n".join([*said, *warnings])
+
+    def _document(self, sources, flags=None, cells=None) -> Document:
+        """The session's one document over `sources`, under the
+        declarations of its model cells (`cells`, where a cell being
+        taken is among them). It is built before anything is
+        replaced: sources that do not open, and sources the model
+        does not hold against (a `ref` whose container went with a
+        mount), are refused here and the session stands as it was.
+        """
+        graft, no_graft = flags if flags is not None else self.flags
+        return _session_document(
+            sources, graft, no_graft, self.doc,
+            self.model_cells if cells is None else cells,
+        )
+
+    @staticmethod
+    def _read_again(names) -> str:
+        # What stood and stays was read again with the line (the
+        # user's ruling of 2026-12-01): the session's tree is built
+        # anew from all its sources at every change of them.
+        if not names:
+            return ""
+        return " (read again: " + ", ".join(f"/{n}" for n in names) + ")"
+
+    def mounted(self) -> str:
+        """Where the session's sources stand, as a mount line says it."""
+        if not self.sources:
+            return "(nothing mounted)"
+        if len(self.sources) == 1 and self.sources[0][0] is None:
+            return "/ (an apex mount: the one source is the root)"
+        return ", ".join(f"/{name}" for name, _ in self.sources)
 
     # -- the mount line ------------------------------------------
-    _REMOUNT = re.compile(r"mount(?:\s+(?P<name>[^\s:]+))?\s*:\s*\?(?P<options>\S*)")
+    def mount_line(self, text: str):
+        """Apply a cell or a line that is mount statements alone.
 
-    @classmethod
-    def remount_statements(cls, text: str):
-        """The re-read statements of a cell, or ``None``.
-
-        A mount line reads a mounted source again under options
-        (ruling 2026-11-12): ``mount NAME: ?delimiter=semicolon``,
-        the name left out where one source is mounted
-        (``mount: ?null=NA``), a closing ``;`` or none, several in
-        one cell. ``(name, options)`` per statement; ``None`` for a
-        cell that is anything else, a query among them.
+        The mount statement is a line of every session (the user's
+        rulings of 2026-12-01): ``mount lib=shelf.json
+        authors=authors.csv;``, ``mount lib=?null=NA`` to read a
+        mounted source again under options (``mount ?null=NA`` for
+        the one source), several statements, a closing ``;`` or
+        none. Returns what the line says, the empty text where it
+        says nothing, and ``None`` for any other text. The colon
+        statement of 0.75 (``mount NAME: target``) is refused with
+        the line that replaces it.
         """
-        out = []
-        for stmt in text.split(";"):
-            stmt = stmt.strip()
-            if not stmt:
-                continue
-            m = cls._REMOUNT.fullmatch(stmt)
-            if m is None:
-                return None
-            out.append((m.group("name") or "", m.group("options")))
-        return out or None
+        strings = _mount_statements(text)
+        if strings is None:
+            return None
+        return self._mount_strings(strings)
 
-    def _sources(self):
-        """Every mounted source: (document, position, name)."""
-        out = []
-        for doc, (paths, _, _) in self.origins.items():
-            if len(paths) == 1:
-                out.append((doc, 0, doc))
-            else:
-                for i, p in enumerate(paths):
-                    out.append((doc, i, Path(p.removeprefix("git:")).stem or p))
-        return out
-
-    def remount(self, statements) -> None:
-        """Read mounted sources again, each under its statement's options.
-
-        The options stand in place of whatever the source's target
-        carried after ``?``; with none (``mount NAME: ?``) the source
-        reads as its bare target. Every statement is checked and
-        every source reopened before anything is replaced, so a
-        re-read that is refused leaves the session as it was.
+    def remount_line(self, text: str):
+        """``remount``, a line of its own: every source read again as
+        it was mounted, target and options. The memory and the
+        labelled cells stay. Returns what the line says; ``None``
+        for any other text. It takes no operand.
         """
-        sources = self._sources()
-        names = ", ".join(n for _, _, n in sources) or "none"
-        targets = {doc: list(paths) for doc, (paths, _, _) in self.origins.items()}
-        touched = []
-        for name, options in statements:
-            if name:
-                hits = [s for s in sources if s[2] == name]
-                # the default document's source wins a shared name
-                hits = [s for s in hits if s[0] == self.default] or hits
-                if not hits:
-                    if name in self.resident:
-                        raise ValueError(
-                            f"'{name}' is a resident target set: connect it "
-                            "again with the options on its targets"
-                        )
-                    raise ValueError(
-                        f"no source is mounted as '{name}'; the sources: {names}"
-                    )
-            else:
-                hits = [s for s in sources if s[0] == self.default] or sources
-                if len(hits) != 1:
-                    raise ValueError(
-                        f"name the source to re-read, 'mount NAME: ?{options}'; "
-                        f"the sources: {names}"
-                    )
-            doc, at, _ = hits[0]
-            old = targets[doc][at]
-            # a file whose name holds a `?` is taken as it is
-            bare = old.rsplit("?", 1)[0] if "?" in old and not Path(old).exists() else old
-            targets[doc][at] = f"{bare}?{options}" if options else bare
-            if doc not in touched:
-                touched.append(doc)
-        opened = {}
-        for doc in touched:
-            _, graft, no_graft = self.origins[doc]
-            paths = targets[doc]
-            opened[doc] = (
-                _open(paths[0], graft, no_graft)
-                if len(paths) == 1
-                else _mount(paths, graft, no_graft)
+        words = text.strip().rstrip(";").split()
+        if not words or words[0] != "remount":
+            return None
+        if len(words) > 1:
+            # (the sentence of every session's host: quarb-session)
+            raise ValueError(
+                "'remount' reads every source again and takes no operand: "
+                f"'{' '.join(words[1:])}' was given; to read one source under "
+                "other options, 'mount NAME=?options'"
             )
-        for doc, document in opened.items():
-            _, graft, no_graft = self.origins[doc]
-            self.docs[doc] = document
-            self.origins[doc] = (targets[doc], graft, no_graft)
+        if not self.sources:
+            raise ValueError("no source is mounted: nothing to read again")
+        self.doc = self._adopt(self._document(self.sources))
+        return f"remounted: {self.mounted()}"
+
+    def unmount_line(self, text: str):
+        """``unmount NAME …``, a line of its own: the named mounts
+        leave the session (the user's ruling of 2026-12-01). The
+        memory and the labelled cells stay; with the last one gone
+        the session has no source, as one started with none, and a
+        source mounted with no name is an apex mount again. An apex
+        mount has no name and is not unmounted: a mount over it takes
+        its place. Returns what the line says; ``None`` for any other
+        text.
+        """
+        words = text.strip().rstrip(";").split()
+        if not words or words[0] != "unmount":
+            return None
+        gone = words[1:]
+        sources, again = _session_unmount(self.sources, gone)
+        # (with no source left the document is a bare root that keeps
+        # the session's memory)
+        self.doc = self._adopt(self._document(sources))
+        self.sources = sources
+        left = ", ".join(f"/{name}" for name in gone)
+        stands = (
+            f"mounted: {self.mounted()}{self._read_again(again)}"
+            if sources
+            else "nothing is mounted"
+        )
+        return f"unmounted: {left}; {stands}"
+
+    def session_line(self, text: str):
+        """Apply a line that is the session's own and no query: the
+        mount statement, ``remount``, ``unmount``. Returns what the
+        line says (the empty text where it says nothing), and
+        ``None`` for any other text.
+        """
+        for read in (self.mount_line, self.remount_line, self.unmount_line):
+            said = read(text)
+            if said is not None:
+                return said
+        return None
+
+    def model_cell(self, text: str):
+        """Take a model cell (the user's ruling of 2026-12-02, "AS8:
+        (b)"): a cell whose first word is a statement of a model
+        other than ``def`` and ``macro``, read whole by the model's
+        parser, as ``quai --run`` reads a file's.
+
+        Its mounts are applied together under the session's rules,
+        its declarations (``unit``, ``ref``, ``node``, ``edge``, …)
+        join those of the model cells before it and lie over the
+        sources from here on, and its definitions go to the session's
+        table. The cell is held against the sources where it is
+        taken: one that is refused (a statement that does not read, a
+        ``ref`` whose container is not there) leaves the session as
+        it was, its mounts too. Returns what the cell says, where its
+        sources stand if it mounted and the names it defined, and
+        ``None`` for a text that is no model cell.
+        """
+        read = _model_cell(text)
+        if read is None:
+            return None
+        strings, defs = read
+        if strings:
+            sources, warnings, _brought, again = _session_mount(
+                self.sources, strings, self.doc
+            )
+        else:
+            sources, warnings, again = list(self.sources), [], []
+        if defs.strip():
+            # read with the table before anything is replaced
+            _parse_defs(f"{self.defs_text}{defs}\n")
+        cells = [*self.model_cells, text]
+        document = self._document(sources, cells=cells)
+        self.doc = self._adopt(document)
+        self.sources = sources
+        self.model_cells = cells
+        said = []
+        if strings:
+            # the session's own sources answer the next query
+            self.default = None
+            said.append(f"mounted: {self.mounted()}{self._read_again(again)}")
+        if defs.strip():
+            said.append(self.add_defs(defs))
+        return "\n".join([*said, *warnings])
+
+    def session_lines(self, lines):
+        """A cell's leading lines that are the session's own, and a
+        model cell. Returns what they said and the lines that remain:
+        the cell's query, or its definitions.
+
+        A mount statement stands on a line of its own, its ``;``
+        written or not. The mount lines that stand together are one
+        mount, applied at once, as a file's cell of them is (two
+        lines, ``mount shelf.json`` and ``mount
+        authors=authors.csv``, mount both: each applied by itself,
+        the second dropped the first, an apex mount). ``remount`` and
+        ``unmount`` are a line each. Where a statement of a model
+        follows (``unit``, ``ref``, ``node``, …), the mount lines
+        before it and everything after are a model cell
+        (:meth:`model_cell`).
+        """
+        said = []
+        lines = list(lines)
+        while lines:
+            run = 0
+            while run < len(lines) and _mount_statements(lines[run]) is not None:
+                run += 1
+            mounts = [
+                line if line.rstrip().endswith(";") else line.rstrip() + ";"
+                for line in lines[:run]
+            ]
+            rest = lines[run:]
+            if rest and _opens_model_cell(rest[0]):
+                said.append(self.model_cell("\n".join([*mounts, *rest])))
+                lines = []
+                break
+            if run:
+                said.append(self.mount_line("\n".join(mounts)))
+                lines = rest
+                continue
+            line = self.remount_line(lines[0])
+            if line is None:
+                line = self.unmount_line(lines[0])
+            if line is None:
+                break
+            said.append(line)
+            lines.pop(0)
+        return [line for line in said if line], lines
 
     def connect(self, line: str) -> str:
         """Register a resident target set (served by qua --resident).
@@ -493,19 +814,38 @@ class Session:
         return f"resident session {name!r}: {' '.join(rest)}"
 
     # -- running -------------------------------------------------
-    def _pick(self, name: str | None) -> str:
+    def use(self, name: str) -> str:
+        """Choose what answers a query with no name: a resident
+        target set by its name, or, with none, the session's own
+        sources."""
+        if not name:
+            self.default = None
+            return "default: the session's sources"
+        self._pick(name)  # validates
+        self.default = name
+        return f"default: {name}"
+
+    def _pick(self, name: str | None) -> str | None:
+        """The resident target set a query goes to, or None for the
+        session's own sources."""
         if name:
-            if name not in self.docs and name not in self.resident:
-                have = ", ".join(sorted([*self.docs, *self.resident])) or "none"
-                raise KeyError(f"no document {name!r} (have: {have})")
+            if name not in self.resident:
+                have = ", ".join(sorted(self.resident)) or "none"
+                raise KeyError(
+                    f"no resident session {name!r} (have: {have}); the "
+                    "notebook's own sources are one session, queried with no name"
+                )
             return name
         if self.default:
             return self.default
-        pool = [*self.docs, *self.resident]
-        if len(pool) == 1:
-            return pool[0]
+        # (after the last mount was taken away the document is a
+        # bare root: an expression answers there)
+        if self.doc is not None:
+            return None
+        if len(self.resident) == 1:
+            return next(iter(self.resident))
         raise RuntimeError(
-            "no default document — mount a single path, or name one"
+            "no source is mounted: mount one, or connect a resident session"
         )
 
     def complete(self, text: str, cursor_pos: int):
@@ -521,9 +861,9 @@ class Session:
             name = self._pick(None)
         except Exception:
             return [], cursor_pos, cursor_pos
-        if name not in self.docs:
+        if name is not None or self.doc is None:
             return [], cursor_pos, cursor_pos
-        doc = self.docs[name]
+        doc = self.doc
         # The segment under the cursor: back to the last '/', but a
         # path only navigates from a '/', not from inside a literal.
         left = text[:cursor_pos]
@@ -562,7 +902,7 @@ class Session:
             # Prepend the fragment table and the labelled cells; the
             # engine takes inline defs ahead of the query in one text.
             query = f"{self.defs_text}{self.history_text}{query}"
-        if picked in self.resident:
+        if picked is not None:
             argv = [self.qua, "--resident", query, *self.resident[picked]]
             proc = subprocess.run(argv, capture_output=True, text=True)
             if proc.returncode != 0:
@@ -573,4 +913,4 @@ class Session:
             # one per line; they belong to this result.
             result.diagnostics = _parse_diag_lines(proc.stderr)
             return result
-        return _result(self.docs[picked], query)
+        return _result(self.doc, query)

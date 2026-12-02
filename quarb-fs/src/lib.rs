@@ -56,6 +56,10 @@ pub struct FsAdapter {
     parents: Vec<Option<NodeId>>,
     index: HashMap<PathBuf, NodeId>,
     root: NodeId,
+    /// The root as the mount wrote it (`east-room`, `../shelf`),
+    /// before it was made absolute: what a message names a file by
+    /// ([`written_path`](Self::written_path)).
+    written: PathBuf,
 }
 
 /// The entries a mount over `root` exposes, in the order the
@@ -81,6 +85,124 @@ pub fn walk(root: &Path, opts: FsOptions) -> ignore::Walk {
     builder.build()
 }
 
+/// The entries a mount over `mount` lists beneath `at` (the mount's
+/// root, or a folder inside it): [`walk`]'s, narrowed by the mount's
+/// `?include=PATTERN` where it has one (spec: Mounts; the user's
+/// ruling of 2026-11-28, "agreed, ?include= for 0.76"). The folder
+/// then lists only the files the pattern names, and a folder left
+/// with nothing is dropped from the list.
+///
+/// The pattern is anchored at the mount's root, `*.txt` the root's
+/// files and `letters/*.txt` one folder's, in the dialect of the
+/// ignore files: `*`, `?`, `**`, a class; a folder named lists what
+/// is beneath it. It narrows what the walk lists and adds nothing
+/// to it: a hidden file and one an ignore file covers stay out
+/// unless `opts` lets them in. (The walker's own include globs
+/// override the ignore files, so the pattern is applied here, after
+/// the walk.)
+///
+/// An estimator that prices a folder before it opens walks this, so
+/// it counts the files the mount will list and no others. An empty
+/// pattern is refused.
+pub fn listing(
+    mount: &Path,
+    at: &Path,
+    opts: FsOptions,
+    include: Option<&str>,
+) -> std::io::Result<Listing> {
+    let include = match include {
+        None => None,
+        Some(pattern) => {
+            let refuse = |why: String| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("include={pattern}: {why}"),
+                )
+            };
+            if pattern.is_empty() {
+                return Err(refuse(
+                    "the option names the files a folder mount lists, as in ?include=*.txt"
+                        .to_string(),
+                ));
+            }
+            // anchored at the mount's root: in the ignore files'
+            // dialect a pattern with no slash matches at any depth,
+            // and one that opens with a slash at the root alone
+            let anchored = match pattern.strip_prefix('/') {
+                Some(_) => pattern.to_string(),
+                None => format!("/{pattern}"),
+            };
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(mount);
+            builder
+                .add_line(None, &anchored)
+                .map_err(|e| refuse(format!("no pattern ({e})")))?;
+            let globs = builder
+                .build()
+                .map_err(|e| refuse(format!("no pattern ({e})")))?;
+            Some((globs, mount.to_path_buf()))
+        }
+    };
+    Ok(Listing {
+        walk: walk(at, opts),
+        include,
+        pending: Vec::new(),
+        ready: std::collections::VecDeque::new(),
+    })
+}
+
+/// A mount's entries in the walk's order ([`listing`]).
+pub struct Listing {
+    walk: ignore::Walk,
+    /// The include pattern and the mount's root it is anchored at.
+    include: Option<(ignore::gitignore::Gitignore, PathBuf)>,
+    /// The folders met and not yet listed, outermost first: each is
+    /// listed when a file beneath it is, and dropped when the walk
+    /// leaves it with none.
+    pending: Vec<ignore::DirEntry>,
+    /// The entries to hand out next: a file's folders before it.
+    ready: std::collections::VecDeque<ignore::DirEntry>,
+}
+
+impl Iterator for Listing {
+    type Item = Result<ignore::DirEntry, ignore::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Some((globs, mount)) = &self.include else {
+            return self.walk.next();
+        };
+        loop {
+            if let Some(entry) = self.ready.pop_front() {
+                return Some(Ok(entry));
+            }
+            let entry = match self.walk.next()? {
+                Ok(entry) => entry,
+                Err(e) => return Some(Err(e)),
+            };
+            let depth = entry.depth();
+            // the walk has left every folder at this depth or below
+            while self.pending.last().is_some_and(|d| d.depth() >= depth) {
+                self.pending.pop();
+            }
+            // the folder walked from is listed whatever it holds
+            if depth == 0 {
+                return Some(Ok(entry));
+            }
+            if entry.file_type().is_some_and(|t| t.is_dir()) {
+                self.pending.push(entry);
+                continue;
+            }
+            let named = entry
+                .path()
+                .strip_prefix(mount)
+                .is_ok_and(|rel| globs.matched_path_or_any_parents(rel, false).is_ignore());
+            if named {
+                self.ready.extend(self.pending.drain(..));
+                self.ready.push_back(entry);
+            }
+        }
+    }
+}
+
 impl FsAdapter {
     /// Build an adapter rooted at `root` with default options
     /// (ignore-aware, hidden entries skipped).
@@ -93,6 +215,18 @@ impl FsAdapter {
     /// The path is canonicalized, so results are absolute and
     /// symlink-resolved.
     pub fn with_options(root: impl AsRef<Path>, opts: FsOptions) -> std::io::Result<Self> {
+        Self::with_include(root, opts, None)
+    }
+
+    /// Build an adapter rooted at `root` that lists only the files
+    /// `include` names ([`listing`]), every file where it is `None`.
+    /// A pattern that names no file is refused: the mount would be
+    /// an empty folder.
+    pub fn with_include(
+        root: impl AsRef<Path>,
+        opts: FsOptions,
+        include: Option<&str>,
+    ) -> std::io::Result<Self> {
         let root_path = root.as_ref().canonicalize()?;
 
         let mut paths: Vec<PathBuf> = Vec::new();
@@ -100,7 +234,7 @@ impl FsAdapter {
         let mut parents: Vec<Option<NodeId>> = Vec::new();
         let mut index: HashMap<PathBuf, usize> = HashMap::new();
 
-        for entry in walk(&root_path, opts) {
+        for entry in listing(&root_path, &root_path, opts, include)? {
             let Ok(entry) = entry else { continue };
             let path = entry.path().to_path_buf();
 
@@ -123,6 +257,20 @@ impl FsAdapter {
             }
         }
 
+        if let Some(pattern) = include
+            && paths.len() <= 1
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "include={pattern} names no file under {} (the pattern is anchored at the \
+                     mount's root: '*.txt' the root's files, 'letters/*.txt' one folder's, \
+                     '**/*.txt' every folder's)",
+                    root.as_ref().display()
+                ),
+            ));
+        }
+
         let index = index
             .into_iter()
             .map(|(p, i)| (p, NodeId(i as u64)))
@@ -134,12 +282,27 @@ impl FsAdapter {
             parents,
             index,
             root: NodeId(0),
+            written: root.as_ref().to_path_buf(),
         })
     }
 
     /// The filesystem path a `NodeId` stands for.
     pub fn path(&self, node: NodeId) -> PathBuf {
         self.paths[node.0 as usize].clone()
+    }
+
+    /// The path of a node as the mount's target wrote it: the root as
+    /// it was given, the node's own path under it. A message names a
+    /// file by this (`east-room/catalogue.md` for a mount of
+    /// `east-room`), where [`path`](Self::path) is absolute and would
+    /// print the machine's own directories.
+    pub fn written_path(&self, node: NodeId) -> PathBuf {
+        let path = &self.paths[node.0 as usize];
+        match path.strip_prefix(&self.paths[self.root.0 as usize]) {
+            Ok(rest) if rest.as_os_str().is_empty() => self.written.clone(),
+            Ok(rest) => self.written.join(rest),
+            Err(_) => path.clone(),
+        }
     }
 
     /// If `path` is a symlink, the canonical path it points to.

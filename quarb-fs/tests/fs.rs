@@ -367,3 +367,160 @@ fn a_directory_link_is_transparent_to_a_child_step() {
     // A broken link stays a leaf.
     assert_eq!(names("/broken/*", &dir), Vec::<String>::new());
 }
+
+/// A shelf for the include pattern:
+/// ```text
+/// root ├ .gitignore   (ignores draft.txt)
+///      ├ .hidden.txt
+///      ├ README.md
+///      ├ draft.txt
+///      ├ emma.txt
+///      ├ pride.txt
+///      ├ empty
+///      ├ letters ├ cassandra.txt
+///      │         └ notes.md
+///      └ scripts └ run.sh
+/// ```
+fn shelf() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    fs::write(p.join(".gitignore"), "draft.txt\n").unwrap();
+    fs::write(p.join(".hidden.txt"), "").unwrap();
+    fs::write(p.join("README.md"), "").unwrap();
+    fs::write(p.join("draft.txt"), "").unwrap();
+    fs::write(p.join("emma.txt"), "").unwrap();
+    fs::write(p.join("pride.txt"), "").unwrap();
+    fs::create_dir(p.join("empty")).unwrap();
+    fs::create_dir(p.join("letters")).unwrap();
+    fs::write(p.join("letters/cassandra.txt"), "").unwrap();
+    fs::write(p.join("letters/notes.md"), "").unwrap();
+    fs::create_dir(p.join("scripts")).unwrap();
+    fs::write(p.join("scripts/run.sh"), "").unwrap();
+    dir
+}
+
+/// Everything a mount of `dir` lists under `include`, relative to
+/// the root and sorted.
+fn listed(dir: &TempDir, opts: FsOptions, include: &str) -> Vec<String> {
+    let adapter = FsAdapter::with_include(dir.path(), opts, Some(include)).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let nodes = match quarb::run("//*", &adapter).unwrap() {
+        quarb::QueryResult::Nodes(ns) => ns,
+        quarb::QueryResult::Values(_) => panic!("expected nodes"),
+    };
+    let mut got: Vec<String> = nodes
+        .into_iter()
+        .map(|n| {
+            adapter
+                .path(n)
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    got.sort();
+    got
+}
+
+#[test]
+fn an_include_pattern_names_the_files_listed() {
+    let dir = shelf();
+    let plain = FsOptions::default();
+    // anchored at the mount's root: the root's files alone
+    assert_eq!(listed(&dir, plain, "*.txt"), ["emma.txt", "pride.txt"]);
+    // one folder's files, the folder listed with them
+    assert_eq!(
+        listed(&dir, plain, "letters/*.txt"),
+        ["letters", "letters/cassandra.txt"]
+    );
+    // every folder's
+    assert_eq!(
+        listed(&dir, plain, "**/*.txt"),
+        ["emma.txt", "letters", "letters/cassandra.txt", "pride.txt"]
+    );
+    // a folder named lists what is beneath it
+    assert_eq!(
+        listed(&dir, plain, "letters"),
+        ["letters", "letters/cassandra.txt", "letters/notes.md"]
+    );
+    // the one-character wildcard and a class
+    assert_eq!(listed(&dir, plain, "?ride.txt"), ["pride.txt"]);
+    assert_eq!(listed(&dir, plain, "[a-m]*.txt"), ["emma.txt"]);
+    // a leading slash is the anchor written out
+    assert_eq!(listed(&dir, plain, "/*.txt"), ["emma.txt", "pride.txt"]);
+    // a folder left with nothing is dropped from the list, `empty`
+    // and `scripts` under every pattern above; without a pattern
+    // both are listed
+    let all = names("/*", &dir);
+    assert!(all.contains(&"empty".to_string()) && all.contains(&"scripts".to_string()));
+}
+
+#[test]
+fn an_include_pattern_adds_nothing_to_the_walk() {
+    let dir = shelf();
+    // a hidden file and one an ignore file covers stay out though
+    // the pattern names them
+    assert_eq!(
+        listed(&dir, FsOptions::default(), "*.txt"),
+        ["emma.txt", "pride.txt"]
+    );
+    // and come in where the walk lets them in
+    let all = FsOptions {
+        hidden: true,
+        respect_ignore: false,
+    };
+    assert_eq!(
+        listed(&dir, all, "*.txt"),
+        [".hidden.txt", "draft.txt", "emma.txt", "pride.txt"]
+    );
+}
+
+#[test]
+fn an_include_pattern_that_names_no_file_is_refused() {
+    let dir = shelf();
+    let refused = |include: &str| {
+        FsAdapter::with_include(dir.path(), FsOptions::default(), Some(include))
+            .err()
+            .unwrap_or_else(|| panic!("include={include} opened"))
+            .to_string()
+    };
+    let e = refused("*.pdf");
+    assert!(e.starts_with("include=*.pdf names no file under "), "{e}");
+    // a folder alone is no file
+    let e = refused("empty");
+    assert!(e.starts_with("include=empty names no file under "), "{e}");
+    // an empty pattern; a class left open is read as its own
+    // characters, as the ignore files read it, and names no file
+    let e = refused("");
+    assert!(e.starts_with("include=: the option names the files"), "{e}");
+    let e = refused("[a-");
+    assert!(e.starts_with("include=[a- names no file under "), "{e}");
+    // no pattern at all lists the whole folder, as before
+    assert!(FsAdapter::with_include(dir.path(), FsOptions::default(), None).is_ok());
+}
+
+#[test]
+fn a_listing_under_a_folder_keeps_the_mount_s_anchor() {
+    // what an estimator walks for a query scoped to one folder of
+    // the mount: the pattern stays anchored at the mount's root
+    let dir = shelf();
+    let root = dir.path().canonicalize().unwrap();
+    let under = |include: &str| -> Vec<String> {
+        quarb_fs::listing(
+            &root,
+            &root.join("letters"),
+            FsOptions::default(),
+            Some(include),
+        )
+        .unwrap()
+        .flatten()
+        .filter(|e| e.depth() > 0)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
+    };
+    assert_eq!(under("letters/*.txt"), ["cassandra.txt"]);
+    assert_eq!(under("**/*.md"), ["notes.md"]);
+    // the root's files are not this folder's
+    assert!(under("*.txt").is_empty());
+}

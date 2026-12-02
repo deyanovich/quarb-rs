@@ -903,7 +903,7 @@ fn collect_rows(
                 if !step.predicates.is_empty() {
                     let state = crate::graph::navigate::GraphExt::continuing(n);
                     // (no thread takes a step here: `$THREAD` reads none)
-                    let _no_thread = crate::pipeline::stepping_as(None);
+                    let _no_thread = crate::pipeline::stepping_as(None, None);
                     here = crate::graph::steps::apply_predicates(
                         adapter,
                         here,

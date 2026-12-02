@@ -131,7 +131,7 @@ def test_mount_cross_source_join(tmp_path):
         quarb.mount([str(db), str(tmp_path / "sub" / "cmdb.db")])
         assert False, "expected a stem-collision error"
     except ValueError as e:
-        assert "colliding" in str(e)
+        assert "the root holds 'cmdb' already" in str(e)
 
 
 def test_highlight_binding():

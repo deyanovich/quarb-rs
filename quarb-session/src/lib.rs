@@ -35,7 +35,7 @@ pub struct MountSpec {
 }
 
 impl MountSpec {
-    /// A mount a statement names (`mount NAME: target`): the name as
+    /// A mount a statement names (`mount NAME=target`): the name as
     /// the statement gives it. A mount name is an identifier, which
     /// admits a dot (`library.json`); the command line's `NAME=TARGET`
     /// reading ([`MountSpec::parse`]) is narrower and must not read a
@@ -47,16 +47,17 @@ impl MountSpec {
         }
     }
 
-    /// Parse a CLI argument: `NAME=TARGET` when the left side is a
-    /// plain mount name (letters, digits, `_`, `-`), else a bare
-    /// path.
+    /// A mount string's name and target (the user's rulings of
+    /// 2026-12-01): `NAME=TARGET` where what stands before the first
+    /// `=` is a name a bare path step spells, else the whole as the
+    /// target. Read by the text alone, as `qua` reads it
+    /// (`quarb_open::split_alias`): this reader took a narrower set
+    /// of names than qua's and, unlike it, never asked whether the
+    /// text named a file.
     pub fn parse(arg: &str) -> MountSpec {
         if let Some((name, target)) = arg.split_once('=')
-            && !name.is_empty()
             && !target.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+            && quarb::bare_step_spells(name)
         {
             return MountSpec {
                 name: Some(name.to_string()),
@@ -70,9 +71,11 @@ impl MountSpec {
     }
 }
 pub use local::LocalExecutor;
-pub use session::{
-    Read, Reader, Session, embedded_ref, history_head, remount_cell, retired_suffix,
-};
+/// The rules of mounting in a live session, the engine's own: one
+/// writing for the terminal's session, the browser's and the
+/// notebook's.
+pub use quarb::mounting;
+pub use session::{Read, Reader, Session, embedded_ref, history_head, retired_suffix};
 
 /// What this build of the session reads, by the features it was
 /// built with: the words a host's `version` says. (The browser's
@@ -259,12 +262,16 @@ mod mount_spec_tests {
 
     #[test]
     fn a_stated_mount_keeps_its_name() {
-        // a statement's name is an identifier: it may hold a dot,
-        // which the command line's reading takes for path text
+        // a name is what a bare path step spells: it may hold a
+        // dot, in a statement and in a mount string alike (the
+        // command line's reading took a dot for path text)
         let spec = MountSpec::stated("library.json", "data/library.json.gz");
         assert_eq!(spec.name.as_deref(), Some("library.json"));
         assert_eq!(spec.path.to_str(), Some("data/library.json.gz"));
-        assert!(MountSpec::parse("library.json=x.json").name.is_none());
+        assert_eq!(
+            MountSpec::parse("library.json=x.json").name.as_deref(),
+            Some("library.json")
+        );
     }
 
     #[test]

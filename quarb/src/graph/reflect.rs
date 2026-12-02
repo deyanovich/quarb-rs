@@ -1131,6 +1131,12 @@ impl QueryArbor {
             Operand::GroupOrdinal => {
                 self.intern(Some("group-ordinal"), Vec::new(), Some(parent));
             }
+            Operand::ThreadCount => {
+                self.intern(Some("thread-count"), Vec::new(), Some(parent));
+            }
+            Operand::GroupCount => {
+                self.intern(Some("group-count"), Vec::new(), Some(parent));
+            }
             Operand::LocalOrdinal => {
                 self.intern(Some("local-ordinal"), Vec::new(), Some(parent));
             }

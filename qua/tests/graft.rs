@@ -289,7 +289,7 @@ fn a_text_grafts_under_a_mount() {
                      {"id":2,"payload":"{\"user\": {\"name\": \"bo\"}}"}]}"#,
     )
     .unwrap();
-    std::fs::write(dir.join("audit.model"), "mount audit: events.json;\n").unwrap();
+    std::fs::write(dir.join("audit.model"), "mount audit=events.json;\n").unwrap();
     let qua = |args: &[&str]| {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
             .env("QUARB_LOCALE", "C")

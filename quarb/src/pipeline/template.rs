@@ -821,6 +821,8 @@ impl Filler {
             | Operand::NamedCaptures
             | Operand::ThreadOrdinal
             | Operand::GroupOrdinal
+            | Operand::ThreadCount
+            | Operand::GroupCount
             | Operand::LocalOrdinal
             | Operand::WalkFact { .. }
             | Operand::StepsTaken

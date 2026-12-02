@@ -1718,33 +1718,26 @@ root-anchored sequence of steps, each an axis followed by a name:
     (living-query lines with rollback, session defs,
     \texttt{:show}/\texttt{:undo}; retired from \texttt{qua} in
     favor of the standalone \texttt{quai} crate;
-    \texttt{NAME=TARGET} mount aliases via
-    \texttt{quarb\_session::MountSpec}, whose name is a letter or
-    \texttt{\_}, then letters, digits, \texttt{\_} and \texttt{-},
-    so that \texttt{a=b.json} can be a file; a statement's mount
-    (\texttt{mount NAME: target} in a model or a notebook) is
-    \texttt{MountSpec::stated}, the name as written, an identifier
-    that may hold a dot, never read back through
-    \texttt{NAME=TARGET}; and in-session
-    \texttt{:mount} via \texttt{Session::set\_executor} ---
+    a session's sources as mount strings
+    (Section~\ref{sec:mounting}), kept as
+    \texttt{quarb\_session::MountSpec}; and in-session
+    mount lines via \texttt{Session::set\_executor} ---
     in-process mode only; the Python \texttt{Session}/kernel
     accrete defs-only cells through the \texttt{parse\_defs}
     binding) \\
-\texttt{@| shift(1, ::k)}
-  & \live the lag: each thread's topic the effective topic of the
-    thread a distance back in its partition, its own registers
-    kept, an optional partition key. Deprecated from 0.75, it
-    leaves in 0.76 (ruling 2026-11-25): it answers as before and
-    \texttt{shift\_deprecated} raises \texttt{SHIFT\_DEPRECATED}
-    once a command however often it runs
-    (\texttt{record\_diagnostic\_once}, by the command's text),
-    the message writing out the windowed push that reads the same
+\texttt{| shift(1)}
+  & \live a list's items, a record's values and a table's rows
+    (an indexed table's cells, the labels kept) moved a distance,
+    null where nothing moves in: a command of one value on the
+    plain pipe (\texttt{shift\_values}). The whole-context form,
+    \texttt{@| shift(n; key)}, the lag, was deprecated in 0.75 and
+    is retired in 0.76 (rulings 2026-11-25 and 2026-12-01): the
+    aggregation pipe's command parser refuses the name with the
+    single offset of the windowed push that reads the same
     neighbour. \texttt{@| window} and \texttt{@| ungroup},
-    deprecated with it, are retired in 0.75 (ruling 2026-11-29):
+    deprecated with it, were retired in 0.75 (ruling 2026-11-29):
     two rows of the registry's retired table, refused at the parse
-    with the push that replaces the window; the thread's
-    \texttt{members}, which the window alone filled, are empty
-    everywhere and leave with the 0.76 cleanup \\
+    with the push that replaces the window \\
 \texttt{| .t@[..0](sum)}, \texttt{| .m@\{.who\}[-1..1](mean)},
 \texttt{| .n@[..-1][::who = \$.who](count)},
 \texttt{| .p@[-1](\$\_ ?? 0)}
@@ -2619,7 +2612,7 @@ root-anchored sequence of steps, each an axis followed by a name:
   & \live a root on a mount (ruling 2026-11-01; spec: Mounts, the
     root option): the subtree at PATH mounted as the tree, on any
     source (\texttt{web:after.tgz?root=/sites/quarb.org}, a model's
-    \texttt{mount after: …?root=…;}). \texttt{Rooted<A>} keeps the
+    \texttt{mount after=…?root=…;}). \texttt{Rooted<A>} keeps the
     inner's node ids and forwards every reading; the root's parent is
     none, paths and provenance come back relative to the root
     (\texttt{/pages/index.html}), and the membership test (the parent
@@ -3167,6 +3160,11 @@ pub trait AstAdapter {
     /// run. `false` for a node that is no member of a source that
     /// declares its members, and for a name a layer declares.
     fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool { true }
+    /// The names of the sources mounted under this root, where the
+    /// root holds named mounts: a child step from the root under a
+    /// name none carries is told (UNKNOWN_SOURCE). `None` for a
+    /// source of its own, an apex mount.
+    fn mount_names(&self) -> Option<Vec<String>> { None }
     /// The node `node` stands for (identity is intrinsic, ruling
     /// 2026-11-06): a model's role node answers the source it aliases.
     fn intrinsic(&self, node: NodeId) -> NodeId { node }
@@ -3837,6 +3835,102 @@ A new adapter that leaves this machine gets a row in the table;
   and is held by the resolver with no further code.
 A program the user names (\texttt{serve:}, a query's own
   commands) is out of the switch's reach by design.
+
+\section{Mount Strings and a Session's Mounts}\label{sec:mounting}
+
+What is written for one source is a \emph{mount string},
+\texttt{[NAME=][READING:]TARGET[?OPTIONS]}, and one function reads
+it for every host: \texttt{quarb::read\_mount\_string}
+(\texttt{quarb/src/graph/mount\_string.rs}). It reads the text
+alone and never looks at the disk; two readers that did disagreed
+with each other, and with themselves once options were on.
+
+\begin{itemize}
+\item \textbf{The name} is what stands before the first
+  \texttt{=}, where a bare path step spells it
+  (\texttt{quarb::bare\_step\_spells}); otherwise the string has
+  none.
+\item \textbf{A word and a colon} is a reading
+  (\texttt{quarb::source::READINGS}) or a source the build opens
+  (\texttt{quarb\_open::OPENER\_WORDS}; the reader is handed the
+  host's test as \texttt{knows}). An unknown word is refused and
+  never read as a file's name. \texttt{WORD://} is a URL, taken
+  whole.
+\item \textbf{The options} open at the first \texttt{?} outside
+  double quotes: \texttt{quarb::target\_and\_options}, which every
+  split of a target goes through (\texttt{quarb\_open::target\_options}
+  wraps it).
+\item \textbf{A target in double quotes} is taken whole. Where its
+  path holds a \texttt{?} or a quote it is handed on \emph{in} its
+  quotes (\texttt{requoted\_target}), so that no reader of options
+  stops inside it, and the quotes come off where a reader opens
+  its file (\texttt{unquoted\_target}; in \texttt{quarb-open},
+  \texttt{own\_path} and \texttt{disk}). A new reader that turns a
+  target's text into a path goes through \texttt{disk}.
+\end{itemize}
+
+\noindent
+A model's \texttt{mount} statement takes mount strings, several a
+statement (\texttt{quarb-model}, the \texttt{"mount"} arm of the
+parser). In a model file a source has a name, or it is the one
+source with none, the \emph{apex mount}, and stands alone
+(\texttt{APEX\_NOT\_ALONE}, checked where the file's parse ends, so
+that a \texttt{use}d model's mounts count).
+
+A live session keeps one set of sources and changes it by lines.
+The rules are written once, over names and targets alone, in
+\texttt{quarb::mounting}:
+
+\begin{itemize}
+\item \texttt{mount\_into(standing, incoming, host)}: a mount over
+  an apex mount drops it (\texttt{APEX\_DROPPED}); named mounts add
+  up, a source with no name beside them taking its file's name
+  (\texttt{quarb\_open::default\_mount\_name}); a mount under a
+  name that stands takes its place (\texttt{MOUNT\_REPLACED}); a
+  string that is options alone, \texttt{lib=?null=NA}, is the
+  source that stands, read again under them
+  (\texttt{quarb\_open::target\_under\_options}).
+\item \texttt{unmount\_from(standing, gone, host)}: the named
+  mounts leave; what is left bears its name written, so that the
+  last one does not turn into an apex mount.
+\item The result, \texttt{Mounting}, says where each source that
+  stands comes from (\texttt{Origin::Kept}, \texttt{Reread},
+  \texttt{Brought}), which a host that holds fetched content needs,
+  what the line is told, and which sources were read again
+  (\texttt{SOURCES\_REMOUNTED}, an info, and the suffix of the
+  session's own line, \texttt{read\_again\_said}).
+\end{itemize}
+
+\noindent
+Each host keeps its sources its own way and asks the rules what
+stands after a line: \texttt{quai} (\texttt{take\_mounts},
+\texttt{unmount}, \texttt{remount\_all} over its
+\texttt{MountSpec}s), the browser's session (\texttt{quai-wasm}:
+it cannot fetch, so a line that brings a source answers with what
+to fetch and the page hands it to \texttt{addSources}), and the
+notebook (\texttt{quarb-py}: \texttt{\_session\_mount},
+\texttt{\_session\_unmount}, \texttt{\_session\_document}, behind
+the Python \texttt{Session}). A host builds its arbor anew from
+all its sources at every change of them; nothing is carried over.
+The session library reads the line once for all of them:
+\texttt{Read::Mount}, \texttt{Read::Remount},
+\texttt{Read::Unmount}.
+
+Two things follow from the arbor being rebuilt. A node reference
+in the session memory belongs to the arbor it was read from: each
+arbor a host builds takes a number (\texttt{quarb::next\_arbor}),
+the run carries it (\texttt{Run::arbor}), a pushed value that
+holds a node is filed with it (\texttt{SessionStore::file}), and
+a read under another number is refused
+(\texttt{SessionStore::stale}). A host that leaves the number out
+has one arbor for the life of its memory and nothing is checked.
+And a path whose first step names no mounted source is told of
+(\texttt{UNKNOWN\_SOURCE}): the adapter says what its root holds
+through \texttt{AstAdapter::mount\_names}, which the mount table
+answers and a layer over it forwards; the query's own branches are
+held against it before any walk
+(\texttt{correlate::unknown\_sources}), a path inside a body by
+the step's walk (\texttt{steps::apply\_step}).
 
 \section{Worked Example: the Filesystem Adapter}
 

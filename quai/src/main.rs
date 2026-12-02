@@ -37,8 +37,8 @@ struct Cli {
     /// spreadsheet, or archive file, a source file, or `git:PATH`.
     /// Several sources mount as named children of one root, so a
     /// single query — including a `<=>` join — spans them all;
-    /// `NAME=TARGET` picks the mount name explicitly. `:mount`
-    /// adds a source mid-session.
+    /// `NAME=TARGET` picks the mount name explicitly. A mount line
+    /// (`mount NAME=TARGET`) adds a source mid-session.
     paths: Vec<String>,
 
     /// Include hidden entries (filesystem only).
@@ -154,7 +154,7 @@ struct Cli {
     run: Option<PathBuf>,
 }
 
-/// What an in-session `:mount` needs to rebuild the executor; absent
+/// What an in-session mount line needs to rebuild the executor; absent
 /// under `--daemon` (the daemon's arbor is pinned at start).
 struct Remount {
     specs: Vec<MountSpec>,
@@ -164,7 +164,7 @@ struct Remount {
     /// The session's memory, one for the whole session: it holds
     /// the level and the seed the command line gave, and every
     /// executor a remount builds shares it. A fresh one was made at
-    /// each rebuild, so a remount (`mount: ?null=NA`, `:mount`,
+    /// each rebuild, so a remount (`mount ?null=NA`, a mount line,
     /// `:follow`) lost what the session had pushed with `| ,name`
     /// and the level `session(--diagnostics=…)` had set.
     memory: quarb::SessionMemory,
@@ -312,7 +312,7 @@ fn cli_level(cli: &Cli) -> Result<quarb::Severity> {
 fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
     // No source at all: the calculator session — a bare root for
     // expression-headed lines (`= expr`; spec: The Expression
-    // Head). `:mount` grafts real sources in later; until then &N!
+    // Head). A mount line brings real sources in later; until then &N!
     // reads the same bare root as &N.
     if remount.specs.is_empty() && remount.web.is_empty() {
         return Ok(Box::new(
@@ -476,24 +476,14 @@ fn run() -> Result<()> {
     let model = match &cli.model {
         Some(path) => {
             let m = quarb_model::parse_model_file(path)
-                .map_err(|e| anyhow::anyhow!("parsing model {}: {e}", path.display()))?;
-            let base_dir = path.parent();
-            for mt in m.mounts.iter().rev() {
-                let target = quarb_model::resolve_mount_target(&mt.target, base_dir);
-                let target = resolve_option_files(&target, base_dir);
-                // An environment is mounted from the command line
-                // only: a model file mounts sources, never code.
-                if quarb::Environment::is_environment_target(&target) {
-                    anyhow::bail!(
-                        "model {}: mount '{}' names an environment ({target}); environments \
-                         are mounted from the command line only",
-                        path.display(),
-                        mt.name
-                    );
+                .map_err(|e| qua::model_refusal(format!("parsing model {}", path.display()), e))?;
+            // the model's mounts as the session's inputs, as qua
+            // hands them over (a nameless one its target alone)
+            for mt in qua::model_inputs(&m, path, &cli.paths)?.into_iter().rev() {
+                if let Some(name) = &mt.name {
+                    stated.insert(mt.input.clone(), MountSpec::stated(name, &mt.target));
                 }
-                let input = format!("{}={}", mt.name, target);
-                stated.insert(input.clone(), MountSpec::stated(&mt.name, &target));
-                cli.paths.insert(0, input);
+                cli.paths.insert(0, mt.input);
             }
             Some(m)
         }
@@ -510,7 +500,15 @@ fn run() -> Result<()> {
     let mut kept = Vec::new();
     for p in std::mem::take(&mut cli.paths) {
         match quarb::Environment::parse_mount(&p) {
-            None => kept.push(p),
+            // a source: `NAME=TARGET` under a name no bare path step
+            // spells is refused by name, as qua refuses it
+            None => {
+                if let Some(e) = quarb::refused_mount_name(&p) {
+                    return Err(e.with_site("mount").into());
+                }
+                // read once, by its text alone, as qua reads it
+                kept.push(qua::read_mount_string(&p)?.text())
+            }
             Some(Ok(e)) => {
                 if environments.iter().any(|x| x.alias == e.alias) {
                     anyhow::bail!(
@@ -674,7 +672,7 @@ fn run() -> Result<()> {
         return run_file(&session, &mut remount, file);
     }
     let sources = if cli.paths.is_empty() {
-        "a bare root — calculator session; lines open with '= expr', :mount adds sources"
+        "a bare root — calculator session; lines open with '= expr', 'mount TARGET' adds a source"
             .to_string()
     } else {
         cli.paths.join(", ")
@@ -704,7 +702,7 @@ fn run() -> Result<()> {
 /// reads the same file): a block whose lines are not indented is
 /// Markdown prose, skipped in silence; a cell whose first token is a
 /// model-file keyword is a MODEL CELL, applied to the session — its
-/// `mount NAME: TARGET;` statements mount sources (a relative target
+/// `mount NAME=TARGET;` statements mount sources (a relative target
 /// against the file's directory; a URL stays as it is), its other
 /// statements join the session's model — and takes its ordinal with
 /// no output; a `def`/`macro` cell extends the fragment table and
@@ -716,33 +714,16 @@ fn run_file(
 ) -> Result<()> {
     let text =
         std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let mut cells: Vec<Vec<String>> = Vec::new();
-    let mut current: Vec<String> = Vec::new();
-    let mut indented = true;
-    let mut close = |current: &mut Vec<String>, indented: &mut bool| {
-        if !current.is_empty() && *indented {
-            cells.push(std::mem::take(current));
-        }
-        current.clear();
-        *indented = true;
-    };
-    for line in text.lines() {
-        if line.trim().is_empty() {
-            close(&mut current, &mut indented);
-            continue;
-        }
-        match line
-            .strip_prefix("    ")
-            .or_else(|| line.strip_prefix('\t'))
-        {
-            Some(rest) => current.push(rest.to_string()),
-            None => {
-                indented = false;
-                current.push(line.to_string());
-            }
-        }
-    }
-    close(&mut current, &mut indented);
+    // the file's cells, its prose passed over (the one splitter of
+    // a `.quai` file, the engine's: the converter to a Jupyter
+    // notebook splits by it too)
+    let cells: Vec<Vec<String>> = quarb::quai_blocks(&text)
+        .into_iter()
+        .filter_map(|block| match block {
+            quarb::QuaiBlock::Cell(lines) => Some(lines),
+            quarb::QuaiBlock::Prose(_) => None,
+        })
+        .collect();
     let base_dir = file.parent();
     let mut failed = false;
     for cell in cells {
@@ -800,10 +781,45 @@ fn run_file(
                 println!();
                 continue;
             }
-            // A model cell: mounts and declarations, no output;
-            // `mount: ?options` re-reads the one source.
-            Read::Model(cell) | Read::Remount(cell) => {
-                if let Err(e) = apply_model_cell(session, remount, &cell, base_dir) {
+            // A model cell: mounts and declarations, no output but
+            // what the session's rules tell of its mounts (the drop
+            // of an apex mount, a mount that took another's place).
+            Read::Model(cell) => {
+                match apply_model_cell(session, remount, &cell, base_dir, Some("model cell")) {
+                    Ok(applied) => {
+                        let level = session.borrow().diagnostics_level();
+                        for d in applied
+                            .warnings
+                            .iter()
+                            .filter(|d| d.severity.shown_at(level))
+                        {
+                            println!("    {}", out_paint().line(d));
+                        }
+                    }
+                    Err(e) => {
+                        failed = true;
+                        println!("    error{}", e.told());
+                    }
+                }
+                session.borrow_mut().commit(&q, Vec::new());
+                println!();
+                continue;
+            }
+            // `remount`: every source read again.
+            Read::Remount => {
+                let read = remount_all(&mut session.borrow_mut(), remount);
+                if let Err(e) = read {
+                    failed = true;
+                    println!("    error{}", e.told());
+                }
+                session.borrow_mut().commit(&q, Vec::new());
+                println!();
+                continue;
+            }
+            // `unmount NAME …`: the named mounts leave.
+            Read::Unmount(gone) => {
+                let left = unmount(&mut session.borrow_mut(), remount, &gone);
+                if let Err(e) = left {
                     failed = true;
                     println!("    error{}", e.told());
                 }
@@ -865,7 +881,7 @@ fn run_file(
             Read::Query { text, fresh: false } => q = text,
             // (taken above; a mount line that names a target is a
             // model cell in a file)
-            Read::Manual(_) | Read::MountTarget => {}
+            Read::Manual(_) | Read::Mount(_) => {}
         }
         // a session push and a `session(…)` that sets answer nothing:
         // no line after them (the engine yields no thread; the guard
@@ -918,87 +934,125 @@ fn run_file(
 /// (The model's own list: this one lacked `lines`, `code` and `web`.)
 const READING_SCHEMES: &[&str] = quarb_model::READINGS;
 
-/// Apply a model cell to the session: parse it as a model file, mount
-/// what it mounts (named, relative targets against `base_dir`), join
-/// its declarations to the session's model, seed its defs, and
-/// rebuild the executor.
+/// What a model cell or a mount line did to the session's sources.
+struct Applied {
+    /// What the line is told: the drop of an apex mount, a mount
+    /// that took another's place.
+    warnings: Vec<quarb::Diagnostic>,
+    /// The sources that stood and stay, read again with the line.
+    read_again: Vec<String>,
+}
+
+/// The name a target with none takes beside other sources (the
+/// opener's rule, one for every host).
+fn default_name(target: &str) -> Option<String> {
+    qua::default_mount_name(target)
+}
+
+/// A standing target under other options (the opener's rule), the
+/// files the options name resolved as the target itself is.
+fn target_under_options(old: &str, options: &str, base_dir: Option<&Path>) -> String {
+    let target = qua::target_under_options(old, options);
+    if options.is_empty() || qua::split_database_url(old).is_some() {
+        target
+    } else {
+        resolve_option_files(&target, base_dir)
+    }
+}
+
+/// Apply a mount line's strings to the session's sources under the
+/// session's rules ([`quarb_session::mounting`]: a mount over an apex
+/// mount drops it, named mounts accumulate, a standing name is
+/// replaced, options alone read a source again). Returns the specs
+/// as they stood, for the caller to put back where the executor over
+/// the new ones is refused, and what the line is told.
+fn take_mounts(
+    ctx: &mut Remount,
+    incoming: &[quarb::MountString],
+    base_dir: Option<&Path>,
+) -> Result<(Vec<MountSpec>, quarb_session::mounting::Mounting)> {
+    use quarb_session::mounting::{Host, Standing, mount_into};
+    let before = ctx.specs.clone();
+    let standing: Vec<Standing> = before
+        .iter()
+        .map(|s| Standing {
+            name: s.name.clone(),
+            target: s.path.to_string_lossy().into_owned(),
+        })
+        .collect();
+    let under = |old: &str, options: &str| target_under_options(old, options, base_dir);
+    let host = Host {
+        default_name: &default_name,
+        under_options: &under,
+    };
+    let mounting = mount_into(&standing, incoming, &host).map_err(|why| anyhow::anyhow!(why))?;
+    ctx.specs = mounting
+        .sources
+        .iter()
+        .map(|s| match &s.name {
+            Some(name) => MountSpec::stated(name, &s.target),
+            None => MountSpec {
+                name: None,
+                path: std::path::PathBuf::from(&s.target),
+            },
+        })
+        .collect();
+    Ok((before, mounting))
+}
+
+/// Where the session's sources stand, as a mount line says it: an apex mount at the root, named mounts each at its name.
+fn mounted_line(ctx: &Remount) -> String {
+    match ctx.specs.as_slice() {
+        [one] if one.name.is_none() && ctx.web.is_empty() => {
+            "/ (an apex mount: the one source is the root)".to_string()
+        }
+        specs => specs
+            .iter()
+            .map(|s| format!("/{}", mounted_name(s)))
+            .chain(ctx.web.iter().map(|w| format!("/{}", w.name)))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+/// Apply a model cell, or a mount line, to the session: parse it as
+/// a model's text, mount what it mounts under the session's rules
+/// (relative targets against `base_dir`), join its declarations to
+/// the session's model, seed its defs, and rebuild the executor.
+/// `context` opens a refusal's sentence ("model cell"); a line of
+/// the session gives none, its refusal's site naming the statement
+/// already (`error MODEL_SYNTAX (mount): the mount statement …`).
 fn apply_model_cell(
     session: &std::rc::Rc<std::cell::RefCell<Session>>,
     remount: &mut Option<Remount>,
     text: &str,
     base_dir: Option<&Path>,
-) -> Result<()> {
-    let m = quarb_model::parse_model(text).map_err(|e| anyhow::anyhow!("model cell: {e}"))?;
+    context: Option<&'static str>,
+) -> Result<Applied> {
+    let within = |e: anyhow::Error| match context {
+        Some(context) => e.context(context),
+        None => e,
+    };
+    let m = quarb_model::parse_model(text).map_err(|e| match (context, e.code()) {
+        (None, Some(_)) => anyhow::Error::new(e.into_error()),
+        (None, None) => anyhow::anyhow!("{e}"),
+        (Some(context), _) => qua::model_refusal(context, e),
+    })?;
     let Some(ctx) = remount else {
         anyhow::bail!("a model cell needs an in-process session (not --daemon)");
     };
-    let added = ctx.specs.len();
-    // the targets a re-read replaces, to put back if it is refused
-    let mut replaced: Vec<(usize, std::path::PathBuf)> = Vec::new();
+    let mut incoming: Vec<quarb::MountString> = Vec::new();
     for mt in &m.mounts {
-        // `mount NAME: ?options` (ruling 2026-11-12): the source
-        // already mounted as NAME, read again under the options, in
-        // place of whatever its target carried after `?`. The name
-        // may be left out where one source is mounted.
-        if let Some(options) = mt.target.strip_prefix('?') {
-            let names = |specs: &[MountSpec]| {
-                specs
-                    .iter()
-                    .map(mounted_name)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            let at = if mt.name.is_empty() {
-                if ctx.specs.len() != 1 {
-                    anyhow::bail!(
-                        "name the source to re-read, 'mount NAME: ?{options}'; the sources: {}",
-                        names(&ctx.specs)
-                    );
-                }
-                0
-            } else {
-                ctx.specs
-                    .iter()
-                    .position(|s| mounted_name(s) == mt.name)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "no source is mounted as '{}'; the sources: {}",
-                            mt.name,
-                            names(&ctx.specs)
-                        )
-                    })?
-            };
-            let old = ctx.specs[at].path.clone();
-            let target = old.to_string_lossy();
-            ctx.specs[at].path = if let Some((url, _)) = qua::split_database_url(&target) {
-                // A database URL's query string is the driver's:
-                // the statement replaces the mount's own options
-                // (`graft=`, `crosslinks=`) and leaves the driver's
-                // parameters where they stand (ruling 2026-11-18;
-                // it took the whole query string off, the driver's
-                // parameters with it).
-                let sep = if url.contains('?') { '&' } else { '?' };
-                std::path::PathBuf::from(if options.is_empty() {
-                    url
-                } else {
-                    format!("{url}{sep}{options}")
-                })
-            } else {
-                // a file whose name holds a `?` is taken as it is
-                let bare = match qua::target_options(&target) {
-                    Some((path, _)) => path.to_string(),
-                    None => target.to_string(),
-                };
-                if options.is_empty() {
-                    std::path::PathBuf::from(bare)
-                } else {
-                    std::path::PathBuf::from(resolve_option_files(
-                        &format!("{bare}?{options}"),
-                        base_dir,
-                    ))
-                }
-            };
-            replaced.push((at, old));
+        let name = (!mt.name.is_empty()).then(|| mt.name.clone());
+        // `mount NAME=?options` (ruling 2026-11-12; a mount string
+        // since 0.76): the source that stands as NAME, read again
+        // under the options; the name may be left out where one
+        // source is mounted.
+        if mt.target.starts_with('?') {
+            incoming.push(quarb::MountString {
+                name,
+                target: mt.target.clone(),
+            });
             continue;
         }
         // A reading scheme ahead of a relative path (`text:tom.txt`,
@@ -1025,8 +1079,19 @@ fn apply_model_cell(
                 mt.name
             );
         }
-        ctx.specs.push(MountSpec::stated(&mt.name, &target));
+        // what stands before a colon is a reading or a source this
+        // build opens, or the mount is refused (never a file)
+        qua::read_mount_string(&target)
+            .map_err(|e| within(anyhow::Error::new(e.with_site("mount"))))?;
+        incoming.push(quarb::MountString { name, target });
     }
+    let specs_before = ctx.specs.clone();
+    let (warnings, read_again) = if incoming.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let mounting = take_mounts(ctx, &incoming, base_dir)?.1;
+        (mounting.warnings, mounting.read_again)
+    };
     let before = ctx.model.clone();
     let merged = match ctx.model.take() {
         None => m.clone(),
@@ -1043,16 +1108,16 @@ fn apply_model_cell(
     // was, its model too (a mount that failed left the declarations
     // in).
     let built = local_executor(ctx).and_then(|executor| {
-        executor.check_model().context("model cell")?;
+        match context {
+            Some(context) => executor.check_model().context(context)?,
+            None => executor.check_model()?,
+        }
         Ok(executor)
     });
     match built {
         Ok(executor) => session.borrow_mut().set_executor(executor),
         Err(e) => {
-            ctx.specs.truncate(added);
-            for (at, old) in replaced {
-                ctx.specs[at].path = old;
-            }
+            ctx.specs = specs_before;
             ctx.model = before;
             return Err(e);
         }
@@ -1063,7 +1128,10 @@ fn apply_model_cell(
             .seed_defs(&m.defs_text)
             .context("parsing definitions in the model cell")?;
     }
-    Ok(())
+    Ok(Applied {
+        warnings,
+        read_again,
+    })
 }
 
 /// A mount target with the files its options name resolved as the
@@ -1173,25 +1241,72 @@ fn repl(
             // the runner tells it (it went to the output with no
             // word before it)
             Read::Manual(Err(e)) => eprintln!("{}{}", error_prefix(), e.told_top()),
-            // `mount NAME: ?options` (ruling 2026-11-12): it takes
-            // its ordinal, as a notebook's model cell does, and
-            // answers nothing; a refused re-read leaves the source as
-            // it was and takes none.
-            Read::Remount(cell) => match apply_model_cell(&session, remount, &cell, None) {
-                Ok(()) => {
-                    session.borrow_mut().commit(line, Vec::new());
+            // The mount statement as a line (the user's rulings of
+            // 2026-12-01): applied as a notebook's model cell
+            // applies it, under the session's rules, so the same
+            // text mounts in a file and at the prompt. It takes its
+            // ordinal and answers nothing but where the sources
+            // stand; a refused one leaves the session as it was and
+            // takes none. (A line that named a target was told that
+            // the line only reads a source again, and pointed at
+            // the `:mount` command, retired since.)
+            Read::Mount(text) => {
+                if remount.is_none() {
+                    eprintln!(
+                        "{}: a mount line changes the sources of an in-process session; under \
+                         --daemon the arbor is pinned at start: restart quai with the sources \
+                         it should have",
+                        error_prefix()
+                    );
+                } else {
+                    match apply_model_cell(&session, remount, &text, None, None) {
+                        Ok(applied) => {
+                            session.borrow_mut().commit(line, Vec::new());
+                            // (a line that reads a source again
+                            // under options says where the sources
+                            // stand as one that brings a source
+                            // does: it reads every source again too,
+                            // and it printed nothing)
+                            if let Some(ctx) = remount.as_ref() {
+                                println!(
+                                    "mounted: {}{}",
+                                    mounted_line(ctx),
+                                    quarb_session::mounting::read_again_said(&applied.read_again)
+                                );
+                            }
+                            tell(&session.borrow(), &applied.warnings);
+                        }
+                        Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
+                    }
                 }
-                Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
-            },
-            // A mount line that names a target is told what the line
-            // is for, as the browser's session tells it: it went to
-            // the parser and came back "expected a navigation
-            // operator before 'mount'".
-            Read::MountTarget => eprintln!(
-                "{}: a mount line re-reads a mounted source under options, \
-                 'mount NAME: ?null=NA&decimal=comma'; ':mount SPEC' adds a source",
-                error_prefix()
-            ),
+            }
+            // `remount`: every source read again as it was mounted.
+            // It takes its ordinal, as a mount line does.
+            // (the session's borrow ends with the statement: held
+            // across the match it poisoned the commit)
+            Read::Remount => {
+                let read = remount_all(&mut session.borrow_mut(), remount);
+                match read {
+                    Ok(said) => {
+                        session.borrow_mut().commit(line, Vec::new());
+                        println!("{said}");
+                    }
+                    Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
+                }
+            }
+            // `unmount NAME …`: the named mounts leave. It takes its
+            // ordinal, as a mount line does.
+            Read::Unmount(gone) => {
+                let left = unmount(&mut session.borrow_mut(), remount, &gone);
+                match left {
+                    Ok((said, told)) => {
+                        session.borrow_mut().commit(line, Vec::new());
+                        println!("{said}");
+                        tell(&session.borrow(), &told);
+                    }
+                    Err(e) => eprintln!("{}{}", error_prefix(), e.told()),
+                }
+            }
             Read::Refused(e) => eprintln!("{}{}", error_prefix(), e.told_top()),
             // A definition extends the fragment table but is not
             // itself run.
@@ -1327,30 +1442,15 @@ fn fetch_web(url: &str) -> Result<(String, String)> {
     Ok((format.to_string(), text))
 }
 
-/// Prefix the query's leading path opener with `prefix` — needed
-/// when a follow turns a single path-bare source into named
-/// children. Only the leading opener moves: a path after the
-/// arrow or inside a command is relative to its context, not the
-/// root (a multi-branch join may need a hand adjustment — the
-/// note prints exactly what re-ran).
-fn rebase(q: &str, prefix: &str) -> String {
-    let t = q.trim_start();
-    if t.starts_with('/') {
-        format!("{prefix}{t}")
-    } else {
-        q.to_string()
-    }
-}
-
 /// Acquire the run's unresolved external references and re-run the
-/// line — up to `follow_depth` rounds. Returns the (possibly
-/// rebased) query text the final result belongs to.
+/// line — up to `follow_depth` rounds. Returns the query text the
+/// final result belongs to.
 fn follow_refs(
     session: &mut Session,
     remount: &mut Option<Remount>,
     q: &str,
 ) -> (String, Option<anyhow::Result<Vec<quarb_session::Cell>>>) {
-    let mut q = q.to_string();
+    let q = q.to_string();
     let mut result = None;
     let mut rounds = 0;
     loop {
@@ -1386,14 +1486,23 @@ fn follow_refs(
             );
             break;
         }
+        // Over an apex mount nothing is followed (the user's ruling
+        // of 2026-12-01): a followed page is a named mount, and an
+        // apex mount stands alone. (The source was moved under its
+        // file's name and the line re-run with its paths rewritten.)
+        if ctx.web.is_empty() && matches!(ctx.specs.as_slice(), [one] if one.name.is_none()) {
+            let source = ctx.specs[0].path.to_string_lossy().into_owned();
+            let name = default_name(&source).unwrap_or_else(|| "NAME".to_string());
+            eprintln!(
+                "note: {} external reference(s) not followed: the session's source is an apex \
+                 mount, and a followed page is a named mount beside the others; give the \
+                 source a name to follow from it ('mount {name}={source}', or start quai with \
+                 '{name}={source}')",
+                refs.len()
+            );
+            break;
+        }
         rounds += 1;
-        let was_single_bare =
-            ctx.web.is_empty() && matches!(ctx.specs.as_slice(), [one] if one.name.is_none());
-        let single_stem = ctx.specs.first().and_then(|s| {
-            s.name
-                .clone()
-                .or_else(|| s.path.file_stem().map(|x| x.to_string_lossy().into_owned()))
-        });
         let mut fetched = 0;
         for url in &refs {
             let taken: std::collections::HashSet<&str> =
@@ -1424,19 +1533,6 @@ fn follow_refs(
             Err(e) => {
                 eprintln!("{} rebuilding the mount: {e:#}", error_prefix());
                 break;
-            }
-        }
-        if was_single_bare {
-            // The lone source now mounts as a named child; the
-            // line's root-relative paths move with it.
-            if let Some(stem) = single_stem {
-                let rebased = rebase(&q, &format!("/{stem}"));
-                if rebased != q {
-                    eprintln!(
-                        "note: sources now mount as named children — re-running as: {rebased}"
-                    );
-                    q = rebased;
-                }
             }
         }
         result = Some(session.eval(&q));
@@ -1497,49 +1593,178 @@ fn print_diagnostics(session: &Session, indent: &str) {
     }
 }
 
-/// Handle a `:` command; returns true to exit the loop.
-fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> bool {
-    if let Some(arg) = line.strip_prefix(":mount ").map(str::trim)
-        && !arg.is_empty()
-    {
-        match remount {
-            None => println!(
-                "note: :mount is in-process only — under --daemon the arbor is \
-                 pinned at start; restart quai with the source added"
-            ),
-            Some(ctx) => {
-                let was_single = matches!(ctx.specs.as_slice(), [one] if one.name.is_none());
-                ctx.specs.push(MountSpec::parse(arg));
-                match local_executor(ctx) {
-                    Ok(executor) => {
-                        session.set_executor(executor);
-                        let names: Vec<String> = ctx
-                            .specs
-                            .iter()
-                            .map(|s| {
-                                s.name.clone().unwrap_or_else(|| {
-                                    s.path
-                                        .file_stem()
-                                        .map(|x| x.to_string_lossy().into_owned())
-                                        .unwrap_or_default()
-                                })
-                            })
-                            .collect();
-                        println!("mounted: /{}", names.join(", /"));
-                        if was_single {
-                            println!(
-                                "note: sources now mount as named children — earlier \
-                                 lines wrote root-relative paths"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        ctx.specs.pop();
-                        eprintln!("{}{}", error_prefix(), e.told());
-                    }
-                }
+/// What a mount line is told by the session's rules, down to the
+/// session's level, as the diagnostics of a query are printed.
+fn tell(session: &Session, warnings: &[quarb::Diagnostic]) {
+    let level = session.diagnostics_level();
+    for d in warnings.iter().filter(|d| d.severity.shown_at(level)) {
+        println!("{}", out_paint().line(d));
+    }
+}
+
+/// `remount` (the user's ruling of 2026-12-01: "re-reading the file
+/// from disk for example, or reloading the page"): every source read
+/// again as it was mounted, target and options, the pages `:follow`
+/// fetched among them. The memory and the history stay. Returns the
+/// line that says what was read.
+fn remount_all(session: &mut Session, remount: &mut Option<Remount>) -> Result<String> {
+    let Some(ctx) = remount else {
+        anyhow::bail!(
+            "remount reads the sources of an in-process session again; under --daemon '&N!' \
+             runs a line against the source read again"
+        );
+    };
+    // a page that no longer answers keeps the text it had: the
+    // session is told, and the other sources are read
+    let mut fetched = Vec::with_capacity(ctx.web.len());
+    for w in &ctx.web {
+        match fetch_web(&w.url) {
+            Ok((format, text)) => fetched.push(Some((format, text))),
+            Err(e) => {
+                eprintln!(
+                    "note: /{} keeps what it held: {}: {e:#}",
+                    w.name,
+                    quarb::target::redact(&w.url)
+                );
+                fetched.push(None);
             }
         }
+    }
+    let before: Vec<(String, String)> = ctx
+        .web
+        .iter()
+        .map(|w| (w.format.clone(), w.text.clone()))
+        .collect();
+    for (w, new) in ctx.web.iter_mut().zip(fetched) {
+        if let Some((format, text)) = new {
+            w.format = format;
+            w.text = text;
+        }
+    }
+    match local_executor(ctx) {
+        Ok(executor) => {
+            session.set_executor(executor);
+            Ok(format!("remounted: {}", mounted_line(ctx)))
+        }
+        Err(e) => {
+            for (w, (format, text)) in ctx.web.iter_mut().zip(before) {
+                w.format = format;
+                w.text = text;
+            }
+            Err(e)
+        }
+    }
+}
+
+/// `unmount NAME …` (the user's ruling of 2026-12-01): the named
+/// mounts leave the session, a page `:follow` fetched among them by
+/// its name; the memory and the history stay. Refused, the session is
+/// as it was. Returns the line that says what left and what stands.
+fn unmount(
+    session: &mut Session,
+    remount: &mut Option<Remount>,
+    gone: &[String],
+) -> Result<(String, Vec<quarb::Diagnostic>)> {
+    use quarb_session::mounting::{Host, Origin, Standing, unmount_from};
+    let Some(ctx) = remount else {
+        anyhow::bail!(
+            "unmount changes the sources of an in-process session; under --daemon the arbor \
+             is pinned at start: restart quai with the sources it should have"
+        );
+    };
+    // the sources and the followed pages, each a named mount
+    let mut standing: Vec<Standing> = ctx
+        .specs
+        .iter()
+        .map(|s| Standing {
+            name: s.name.clone(),
+            target: s.path.to_string_lossy().into_owned(),
+        })
+        .collect();
+    standing.extend(ctx.web.iter().map(|w| Standing {
+        name: Some(w.name.clone()),
+        target: w.url.clone(),
+    }));
+    let under = |old: &str, options: &str| target_under_options(old, options, None);
+    let host = Host {
+        default_name: &default_name,
+        under_options: &under,
+    };
+    let left = unmount_from(&standing, gone, &host).map_err(|why| anyhow::anyhow!(why))?;
+    let (specs_before, web_before) = (ctx.specs.clone(), ctx.web.len());
+    let sources = specs_before.len();
+    let mut specs = Vec::new();
+    let mut web_kept = Vec::new();
+    for (source, origin) in left.sources.iter().zip(&left.origin) {
+        let Origin::Kept(was) = *origin else {
+            continue;
+        };
+        if was < sources {
+            // beside others every source bears its name
+            let mut spec = specs_before[was].clone();
+            spec.name = source.name.clone();
+            specs.push(spec);
+        } else {
+            web_kept.push(was - sources);
+        }
+    }
+    let web_all: Vec<WebDoc> = std::mem::take(&mut ctx.web);
+    let mut web_gone = Vec::new();
+    for (at, w) in web_all.into_iter().enumerate() {
+        if web_kept.contains(&at) {
+            ctx.web.push(w);
+        } else {
+            web_gone.push(w);
+        }
+    }
+    ctx.specs = specs;
+    match local_executor(ctx) {
+        Ok(executor) => {
+            session.set_executor(executor);
+            let stands = if ctx.specs.is_empty() && ctx.web.is_empty() {
+                "nothing is mounted".to_string()
+            } else {
+                format!(
+                    "mounted: {}{}",
+                    mounted_line(ctx),
+                    quarb_session::mounting::read_again_said(&left.read_again)
+                )
+            };
+            let said = format!(
+                "unmounted: {}; {stands}",
+                gone.iter()
+                    .map(|n| format!("/{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            Ok((said, left.warnings))
+        }
+        Err(e) => {
+            // as it was: the followed pages back in their places
+            let mut web = std::mem::take(&mut ctx.web);
+            web.extend(web_gone);
+            debug_assert_eq!(web.len(), web_before);
+            ctx.web = web;
+            ctx.specs = specs_before;
+            Err(e)
+        }
+    }
+}
+
+/// Handle a `:` command; returns true to exit the loop.
+fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> bool {
+    // `:mount`, retired in 0.76 (the user's ruling of 2026-12-01: "If
+    // the language has a mount statement, then what is the point of
+    // :mount"): the statement is a line of the session, and the
+    // command is refused with that line.
+    if line == ":mount" || line.starts_with(":mount ") {
+        let arg = line.strip_prefix(":mount").unwrap_or_default().trim();
+        eprintln!(
+            "{}: ':mount' is retired in 0.76: the mount statement is a line of the session, \
+             'mount {}'",
+            error_prefix(),
+            if arg.is_empty() { "NAME=TARGET" } else { arg }
+        );
         return false;
     }
     if let Some(arg) = line.strip_prefix(":plan ").map(str::trim)
@@ -1584,6 +1809,16 @@ fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> 
                         "are fetched, mounted, and the line re-runs"
                     },
                 );
+                if ctx.follow_depth > 0
+                    && ctx.web.is_empty()
+                    && matches!(ctx.specs.as_slice(), [one] if one.name.is_none())
+                {
+                    println!(
+                        "note: the session's source is an apex mount, and nothing is followed \
+                         from one: a followed page is a named mount; give the source a name \
+                         first ('mount NAME=TARGET')"
+                    );
+                }
             }
         }
         return false;
@@ -1601,16 +1836,24 @@ fn command(session: &mut Session, remount: &mut Option<Remount>, line: &str) -> 
     match line {
         ":q" | ":quit" => return true,
         ":help" | ":?" => {
+            // (the head line: the user's note of 2026-12-01, "for
+            // puzzled users thinking the colon is a field projection")
             println!(
-                "  <query>       run a query; its result is labelled &N and reusable\n  \
+                "  (a line that opens with ':' is a command of quai's own, in the manner of vim's \
+                 ex-commands and Jupyter's magics: it steps outside Quarb, and its colon is no \
+                 projection)\n  \
+                 <query>       run a query; its result is labelled &N and reusable\n  \
                  &N            re-run line N (a labelled fragment); continue with a pipe: &N | /key::\n  \
                  &N=           replay line N's stored output (as it was when it ran)\n  \
                  &N!           re-run line N live — re-reads the source; diverges from &N= under drift\n  \
                  &_            the line before this one (the last that ran), as &N: &_ | count, &_=, &_!\n  \
                  &-N           the line N back: &-1 is &_, &-2 the one before it\n  \
                  def &x: …;    add a named fragment to the session\n  \
-                 :mount SPEC   add a source (PATH or NAME=TARGET) to the session\n  \
-                 mount NAME: ?OPTIONS  read a mounted source again under options: mount grain: ?null=NA&decimal=comma (one source: mount: ?…)\n  \
+                 mount STRING… mount sources by their mount strings, [NAME=][READING:]TARGET[?OPTIONS]: mount lib=shelf.json authors=authors.csv\n  \
+                 \x20             a source alone with no name is the root (an apex mount); a mount over it drops it, named mounts add up, a standing name is replaced\n  \
+                 mount NAME=?OPTIONS  read a mounted source again under options: mount grain=?null=NA&decimal=comma (one source: mount ?…)\n  \
+                 remount       read every source again as it was mounted\n  \
+                 unmount NAME… take named mounts away: unmount authors\n  \
                  :follow [on|off|N]  acquisition rounds per line for ::href--> refs (interactive default: on)\n  \
                  :plan QUERY   price a query before it runs: its static plan as kaiv (--budget sets the bound)\n  \
                  man [NAME]    the manual: every command, one command's page, a glyph's (man <=>, man @|), man syntax [KIND] for the glyphs; --ru for Russian (also :man)\n  \

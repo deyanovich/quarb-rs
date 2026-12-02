@@ -441,12 +441,13 @@ fn a_kernel_files_what_the_body_files() {
 /// `@| window` is retired (0.75, the user's ruling of 2026-11-29,
 /// relayed by lang: "Let's retire window and ungroup in 0.75"), and
 /// `@| ungroup` with it: each is refused at the parse with the push
-/// that replaces the window. `@| shift` answers as before through
-/// 0.75 and says that it leaves: one message per command, however
-/// many times it runs, naming the push that reads the same
-/// neighbour.
+/// that replaces the window. `@| shift` is retired at 0.76 (his
+/// rulings of 2026-11-25 and of 2026-12-01: "`| shift(n)` on a value
+/// stays, and `@| shift` leaves in 0.76 as planned"; it answered
+/// through 0.75 with a warning that said so), refused with the push
+/// that reads the same neighbour; a list is still shifted.
 #[test]
-fn window_is_retired_and_shift_says_that_it_leaves() {
+fn window_and_shift_are_retired() {
     let d = fixture("deprecated");
     const WINDOW: &str = "'@| window' is retired: the windowed push reads a thread's neighbours, \
          '| .name@[span](body)', its body fed their topics and its answer filed under the name \
@@ -494,30 +495,29 @@ fn window_is_retired_and_shift_says_that_it_leaves() {
         ),
         "15"
     );
-    // `shift(n)` reads the thread n places back: the offset -n
-    let told = |query: &str, answers: &str, warning: &str| {
-        let (out, err, ran) = qua(&d, &[query]);
-        assert!(ran, "{query}: {err}");
-        assert_eq!(out.replace('\n', " "), answers, "{query}");
-        assert_eq!(err, warning, "{query}");
-    };
-    told(
-        "/speeches/* | ::words @| shift(1)",
-        "null 2 7 4 1 1",
-        "warning SHIFT_DEPRECATED (pipeline): '@| shift(1)' is deprecated and leaves in 0.76: \
-         the windowed push with a single offset reads the same neighbour, '| .name@[-1]($_)', \
-         and files its topic under the name on each thread, null at the edge; the thread keeps \
-         its own topic. Spell it another way: qua man SHIFT_DEPRECATED",
-    );
+    // `@| shift(n)` read the thread n places back: the offset -n of
+    // the push that replaces it
+    const SHIFT: &str = "'@| shift' is retired: the windowed push with a single offset reads a \
+         thread's neighbour, '| .name@[-1]($_)' for the thread before, and files its topic \
+         under the name on each thread, null at the edge; by a key, '| .k(key) | \
+         .name@{.k}[-1]($_)'. A list is shifted by '| shift(n)'";
+    for (query, at) in [
+        ("/speeches/* | ::words @| shift(1)", 0),
+        ("/speeches/* | ::words @| shift(1; ::who)", 0),
+        ("/speeches/* | (::words @| shift(1) @| last)", 0),
+    ] {
+        let said = refused(&d, query);
+        assert!(
+            said.starts_with(&format!(
+                "error SYNTAX (query): parse error: {SHIFT} (at character "
+            )) && at == 0,
+            "{query}: {said}"
+        );
+    }
     assert_eq!(
         ok(&d, "/speeches/* | ::words | .name@[-1]($_) | $.name"),
         "null 2 7 4 1 1"
     );
-    // once, where the command runs once a thread
-    let (_, err, _) = qua(&d, &["/speeches/* | (::words @| shift(1) @| last)"]);
-    assert_eq!(
-        err.matches("SHIFT_DEPRECATED (pipeline)").count(),
-        1,
-        "{err}"
-    );
+    // a list is shifted as before
+    assert_eq!(ok(&d, "= @(1; 2; 3) | shift(1)"), "@(null; 1; 2)");
 }

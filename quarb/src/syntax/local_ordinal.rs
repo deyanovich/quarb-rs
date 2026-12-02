@@ -98,6 +98,11 @@ fn specs<'a>(rows: &'a IndexSpec, cols: &'a Option<IndexSpec>) -> Vec<&'a IndexS
 enum Lack {
     /// `$thread` with no parentheses around it.
     Parentheses,
+    /// `$nthreads` with no parentheses around it.
+    CountParentheses,
+    /// `$nthreads` in a repeated group of a path, which numbers its
+    /// walks and has no count of them.
+    CountInGroup,
     /// `$ord` with no construct around it.
     Construct,
     /// `$ord` in a bracket that chooses threads, with no construct
@@ -160,6 +165,10 @@ fn alone(e: &PredExpr) -> Option<&'static str> {
 struct Check {
     /// How many parentheses stand around the read.
     parentheses: usize,
+    /// Whether the nearest of them are a group's of a path: its walks
+    /// are numbered as they are taken (`$thread`), and their count
+    /// is not at hand while they are (`$nthreads`).
+    in_group: bool,
     /// How many constructs `$ord` reads stand around the read.
     constructs: usize,
     /// How many brackets that choose threads stand around it.
@@ -198,9 +207,16 @@ impl Check {
     }
 
     fn inside(&mut self, f: impl FnOnce(&mut Check)) {
+        self.within(false, f)
+    }
+
+    /// Inside parentheses: a subcontext's, or a group's of a path.
+    fn within(&mut self, group: bool, f: impl FnOnce(&mut Check)) {
+        let around = std::mem::replace(&mut self.in_group, group);
         self.parentheses += 1;
         f(self);
         self.parentheses -= 1;
+        self.in_group = around;
     }
 
     fn counted(&mut self, f: impl FnOnce(&mut Check)) {
@@ -218,6 +234,8 @@ impl Visitor for Check {
     fn operand(&mut self, o: &Operand) {
         match o {
             Operand::GroupOrdinal if self.parentheses == 0 => self.refuse(Lack::Parentheses),
+            Operand::GroupCount if self.parentheses == 0 => self.refuse(Lack::CountParentheses),
+            Operand::GroupCount if self.in_group => self.refuse(Lack::CountInGroup),
             Operand::LocalOrdinal if self.constructs == 0 => self.refuse(match self.filters {
                 0 => Lack::Construct,
                 _ => Lack::Threads {
@@ -259,7 +277,7 @@ impl Visitor for Check {
             // the alternatives stand inside the group's parentheses,
             // the guard written after them outside
             PathElem::Group(g) => {
-                self.inside(|v| {
+                self.within(true, |v| {
                     for alt in &g.alts {
                         for e in alt {
                             v.elem(e);
@@ -354,6 +372,7 @@ impl Visitor for Check {
 pub(crate) fn check(q: &Query) -> Result<(), String> {
     let mut v = Check {
         parentheses: 0,
+        in_group: false,
         constructs: 0,
         filters: 0,
         of_items: false,
@@ -370,6 +389,15 @@ pub(crate) fn check(q: &Query) -> Result<(), String> {
     Err(match lack {
         Lack::Parentheses => "'$thread' reads a group or a subcontext around it, and none \
                               encloses it here; the query's thread is '$THREAD'"
+            .to_string(),
+        Lack::CountParentheses => "'$nthreads' counts the threads of a subcontext around it, \
+                                   and none encloses it here; the query's context is counted \
+                                   by '$NTHREADS'"
+            .to_string(),
+        Lack::CountInGroup => "'$nthreads' counts the threads a subcontext has in flight; in \
+                               a repeated group of a path '$thread' numbers the walks of a \
+                               repetition as they are taken, and their count is not at hand \
+                               until the repetition is whole"
             .to_string(),
         Lack::Construct => "'$ord' reads a bracket's condition or a map pipe around it, \
                             and none encloses it here; the thread's ordinal is '$THREAD'"
@@ -446,8 +474,12 @@ pub(crate) fn number(op: &Operand) -> Option<Words> {
             Operand::ThreadOrdinal => words.thread = true,
             Operand::GroupOrdinal => words.group = true,
             Operand::LocalOrdinal => words.local = true,
+            // (a count of the context is a number of what stands
+            // around, as a register is: `[$NTHREADS - $THREAD]`)
             Operand::Lit(crate::value::Value::Int(_) | crate::value::Value::Float(_))
-            | Operand::Recall(_) => {}
+            | Operand::Recall(_)
+            | Operand::ThreadCount
+            | Operand::GroupCount => {}
             Operand::Arith { left, right, .. } => return read(left, words) && read(right, words),
             Operand::Neg(inner) => return read(inner, words),
             // a range of them (`[1..($THREAD)]`, ruling 2026-11-24:
@@ -592,7 +624,13 @@ struct Any(bool);
 impl Visitor for Any {
     fn operand(&mut self, o: &Operand) {
         match o {
-            Operand::ThreadOrdinal | Operand::GroupOrdinal | Operand::LocalOrdinal => self.0 = true,
+            // (the counts with them: they read the context, which no
+            // such walk has)
+            Operand::ThreadOrdinal
+            | Operand::GroupOrdinal
+            | Operand::LocalOrdinal
+            | Operand::ThreadCount
+            | Operand::GroupCount => self.0 = true,
             Operand::Index { base, rows, cols } => {
                 self.operand(base);
                 for spec in specs(rows, cols) {

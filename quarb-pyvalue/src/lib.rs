@@ -73,6 +73,31 @@ impl Quantity {
     }
 }
 
+/// [`value_to_py`] for a value of an answer, as a host hands it to
+/// Python: a table is its rows that know their columns and their
+/// index (`quarb.Table`, a list of records, or of lists where the
+/// table has no header), so that a result can make the frame the
+/// table is. (A table answered as a plain list of its rows, and
+/// `.df` of it was one cell that held them: the user's ruling of
+/// 2026-12-01, "that's not the expected behavior".) A table inside a
+/// record or a list crosses as its rows, as it did, and so does one
+/// handed to a command library, whose construction makes the frame.
+pub fn answer_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
+    let Value::Table(t) = v else {
+        return value_to_py(py, v);
+    };
+    let rows = value_to_py(py, &t.rows_value())?;
+    let table = foreign::table_class(py)?.call1((rows,))?;
+    // (a header with levels nests its rows by them: the rows carry
+    // the columns, and no flat list of names fits them)
+    match &t.header {
+        Some(header) if !t.header_has_levels() => table.setattr("columns", header.clone())?,
+        _ => table.setattr("columns", py.None())?,
+    }
+    table.setattr("index", t.index)?;
+    Ok(table.unbind())
+}
+
 /// An engine [`Value`] as its natural Python object.
 pub fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
     Ok(match v {

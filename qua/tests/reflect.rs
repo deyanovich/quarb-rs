@@ -15,6 +15,20 @@ use quarb::library::CommandLibrary;
 use quarb::{QueryResult, Value};
 use std::sync::Arc;
 
+/// One test at a time. Python refuses two threads that import modules
+/// which import each other ("deadlock detected by _ModuleLock"), and
+/// the scientific packages' submodules do; a test binary runs its
+/// tests on threads of one process, each importing as it goes. (The
+/// 0.76 candidate's gate went red on it once: scikit-learn's
+/// `metrics._dist_metrics`, two tests importing at the same moment.)
+static PYTHON: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn python() -> std::sync::MutexGuard<'static, ()> {
+    PYTHON
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
@@ -63,6 +77,7 @@ fn installed() -> bool {
 
 #[test]
 fn the_gate_reads_the_signature() {
+    let _one_at_a_time = python();
     if !installed() {
         eprintln!("python packages not importable; skipping");
         return;
@@ -116,6 +131,7 @@ fn the_gate_reads_the_signature() {
 
 #[test]
 fn numpy_functions_over_the_stream() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -171,6 +187,7 @@ fn numpy_functions_over_the_stream() {
 
 #[test]
 fn numeric_text_enters_arrays_and_frames_as_numbers() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -201,6 +218,7 @@ fn numeric_text_enters_arrays_and_frames_as_numbers() {
 
 #[test]
 fn pandas_frames_chain_and_export() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -236,6 +254,7 @@ fn pandas_frames_chain_and_export() {
 
 #[test]
 fn scipy_and_sklearn_by_reflection_beside_the_declared_commands() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -279,6 +298,7 @@ fn scipy_and_sklearn_by_reflection_beside_the_declared_commands() {
 /// its options alone.
 #[test]
 fn operands_keep_their_kind_and_the_input_fills_the_data_slot() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -327,8 +347,12 @@ fn operands_keep_their_kind_and_the_input_fills_the_data_slot() {
     // a boolean field reads 1 or 0: a column, not a gap
     let r = run("/rows/* | %(::book; ::x; big = (::x > 2)) @| np:transpose @| @ @| [2]").unwrap();
     assert_eq!(r, vec!["@(0.0; 1.0; 1.0; 1.0)"]);
+    // (the frame made of the records has their first text field as
+    // its index and brings it back as the table's, the user's ruling
+    // of 2026-12-02: the column is read keyed by the labels, where
+    // it was the list `@(0; 1; 1; 1)`)
     let r = run("/rows/* | %(::book; ::x; big = (::x > 2)) @| pd:DataFrame | % | :big").unwrap();
-    assert_eq!(r, vec!["@(0; 1; 1; 1)"]);
+    assert_eq!(r, vec!["%(a = 0; b = 1; c = 1; d = 1)"]);
     let r = run("/rows/* | %(::book; big = (::x > 2)) @| sp:describe(--digits=2) | :mean").unwrap();
     assert_eq!(r, vec!["0.75"]);
     // numeric text in an operand list reads as numbers, as the input's
@@ -346,6 +370,7 @@ fn operands_keep_their_kind_and_the_input_fills_the_data_slot() {
 /// shape kept, never as a table.
 #[test]
 fn a_frame_with_list_cells_comes_back_as_records() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -361,6 +386,7 @@ fn a_frame_with_list_cells_comes_back_as_records() {
 /// or the matrix the construction makes, an array the matrix.
 #[test]
 fn a_table_crosses_the_boundary_as_its_rows() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -399,6 +425,7 @@ fn a_table_crosses_the_boundary_as_its_rows() {
 /// the other.
 #[test]
 fn a_parameter_is_reachable_as_an_operand_and_by_name() {
+    let _one_at_a_time = python();
     if !installed() {
         eprintln!("python packages not importable; skipping");
         return;
@@ -446,6 +473,7 @@ fn a_parameter_is_reachable_as_an_operand_and_by_name() {
 /// 2026-11-28); the matrix refused a null field already.
 #[test]
 fn an_array_refuses_a_null_among_numbers() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -465,4 +493,65 @@ fn an_array_refuses_a_null_among_numbers() {
         run("= @(1; null; 3) | ... @| pd:mean").unwrap(),
         vec!["2.0"]
     );
+}
+
+/// A library command is pure (spec: Command Libraries): what reads
+/// or writes outside the query, runs a program or executes a text
+/// is withheld. An audit of the four packages (2026-12-02) found two
+/// names the rule let through: `np:testing.measure` executed its
+/// operand as Python (a query wrote a file with it), and
+/// `np:f2py.run_main` read and wrote the files its operand named.
+/// The rule withholds the packages' tool modules, a name of a
+/// package's own (it opens with an underscore), the names that run
+/// or evaluate, and an option that names a place on the disk or a
+/// module to load; what computes still answers.
+#[test]
+fn what_runs_code_or_reaches_outside_is_withheld() {
+    let _one_at_a_time = python();
+    if !installed() {
+        eprintln!("python packages not importable; skipping");
+        return;
+    }
+    for q in [
+        r#"= "open('reflect-audit.txt', 'w').write('x')" | np:testing.measure"#,
+        r#"= "ls" | np:f2py.run_main"#,
+        r#"= "x" | np:_core._internal.npy_ctypes_check"#,
+        r#"= "1 + 1" | pd:eval"#,
+        "= 1 | np:show_config",
+        "/v/* | :: @| pd:Series.plot",
+        r#"= 1 | sklearn:utils._testing.assert_run_python_script_without_output("print(1)")"#,
+        r#"= 1 | sklearn:tree.export_graphviz"#,
+    ] {
+        let e = refuse(q);
+        assert!(
+            e.contains("is withheld") && e.contains("a library command is pure"),
+            "{q}: {e}"
+        );
+    }
+    assert!(!std::path::Path::new("reflect-audit.txt").exists());
+    // an option that names a place, and the one that makes a
+    // vectorizer read its documents as file names
+    let e = refuse(
+        r#"/rows/* | %(::book; ::x; ::y) @| sklearn:cluster.AgglomerativeClustering.fit_predict(--n-clusters=2 --memory="cachedir")"#,
+    );
+    assert!(e.contains("with 'memory=cachedir' is withheld"), "{e}");
+    assert!(!std::path::Path::new("cachedir").exists());
+    let e = refuse(
+        r#"= @("Cargo.toml") @| sklearn:feature_extraction.text.CountVectorizer.fit_transform(--input="filename")"#,
+    );
+    assert!(e.contains("with 'input=filename' is withheld"), "{e}");
+    // what computes answers as it did
+    assert_eq!(run("/v/* | :: @| np:mean").unwrap(), vec!["4.0"]);
+    let r = run(
+        "/rows/* | %(::book; ::x; ::y) @| sklearn:cluster.AgglomerativeClustering.fit_predict(--n-clusters=2) @| @ @| count",
+    )
+    .unwrap();
+    assert_eq!(r, vec!["4"]);
+    let r = run(
+        r#"= @("the quick fox"; "the lazy dog") @| sklearn:feature_extraction.text.CountVectorizer.fit_transform @| np:shape"#,
+    )
+    .unwrap();
+    assert_eq!(r, vec!["2", "5"]);
+    // a tree's `query` is a search, and stays (pandas' evaluates a text)
+    assert!(run("/rows/* | %(::book; ::x; ::y) @| sp:spatial.KDTree.query(@(1; 2))").is_ok());
 }

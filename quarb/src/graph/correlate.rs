@@ -690,6 +690,71 @@ pub(crate) fn eval_query_caps_outer(
     (caps, projected)
 }
 
+/// UNKNOWN_SOURCE for the query's own paths (the user's ruling of
+/// 2026-12-01): a branch that opens at a root holding named mounts
+/// with a child step under a name no source carries names no
+/// source, and the run says so with the names there are. Over an
+/// apex mount a child that is not there is a missing node, and
+/// nothing is said. (A path inside a body is told by the step's own
+/// walk, [`crate::graph::steps::apply_step`].)
+fn unknown_sources(query: &Query, adapter: &impl AstAdapter, start: NodeId) {
+    let root = adapter.root();
+    for b in &query.branches {
+        let from = match b.anchor {
+            Anchor::Current => start,
+            Anchor::Root => root,
+            _ => continue,
+        };
+        if from != root {
+            continue;
+        }
+        let Some(PathElem::Step(step)) = b.steps.first() else {
+            continue;
+        };
+        let (Axis::Child, Matcher::Name(name)) = (&step.axis, &step.matcher) else {
+            continue;
+        };
+        if !adapter
+            .children_named(adapter.child_host(from), name)
+            .is_empty()
+        {
+            continue;
+        }
+        let Some(sources) = adapter.mount_names() else {
+            return;
+        };
+        crate::graph::steps::unknown_source(name, &sources);
+    }
+}
+
+/// UNKNOWN_UNIT for a literal handed to `magnitude` or `convert` (the
+/// user's rulings of 2026-12-01): `= 3U | magnitude`, `= 3U |
+/// convert(mm)`. The literal is a number glued to letters that name
+/// no unit the run knows, so it is a text, the command reads no
+/// quantity from it and answers null; the run says so, as it does
+/// where such a literal stands beside an arithmetic operator. The
+/// query's own literal alone, read from the query's text: a text
+/// that reaches the command from the data is the data's matter.
+fn unknown_unit_commands(query: &Query, adapter: &impl AstAdapter) {
+    let scale =
+        |e: &str| crate::value::ambient::unit_scale(e).unwrap_or_else(|| adapter.unit_scale(e));
+    for pair in query.pipeline.windows(2) {
+        if let [
+            Command::Expr(Operand::Lit(Value::Str(text))),
+            reads @ Command::Func(call),
+        ] = pair
+            && matches!(call.name.as_str(), "magnitude" | "convert")
+            && let Some(letters) = crate::stdlib::arith::unknown_unit_of(text, &scale)
+        {
+            crate::value::ambient::record_warning_once(
+                crate::diagnostic::UNKNOWN_UNIT,
+                &format!("{text} {}", crate::syntax::unparse::command(reads)),
+                crate::pipeline::operand::unknown_unit_said(text, letters),
+            );
+        }
+    }
+}
+
 /// The run behind [`eval_query_caps_outer`].
 fn run_query_caps(
     query: &Query,
@@ -698,6 +763,13 @@ fn run_query_caps(
     base: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
 ) -> (Vec<GraphThread>, bool) {
+    // A query's own paths are held against the mounted sources
+    // before any of the ways below walks them: each way has its own
+    // walk, and a count that an adapter answers walks nothing.
+    if outer.is_none() && base.contexts.is_empty() {
+        unknown_sources(query, adapter, start);
+        unknown_unit_commands(query, adapter);
+    }
     // `/name @| count` and `//name @| count` over one bare step: an
     // adapter that counts (a table's `COUNT(*)`, an index bucket)
     // answers without the nodes being made.
@@ -1067,6 +1139,9 @@ pub(crate) fn correlate_gate(
     // per entry: the pairs a `!=` on a null key left out
     let mut null_keys = vec![NullKeyed::default(); on_preds.len()];
     let mut out = Vec::with_capacity(caps.len());
+    // the drivers are the context's threads: its count goes with
+    // their ordinals (`$NTHREADS`, `$nthreads` in the condition)
+    let among = crate::pipeline::Count::of_context(caps.len());
     for (k, c) in caps.into_iter().enumerate() {
         let tuples = {
             // The driver's state as the ON clause sees it: its
@@ -1077,7 +1152,7 @@ pub(crate) fn correlate_gate(
                 whole: false,
                 prov: Some(&c.prov),
                 register: &c.register,
-                members: &c.members,
+                members: c.members_in(None),
                 topic: c.topic.as_ref(),
                 // a join condition reads the driver's ordinal
                 // (ruling 2026-11-23): `$THREAD` at the top of the
@@ -1088,6 +1163,8 @@ pub(crate) fn correlate_gate(
                     Some(by) => by.thread_ordinal,
                     None => Some(k + 1),
                 },
+                thread_count: crate::pipeline::KeptCount::of(outer.is_none().then_some(among)),
+                group_count: crate::pipeline::KeptCount::of(Some(among)),
                 local_ordinal: None,
                 seat: None,
                 captures: &c.captures,
@@ -1288,6 +1365,8 @@ fn candidate_scope<'a>(driver: &'a Scope<'a, GraphExt>) -> Scope<'a, GraphExt> {
         driver: Some(driver),
         group_ordinal: driver.group_ordinal,
         thread_ordinal: driver.thread_ordinal,
+        thread_count: driver.thread_count,
+        group_count: driver.group_count,
         outer: driver.outer,
         ..Scope::at(driver.ext)
     }
@@ -1675,7 +1754,7 @@ pub(crate) fn union_branches(
                     },
                     register,
                     topic,
-                    members: Vec::new(),
+                    members: crate::thread::Members::None,
                     captures: match &walked {
                         Some((numbered, _)) => numbered.clone(),
                         None => outer.map(|s| s.captures.to_vec()).unwrap_or_default(),

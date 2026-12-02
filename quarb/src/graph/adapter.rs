@@ -1755,6 +1755,17 @@ pub trait AstAdapter {
     fn judged_by_the_run(&self, _node: NodeId, _name: &str) -> bool {
         true
     }
+    /// The names of the sources mounted under this root, where the
+    /// root holds named mounts (several sources under one root, or
+    /// one under a written name): a child step from the root under a
+    /// name none of them carries names no source, and the run says
+    /// so (UNKNOWN_SOURCE; the user's ruling of 2026-12-01). `None`,
+    /// the default, is a source of its own, an apex mount: a child
+    /// that is not there is a missing node, and nothing is said. A
+    /// layer over a root of mounts answers for it.
+    fn mount_names(&self) -> Option<Vec<String>> {
+        None
+    }
     /// The columns of the rows `row_text` serves, asked for the
     /// source `node` belongs to (the one-pass typed build,
     /// 2026-11-06): a source whose rows are records of one shape — a
@@ -1862,9 +1873,10 @@ pub trait AstAdapter {
     }
 
     /// The quantifier bound N_max: the depth to which open-ended path
-    /// quantifiers (`+`, `*`, `{m;}`) expand, and the greatest ceiling
-    /// an explicit `{m;n}` may name (one past it is refused, not cut
-    /// to the bound).
+    /// quantifiers (`+`, `*`, `{m;}`) expand. An explicit `{m;n}`
+    /// runs to its own ceiling, above the bound as below it (ruling
+    /// 2026-11-28), up to 100,000 rounds or the bound, whichever is
+    /// more; a ceiling past that is refused, not cut.
     /// An adapter whose natural structures run deep may raise it; a
     /// run may override it (`Run::quantifier_bound`, the CLI's
     /// `--quantifier-bound`). The shell gate and the invocation
@@ -2124,7 +2136,7 @@ macro_rules! forward_ast_adapter {
             resolve_fragment ref_property ref_label link_property
             document_by_ref reverse_resolve descendants_named
             descendants_where may_hold_below select select_plan estimate count
-            surface judged_by_the_run row_columns intrinsic row_text prefetch_properties
+            surface judged_by_the_run mount_names row_columns intrinsic row_text prefetch_properties
             prefetch_links prefetch_links_by whole_listings refresh link_property_names edge_weights acyclic_link quantifier_bound frontier_bound
             property_withheld withheld_properties nodes_withheld
             graph_bound graph_declarations graph_measure store_graph_measure
@@ -2209,6 +2221,7 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [row_columns $($r:ident)*] row_columns) => {};
     (@unless [$i:tt] [surface $($r:ident)*] surface) => {};
     (@unless [$i:tt] [judged_by_the_run $($r:ident)*] judged_by_the_run) => {};
+    (@unless [$i:tt] [mount_names $($r:ident)*] mount_names) => {};
     (@unless [$i:tt] [intrinsic $($r:ident)*] intrinsic) => {};
     (@unless [$i:tt] [row_text $($r:ident)*] row_text) => {};
     (@unless [$i:tt] [prefetch_properties $($r:ident)*] prefetch_properties) => {};
@@ -2599,6 +2612,11 @@ macro_rules! forward_ast_adapter {
     (@fwd [$i:tt] judged_by_the_run) => {
         fn judged_by_the_run(&self, node: $crate::NodeId, name: &str) -> bool {
             $crate::forward_ast_adapter!(@target self $i).judged_by_the_run(node, name)
+        }
+    };
+    (@fwd [$i:tt] mount_names) => {
+        fn mount_names(&self) -> Option<Vec<String>> {
+            $crate::forward_ast_adapter!(@target self $i).mount_names()
         }
     };
     (@fwd [$i:tt] intrinsic) => {

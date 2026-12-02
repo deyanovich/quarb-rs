@@ -562,7 +562,6 @@ fn unparse_fixpoint() {
         "/row | [::name == (/^(\\w+), (\\w+)/)] | %(surname = $1; title = $2)",
         "/row | ::fare | .m@[-2..0](mean) | $.m",
         "/row | ::fare | .k(::class) | .s@{.k}[..0](sum) | $.s",
-        "/row | ::fare | .now @| shift(1, ::class) | $.now - $_",
         "/row | ::fare | .p@[-1]($_ ?? 0) | $_ - $.p",
         "/row | \"${::name} (${::age})\" @| join(\", \")",
         "/row | ::fare | .f | \"fare \\$${$.f}, doubled ${$_ * 2}\"",

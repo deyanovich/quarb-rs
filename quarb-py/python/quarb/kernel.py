@@ -4,20 +4,27 @@ Install the kernelspec once::
 
     python -m quarb.kernel install        # --user by default
 
-then pick **Quarb** in the Jupyter launcher. Cells are Quarb
+then pick **Quarb** in the Jupyter launcher. A ``.quai`` notebook
+(the file ``quai --run`` replays) becomes a notebook of this
+kernel with::
+
+    python -m quarb.kernel convert FILE.quai [OUT.ipynb]
+
+its prose blocks markdown cells and each of its cells a code cell
+(:func:`convert`). Cells are Quarb
 queries against the session's mounts; a small directive family
 (lines starting with ``%``) manages state:
 
 - ``%python`` — the rest of the cell is Python (build a fixture,
   post-process, plot); the namespace persists, ``session`` is the
   live session, and ``_`` is the last query result.
-- ``%mount PATH [PATH ...] [--graft | --no-graft]`` — open documents
-  in-process (directories, SQLite, kaiv, ``git:PATH``, archives,
-  XLSX, source files, text formats).
+- (``%mount`` is retired in 0.76: the mount statement is a cell's
+  line, below.)
 - ``%connect NAME PATH [PATH ...]`` — a resident target set
   served by ``qua --resident`` (for arbors too large to rebuild
   per notebook; needs the qua binary on PATH).
-- ``%use NAME`` — switch the default document.
+- ``%use NAME`` — send the cells to a resident target set; ``%use``
+  alone, back to the session's own sources.
 - ``%docs`` — list what's mounted; ``%docs NAME`` — a command's
   page from the inventory (``%docs @|`` one pipe's commands). A
   cell ``man NAME`` is the same page: ``man sort``, ``man <=>``,
@@ -25,25 +32,38 @@ queries against the session's mounts; a small directive family
 - ``%translate LANG QUERY`` — show a jq / xpath / sql query as
   Quarb text.
 
-A cell holding a mount line reads a mounted source again under
-options, as a session's line does in quai:
-``mount ledger: ?delimiter=semicolon&decimal=comma``, the name left
-out where one source is mounted (``mount: ?null=NA``). The options
-stand in place of whatever the target carried after ``?``.
+The mount statement is a cell's line, as it is a line in quai:
+``mount lib=shelf.json authors=authors.csv`` mounts sources
+in-process (directories, SQLite, kaiv, ``git:PATH``, archives,
+XLSX, source files, text formats). The notebook holds one session:
+a source alone with no name is the root (an apex mount),
+``NAME=TARGET`` a named mount; a mount over an apex mount drops it,
+named mounts add up, a standing name is replaced.
+``mount ledger=?delimiter=semicolon&decimal=comma`` reads a mounted
+source again under options, the name left out where one source is
+mounted (``mount ?null=NA``). ``remount`` reads every source
+again; ``unmount NAME`` takes a named mount away. A cell's leading
+lines that are such statements, one a line, are applied in order,
+and what follows them is the cell's query.
 
 A cell holding only ``def``/``macro`` statements (and ``#``
 comments) extends the session's fragment table instead of
 running: the names it defines resolve in every later cell, so an
 early cell can build the notebook's small analysis library.
 
-Record streams render as HTML tables; everything else as plain
-lines. The wrapper delegates all protocol plumbing to ipykernel
-(``pip install quarb[jupyter]``).
+A result that closes in ``@| pretty`` renders as an HTML table,
+a table value as its grid on its own, and a drawing (``@| tree``,
+``@| histogram``) as its HTML; everything else prints as plain
+lines, a record stream as its records. The wrapper delegates all
+protocol plumbing to ipykernel (``pip install quarb[jupyter]``).
 """
 
 from __future__ import annotations
 
+import contextlib
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 from . import translate
@@ -77,9 +97,59 @@ def _make_kernel_class():
             # A persistent namespace for %python escapes — build a
             # fixture, post-process a result, plot. The last query
             # result is bound to `_`.
+            import types
+
             import quarb as _quarb
 
-            self.pyns = {"quarb": _quarb, "session": self.qsession, "_": None}
+            # The namespace is a module's dictionary, so that the
+            # session stands in it as the magics' session stands in
+            # IPython's (the user's ruling of 2026-12-01, "A2. yes"):
+            # a variable a %python cell set is `$,x` in a query
+            # unless a pushed name shadows it, and a function one
+            # defined is the command `| py:f`.
+            self.pymodule = types.ModuleType("quarb_kernel_python")
+            self.pyns = self.pymodule.__dict__
+            self.pyns.update({"quarb": _quarb, "session": self.qsession, "_": None})
+            self.qsession.stand_in(self.pymodule)
+
+        # -- the running cell ------------------------------------
+        def set_parent(self, ident, parent, channel="shell"):
+            # The process's output streams are told which cell runs,
+            # as IPython's shell tells them: what a function of a
+            # %python cell writes on Python's standard error while a
+            # query calls it belongs to that query's cell. Without
+            # this such a line belonged to no cell.
+            super().set_parent(ident, parent, channel)
+            if channel == "shell":
+                for stream in (sys.stdout, sys.stderr):
+                    if hasattr(stream, "set_parent"):
+                        stream.set_parent(parent)
+
+        @contextlib.contextmanager
+        def _engine_said(self, silent):
+            # What the engine writes on the process's standard error
+            # while a query runs, sent into the query's cell before
+            # its answer. A failed call is null and says why there
+            # ("standard error passes through", spec: Environment
+            # Commands): the cell showed `None` and no reason. Taken
+            # here, around the run, and not left to the kernel's own
+            # watcher of the stream, whose line can arrive after the
+            # cell is done.
+            sys.stderr.flush()
+            kept = os.dup(2)
+            with tempfile.TemporaryFile() as taken:
+                os.dup2(taken.fileno(), 2)
+                try:
+                    yield
+                finally:
+                    os.dup2(kept, 2)
+                    os.close(kept)
+                    taken.seek(0)
+                    said = taken.read().decode("utf-8", "replace")
+                    if said and not silent:
+                        self.send_response(
+                            self.iopub_socket, "stream", {"name": "stderr", "text": said}
+                        )
 
         # -- helpers ---------------------------------------------
         def _send_text(self, text: str):
@@ -103,20 +173,30 @@ def _make_kernel_class():
             word, _, rest = line[1:].partition(" ")
             rest = rest.strip()
             if word == "mount":
-                return self.qsession.mount(rest)
+                # retired in 0.76 (the user's ruling of 2026-12-01:
+                # "If the language has a mount statement, then what is
+                # the point of :mount and %mount?"): the statement is
+                # a cell's line
+                raise ValueError(
+                    "'%mount' is retired in 0.76: the mount statement is a "
+                    f"cell's line, 'mount {rest or 'NAME=TARGET'}'"
+                )
             if word == "connect":
                 return self.qsession.connect(rest)
             if word == "use":
-                self.qsession._pick(rest)  # validates
-                self.qsession.default = rest
-                return f"default: {rest}"
+                return self.qsession.use(rest)
             if word == "docs":
                 if rest:
                     # the command inventory, as `qua man` prints it
                     from . import man
                     return man(*rest.split())
-                pool = sorted([*self.qsession.docs, *self.qsession.resident])
-                return ", ".join(pool) or "(nothing mounted)"
+                resident = sorted(self.qsession.resident)
+                if not resident:
+                    return self.qsession.mounted()
+                return "; ".join([
+                    self.qsession.mounted(),
+                    "resident: " + ", ".join(resident),
+                ])
             if word == "translate":
                 # `%translate jq [--lenient] FILTER`: the flag as
                 # the command line takes it
@@ -128,7 +208,7 @@ def _make_kernel_class():
                 return translate(src, lang, lenient=lenient)
             raise ValueError(
                 f"unknown directive %{word} "
-                "(python, mount, connect, use, docs, translate)"
+                "(python, connect, use, docs, translate)"
             )
 
         # -- protocol --------------------------------------------
@@ -179,18 +259,22 @@ def _make_kernel_class():
                     out = self._directive(d.strip())
                     if not silent and out:
                         self._send_text(out + "\n")
+                # The cell's leading lines that are the session's
+                # own (the mount statement, a line each and the ones
+                # that stand together applied at once; `remount`,
+                # `unmount`), and a model cell (the user's ruling of
+                # 2026-12-02): they say where the sources stand and
+                # what the rules tell of the mount, and answer
+                # nothing. What follows them is the cell's query.
+                said, query_lines = self.qsession.session_lines(query_lines)
+                if not silent:
+                    for line in said:
+                        self._send_text(line + "\n")
                 if query_lines:
                     text = "\n".join(query_lines)
-                    # A mount line reads a mounted source again
-                    # under options, as in quai (`mount NAME:
-                    # ?delimiter=semicolon`), and answers nothing; it
-                    # went to the engine as a query and failed there.
-                    remount = Session.remount_statements(text)
-                    if remount is not None:
-                        self.qsession.remount(remount)
                     # A defs-only cell extends the session's fragment
                     # table: its names resolve in every later cell.
-                    elif Session.is_defs(text):
+                    if Session.is_defs(text):
                         out = self.qsession.add_defs(text)
                         if not silent and out:
                             self._send_text(out + "\n")
@@ -200,7 +284,8 @@ def _make_kernel_class():
                         # (ruling 2026-11-11): resolved to the label
                         # before the engine reads the cell
                         text = self.qsession.resolve_previous(text)
-                        result = self.qsession.run(text)
+                        with self._engine_said(silent):
+                            result = self.qsession.run(text)
                         self.pyns["_"] = result
                         # the cell that ran is `&N` by its execution
                         # count; a failed cell never gets here and
@@ -270,9 +355,94 @@ def install(user: bool = False, prefix: str | None = None):
     print(f"installed kernelspec: {path}")
 
 
+def convert(source, dest=None) -> Path:
+    """Write the ``.quai`` file ``source`` as a notebook of the Quarb
+    kernel, ``dest`` or the file's own name with ``.ipynb``.
+
+    The file is split by the engine's one splitter of the format:
+    a prose block is a markdown cell, a cell a code cell, in the
+    file's order, so a cell's ordinal in the file is its execution
+    count in a notebook run from the top (a ``man`` cell aside: it
+    takes no ordinal in the file and a count in a notebook). A
+    model cell is written with its statements one a line: in a
+    notebook's cell a mount statement stands on a line of its own.
+
+    The kernel's session takes a model cell as ``quai --run`` takes
+    a file's (the user's ruling of 2026-12-02): its mounts applied
+    together, its declarations over the sources, its definitions in
+    the table. So every file converts. Nothing is run and no output
+    is written: the cells answer when the notebook is run.
+
+    A target written relative to the file resolves against the
+    notebook's directory when the kernel runs, so the notebook is
+    written beside the file by default.
+    """
+    import hashlib
+    import json
+
+    from . import _model_cell_statements, _quai_blocks
+
+    source = Path(source)
+    dest = Path(dest) if dest is not None else source.with_suffix(".ipynb")
+    text = source.read_text(encoding="utf-8")
+    cells = []
+    for at, (kind, body) in enumerate(_quai_blocks(text)):
+        statements = None if kind == "prose" else _model_cell_statements(body)
+        if statements is not None:
+            # one statement a line: a mount statement stands on its
+            # line in a notebook's cell (one written over several is
+            # joined), and the other statements are as written
+            body = "\n".join(
+                " ".join(line.strip() for line in s.splitlines()) + ";"
+                if s.split(None, 1)[0] == "mount"
+                else s + ";"
+                for s in statements
+            )
+        lines = body.split("\n")
+        cell = {
+            "cell_type": "markdown" if kind == "prose" else "code",
+            # (a cell's id: the same file gives the same notebook)
+            "id": hashlib.sha256(f"{at}\n{body}".encode()).hexdigest()[:8],
+            "metadata": {},
+            "source": [line + "\n" for line in lines[:-1]] + lines[-1:],
+        }
+        if kind != "prose":
+            cell.update(execution_count=None, outputs=[])
+        cells.append(cell)
+    notebook = {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {"display_name": "Quarb", "language": "quarb", "name": "quarb"},
+            "language_info": {
+                "file_extension": ".quarb", "mimetype": "text/plain", "name": "quarb",
+            },
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    dest.write_text(
+        json.dumps(notebook, indent=1, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return dest
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "install":
         install(user="--user" in sys.argv)
+        return
+    if len(sys.argv) > 1 and sys.argv[1] == "convert":
+        if len(sys.argv) not in (3, 4):
+            sys.exit("usage: python -m quarb.kernel convert FILE.quai [OUT.ipynb]")
+        try:
+            dest = convert(*sys.argv[2:])
+        except (OSError, ValueError) as e:
+            sys.exit(f"convert: {e}")
+        print(f"wrote {dest}")
+        if dest.resolve().parent != Path(sys.argv[2]).resolve().parent:
+            print(
+                "note: a target written relative to the file resolves against the "
+                "notebook's directory when its kernel runs"
+            )
         return
     if len(sys.argv) > 1 and sys.argv[1] == "demo":
         import shutil

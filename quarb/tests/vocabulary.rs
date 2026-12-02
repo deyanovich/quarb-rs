@@ -21,6 +21,9 @@ const CORPUS: &[&str] = &[
     // the threads parentheses have in flight, and the one within a
     // condition in brackets
     "/a/*[$ord = 2] | (/b/* | %(t = $THREAD; g = $thread))",
+    // the two counts (2026-12-01): of the query's context, and of
+    // the threads parentheses have in flight
+    "/a/* | (/b/* | %(n = $NTHREADS; g = $nthreads))",
     // a quantifier's facts by their own words, the list of totals,
     // the global step count and the monus (2026-11-21)
     "/a((->e){2}[$iter2 > 0]){1;3}[$iter > 1] | %(i = $iter; s = $steps -. 1; t = $total; c = @total; g = $STEPS)",
@@ -80,8 +83,8 @@ const CORPUS: &[&str] = &[
     // match captures
     "/row | [::name == (/^(\\w+), (\\w+)/)] | %(k = $1; j = $2)",
     // the windowed push's spans: closed, open-start, open-end, a
-    // single offset; under a selector; shift
-    "/row | ::fare | .k(::class) | .m@{.k}[-2..0](mean) | $.m @| shift(1)",
+    // single offset; under a selector
+    "/row | ::fare | .k(::class) | .m@{.k}[-2..0](mean) | $.m",
     "/row | ::fare | .s@[..0](sum) | .x@[0..](max) | .p@[-1]($_)",
     // fragments reflect expanded
     "def &adults: /row[::age >= 18]; &adults @| count",
@@ -309,6 +312,9 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // neither, its corpus holding no budget (the review of
     // 2026-11-23).
     ("group", &["braces", "cost", "form", "max", "min", "reach"]),
+    // v6 additive growth: group-count, thread-count (2026-12-01,
+    // `$nthreads` and `$NTHREADS`).
+    ("group-count", &["form"]),
     // v4 additive growth: group-ordinal, local-ordinal (2026-11-23,
     // `$thread` and `$ord`; `$THREAD` keeps ordinal).
     ("group-ordinal", &["form"]),
@@ -437,6 +443,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     ("strict", &["form", "message"]),
     ("subcontext", &["form", "name", "private"]),
     ("table", &["form"]),
+    ("thread-count", &["form"]),
     ("through", &["form", "key"]),
     ("topic", &["form"]),
     ("topics", &["form"]),

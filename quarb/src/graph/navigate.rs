@@ -925,3 +925,18 @@ pub(crate) fn witness_of<'a>(scope: &Scope<'a, GraphExt>) -> &'a [Option<NodeId>
         None => &scope.ext.bindings,
     }
 }
+
+#[cfg(test)]
+mod scope_size {
+    /// A scope is handed by value to every evaluation of every
+    /// operand of every row. Up to 256 bytes the compiler copies it
+    /// in line; past that each copy is a call. (The counts of
+    /// `$NTHREADS` and `$nthreads` took it past: a step's condition
+    /// over a million rows cost 4% more instructions, the release
+    /// candidate's counts of 2026-12-02.)
+    #[test]
+    fn a_scope_is_copied_in_line() {
+        let size = std::mem::size_of::<crate::pipeline::Scope<'static, super::GraphExt>>();
+        assert!(size <= 256, "a scope is {size} bytes");
+    }
+}

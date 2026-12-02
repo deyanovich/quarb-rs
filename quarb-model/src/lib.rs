@@ -18,13 +18,163 @@ mod parse;
 
 pub use parse::{
     AliasDecl, AliasKind, AliasRule, EdgeDecl, Label, Model, Mount, NodeDecl, PropertyDecl,
-    PropertyTyping, READINGS, RefDecl, RelDecl, STATEMENTS, UnitDecl, WeightSpec, parse_model,
-    parse_model_file, resolve_mount_target, resolve_option_files,
+    PropertyTyping, READINGS, RefDecl, RelDecl, STATEMENTS, UnitDecl, WeightSpec, model_statements,
+    parse_model, parse_model_file, resolve_mount_target, resolve_option_files,
 };
 
+use quarb::diagnostic::{
+    DECLARED_LATER, DECLARED_TWICE, LABEL_NOT_TEXT, MODEL_SYNTAX, NAME_TAKEN, NOT_A_POTENTIAL,
+    UNKNOWN_PROPERTY, UNKNOWN_TARGET, UNKNOWN_UNIT, WEIGHT_DIMENSION,
+};
 use quarb::{AstAdapter, NodeId, QueryResult, Value};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// A model's refusal: the sentence, the code its reason bears and
+/// the statement it is raised for (the user's rulings of 2026-12-01:
+/// "there should be many possible model parsing errors, a single
+/// MODEL is too coarse"; one word a reason, in the inventory's
+/// family of the model's codes).
+///
+/// - a coded refusal is told as the engine's diagnostic line,
+///   `error CODE (statement): sentence. Lead: qua man CODE`;
+/// - a refusal that carries another error inside (the step of a
+///   trait, a property's expression, a used file's own refusal, the
+///   model's definitions, a statement's query) bears THAT error's
+///   code, with the statement as the site;
+/// - a plain refusal has no code (a file that cannot be read, a
+///   `use` with nothing to resolve against): a host prints it as it
+///   prints a source that will not open.
+///
+/// It displays as its sentence alone, which is what every sentence
+/// that quotes another (`use FILE: …`) puts inside itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    code: Option<String>,
+    site: String,
+    message: String,
+}
+
+impl Refusal {
+    /// A refusal under `code`, raised for the statement `site`.
+    pub fn coded(code: &str, site: &str, message: impl Into<String>) -> Refusal {
+        Refusal {
+            code: Some(code.to_string()),
+            site: site.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// A refusal with no code: a plain line.
+    pub fn plain(site: &str, message: impl Into<String>) -> Refusal {
+        Refusal {
+            code: None,
+            site: site.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// A refusal that carries the engine's error `inner` in its
+    /// sentence: that error's code, the statement as the site.
+    pub fn carrying(inner: &quarb::QuarbError, site: &str, message: impl Into<String>) -> Refusal {
+        Refusal::coded(inner.code(), site, message)
+    }
+
+    /// A refusal that carries another refusal of the model in its
+    /// sentence (a used file's): its code, or none where it had
+    /// none, the statement as the site.
+    pub fn within(inner: &Refusal, site: &str, message: impl Into<String>) -> Refusal {
+        Refusal {
+            code: inner.code.clone(),
+            site: site.to_string(),
+            message: message.into(),
+        }
+    }
+
+    /// The code, where the refusal bears one.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The statement the refusal is raised for (`mount`, `trait`,
+    /// `model` where no statement is).
+    pub fn site(&self) -> &str {
+        &self.site
+    }
+
+    /// The sentence.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Whether the sentence holds `text` (the tests' question).
+    pub fn contains(&self, text: &str) -> bool {
+        self.message.contains(text)
+    }
+
+    /// Whether the sentence opens with `text`.
+    pub fn starts_with(&self, text: &str) -> bool {
+        self.message.starts_with(text)
+    }
+
+    /// The same refusal with its sentence rewritten.
+    pub fn map_message(mut self, f: impl FnOnce(String) -> String) -> Refusal {
+        self.message = f(self.message);
+        self
+    }
+
+    /// The refusal as a diagnostic, `context` in front of the
+    /// sentence where a host has one (`parsing model lib.model`);
+    /// `None` for a plain line.
+    pub fn diagnostic(&self, context: &str) -> Option<quarb::Diagnostic> {
+        let code = self.code.as_deref()?;
+        let message = if context.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{context}: {}", self.message)
+        };
+        Some(quarb::Diagnostic::error(code, self.site.as_str(), message))
+    }
+
+    /// The refusal as the engine's error, for a host that tells
+    /// errors by that type: under its code and its site, the
+    /// sentence as it is ([`quarb::QuarbError::told`]); a plain
+    /// refusal as a refusal no rule has named.
+    pub fn into_error(self) -> quarb::QuarbError {
+        match self.code {
+            Some(code) => quarb::QuarbError::told(code, self.site, self.message),
+            None => quarb::QuarbError::refused(self.message),
+        }
+    }
+
+    /// The line a host prints: the diagnostic's line where the
+    /// refusal bears a code, else `context: sentence`. The second
+    /// value says which (`true`: a told line, complete as it is).
+    pub fn told(&self, context: &str) -> (String, bool) {
+        match self.diagnostic(context) {
+            Some(d) => (d.line(), true),
+            None if context.is_empty() => (self.message.clone(), false),
+            None => (format!("{context}: {}", self.message), false),
+        }
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// A refusal under its code, for the statement it is raised for:
+/// `refuse!(MODEL_SYNTAX, "trait", "trait <{name}> is not closed: '{stmt}'")`.
+macro_rules! refuse {
+    ($code:expr, $site:expr, $($arg:tt)*) => {
+        $crate::Refusal::coded($code, $site, format!($($arg)*))
+    };
+}
+pub(crate) use refuse;
 
 /// Derived nodes carry this tag bit; the base's own ids never set it
 /// (the mount layer's index rides bits 56–63 but never reaches 128,
@@ -212,7 +362,7 @@ pub struct ModelAdapter<A: AstAdapter> {
     /// `units PATH;` files), resolved at construction: every spelling
     /// → its factor to the base and its base expansion. An error here
     /// is what `check` reports.
-    units: Result<BTreeMap<String, (f64, String)>, String>,
+    units: Result<BTreeMap<String, (f64, String)>, Refusal>,
     /// The measures of the declared graphs the engine computed over
     /// their scope and offered back (spec: Graph Declarations): per
     /// (scope, step, measure), each node's value. The model has no
@@ -755,7 +905,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// read — several values and a cycle refuse by name. A value
     /// that does not read under the trait is the data's, null and
     /// told at the run; the model loads whatever its data holds.
-    pub fn check_properties(&self) -> Result<(), String> {
+    pub fn check_properties(&self) -> Result<(), Refusal> {
         if self.props.is_empty() {
             return Ok(());
         }
@@ -765,7 +915,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 && quarb::quantity::parse_unit_text_with(&format!("1 {u}"), &|e| self.unit_scale(e))
                     .is_none()
             {
-                return Err(format!(
+                return Err(refuse!(
+                    UNKNOWN_UNIT,
+                    "property",
                     "{}: '{u}' is no unit; a unit statement declares one ('unit {u} = …;')",
                     d.head
                 ));
@@ -779,12 +931,12 @@ impl<A: AstAdapter> ModelAdapter<A> {
             let first = match quarb::run_with_defs(&query, &defs, self) {
                 Ok(QueryResult::Nodes(ns)) => ns.into_iter().next(),
                 Ok(_) => None,
-                Err(e) => return Err(e.to_string()),
+                Err(e) => return Err(Refusal::carrying(&e, "property", e.to_string())),
             };
             let Some(node) = first else { continue };
             let _ = self.base_property(node, &d.name);
             if let Some(diag) = quarb::take_refusal_diagnostic() {
-                return Err(diag.message);
+                return Err(Refusal::coded(&diag.code, "property", diag.message));
             }
         }
         Ok(())
@@ -795,23 +947,34 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// or opaque units. Refused: a name the table already holds
     /// (built in, or declared earlier) and an expression that is
     /// not unit text.
-    fn load_units(decls: &[UnitDecl]) -> Result<BTreeMap<String, (f64, String)>, String> {
+    fn load_units(decls: &[UnitDecl]) -> Result<BTreeMap<String, (f64, String)>, Refusal> {
         let mut table: BTreeMap<String, (f64, String)> = BTreeMap::new();
         for decl in decls {
             let custom = |name: &str| table.get(name).cloned();
             let Some((f, base)) = quarb::quantity::scale_expr_with(&decl.expr, &custom) else {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "unit",
                     "unit {}: '{}' is not unit text",
-                    decl.names[0], decl.expr
+                    decl.names[0],
+                    decl.expr
                 ));
             };
             let def = (decl.factor * f, base);
             for name in &decl.names {
                 if quarb::quantity::unit_scale(name).is_some() {
-                    return Err(format!("unit {name}: a built-in unit already"));
+                    return Err(refuse!(
+                        NAME_TAKEN,
+                        "unit",
+                        "unit {name}: a built-in unit already"
+                    ));
                 }
                 if table.contains_key(name) {
-                    return Err(format!("unit {name}: declared already"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "unit",
+                        "unit {name}: declared already"
+                    ));
                 }
                 table.insert(name.clone(), def.clone());
             }
@@ -859,11 +1022,12 @@ impl<A: AstAdapter> ModelAdapter<A> {
 
     /// Everything a model can get wrong that only the source can
     /// tell: call after construction, before the first query.
-    pub fn check(&self) -> Result<(), String> {
+    pub fn check(&self) -> Result<(), Refusal> {
         if let Err(e) = &self.units {
             return Err(e.clone());
         }
         self.check_queries()?;
+        self.check_containers()?;
         self.check_declared_traits()?;
         self.check_declaration_order()?;
         self.check_weights()?;
@@ -880,14 +1044,25 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// query took its failure for an empty answer. Refused at load,
     /// naming the statement; a query that parses and is refused when
     /// it runs refuses the query that reached it (`refused_query`).
-    pub fn check_queries(&self) -> Result<(), String> {
-        let defs = quarb::parse_defs(&self.model.defs_text)
-            .map_err(|e| format!("the model's definitions do not parse: {e}"))?;
+    pub fn check_queries(&self) -> Result<(), Refusal> {
+        let defs = quarb::parse_defs(&self.model.defs_text).map_err(|e| {
+            Refusal::carrying(
+                &e,
+                "model",
+                format!("the model's definitions do not parse: {e}"),
+            )
+        })?;
         let run = quarb::inherited();
-        let parses = |statement: String, query: &str| -> Result<(), String> {
+        let parses = |statement: String, query: &str| -> Result<(), Refusal> {
             quarb::Query::parse_with(query, &defs, &self.base, &run)
                 .map(|_| ())
-                .map_err(|e| format!("{statement}: the query '{query}' is refused: {e}"))
+                .map_err(|e| {
+                    Refusal::carrying(
+                        &e,
+                        "model",
+                        format!("{statement}: the query '{query}' is refused: {e}"),
+                    )
+                })
         };
         for d in &self.model.nodes {
             parses(format!("node /{}/{}", d.name, d.role), &d.query)?;
@@ -932,17 +1107,23 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// and a trait filter in a constructor naming a trait declared
     /// later, are refused at load (spec: Node Constructors, ruling
     /// 2026-11-06): declarations read in order.
-    pub fn check_declaration_order(&self) -> Result<(), String> {
+    pub fn check_declaration_order(&self) -> Result<(), Refusal> {
         for (i, decl) in self.model.nodes.iter().enumerate() {
             let earlier = |name: &str| self.model.nodes[..=i].iter().any(|n| n.name == name);
             for head in root_heads(&decl.query) {
                 if !earlier(&head)
                     && let Some(later) = self.model.nodes[i + 1..].iter().find(|n| n.name == head)
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        DECLARED_LATER,
+                        "node",
                         "node /{}/{}: its path /{} names a container declared later (node /{}/{}): \
                          declare that container first",
-                        decl.name, decl.role, head, later.name, later.role
+                        decl.name,
+                        decl.role,
+                        head,
+                        later.name,
+                        later.role
                     ));
                 }
             }
@@ -956,10 +1137,15 @@ impl<A: AstAdapter> ModelAdapter<A> {
                         .iter()
                         .find(|d| d.name == t)
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        DECLARED_LATER,
+                        "node",
                         "node /{}/{}: its filter <{}> names a trait declared later (trait <{}>): \
                          declare the trait first",
-                        decl.name, decl.role, t, later.name
+                        decl.name,
+                        decl.role,
+                        t,
+                        later.name
                     ));
                 }
             }
@@ -971,14 +1157,16 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// is no text: a label is a name, and a number or a list there
     /// is a model error, named by its statement and its row. Null or
     /// missing is no error — that row declares no edge.
-    pub fn check_label_properties(&self) -> Result<(), String> {
+    pub fn check_label_properties(&self) -> Result<(), Refusal> {
         let defs = self.seeded_defs();
-        let check = |prop: &str, nodes: Vec<NodeId>, statement: String| -> Result<(), String> {
+        let check = |prop: &str, nodes: Vec<NodeId>, statement: String| -> Result<(), Refusal> {
             for node in nodes {
                 match self.base.property(node, prop) {
                     None | Some(Value::Null) | Some(Value::Str(_)) => {}
                     Some(other) => {
-                        return Err(format!(
+                        return Err(refuse!(
+                            LABEL_NOT_TEXT,
+                            "model",
                             "the label '::{prop}' is no text on row '{}': a label by property \
                              takes a text, and this row's value is {} ({statement})",
                             self.base.name(node).unwrap_or_default(),
@@ -1025,13 +1213,16 @@ impl<A: AstAdapter> ModelAdapter<A> {
     }
 
     /// Refuse a `tree` whose path names no node.
-    pub fn check_trees(&self) -> Result<(), String> {
+    pub fn check_trees(&self) -> Result<(), Refusal> {
         let defs = self.seeded_defs();
         for decl in &self.model.trees {
             if self.view_nodes(&decl.path, &defs).is_empty() {
-                return Err(format!(
+                return Err(refuse!(
+                    UNKNOWN_TARGET,
+                    "tree",
                     "tree '{}': the path {} names no node",
-                    decl.identity, decl.path
+                    decl.identity,
+                    decl.path
                 ));
             }
         }
@@ -1044,7 +1235,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// the target would otherwise resolve nothing, silently. The
     /// derived containers are not materialized for the check: their
     /// names are in the declarations.
-    pub fn check_ref_targets(&self) -> Result<(), String> {
+    pub fn check_ref_targets(&self) -> Result<(), Refusal> {
         let defs = self.seeded_defs();
         for decl in &self.model.refs {
             if self.model.nodes.iter().any(|n| n.name == decl.container) {
@@ -1057,7 +1248,9 @@ impl<A: AstAdapter> ModelAdapter<A> {
             .iter()
             .any(|q| !self.scope_nodes(q, &defs).is_empty());
             if !found {
-                return Err(format!(
+                return Err(refuse!(
+                    UNKNOWN_TARGET,
+                    "ref",
                     "ref target '{}' names nothing: no 'node /{}/…' statement \
                      declares that container and the source has no \
                      root-level '{}' (ref {}::{} --> {})",
@@ -1078,11 +1271,46 @@ impl<A: AstAdapter> ModelAdapter<A> {
             if decl.path.starts_with('/') {
                 quarb::Query::parse_with(&decl.path, &defs, &self.base, &quarb::inherited())
                     .map_err(|e| {
-                        format!(
-                            "ref {}::{} --> {}: the target '{}' is refused: {e}",
-                            decl.scope, decl.field, decl.path, decl.path
+                        Refusal::carrying(
+                            &e,
+                            "ref",
+                            format!(
+                                "ref {}::{} --> {}: the target '{}' is refused: {e}",
+                                decl.scope, decl.field, decl.path, decl.path
+                            ),
                         )
                     })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A derived container stands at the root beside what the source
+    /// has there: one named as a child the root has already (a
+    /// source's own top key, a mounted source) is refused (the user's
+    /// ruling of 2026-12-01). It loaded, and a step by the name
+    /// answered the source's nodes and the container's together.
+    pub fn check_containers(&self) -> Result<(), Refusal> {
+        let root = self.base.child_host(self.base.root());
+        let mut seen: Vec<&str> = Vec::new();
+        for n in &self.model.nodes {
+            if seen.contains(&n.name.as_str()) {
+                continue;
+            }
+            seen.push(&n.name);
+            if !self.base.children_named(root, &n.name).is_empty() {
+                let whose = match self.base.mount_names() {
+                    Some(mounts) if mounts.contains(&n.name) => "a mounted source",
+                    _ => "the source's own child",
+                };
+                return Err(refuse!(
+                    NAME_TAKEN,
+                    "node",
+                    "node /{0}/{1}: the root holds '{0}' already, {whose}; a derived container \
+                     takes a name the root does not hold",
+                    n.name,
+                    n.role
+                ));
             }
         }
         Ok(())
@@ -1093,20 +1321,25 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// `node` constructor gives a derived container's members. The
     /// check walks the base arbor once per declaration; call it
     /// after construction, before the first query.
-    pub fn check_declared_traits(&self) -> Result<(), String> {
+    pub fn check_declared_traits(&self) -> Result<(), Refusal> {
         for decl in &self.model.traits {
             if let Some(n) = self.model.nodes.iter().find(|n| n.trait_name == decl.name) {
-                return Err(format!(
+                return Err(refuse!(
+                    NAME_TAKEN,
+                    "trait",
                     "trait <{}> is already the trait of the derived container /{} — \
                      a declared trait cannot redefine one the arbor has",
-                    decl.name, n.name
+                    decl.name,
+                    n.name
                 ));
             }
             let q = format!("*//*<{}> @| count", decl.name);
             if let Ok(QueryResult::Values(vs)) = quarb::run(&q, &self.base)
                 && matches!(vs.first(), Some(Value::Int(n)) if *n > 0)
             {
-                return Err(format!(
+                return Err(refuse!(
+                    NAME_TAKEN,
+                    "trait",
                     "trait <{}> is the adapter's own — a declared trait cannot \
                      redefine one the arbor has",
                     decl.name
@@ -2665,6 +2898,12 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
         }
     }
 
+    /// The base's mounts: the model's own containers stand at the
+    /// root beside them, and a step that names one finds it.
+    fn mount_names(&self) -> Option<Vec<String>> {
+        self.base.mount_names()
+    }
+
     /// The rows' shape and a row's text come from the base for its
     /// own nodes (a model's `mount` of a CSV builds in the file's
     /// order as the command line's does; lang's finding 2026-11-06);
@@ -3462,7 +3701,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
     /// dimensionless, pairwise distinct dimensions; a potential's
     /// property an instant or a quantity, its dimension shared with
     /// no declared weight.
-    pub fn check_weights(&self) -> Result<(), String> {
+    pub fn check_weights(&self) -> Result<(), Refusal> {
         if self.model.potentials.is_empty()
             && self.model.edges.iter().all(|d| d.weights.is_empty())
             && self.model.refs.iter().all(|d| d.weights.is_empty())
@@ -3474,7 +3713,7 @@ impl<A: AstAdapter> ModelAdapter<A> {
         let defs = self.seeded_defs();
         let dimensionless = |base: &str| base.is_empty() || base == "1";
         let mut declared: Vec<(String, String)> = Vec::new();
-        let mut check = |scope: &str, specs: &[WeightSpec], what: &str| -> Result<(), String> {
+        let mut check = |scope: &str, specs: &[WeightSpec], what: &str| -> Result<(), Refusal> {
             let nodes = self.scope_nodes(scope, &defs);
             let mut seen: Vec<(String, String)> = Vec::new();
             for spec in specs {
@@ -3487,14 +3726,18 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     })
                     .is_none()
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        UNKNOWN_UNIT,
+                        "weights",
                         "{what}: weights(::{name}<_{u}>) — '{u}' is no unit; a unit statement \
                          declares one ('unit {u};')"
                     ));
                 }
                 if !nodes.is_empty() && nodes.iter().all(|n| self.base.property(*n, name).is_none())
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        UNKNOWN_PROPERTY,
+                        "weights",
                         "{what}: weights(::{name}) names no property of the rows"
                     ));
                 }
@@ -3509,27 +3752,37 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     self.weight_quantity(q.clone(), spec.unit.as_deref())
                 else {
                     return Err(match &spec.unit {
-                        Some(u) if self.dimension_clash(&q, u) => format!(
+                        Some(u) if self.dimension_clash(&q, u) => refuse!(
+                            WEIGHT_DIMENSION,
+                            "weights",
                             "{what}: weights(::{name}<_{u}>) types the rows' cells in {u}, and \
                              the rows hold {q} — a quantity of another dimension"
                         ),
-                        Some(u) => format!(
+                        Some(u) => refuse!(
+                            WEIGHT_DIMENSION,
+                            "weights",
                             "{what}: weights(::{name}<_{u}>) names no number — the rows hold {q}"
                         ),
-                        None => format!(
+                        None => refuse!(
+                            WEIGHT_DIMENSION,
+                            "weights",
                             "{what}: weights(::{name}) names no quantity — the rows hold {q} (a \
                              bare number is no weight; a unit makes it one: 'weights(::{name}<_UNIT>)')"
                         ),
                     });
                 };
                 if dimensionless(&base) {
-                    return Err(format!(
+                    return Err(refuse!(
+                        WEIGHT_DIMENSION,
+                        "weights",
                         "{what}: weights(::{name}) is dimensionless — the step count is the unit \
                          weight, outside the set"
                     ));
                 }
                 if let Some((_, other)) = seen.iter().find(|(b, _)| *b == base) {
-                    return Err(format!(
+                    return Err(refuse!(
+                        WEIGHT_DIMENSION,
+                        "weights",
                         "{what}: weights(::{name}) and weights(::{other}) share the dimension \
                          {base} — one weight per dimension"
                     ));
@@ -3565,10 +3818,13 @@ impl<A: AstAdapter> ModelAdapter<A> {
                 && quarb::quantity::parse_unit_text_with(&format!("1 {u}"), &|e| self.unit_scale(e))
                     .is_none()
             {
-                return Err(format!(
+                return Err(refuse!(
+                    UNKNOWN_UNIT,
+                    "weight-potential",
                     "{}: '::{}<_{u}>' — '{u}' is no unit; a unit statement declares one ('unit \
                      {u};')",
-                    decl.stmt, decl.prop
+                    decl.stmt,
+                    decl.prop
                 ));
             }
             let nodes = self.scope_nodes(&decl.scope, &defs);
@@ -3577,9 +3833,12 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     .iter()
                     .all(|n| self.base.property(*n, &decl.prop).is_none())
             {
-                return Err(format!(
+                return Err(refuse!(
+                    UNKNOWN_PROPERTY,
+                    "weight-potential",
                     "{}: '::{}' names no property of the nodes",
-                    decl.stmt, decl.prop
+                    decl.stmt,
+                    decl.prop
                 ));
             }
             let Some(v) = nodes
@@ -3597,34 +3856,46 @@ impl<A: AstAdapter> ModelAdapter<A> {
                     if let Some(u) = &decl.unit
                         && self.dimension_clash(&v, u)
                     {
-                        return Err(format!(
+                        return Err(refuse!(
+                            WEIGHT_DIMENSION,
+                            "weight-potential",
                             "{}: '::{}<_{u}>' types the nodes' cells in {u}, and the nodes hold \
                              {v} — a quantity of another dimension",
-                            decl.stmt, decl.prop
+                            decl.stmt,
+                            decl.prop
                         ));
                     }
                     match &v {
                         Value::Instant { .. } | Value::Period { .. } => "s".to_string(),
                         Value::Str(_) if v.temporal_reading().is_some() => "s".to_string(),
                         other => {
-                            return Err(format!(
+                            return Err(refuse!(
+                                NOT_A_POTENTIAL,
+                                "weight-potential",
                                 "{}: '::{}' is no potential — the nodes hold {other} (a potential \
                                  is an instant or a quantity; a bare number has no dimension, a \
                                  unit types it: '::{}<_UNIT>')",
-                                decl.stmt, decl.prop, decl.prop
+                                decl.stmt,
+                                decl.prop,
+                                decl.prop
                             ));
                         }
                     }
                 }
             };
             if dimensionless(&base) {
-                return Err(format!(
+                return Err(refuse!(
+                    WEIGHT_DIMENSION,
+                    "weight-potential",
                     "{}: '::{}' is dimensionless, and a weight has a dimension",
-                    decl.stmt, decl.prop
+                    decl.stmt,
+                    decl.prop
                 ));
             }
             if let Some((_, other)) = declared.iter().find(|(b, _)| *b == base) {
-                return Err(format!(
+                return Err(refuse!(
+                    WEIGHT_DIMENSION,
+                    "weight-potential",
                     "{}: the potential's dimension {base} is already a declared weight's \
                      ({other}) — one weight per dimension on an edge",
                     decl.stmt

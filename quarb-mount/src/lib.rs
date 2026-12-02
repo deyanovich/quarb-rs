@@ -144,6 +144,19 @@ impl AstAdapter for Empty {
     }
 }
 
+/// The locator of a node of the mount `name`, from its source's own
+/// locator of it. The source's root, `/` to the source, is the
+/// mount's own path, `/name` (the user's ruling of 2026-12-01: it
+/// printed `/name/`, which no path spells: `/lib/` is a syntax error
+/// where `/lib` answers).
+pub fn mounted_locator(name: &str, inner: &str) -> String {
+    if inner == "/" {
+        format!("/{name}")
+    } else {
+        format!("/{name}{inner}")
+    }
+}
+
 /// The inner id standing for a latent mount's root before the
 /// mount is opened (no inner adapter uses it: ids stop at
 /// 2^56 - 2). [`MountAdapter::decode`] resolves it to the real
@@ -919,6 +932,11 @@ impl AstAdapter for MountAdapter {
             Some((m, inner)) => self.adapter(m).judged_by_the_run(inner, name),
             None => true,
         }
+    }
+
+    /// The root holds named mounts: these.
+    fn mount_names(&self) -> Option<Vec<String>> {
+        Some(self.mounts.iter().map(|m| m.name.clone()).collect())
     }
 
     fn intrinsic(&self, node: NodeId) -> NodeId {

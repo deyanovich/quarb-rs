@@ -2677,7 +2677,17 @@ impl Exporter {
                 //   plan);
                 // - SQLite compares bytes unless the column is
                 //   declared under a collation, which its catalog
-                //   reports; DuckDB compares bytes.
+                //   reports; DuckDB compares bytes;
+                // - Oracle reads the empty text as NULL: a comparison
+                //   against `""` is unknown for every row there,
+                //   where the engine compares two texts (and a NULL
+                //   cell is not `""`). `[::name != ""]` was written
+                //   `(name <> '' OR name IS NULL)`, which keeps the
+                //   NULL rows alone where the engine keeps every
+                //   row. No Oracle stood here to hold a form
+                //   against, so the comparison stays with the engine
+                //   (found by reading, at an outside review's
+                //   question; lang, 2026-11-30).
                 let text_pair = self.strict
                     && ((self.is_text_literal(kids[1]) && self.column_operand(kids[0]).is_some())
                         || (self.is_text_literal(kids[0])
@@ -2710,6 +2720,15 @@ impl Exporter {
                         }
                         Some(Dialect::Postgres) if !matches!(op.as_str(), "=" | "!=") => {
                             return Ok(format!("{l} {op} {r} COLLATE \"C\""));
+                        }
+                        Some(Dialect::Oracle) if l == "''" || r == "''" => {
+                            return Err(mismatch(
+                                Refusal::Type,
+                                "a comparison against the empty text is unknown for every row \
+                                 on Oracle, which reads '' as NULL, where the engine compares \
+                                 the texts"
+                                    .into(),
+                            ));
                         }
                         _ => {}
                     }

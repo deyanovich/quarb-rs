@@ -206,6 +206,23 @@ pub fn read_source(
     Ok(source_decoding(explicit).and_then(|d| d.decode(name, &bytes)))
 }
 
+/// What a symbolic link points at, as the link holds it, where the
+/// read of `path` failed because the link leads to nothing: the file
+/// it names is not there, at the first step or at the end of a chain
+/// of links. `None` for any other failure (a link that loops, a
+/// permission, a file that is no link), which keeps the system's
+/// words.
+fn link_to_nothing(path: &std::path::Path, failed: &std::io::Error) -> Option<String> {
+    if failed.kind() != std::io::ErrorKind::NotFound {
+        return None;
+    }
+    let is_link = std::fs::symlink_metadata(path).is_ok_and(|md| md.file_type().is_symlink());
+    if !is_link {
+        return None;
+    }
+    Some(std::fs::read_link(path).ok()?.display().to_string())
+}
+
 /// The bytes of an archive's member: the hook an archive mount and
 /// every archive grafted inside another hand to
 /// [`ComposeAdapter::with_source_bytes`].
@@ -397,27 +414,30 @@ fn refusing_notation(name: &str) -> bool {
     )
 }
 
-fn parse_as(
+/// A text read as `notation`, or why it could not be: the parser's
+/// own sentence (a file of a grafted folder that does not parse is
+/// told of with it, READING).
+fn parse_told(
     notation: &str,
     content: &str,
     graft: SourceGraft,
     doc: DocumentGraft,
     data: DataGraft,
     csv: quarb_csv::CsvOptions,
-) -> Option<Inner> {
+) -> Result<Inner, String> {
     #[cfg(not(feature = "source"))]
     let _ = graft;
     let ext = canonical_notation(notation);
     match ext.as_str() {
         "json" => {
             return quarb_json::JsonAdapter::parse_as(content, DataGraft::reading(data.json))
-                .ok()
-                .map(Inner::Json);
+                .map(Inner::Json)
+                .map_err(|e| e.to_string());
         }
         "jsonl" => {
             return quarb_json::JsonAdapter::parse_lines_as(content, DataGraft::reading(data.json))
-                .ok()
-                .map(Inner::Json);
+                .map(Inner::Json)
+                .map_err(|e| e.to_string());
         }
         "xml" => {
             // A FictionBook declared by its namespace grafts at the
@@ -428,37 +448,41 @@ fn parse_as(
                 && quarb_text_koine::detect_xml_kind(content) == Some("fb2")
                 && let Ok(m) = quarb_text_koine::parse_xml_as(content, "fb2")
             {
-                return Some(Inner::Text(m));
+                return Ok(Inner::Text(m));
             }
-            return quarb_xml::XmlAdapter::parse(content).ok().map(Inner::Xml);
+            return quarb_xml::XmlAdapter::parse(content)
+                .map(Inner::Xml)
+                .map_err(|e| e.to_string());
         }
         "fb2" => {
             #[cfg(feature = "koine")]
             if doc == DocumentGraft::Text
                 && let Ok(m) = quarb_text_koine::parse_xml_as(content, "fb2")
             {
-                return Some(Inner::Text(m));
+                return Ok(Inner::Text(m));
             }
-            return quarb_xml::XmlAdapter::parse(content).ok().map(Inner::Xml);
+            return quarb_xml::XmlAdapter::parse(content)
+                .map(Inner::Xml)
+                .map_err(|e| e.to_string());
         }
         "html" => {
-            return Some(match doc {
+            return Ok(match doc {
                 DocumentGraft::Dom => Inner::Html(quarb_html::HtmlAdapter::parse(content)),
                 DocumentGraft::Text => Inner::Text(quarb_text_html::parse(content)),
             });
         }
         "yaml" => {
             return quarb_yaml::parse_as(content, DataGraft::reading(data.yaml))
-                .ok()
-                .map(Inner::Json);
+                .map(Inner::Json)
+                .map_err(|e| e.to_string());
         }
         "toml" => {
             return quarb_toml::parse_as(content, DataGraft::reading(data.toml))
-                .ok()
-                .map(Inner::Json);
+                .map(Inner::Json)
+                .map_err(|e| e.to_string());
         }
         "markdown" => {
-            return Some(match doc {
+            return Ok(match doc {
                 DocumentGraft::Dom => Inner::Html(quarb_markdown::parse(content)),
                 // (a member of an archive, a cell: no file of its
                 // own whose bytes a place could count)
@@ -471,31 +495,43 @@ fn parse_as(
         }
         // Plain text grafts at the text level (blank-line
         // paragraphs); html/md keep their DOM-level graft.
-        "text" => return Some(Inner::Text(quarb_text::TextModel::parse_plain(content))),
+        "text" => return Ok(Inner::Text(quarb_text::TextModel::parse_plain(content))),
         "csv" => {
             return quarb_csv::CsvAdapter::parse_declared(content, b',', csv)
-                .ok()
-                .map(Inner::Csv);
+                .map(Inner::Csv)
+                .map_err(|e| e.to_string());
         }
         "tsv" => {
             return quarb_csv::CsvAdapter::parse_declared(content, b'\t', csv)
-                .ok()
-                .map(Inner::Csv);
+                .map(Inner::Csv)
+                .map_err(|e| e.to_string());
         }
         #[cfg(feature = "source")]
         ext if quarb_tree_sitter::supported(ext) => {
             return match graft {
                 SourceGraft::Syntax => quarb_tree_sitter::TreeSitterAdapter::parse(content, ext)
-                    .ok()
-                    .map(Inner::Syntax),
+                    .map(Inner::Syntax)
+                    .map_err(|e| e.to_string()),
                 SourceGraft::Code => quarb_code::CodeModel::parse(content, ext)
-                    .ok()
-                    .map(Inner::Code),
+                    .map(Inner::Code)
+                    .map_err(|e| e.to_string()),
             };
         }
         _ => {}
     }
-    None
+    Err(format!("no reader takes the notation {notation:?}"))
+}
+
+/// [`parse_told`] where the reason of a failure is not wanted.
+fn parse_as(
+    notation: &str,
+    content: &str,
+    graft: SourceGraft,
+    doc: DocumentGraft,
+    data: DataGraft,
+    csv: quarb_csv::CsvOptions,
+) -> Option<Inner> {
+    parse_told(notation, content, graft, doc, data, csv).ok()
 }
 
 /// The text reading of a string in the notations this crate
@@ -615,6 +651,10 @@ pub struct ComposeAdapter<A: AstAdapter> {
     /// substrate has one. Enables archive grafts, which are
     /// binary and open by path rather than parsing from text.
     source_path: Option<fn(&A, NodeId) -> Option<PathBuf>>,
+    /// The path a message names an outer leaf by, where the substrate
+    /// has one to give that reads as the mount's target was written
+    /// ([`with_told_paths`](Self::with_told_paths)).
+    told_path: Option<fn(&A, NodeId) -> Option<PathBuf>>,
     /// Maps an outer leaf to its bytes, when the outer substrate
     /// holds them and has no path to give (a member of an archive).
     /// Enables the graft of an archive inside an archive.
@@ -688,6 +728,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             interned: RefCell::new(HashMap::new()),
             reverse: RefCell::new(Vec::new()),
             source_path: None,
+            told_path: None,
             source_bytes: None,
             source_graft: SourceGraft::default(),
             document_graft: DocumentGraft::default(),
@@ -825,6 +866,14 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             source_path: Some(source_path),
             ..Self::new(outer)
         }
+    }
+
+    /// A hook mapping outer leaves to the path a message names them
+    /// by (builder-style): the file under the target as the mount
+    /// wrote it, where the path a file is opened by is absolute.
+    pub fn with_told_paths(mut self, told: fn(&A, NodeId) -> Option<PathBuf>) -> Self {
+        self.told_path = Some(told);
+        self
     }
 
     /// A hook mapping outer leaves to their bytes (builder-style):
@@ -1126,7 +1175,31 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             }
             at = first;
         }
-        at != self.outer.root() && self.outer.children(at).is_empty()
+        at != self.outer.root() && self.outer_childless(at)
+    }
+
+    /// Whether an outer node has no child. Asked as a child step
+    /// that keeps one result ([`AstAdapter::select`] under a limit
+    /// of one): an adapter that reads a prefix by key answers from
+    /// one row. Where it does not say, the node's listing is asked.
+    /// (The listing was asked always: to learn that a table is not
+    /// empty every row of it was read, so a plan over a database
+    /// read the table it was pricing, `--plan '/loans/7'` 1.7 MB of
+    /// a 2.8 MB file.)
+    fn outer_childless(&self, at: NodeId) -> bool {
+        let first = quarb::StepPlan {
+            axis: quarb::PlanAxis::Child,
+            name: None,
+            conjuncts: Vec::new(),
+            traits: Vec::new(),
+            limit: Some(1),
+            cap: quarb::Cap::NONE,
+            order: None,
+        };
+        match self.outer.select(at, &first) {
+            Some(found) => found.nodes.is_empty(),
+            None => self.outer.children(at).is_empty(),
+        }
     }
 
     /// The graft at an outer leaf, probing (read + parse) on first
@@ -1193,7 +1266,9 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             // The grafted archive composes in turn, and hands its
             // own members' bytes on, so the nesting has no fixed
             // depth.
-            let nested = || {
+            // (`Err`: an archive by its name that does not open, with
+            // the reason; `Ok(None)`: no bytes to open)
+            let nested = || -> Result<Option<quarb_archive::ArchiveAdapter>, String> {
                 if let Some(path_of) = self.source_path
                     && let Some(path) = path_of(&self.outer, node)
                 {
@@ -1201,18 +1276,28 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                         &path,
                         self.decoding.clone(),
                     )
-                    .ok();
+                    .map(Some)
+                    .map_err(|e| format!("{e:#}"));
                 }
-                let bytes = self.source_bytes?(&self.outer, node)?;
+                let Some(bytes) = self.source_bytes.and_then(|f| f(&self.outer, node)) else {
+                    return Ok(None);
+                };
                 quarb_archive::ArchiveAdapter::from_bytes_with_decoding(
                     &bytes,
                     self.decoding.clone(),
                 )
-                .ok()
+                .map(Some)
+                .map_err(|e| format!("{e:#}"))
             };
-            if archive_name(&name)
-                && let Some(a) = nested()
-            {
+            let opened = if archive_name(&name) {
+                nested().unwrap_or_else(|why| {
+                    self.unread(node, "archive", &why);
+                    None
+                })
+            } else {
+                None
+            };
+            if let Some(a) = opened {
                 let inner = Inner::Archive(Box::new(
                     ComposeAdapter::new(a)
                         .with_source_bytes(archive_member_bytes)
@@ -1268,16 +1353,54 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             // the boundary here, under the mount's rule, and the
             // record stays with the graft. A leaf whose bytes refuse
             // to decode (not UTF-8, nothing declared) stays a leaf.
+            // A file whose notation is declared and that cannot be
+            // read, decoded or parsed is told of, once (READING, a
+            // warning; the user's ruling of 2026-12-01): it answers as
+            // a node with no children, and it did so in silence, so
+            // that a path into a broken file read as an empty answer.
+            // A leaf whose notation nothing declares is not read,
+            // and nothing is said of it. Nor is a text the QUERY
+            // asked to read under a notation (`/meta<json>`,
+            // `graft(json)`): that request has its own word where
+            // the text is not written in it, NOT_IN_NOTATION, raised
+            // by the step or the command.
+            let declares = declared.is_some() && requested.is_none();
+            let told_as = declared.clone().unwrap_or_else(|| "text".to_string());
             let mut record = None;
-            let content = match self
+            let opened = self
                 .source_path
-                .and_then(|path_of| path_of(&self.outer, node))
-                .and_then(|p| std::fs::read(p).ok())
-            {
-                Some(bytes) => {
-                    let d = self.decoding.decode(&name, &bytes).ok()?;
-                    record = Some((d.encoding, d.replaced));
-                    d.text
+                .and_then(|path_of| path_of(&self.outer, node));
+            let read = opened.as_deref().map(std::fs::read);
+            let content = match read {
+                Some(Ok(bytes)) => match self.decoding.decode(&name, &bytes) {
+                    Ok(d) => {
+                        record = Some((d.encoding, d.replaced));
+                        d.text
+                    }
+                    Err(e) => {
+                        if declares {
+                            self.unread(node, &told_as, &e.to_string());
+                        }
+                        return None;
+                    }
+                },
+                Some(Err(e)) => {
+                    if declares {
+                        // a symbolic link to nothing is told of in its
+                        // own words, where the system's are "No such
+                        // file or directory" of a name the listing
+                        // shows (the user's ruling of 2026-12-02)
+                        match opened.as_deref().and_then(|p| link_to_nothing(p, &e)) {
+                            Some(points_at) => self.told(
+                                node,
+                                &format!(
+                                    "is a symbolic link to nothing (it points at '{points_at}')"
+                                ),
+                            ),
+                            None => self.unread(node, &told_as, &e.to_string()),
+                        }
+                    }
+                    return None;
                 }
                 None => match self.outer.default_value(node)? {
                     Value::Str(s) => s,
@@ -1285,14 +1408,22 @@ impl<A: AstAdapter> ComposeAdapter<A> {
                 },
             };
             let notation = declared.or_else(|| self_declared(&content).map(str::to_string))?;
-            let mut inner = parse_as(
+            let mut inner = match parse_told(
                 &notation,
                 &content,
                 self.source_graft,
                 self.document_graft,
                 self.data_graft,
                 self.csv.clone(),
-            )?;
+            ) {
+                Ok(inner) => inner,
+                Err(why) => {
+                    if requested.is_none() {
+                        self.unread(node, &notation, &why);
+                    }
+                    return None;
+                }
+            };
             if let (Inner::Text(model), Some(f)) = (&mut inner, self.document_url)
                 && let Some(u) = f(&self.outer, node)
             {
@@ -1311,6 +1442,46 @@ impl<A: AstAdapter> ComposeAdapter<A> {
         })();
         self.probed.borrow_mut().insert(node, g);
         g
+    }
+
+    /// READING, the warning: the file at `node`, which the listing
+    /// holds and whose notation is declared, could not be read as it.
+    fn unread(&self, node: NodeId, notation: &str, reason: &str) {
+        self.told(node, &format!("could not be read as {notation}: {reason}"));
+    }
+
+    /// READING's line of the file at `node`: what is the matter with
+    /// it (`said`, the words after the file's name), and what it
+    /// answers as. Raised where the mounts' diagnostics are (a run in
+    /// progress tells it with its own): the probe is remembered, so a
+    /// file is told of once while the mount's reading stands.
+    fn told(&self, node: NodeId, said: &str) {
+        // A file's alone (the ruling was given of a grafted folder's
+        // files): a substrate that hands the layer neither paths nor
+        // bytes holds no files. A table's cell whose column declares
+        // a notation stays a leaf in silence, as it did, and as the
+        // plan that hands the predicate to the database answers it,
+        // which reads no cell here and could say nothing.
+        if self.source_path.is_none() && self.source_bytes.is_none() {
+            return;
+        }
+        // The site is the file's path in the source's arbor; the
+        // message names it by its path under the target as the mount
+        // wrote it (`east-room/catalogue.md`), not by the absolute
+        // path it is opened by, which is the machine's; an archive's
+        // member has no path and is named by the site.
+        let at = quarb::name_path(&self.outer, node);
+        let file = self
+            .told_path
+            .or(self.source_path)
+            .and_then(|path_of| path_of(&self.outer, node))
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| at.clone());
+        quarb::raise_at_mount(quarb::Diagnostic::warning(
+            quarb::diagnostic::READING,
+            at,
+            format!("'{file}' {said}; it answers as a node with no children"),
+        ));
     }
 
     /// Map an inner node up: the inner root becomes the outer
@@ -2302,6 +2473,12 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 None => self.outer.judged_by_the_run(node, name),
             },
         }
+    }
+
+    /// The outer source's mounts: the composing layer grafts below
+    /// leaves and leaves the root as it is.
+    fn mount_names(&self) -> Option<Vec<String>> {
+        self.outer.mount_names()
     }
 
     fn intrinsic(&self, node: NodeId) -> NodeId {

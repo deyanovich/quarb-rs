@@ -9,7 +9,7 @@ fn expand_sees_the_models_definitions() {
     std::fs::write(dir.join("books.csv"), "id,title\nemma,Emma\n").unwrap();
     std::fs::write(
         dir.join("desk.model"),
-        "mount books: books.csv;\ndef &titled($t): /books/*[::title = $t];\n",
+        "mount books=books.csv;\ndef &titled($t): /books/*[::title = $t];\n",
     )
     .unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))

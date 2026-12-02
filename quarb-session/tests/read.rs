@@ -41,13 +41,36 @@ fn a_line_is_read_once_for_every_host() {
         line("  /books/* @| count "),
         query("/books/* @| count", false)
     );
-    // the mount line re-reads, and a mount line that names a target
-    // is told so by the host
+    // the mount statement is a line, whatever its mount strings
+    // say, and the colon statement of 0.75 too (the host refuses it
+    // in the model's words); `remount` is a word of its own
     assert_eq!(
-        line("mount books: ?null=NA"),
-        Read::Remount("mount books: ?null=NA;\n".to_string())
+        line("mount books=?null=NA"),
+        Read::Mount("mount books=?null=NA".to_string())
     );
-    assert_eq!(line("mount books: other.json"), Read::MountTarget);
+    assert_eq!(
+        line("mount books=other.json authors=authors.csv;"),
+        Read::Mount("mount books=other.json authors=authors.csv;".to_string())
+    );
+    assert_eq!(
+        line("mount books: other.json"),
+        Read::Mount("mount books: other.json".to_string())
+    );
+    assert_eq!(line("remount"), Read::Remount);
+    assert_eq!(line("remount;"), Read::Remount);
+    assert_eq!(
+        line("unmount books authors;"),
+        Read::Unmount(vec!["books".to_string(), "authors".to_string()])
+    );
+    assert_eq!(line("unmount"), Read::Unmount(Vec::new()));
+    assert_eq!(
+        line("remount books"),
+        Read::Refused(
+            "'remount' reads every source again and takes no operand: 'books' was given; to \
+             read one source under other options, 'mount NAME=?options'"
+                .to_string()
+        )
+    );
     // the previous line, resolved to its label before anything else
     // reads the line
     assert_eq!(line("&_ @| count"), query("&1 @| count", false));
@@ -106,13 +129,14 @@ fn a_cell_is_read_as_a_files() {
     assert_eq!(cell(both), query(both, false));
     // a model cell, and the re-read of the one source
     assert_eq!(
-        cell("mount books: other.json;"),
-        Read::Model("mount books: other.json;".to_string())
+        cell("mount books=other.json;"),
+        Read::Model("mount books=other.json;".to_string())
     );
     assert_eq!(
-        cell("mount: ?null=NA"),
-        Read::Model("mount : ?null=NA;\n".to_string())
+        cell("mount ?null=NA"),
+        Read::Model("mount ?null=NA".to_string())
     );
+    assert_eq!(cell("remount"), Read::Remount);
     // the history's suffixes are a cell's as they are a line's (the
     // browser's cell sent them to the engine)
     assert_eq!(cell("&1="), Read::Stored(1));

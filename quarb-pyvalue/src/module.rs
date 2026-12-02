@@ -101,9 +101,59 @@ impl ModuleEnvironment {
         })
     }
 
+    /// A notebook's namespace under `alias` (the user's ruling of
+    /// 2026-12-01: the notebook's own functions are commands,
+    /// `| py:shout`, from the load of the extension): the module
+    /// `root`, which the host has registered in `sys.modules` and
+    /// whose dictionary is the namespace the cells write. Nothing is
+    /// imported and nothing run here. The names are live: a
+    /// function a later cell defines again is read again
+    /// ([`Reflective::namespace`]). `shown` is what a message calls
+    /// it (`the notebook`).
+    pub fn namespace(alias: &str, root: &str, shown: &str) -> Result<ModuleEnvironment, String> {
+        // One name is kept once: every document of a notebook's
+        // session mounts the same namespace, and mounts it again
+        // when a source is read again.
+        static ROOTS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        let root: &'static str = {
+            let mut roots = ROOTS.lock().unwrap_or_else(|e| e.into_inner());
+            match roots.iter().find(|r| **r == root) {
+                Some(kept) => kept,
+                None => {
+                    let kept: &'static str = Box::leak(root.to_string().into_boxed_str());
+                    roots.push(kept);
+                    kept
+                }
+            }
+        };
+        Python::attach(|py| -> Result<(), String> {
+            let modules = py
+                .import("sys")
+                .and_then(|sys| sys.getattr("modules"))
+                .map_err(|e| e.value(py).to_string())?;
+            if !modules.contains(root).unwrap_or(false) {
+                return Err(format!(
+                    "environment '{alias}': no module '{root}' is registered for {shown}"
+                ));
+            }
+            Ok(())
+        })?;
+        Ok(ModuleEnvironment {
+            alias: alias.to_string(),
+            target: shown.to_string(),
+            root,
+            reflect: Reflective::namespace(root),
+        })
+    }
+
     /// The module's name in a message reads as the mount.
     fn relabel(&self, m: String) -> String {
-        let m = m.replace(self.root, &format!("python:{}", self.target));
+        let shown = if self.reflect.is_live() {
+            self.target.clone()
+        } else {
+            format!("python:{}", self.target)
+        };
+        let m = m.replace(self.root, &shown);
         format!("environment '{}': {m}", self.alias)
     }
 }

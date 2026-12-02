@@ -334,27 +334,34 @@ fn windows() {
     );
 }
 
-/// `@| shift(n[, key])` — the topic becomes the effective topic of
-/// the thread `n` positions back in its partition (negative looks
-/// forward; null past the edge).
+/// `@| shift(n[, key])` is retired at 0.76 and refused with the push
+/// that replaces it. A single offset of the windowed push reads the
+/// neighbour it read: the thread `n` places back in its partition
+/// (a positive offset looks forward, null past the edge), filed
+/// under a name, the thread keeping its own topic.
 #[test]
-fn shift() {
+fn the_push_reads_the_neighbour_shift_read() {
+    let adapter = CsvAdapter::parse(DOC).unwrap();
+    let refused = quarb::run("/row | ::age @| shift(1)", &adapter)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("'@| shift' is retired"), "{refused}");
     assert_eq!(
-        values("/row | ::age @| shift(1)"),
+        values("/row | ::age | .p@[-1]($_) | $.p"),
         vec!["", "36", "17", "64"]
     );
     assert_eq!(
-        values("/row | ::age @| shift(-1)"),
+        values("/row | ::age | .p@[1]($_) | $.p"),
         vec!["17", "64", "41", ""]
     );
     // the diff idiom: row-over-row delta (null at the edge)
     assert_eq!(
-        values("/row | ::age | .now @| shift(1) | $.now - $_"),
+        values("/row | ::age | .p@[-1]($_) | $_ - $.p"),
         vec!["", "-19", "47", "-23"]
     );
     // keyed: the previous same-key thread (eng, sales, eng, ops)
     assert_eq!(
-        values("/row | ::age @| shift(1, ::dept)"),
+        values("/row | ::age | .k(::dept) | .p@{.k}[-1]($_) | $.p"),
         vec!["", "", "36", ""]
     );
 }
@@ -450,7 +457,7 @@ fn data_aware_macros() {
     );
 }
 
-/// `shift`'s argument and pipe shapes are checked at parse time.
+/// The shapes of `shift` and of the commands that take a range.
 #[test]
 fn window_shapes() {
     let err = |q: &str| {
@@ -463,8 +470,8 @@ fn window_shapes() {
         err("/row | ::age | shift(1)")
             .contains("shift moves the values of a list, a record or a table")
     );
-    // a missing distance
-    assert!(err("/row @| shift()").contains("integer distance"));
+    // after the aggregation pipe it is retired, whatever its operands
+    assert!(err("/row @| shift()").contains("'@| shift' is retired"));
     // a range argument is `substr`'s span or a rank band on the
     // commands that select by rank; a reduction takes none
     assert!(err("/row @| sum(1..2)").contains("no range operand"));

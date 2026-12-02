@@ -119,13 +119,15 @@ mod tests {
             eprintln!("pandas not importable; skipping");
             return;
         }
-        // A frame comes back as a table: the index (the statistic)
-        // its first column, the columns after it.
+        // A frame comes back as a table, and its index (the
+        // statistic) is the table's index, its first column (the
+        // user's ruling of 2026-12-02; it came back a plain first
+        // column), the columns after it.
         let frame = call("describe", rows(), vec![], vec![]);
         let Value::Table(f) = &frame else {
             panic!("{frame:?}")
         };
-        assert_eq!(f.kind(), "a frame 8×3");
+        assert_eq!(f.index, 1);
         assert_eq!(
             f.header.as_deref(),
             Some(&["index".to_string(), "x".into(), "y".into()][..])
@@ -139,9 +141,14 @@ mod tests {
         let Value::Record(cols) = r.columns_value() else {
             panic!()
         };
-        assert_eq!(cols[1].0, "x");
-        let Value::List(x) = &cols[1].1 else { panic!() };
-        assert_eq!(x[1], Value::Float(3.0));
+        // (a column of an indexed table is read keyed by the labels,
+        // the index column itself left out)
+        assert_eq!(r.index, 1);
+        assert_eq!(cols[0].0, "x");
+        let Value::Record(x) = &cols[0].1 else {
+            panic!("{:?}", cols[0].1)
+        };
+        assert_eq!(x[1], ("mean".to_string(), Value::Float(3.0)));
         // Rows carry the index back as the first field, named.
         let corr = call(
             "corr",

@@ -910,23 +910,34 @@ fn quantifier_bound_refuses_out_loud() {
     let (out, msg) = refusal("/div(/ul/li)+!");
     assert!(out.is_empty());
     assert!(msg.unwrap().contains("quantifier bound reached"));
-    // An explicit ceiling beyond the bound refuses up front —
-    // never a silent clamp, never a silent empty.
+    // A written ceiling stands above the bound (ruling 2026-11-28):
+    // the walk runs to what is written, the third li answered, in
+    // silence. (It was refused up front, "the pattern's explicit
+    // ceiling (3) exceeds the quantifier bound (2)".)
     let (out, msg) = refusal("/div(/ul/li){1;3}");
-    assert!(out.is_empty());
-    assert!(msg.unwrap().contains("explicit ceiling"));
-    // A minimum beyond the bound can never be satisfied.
+    assert_eq!(out, vec![3, 5, 7]);
+    assert!(msg.is_none());
+    let (out, msg) = refusal("/div(/ul/li){3}");
+    assert_eq!(out, vec![7]);
+    assert!(msg.is_none());
+    // An open form's minimum beyond the bound stays refused up
+    // front, the ceiling named before the switch.
     let (out, msg) = refusal("/div(/ul/li){3;}");
     assert!(out.is_empty());
-    assert!(msg.unwrap().contains("minimum"));
+    let msg = msg.unwrap();
+    assert!(msg.contains("minimum"), "{msg}");
+    assert!(
+        msg.find("'{3;n}'") < msg.find("--quantifier-bound") && msg.contains("'{3;n}'"),
+        "{msg}"
+    );
     // An explicit ceiling INSIDE the bound is the user asking
     // for exactly that depth: complete at n, silent.
     let (out, msg) = refusal("/div(/ul/li){1;2}");
     assert_eq!(out, vec![3, 5]);
     assert!(msg.is_none());
-    // The iteration loop is bounded the same way: an exact
-    // count, a ceiling or a minimum beyond the bound refuses,
-    // an open loop runs to the bound and stops.
+    // The iteration loop is bounded the same way: a written count
+    // or ceiling beyond the bound runs, an open loop's minimum
+    // beyond it refuses, an open loop runs to the bound and stops.
     let looped = |q: &str| match crate::run(q, &t) {
         Ok(QueryResult::Values(vs)) => (vs, take_refusal()),
         Ok(QueryResult::Nodes(ns)) => (
@@ -939,11 +950,11 @@ fn quantifier_bound_refuses_out_loud() {
         }
     };
     let (out, msg) = looped("/div | .n(1){5} | $.n");
-    assert!(out.is_empty());
-    assert!(msg.unwrap().contains("loop's explicit ceiling"));
+    assert_eq!(out, vec![Value::Int(1)]);
+    assert!(msg.is_none());
     let (out, msg) = looped("/div | .n(1){1;3} | $.n");
-    assert!(out.is_empty());
-    assert!(msg.unwrap().contains("loop's explicit ceiling"));
+    assert_eq!(out, vec![Value::Int(1)]);
+    assert!(msg.is_none());
     let (out, msg) = looped("/div | .n(1){3;} | $.n");
     assert!(out.is_empty());
     assert!(msg.unwrap().contains("loop's minimum"));

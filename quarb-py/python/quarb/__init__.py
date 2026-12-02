@@ -68,6 +68,8 @@ __version__ = _ext.__version__
 # The pythonic layer: parse once, query many, typed results.
 Document = _ext.Document
 Quantity = _ext.Quantity
+# (a table of an answer: a list of its rows that knows its columns)
+Table = _ext.Table
 load = _ext.load
 loads = _ext.loads
 open = _ext.open
@@ -86,6 +88,16 @@ resolve_previous_line = _ext.resolve_previous_line
 man = _ext.man
 # (the session's own: a closing `| copy` taken off a cell's query)
 take_copy = _ext.take_copy
+# (the session's own: what a mount line does to its sources, the one
+# document over them, a mount statement's strings)
+_session_mount = _ext._session_mount
+_session_document = _ext._session_document
+_mount_statements = _ext._mount_statements
+_quai_blocks = _ext._quai_blocks
+_model_cell_statements = _ext._model_cell_statements
+_model_cell = _ext._model_cell
+_opens_model_cell = _ext._opens_model_cell
+_session_unmount = _ext._session_unmount
 
 # The string-faithful layer: the qua CLI's exact rendering.
 run = _ext.run
@@ -102,6 +114,7 @@ __all__ = [
     "__version__",
     "Document",
     "Quantity",
+    "Table",
     "load",
     "loads",
     "run",

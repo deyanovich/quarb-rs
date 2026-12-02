@@ -103,12 +103,26 @@ pub struct SourceCtx {
     /// Whether a composing layer asked for it: a source that grafts
     /// nothing never does, and its `?graft=` is refused.
     graft_taken: std::cell::Cell<bool>,
+    /// Whether the mount string asks for its documents to be grafted:
+    /// the key `graft` with no value, `dir?graft`, or with a reading,
+    /// `dir?graft=json2` (the user's rulings of 2026-12-01: the mount
+    /// string turns the graft on for its one mount, in every host and
+    /// in a model; `--graft` stays the command line's switch for
+    /// every mount).
+    grafted: std::cell::Cell<bool>,
     /// The `?crosslinks=order,customer` of a database file: the
     /// labels of the references it holds in memory.
     crosslinks: std::cell::RefCell<Vec<String>>,
     /// Whether a database took them: another source has no
     /// reference to hold, and its `?crosslinks=` is refused.
     crosslinks_taken: std::cell::Cell<bool>,
+    /// The `?include=PATTERN` of a folder mount: the files the
+    /// folder lists (the user's ruling of 2026-11-28).
+    include: std::cell::RefCell<Option<String>>,
+    /// Whether a folder's opener took it: on a single file, and on a
+    /// folder read as one document, the option would do nothing and
+    /// is refused.
+    include_taken: std::cell::Cell<bool>,
     csv: std::cell::RefCell<quarb_csv::CsvOptions>,
     references: std::cell::RefCell<Option<String>>,
     /// The `?notes=mounted` or `?notes=hidden` of a text reading: the
@@ -155,10 +169,35 @@ impl SourceCtx {
         !self.crosslinks.borrow().is_empty() && !self.crosslinks_taken.get()
     }
 
+    /// The `?include=PATTERN` in force for a folder mount: the files
+    /// the folder lists (none given: every file). Asked by the
+    /// folder's opener, which hands it to the walk.
+    pub fn include(&self) -> Option<String> {
+        self.include_taken.set(true);
+        self.include.borrow().clone()
+    }
+
+    /// Whether an `?include=` was given and no folder took it.
+    pub fn include_untaken(&self) -> bool {
+        self.include.borrow().is_some() && !self.include_taken.get()
+    }
+
+    fn set_include(&self, pattern: Option<&str>) {
+        *self.include.borrow_mut() = pattern.map(str::to_string);
+        self.include_taken.set(false);
+    }
+
     /// Whether a `?graft=` was given and no composing layer took it:
     /// the source is one document and grafts none.
     pub fn graft_untaken(&self) -> bool {
-        *self.graft.borrow() != quarb_compose::DataGraft::default() && !self.graft_taken.get()
+        (*self.graft.borrow() != quarb_compose::DataGraft::default() || self.grafted.get())
+            && !self.graft_taken.get()
+    }
+
+    /// Whether the mount string asks for its documents to be grafted
+    /// (`?graft`, `?graft=READING`).
+    pub fn grafted(&self) -> bool {
+        self.grafted.get()
     }
 
     fn set_encoding(&self, label: &str) {
@@ -589,18 +628,95 @@ pub fn mail_decoding(ctx: &SourceCtx) -> anyhow::Result<quarb::source::SourceDec
 /// written is taken as is.
 /// A target's options (the review of 2026-11-23, front ends R4: the
 /// rule was written out at every place that reads one option, a
-/// dozen of them here, in `qua` and in `quai`, each deciding again
-/// whether a `?` belongs to a file's name): the target's path and
-/// the text after its LAST `?`. A target that is a file on disk as
-/// written is taken whole, a `?` in its name being its name's; so
-/// `None` for such a target and for one with no `?`. (A database's
-/// URL is another thing: its query starts at the first `?`, see
-/// [`split_database_url`].)
+/// dozen of them here, in `qua` and in `quai`): the target's path and
+/// the text after its FIRST `?`; `None` for a target with no `?`.
+///
+/// Read by the text alone (the user's ruling of 2026-12-01: the look
+/// at the disk goes). The options opened at the LAST `?` unless the
+/// whole text named a file, and at an earlier one where the path
+/// before it stood on disk and the one before the last did not, so
+/// that the same text read one way beside its file and another way
+/// away from it. An option's value may hold a `?` of its own (the
+/// wildcard of `DIR?include=?ride.txt`): it comes after the first.
+/// A target whose path holds a `?` is refused where the mount string
+/// is read ([`quarb::read_mount_string`]).
 pub fn target_options(target: &str) -> Option<(&str, &str)> {
-    if Path::new(target).exists() {
+    // (the first `?` outside double quotes: a quoted path's `?` is
+    // its own, and the path comes back in its quotes, which
+    // [`own_path`] takes off where it goes to the disk)
+    match quarb::target_and_options(target) {
+        (path, Some(options)) => Some((path, options)),
+        _ => None,
+    }
+}
+
+/// A target's path as it goes to the disk: the quotes a mount string
+/// keeps around a path that holds `?` taken off.
+pub fn own_path(path: &str) -> std::borrow::Cow<'_, str> {
+    quarb::unquoted_target(path)
+}
+
+/// [`own_path`] as a path: what a reader opens for the path its
+/// target writes.
+fn disk(path: &str) -> PathBuf {
+    PathBuf::from(own_path(path).as_ref())
+}
+
+/// The name a target with none takes beside other sources: its
+/// file's stem, the readings in front and the options set aside.
+/// `None` for a URL and for a source's own scheme (`kafka:topic`),
+/// which give no file's name: such a mount needs a written one.
+pub fn default_mount_name(target: &str) -> Option<String> {
+    let mut path = match target_options(target) {
+        Some((path, _)) => path,
+        None => target,
+    };
+    while let Some((word, rest)) = path.split_once(':') {
+        if !quarb::source::READINGS.contains(&word) {
+            break;
+        }
+        path = rest;
+    }
+    // `git:PATH` is a repository on disk: its directory names it
+    let path = path.strip_prefix("git:").unwrap_or(path);
+    // (a path in its quotes is named by the path inside them)
+    let path = own_path(path);
+    let path = path.as_ref();
+    let schemed = path.split_once(':').is_some_and(|(word, _)| {
+        word.len() >= 2 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '+')
+    });
+    if schemed {
         return None;
     }
-    target.rsplit_once('?')
+    std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+
+/// A standing target under other options, in place of whatever it
+/// carried after `?` (none where `options` is empty). A database
+/// URL's query string is the driver's: the mount's own options
+/// (`graft=`, `crosslinks=`) are replaced and the driver's parameters
+/// left where they stand (ruling 2026-11-18).
+pub fn target_under_options(old: &str, options: &str) -> String {
+    if let Some((url, _)) = split_database_url(old) {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        return if options.is_empty() {
+            url
+        } else {
+            format!("{url}{sep}{options}")
+        };
+    }
+    let bare = match target_options(old) {
+        Some((path, _)) => path,
+        None => old,
+    };
+    if options.is_empty() {
+        bare.to_string()
+    } else {
+        format!("{bare}?{options}")
+    }
 }
 
 /// The pairs of a target's options, `decimal=comma&sci`, the empty
@@ -626,12 +742,23 @@ fn reset_reading_options(ctx: &SourceCtx) {
 pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<String> {
     reset_reading_options(ctx);
     *ctx.format.borrow_mut() = None;
+    ctx.set_include(None);
     let Some((path, query)) = target_options(rest) else {
         return Ok(rest.to_string());
     };
     for pair in option_pairs(query) {
         match pair.split_once('=') {
             Some(("encoding", label)) => set_encoding_option(label, ctx)?,
+            // `?include=PATTERN`: the files a folder lists (ruling
+            // 2026-11-28); a reader that opens no folder leaves it
+            // untaken, and the mount is refused
+            Some(("include", pattern)) => {
+                anyhow::ensure!(
+                    ctx.include.borrow().is_none(),
+                    "include= is given once: one pattern names the files"
+                );
+                ctx.set_include(Some(pattern));
+            }
             Some(("references", standard)) => set_references_option(standard, ctx)?,
             Some(("notes", how)) => set_notes_option(how, ctx)?,
             Some(("scheme", scheme)) => ctx.set_scheme(Some(scheme)),
@@ -652,7 +779,7 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
             }
             _ => anyhow::bail!(
                 "unknown option {pair:?} on {path} — this reader takes encoding=, references=, \
-                 notes=, scheme=, milestones=, format="
+                 notes=, scheme=, milestones=, format=, and over a folder include="
             ),
         }
     }
@@ -866,7 +993,7 @@ pub fn apply_references(
 /// join against `?base=<url>`, else the base read off a page's
 /// canonical URL.
 pub fn web_level(spec: &str, ctx: &SourceCtx) -> anyhow::Result<WebSite> {
-    let (path_part, base) = match spec.split_once('?') {
+    let (path_part, base) = match target_options(spec) {
         Some((p, q)) => {
             let mut base = String::new();
             for pair in q.split('&') {
@@ -885,7 +1012,7 @@ pub fn web_level(spec: &str, ctx: &SourceCtx) -> anyhow::Result<WebSite> {
             .map(WebSite::Postgres)
             .map_err(|e| anyhow::anyhow!("opening the site store: {e}"));
     }
-    let target = Path::new(path_part);
+    let target = &disk(path_part);
     if target.is_dir() {
         return quarb_web::fs::open_dir_with_decoding(target, &base, current_decoding(ctx)?)
             .map(WebSite::Memory)
@@ -928,7 +1055,7 @@ pub fn koine_level_inner(spec: &str, ctx: &SourceCtx) -> anyhow::Result<quarb_te
     // extensionless, or undeclared inputs.
     // (the options are cleared where the `koine:` mount begins: a
     // reading that hands a file on here hands its own on with it)
-    let (path_part, format) = match spec.split_once('?') {
+    let (path_part, format) = match target_options(spec) {
         Some((p, q)) => {
             let mut fmt = None;
             for pair in q.split('&') {
@@ -959,7 +1086,7 @@ fn koine_read(
     format: Option<String>,
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
-    let target = Path::new(path_part);
+    let target = &disk(path_part);
     let ext = target
         .extension()
         .and_then(|e| e.to_str())
@@ -1136,7 +1263,7 @@ pub fn corpus_level(
     // `?format=conllu` names the reading when no extension can
     // (a pipe, an extensionless file); the sniff covers the rest.
     let (rest, conllu, annotate, desm, format, cast, places, modernize, notes, sentences) =
-        match rest.split_once('?') {
+        match target_options(rest) {
             Some((p, q)) => {
                 let (
                     mut conllu,
@@ -1192,7 +1319,7 @@ pub fn corpus_level(
                 None,
             ),
         };
-    let target = Path::new(rest);
+    let target = &disk(rest);
     if is_ofd(target) {
         anyhow::bail!(
             "corpus: needs a prose reading, and an OFD's is line geometry — text:{rest} reads its lines"
@@ -1434,7 +1561,7 @@ pub fn lit_level(
     ctx: &SourceCtx,
 ) -> anyhow::Result<quarb_text::TextModel> {
     let (rest, conllu, annotate, desm, format, cast, places, scheme, modernize, notes, sentences) =
-        match rest.split_once('?') {
+        match target_options(rest) {
             Some((p, q)) => {
                 let (
                     mut conllu,
@@ -1500,7 +1627,7 @@ pub fn lit_level(
                 None,
             ),
         };
-    let target = Path::new(rest);
+    let target = &disk(rest);
     if is_ofd(target) {
         anyhow::bail!(
             "{LIT_READS} — {rest} is an OFD, a fixed layout whose lines text:{rest} reads"
@@ -1655,15 +1782,61 @@ pub fn read_prose(target: &Path, ctx: &SourceCtx) -> anyhow::Result<String> {
     Ok(decoded.text)
 }
 
-/// The refusal of `?graft=` on a source that grafts nothing.
+/// The refusal of `?graft` and `?graft=` on a source that grafts
+/// nothing.
 pub fn refuse_untaken_graft(p: &Path) -> anyhow::Error {
     anyhow::anyhow!(
-        "{}: graft= selects the reading of the documents a mount grafts (the leaves of a \
-         folder or an archive, the cells of a database); this source is one document and \
-         grafts none — read it under the property reading with its prefix, json2:FILE \
-         (yaml2:, toml2:)",
+        "{}: graft asks for the documents a mount holds to be grafted, and graft=READING \
+         selects their reading (the leaves of a folder or an archive, the cells of a \
+         database); this source is one document and grafts none — read it under the \
+         property reading with its prefix, json2:FILE (yaml2:, toml2:)",
         p.display()
     )
+}
+
+/// `?include=` where no folder is listed: the option names the
+/// files a folder mount lists (spec: Mounts), and on a single file
+/// or a folder read as one document it would do nothing.
+pub fn refuse_untaken_include(target: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{target}: include= names the files a folder mount lists, as in \
+         text:DIR?include=*.txt; this target is a single file, or a folder read as one \
+         document (treebank files), and lists none"
+    )
+}
+
+/// `include=PATTERN` taken off a reader's folder options
+/// ([`document_dir`]): the pattern goes to the context for the
+/// folder's walk, and the options left ride to every document.
+/// Without it the pattern rode to each document's own reader, which
+/// knows no such option.
+fn take_include_option(opts: Option<String>, ctx: &SourceCtx) -> anyhow::Result<Option<String>> {
+    let Some(query) = opts else {
+        return Ok(None);
+    };
+    let mut rest: Vec<&str> = Vec::new();
+    let mut given = false;
+    for pair in option_pairs(&query) {
+        match pair.split_once('=') {
+            Some(("include", pattern)) => {
+                anyhow::ensure!(
+                    !given,
+                    "include= is given once: one pattern names the files"
+                );
+                given = true;
+                ctx.set_include(Some(pattern));
+            }
+            _ => rest.push(pair),
+        }
+    }
+    Ok((!rest.is_empty()).then(|| rest.join("&")))
+}
+
+/// Whether a reader's target writes `include=` among its options.
+fn writes_include(rest: &str) -> bool {
+    target_options(rest).is_some_and(|(_, query)| {
+        option_pairs(query).any(|pair| pair.split_once('=').is_some_and(|(k, _)| k == "include"))
+    })
 }
 
 /// The options a database mount takes of the engine: the reading
@@ -1763,8 +1936,10 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
     *ctx.format.borrow_mut() = None;
     *ctx.graft.borrow_mut() = quarb_compose::DataGraft::default();
     ctx.graft_taken.set(false);
+    ctx.grafted.set(false);
     ctx.crosslinks.borrow_mut().clear();
     ctx.crosslinks_taken.set(false);
+    ctx.set_include(None);
     ctx.set_csv(quarb_csv::CsvOptions::default());
     let Some(s) = p.to_str() else {
         return Ok(p.to_path_buf());
@@ -1800,7 +1975,13 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
                 .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
     });
     let Some((path, query)) = target_options(s).filter(|_| !prefixed) else {
-        return Ok(p.to_path_buf());
+        // (a path in its quotes, one that holds a `?`, goes to the
+        // disk without them)
+        return Ok(if prefixed {
+            p.to_path_buf()
+        } else {
+            PathBuf::from(own_path(s).as_ref())
+        });
     };
     for pair in option_pairs(query) {
         match pair.split_once('=') {
@@ -1822,15 +2003,39 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
                 }
                 *ctx.format.borrow_mut() = Some(notation.to_string());
             }
+            // `?graft`, the key alone: the mount's documents are
+            // grafted, a folder's files opened by what they declare
+            // (the user's ruling of 2026-12-01; a mount string could
+            // not say it, and a model's folder grafted only where
+            // the command line that ran it said `--graft`)
+            None if pair == "graft" => ctx.grafted.set(true),
             // `?graft=json2`: the mount's data grafts (a leaf, a
             // member, a cell declared JSON) read under the property
-            // reading (ruling 2026-11-17)
-            Some(("graft", label)) => set_graft_option(label, &p.display().to_string(), ctx)?,
+            // reading (ruling 2026-11-17). Naming the reading asks
+            // for the grafts (the same ruling; without `--graft` it
+            // was refused, in a sentence that called a folder one
+            // document)
+            Some(("graft", label)) => {
+                set_graft_option(label, &p.display().to_string(), ctx)?;
+                ctx.grafted.set(true);
+            }
             // `?crosslinks=order,customer`: the references of these
             // labels are held in memory (ruling 2026-11-17; a name
             // is the link's label, as in `<-order`)
             Some(("crosslinks", labels)) => {
                 set_crosslinks_option(labels, &p.display().to_string(), ctx)?
+            }
+            // `?include=PATTERN`: the files a folder mount lists
+            // (ruling 2026-11-28). Refused here on what is no
+            // folder: a file opens through a door that asks nothing
+            // of the option.
+            Some(("include", pattern)) => {
+                anyhow::ensure!(disk(path).is_dir(), refuse_untaken_include(s));
+                anyhow::ensure!(
+                    ctx.include.borrow().is_none(),
+                    "include= is given once: one pattern names the files"
+                );
+                ctx.set_include(Some(pattern));
             }
             Some(("delimiter", label)) => set_csv_option(|c| c.with_delimiter_label(label), ctx)?,
             Some(("decimal", label)) => set_csv_option(|c| c.with_decimal_label(label), ctx)?,
@@ -1839,11 +2044,12 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             Some(("null", label)) => set_csv_option(|c| c.with_null_label(label), ctx)?,
             _ => anyhow::bail!(
                 "unknown option {pair:?} on {path} — a file or folder takes encoding=, \
-                 format=, graft=, crosslinks=, delimiter=, decimal=, null="
+                 format=, graft=, crosslinks=, delimiter=, decimal=, null=, and a folder \
+                 graft and include="
             ),
         }
     }
-    Ok(PathBuf::from(path))
+    Ok(PathBuf::from(own_path(path).as_ref()))
 }
 
 /// `delimiter=` / `decimal=` as read off a target: validated here,
@@ -1873,13 +2079,13 @@ pub fn take_source_record(ctx: &SourceCtx) -> Option<(String, usize)> {
 /// `DIR[?options]` when the target is a folder of documents: a
 /// directory that holds no treebank. The options ride to every
 /// document in it.
-pub fn document_dir(rest: &str) -> Option<(&Path, Option<String>)> {
-    let (path, opts) = match rest.split_once('?') {
+pub fn document_dir(rest: &str) -> Option<(PathBuf, Option<String>)> {
+    let (path, opts) = match target_options(rest) {
         Some((p, q)) => (p, Some(q.to_string())),
         None => (rest, None),
     };
-    let dir = Path::new(path);
-    (dir.is_dir() && !holds_treebank(dir) && holds_documents(dir)).then_some((dir, opts))
+    let dir = disk(path);
+    (dir.is_dir() && !holds_treebank(&dir) && holds_documents(&dir)).then_some((dir, opts))
 }
 
 /// Whether a prose document lies anywhere beneath a directory — a
@@ -1934,17 +2140,17 @@ pub fn document_folder(
         hidden,
         respect_ignore: !no_ignore,
     };
-    Ok(
-        ComposeAdapter::with_source_paths(FsAdapter::with_options(dir, opts)?, |fs, n| {
-            Some(fs.path(n))
-        })
-        .with_document_graft(DocumentGraft::Text)
-        .with_document_reader(reader)
-        .with_decoding(current_decoding(ctx)?)
-        .with_csv_options(ctx.csv())
-        .with_data_graft(ctx.data_graft())
-        .with_string_reader(string_reader(ctx)),
+    Ok(ComposeAdapter::with_source_paths(
+        FsAdapter::with_include(dir, opts, ctx.include().as_deref())?,
+        |fs, n| Some(fs.path(n)),
     )
+    .with_told_paths(|fs, n| Some(fs.written_path(n)))
+    .with_document_graft(DocumentGraft::Text)
+    .with_document_reader(reader)
+    .with_decoding(current_decoding(ctx)?)
+    .with_csv_options(ctx.csv())
+    .with_data_graft(ctx.data_graft())
+    .with_string_reader(string_reader(ctx)))
 }
 
 thread_local! {
@@ -2167,23 +2373,88 @@ pub fn text_level_inner(text: &str, path: Option<&Path>) -> anyhow::Result<quarb
     })
 }
 
-/// An input argument's explicit mount alias: `NAME=TARGET` mounts
-/// TARGET as `/NAME`. The prefix must look like a mount name (a
-/// letter or `_`, then letters, digits, `_`, `-`; letters in any
-/// script, so `достоевский=corpus:…` names its mount as a Russian
-/// page would) and the argument must not name an existing file —
-/// a real file called `a=b.json` still mounts by its stem.
+/// The words the openers take before a colon beyond the readings
+/// ([`quarb::source::READINGS`]): a source's own scheme, with `//`
+/// after it or without (`kafka:orders`, `neo4j://host`), and an
+/// environment's. One list, so that the mount string's reader can
+/// refuse a word that is in neither (the user's ruling of 2026-12-01:
+/// an unknown word and a colon is never a file's name). A test holds
+/// it against the words the openers test for.
+pub const OPENER_WORDS: &[&str] = &[
+    "age",
+    "arango",
+    "athena",
+    "az",
+    "azl",
+    "azlogs",
+    "bigquery",
+    "cfl",
+    "cflogs",
+    "cloudwatch",
+    "cosmos",
+    "cwl",
+    "datadog",
+    "datastore",
+    "ddl",
+    "dynamodb",
+    "falkor",
+    "firebase",
+    "firestore",
+    "gcl",
+    "gcplogs",
+    "git",
+    "github",
+    "gitlab",
+    "gs",
+    "gsheet",
+    "imap",
+    "imaps",
+    "k8s",
+    "kafka",
+    "kubernetes",
+    "kuzu",
+    "ldap",
+    "ldaps",
+    "mail",
+    "memgraph",
+    "metatheca",
+    "mongodb",
+    "mongodb+srv",
+    "mssql",
+    "mt",
+    "mysql",
+    "neo4j",
+    "neptune",
+    "oracle",
+    "postgres",
+    "postgresql",
+    "redis",
+    "rediss",
+    "s3",
+    "serve",
+    "sparql",
+    "exec",
+    "shell",
+    "python",
+];
+
+/// Read one mount string as this build's openers take it
+/// ([`quarb::read_mount_string`], the openers' words known).
+pub fn read_mount_string(text: &str) -> quarb::Result<quarb::MountString> {
+    quarb::read_mount_string(text, &|word| OPENER_WORDS.contains(&word))
+}
+
+/// A mount string's name and its target, where it has a name:
+/// `NAME=TARGET` mounts TARGET as `/NAME`. The name is one a bare
+/// path step spells (`lib`, `books.csv`, `достоевский`), and the
+/// first `=` alone is asked; the text is read by itself, with no
+/// look at the disk, so it reads the same wherever it is written
+/// (the user's rulings of 2026-12-01). A path that holds an `=`
+/// after such a name is written with `./` in front, or in quotes.
 pub fn split_alias(p: &Path) -> Option<(String, PathBuf)> {
     let s = p.to_str()?;
     let (name, target) = s.split_once('=')?;
-    if target.is_empty() || p.exists() {
-        return None;
-    }
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(|c| c.is_alphabetic() || c == '_') {
-        return None;
-    }
-    if !chars.all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+    if target.is_empty() || !quarb::bare_step_spells(name) {
         return None;
     }
     Some((name.to_string(), PathBuf::from(target)))
@@ -2358,9 +2629,11 @@ pub const LISTING_BUDGET: u64 = 200_000;
 /// as many reads as the budget allows, plus one.
 ///
 /// A directory is listed the way its mount walks it
-/// ([`quarb_fs::walk`] with the default [`FsOptions`]): hidden
-/// entries and the ones an ignore file covers are not counted, so
-/// the plan prices the files the reader will open and no others.
+/// ([`quarb_fs::listing`] with the default [`FsOptions`] and the
+/// target's `?include=`): hidden entries, the ones an ignore file
+/// covers and the files an include pattern does not name are not
+/// counted, so the plan prices the files the reader will open and
+/// no others.
 /// [`catalog_seen`] takes the options a run was given (`--hidden`,
 /// `--no-ignore`).
 pub fn catalog(target: &str, cap: quarb::Cap) -> Option<quarb::Catalog> {
@@ -2417,7 +2690,16 @@ fn catalog_with(
 ) -> Option<quarb::Catalog> {
     use quarb::{Catalog, Confidence, Latency};
     let t = target.trim();
-    let t = t.split_once('?').map_or(t, |(p, _)| p);
+    // the mount's `?include=PATTERN`: the walk below lists what the
+    // mount will, so the plan counts the files the pattern names
+    // and no others
+    let include: Option<&str> = target_options(t).and_then(|(_, query)| {
+        option_pairs(query).find_map(|pair| match pair.split_once('=') {
+            Some(("include", pattern)) => Some(pattern),
+            _ => None,
+        })
+    });
+    let t = target_options(t).map_or(t, |(p, _)| p);
     let path = match t.split_once(':') {
         Some((prefix, rest))
             if prefix.len() > 1
@@ -2425,12 +2707,13 @@ fn catalog_with(
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
                 && !rest.starts_with("//")
-                && Path::new(rest).exists() =>
+                && disk(rest).exists() =>
         {
-            Path::new(rest)
+            disk(rest)
         }
-        _ => Path::new(t),
+        _ => disk(t),
     };
+    let path = path.as_path();
     let md = std::fs::metadata(path).ok()?;
     if md.is_file() {
         if is_archive(path) {
@@ -2493,9 +2776,11 @@ fn catalog_with(
         return None;
     }
     // The mount's own walk: what it will expose is what is counted
-    // (an ignored subtree, a hidden file, are never read).
+    // (an ignored subtree, a hidden file, are never read; under
+    // `?include=` the files the pattern names). A pattern the walk
+    // refuses has no catalog: the mount says why.
     let (mut count, mut bytes, mut cut) = (0u64, 0u64, false);
-    for e in quarb_fs::walk(&at, seen).flatten() {
+    for e in quarb_fs::listing(path, &at, seen, include).ok()?.flatten() {
         if e.depth() == 0 {
             continue;
         }
@@ -2664,24 +2949,26 @@ fn unpack_lone(p: &Path) -> anyhow::Result<Option<(PathBuf, Unpacked)>> {
     let Some(s) = p.to_str() else {
         return Ok(None);
     };
-    // the target without its options: a path that exists is taken as
-    // it is, as the option takers do
-    let (head, query) = match s.split_once('?') {
-        Some((h, q)) if !Path::new(s).exists() => (h, Some(q)),
-        _ => (s, None),
+    // the target without its options, by the text alone (it looked
+    // at the disk here still, taking a path that exists as it is: the
+    // one place the look had been left)
+    let (head, query) = match target_options(s) {
+        Some((h, q)) => (h, Some(q)),
+        None => (s, None),
     };
     // a reading prefix before the file's path
     let (prefix, file) = match head.split_once(':') {
         Some((scheme, rest))
-            if !Path::new(head).is_file()
+            if !disk(head).is_file()
                 && scheme.len() > 1
                 && scheme.chars().all(|c| c.is_ascii_alphanumeric())
-                && Path::new(rest).is_file() =>
+                && disk(rest).is_file() =>
         {
-            (Some(scheme), Path::new(rest))
+            (Some(scheme), disk(rest))
         }
-        _ => (None, Path::new(head)),
+        _ => (None, disk(head)),
     };
+    let file = file.as_path();
     let compressed = file
         .extension()
         .and_then(|e| e.to_str())
@@ -2781,6 +3068,9 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
              source declares none",
             p.display()
         );
+    }
+    if ctx.include_untaken() {
+        return Err(refuse_untaken_include(&p.display().to_string()));
     }
     let m = if sci {
         Mounted {
@@ -2982,7 +3272,7 @@ fn documents_at(
     cli: &OpenOpts,
     ctx: &SourceCtx,
 ) -> Option<anyhow::Result<Mounted>> {
-    let (target, query) = rest.rsplit_once('?')?;
+    let (target, query) = target_options(rest)?;
     let mut doc = None;
     let mut others = Vec::new();
     for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -3124,6 +3414,17 @@ fn documents_at(
 }
 
 pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Result<Mounted> {
+    // `--no-graft` on the command line wins over a mount string's
+    // `?graft` (the user's ruling of 2026-12-01): the host said that
+    // no boundary of this run opens, and the mount is refused with
+    // both named.
+    if cli.no_graft && ctx.grafted() {
+        anyhow::bail!(
+            "{}: the mount string asks for its documents to be grafted ('?graft'), and \
+             --no-graft holds every boundary of this run closed; drop one of the two",
+            p.display()
+        );
+    }
     if p.is_dir() {
         let opts = FsOptions {
             hidden: cli.hidden,
@@ -3135,11 +3436,16 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         // option opens the leaves it covers with or without the
         // flag; without it the option was accepted and the files
         // stayed leaves, in silence)
-        if cli.graft || ctx.format().is_some() {
+        // `?include=PATTERN`: the files the folder lists
+        let include = ctx.include();
+        // (and so does the mount string's own `?graft`)
+        if cli.graft || ctx.format().is_some() || ctx.grafted() {
             let a = Rc::new(
-                ComposeAdapter::with_source_paths(FsAdapter::with_options(p, opts)?, |fs, n| {
-                    Some(fs.path(n))
-                })
+                ComposeAdapter::with_source_paths(
+                    FsAdapter::with_include(p, opts, include.as_deref())?,
+                    |fs, n| Some(fs.path(n)),
+                )
+                .with_told_paths(|fs, n| Some(fs.written_path(n)))
                 .with_decoding(current_decoding(ctx)?)
                 .with_csv_options(ctx.csv())
                 .with_data_graft(ctx.data_graft())
@@ -3151,7 +3457,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
             ));
         }
-        let a = Rc::new(FsAdapter::with_options(p, opts)?);
+        let a = Rc::new(FsAdapter::with_include(p, opts, include.as_deref())?);
         let r = a.clone();
         return Ok(Mounted::of(
             a,
@@ -3172,7 +3478,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && !rest.is_empty()
     {
         let rest = &take_reader_encoding(rest, ctx)?;
-        let target = Path::new(rest);
+        let target = &disk(rest);
         // a large file streamed (hash (d) of the columnar round,
         // 2026-11-06): its lines read as a step reaches them
         if cli.stream_rows
@@ -3233,9 +3539,13 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         if let Some(m) = documents_at("lit", rest, cli, ctx) {
             return m;
         }
+        ctx.set_include(None);
         if let Some((dir, opts)) = document_dir(rest) {
+            // `?include=PATTERN` is the folder's: the other options
+            // ride to every document in it
+            let opts = take_include_option(opts, ctx)?;
             let a = Rc::new(document_folder(
-                dir,
+                &dir,
                 cli.hidden,
                 cli.no_ignore,
                 folder_reader("lit", opts, cli.allow_shell, ctx),
@@ -3247,6 +3557,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
             ));
         }
+        anyhow::ensure!(
+            !writes_include(rest),
+            refuse_untaken_include(&format!("lit:{rest}"))
+        );
         let a = Rc::new(lit_level(rest, cli.allow_shell, ctx)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
@@ -3260,7 +3574,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         && !rest.is_empty()
     {
         let rest = &take_reader_encoding(rest, ctx)?;
-        return Ok(match property_reading(prefix, Path::new(rest), ctx)? {
+        return Ok(match property_reading(prefix, &disk(rest), ctx)? {
             PropertyDoc::Json(adapter) => {
                 let a = Rc::new(adapter);
                 let r = a.clone();
@@ -3282,9 +3596,13 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         if let Some(m) = documents_at("corpus", rest, cli, ctx) {
             return m;
         }
+        ctx.set_include(None);
         if let Some((dir, opts)) = document_dir(rest) {
+            // `?include=PATTERN` is the folder's: the other options
+            // ride to every document in it
+            let opts = take_include_option(opts, ctx)?;
             let a = Rc::new(document_folder(
-                dir,
+                &dir,
                 cli.hidden,
                 cli.no_ignore,
                 folder_reader("corpus", opts, cli.allow_shell, ctx),
@@ -3296,6 +3614,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                 Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
             ));
         }
+        anyhow::ensure!(
+            !writes_include(rest),
+            refuse_untaken_include(&format!("corpus:{rest}"))
+        );
         let a = Rc::new(corpus_level(rest, cli.allow_shell, ctx)?);
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
@@ -3310,7 +3632,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             return m;
         }
         let rest = &take_reader_encoding(rest, ctx)?;
-        let target = Path::new(rest);
+        let target = &disk(rest);
         // A directory of documents: the folder tree, each document
         // leaf read at the text level.
         if target.is_dir() && !holds_treebank(target) {
@@ -3471,7 +3793,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
                  meaning is the grafted code-level view"
             );
         }
-        let target = Path::new(rest);
+        let target = &disk(rest);
         if target.is_dir() {
             let opts = FsOptions {
                 hidden: cli.hidden,
@@ -3479,9 +3801,10 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             };
             let a = Rc::new(
                 ComposeAdapter::with_source_paths(
-                    FsAdapter::with_options(target, opts)?,
+                    FsAdapter::with_include(target, opts, ctx.include().as_deref())?,
                     |fs, n| Some(fs.path(n)),
                 )
+                .with_told_paths(|fs, n| Some(fs.written_path(n)))
                 .with_source_graft(SourceGraft::Code)
                 .with_decoding(current_decoding(ctx)?)
                 .with_csv_options(ctx.csv())

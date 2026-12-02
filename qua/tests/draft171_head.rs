@@ -64,7 +64,11 @@ fn an_open_loop_still_moving_at_the_bound_refuses() {
         e.contains("still moving at the quantifier bound (32)"),
         "{e}"
     );
-    assert!(e.contains("raise --quantifier-bound"), "{e}");
+    // the ceiling is named before the switch
+    assert!(
+        e.find("'{1;n}'") < e.find("raise --quantifier-bound") && e.contains("'{1;n}'"),
+        "{e}"
+    );
     // an explicit ceiling inside the bound is the user's ask: silent
     assert_eq!(one(&format!("{logistic}{{1;32}} | @. | count")), "33");
     assert_eq!(one(&format!("{logistic}{{1;5}} | @. | count")), "6");
@@ -75,10 +79,26 @@ fn an_open_loop_still_moving_at_the_bound_refuses() {
         one("= .v(5) | .v(($.v > 8 ? $.v : $.v + 1)){1;} | @. | count"),
         "6"
     );
-    // a ceiling beyond the bound refuses up front, as before
-    let e = refuse(&format!("{logistic}{{1;120}} | @. | count"));
+    // a written ceiling stands above the bound (ruling 2026-11-28;
+    // it refused up front, "explicit ceiling (120) exceeds the
+    // quantifier bound (32)"), up to the most one may ask
+    assert_eq!(one(&format!("{logistic}{{1;120}} | @. | count")), "121");
+    assert_eq!(one("= .(1) | .($. + 1){40} | $."), "41");
+    let e = refuse(&format!("{logistic}{{1;100001}} | @. | count"));
     assert!(
-        e.contains("explicit ceiling (120) exceeds the quantifier bound (32)"),
+        e.contains(
+            "explicit ceiling (100001) exceeds the most a written ceiling may ask (100000) \
+             and the quantifier bound (32)"
+        ),
         "{e}"
     );
+    assert!(e.contains("raise --quantifier-bound"), "{e}");
+    // an open loop's minimum above the bound stays refused up
+    // front, the ceiling named before the switch
+    let e = refuse(&format!("{logistic}{{40;}} | @. | count"));
+    assert!(
+        e.contains("minimum (40) exceeds the quantifier bound (32)"),
+        "{e}"
+    );
+    assert!(e.contains("'{40;n}'"), "{e}");
 }

@@ -5,10 +5,18 @@
 //! defs text (prepended to every constructor query so a model's own
 //! fragments are visible to its `node` queries).
 
+use crate::{Refusal, refuse};
+use quarb::diagnostic::{
+    APEX_NOT_ALONE, DECLARED_TWICE, EDGE_WITHOUT_REF, MODEL_SYNTAX, MOUNT_NAME, NAME_TAKEN,
+    UNKNOWN_MEASURE, USE_CYCLE,
+};
+
 /// One parsed model file.
 #[derive(Debug, Default, Clone)]
 pub struct Model {
-    /// `mount NAME: target;` — sources the model opens itself.
+    /// `mount NAME=target;` — sources the model opens itself (mount
+    /// strings, several a statement; a name left out for the one
+    /// source at the root).
     pub mounts: Vec<Mount>,
     /// `node /container/role: query;` — derived containers.
     pub nodes: Vec<NodeDecl>,
@@ -253,19 +261,27 @@ impl AliasDecl {
 /// `trait <NAME>: STEP` — a plain name in angle brackets (no
 /// period prefix: a declared trait is arbor structure, named like
 /// the adapter's own), then the body of one path step.
-fn parse_trait(body: &str, stmt: &str) -> Result<TraitDecl, String> {
+fn parse_trait(body: &str, stmt: &str) -> Result<TraitDecl, Refusal> {
     let body = body.trim();
     let Some(rest) = body.strip_prefix('<') else {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
             "trait needs '<name>: STEP' (the name in angle brackets): '{stmt}'"
         ));
     };
     let Some((name, step)) = rest.split_once('>') else {
-        return Err(format!("trait <name> is not closed: '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
+            "trait <name> is not closed: '{stmt}'"
+        ));
     };
     let name = name.trim();
     if let Some(bare) = name.strip_prefix('.') {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
             "a declared trait has a plain name — write 'trait <{bare}>', not '<.{bare}>': '{stmt}'"
         ));
     }
@@ -277,20 +293,29 @@ fn parse_trait(body: &str, stmt: &str) -> Result<TraitDecl, String> {
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
     if !plain {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
             "trait name '<{name}>' is not a plain name: '{stmt}'"
         ));
     }
     let Some(step) = step.trim().strip_prefix(':') else {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
             "trait <{name}> needs ': STEP' after the name: '{stmt}'"
         ));
     };
     let step = step.trim();
     if step.is_empty() {
-        return Err(format!("trait <{name}> needs a step body: '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "trait",
+            "trait <{name}> needs a step body: '{stmt}'"
+        ));
     }
-    quarb::validate_step_body(step).map_err(|e| format!("trait <{name}>: {e}"))?;
+    quarb::validate_step_body(step)
+        .map_err(|e| Refusal::carrying(&e, "trait", format!("trait <{name}>: {e}")))?;
     Ok(TraitDecl {
         name: name.to_string(),
         step: step.to_string(),
@@ -299,14 +324,18 @@ fn parse_trait(body: &str, stmt: &str) -> Result<TraitDecl, String> {
 
 /// Parse one alias body: `NEW ORIGINAL`, `s/pat/rep/flags`, or the
 /// same two forms inside angle brackets for traits.
-fn parse_alias(body: &str, stmt: &str) -> Result<AliasDecl, String> {
+fn parse_alias(body: &str, stmt: &str) -> Result<AliasDecl, Refusal> {
     let body = body.trim();
     let (kind, body) = match body.strip_prefix('<') {
         Some(inner) => {
             let inner = inner.trim_end();
-            let inner = inner
-                .strip_suffix('>')
-                .ok_or_else(|| format!("a trait alias closes its angle bracket: '{stmt}'"))?;
+            let inner = inner.strip_suffix('>').ok_or_else(|| {
+                refuse!(
+                    MODEL_SYNTAX,
+                    "alias",
+                    "a trait alias closes its angle bracket: '{stmt}'"
+                )
+            })?;
             // `<chunk> <block>` — two bracketed spellings.
             let inner = inner.trim();
             let inner = match inner.split_once("> <") {
@@ -335,18 +364,29 @@ fn parse_alias(body: &str, stmt: &str) -> Result<AliasDecl, String> {
         }
         parts.push(cur);
         if parts.len() != 3 {
-            return Err(format!(
+            return Err(refuse!(
+                MODEL_SYNTAX,
+                "alias",
                 "a substitution alias is 's/pattern/replacement/flags': '{stmt}'"
             ));
         }
         let flags = parts[2].trim();
         for f in flags.chars() {
             if !matches!(f, 'i' | 'g') {
-                return Err(format!("unknown substitution flag '{f}' (i, g): '{stmt}'"));
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "alias",
+                    "unknown substitution flag '{f}' (i, g): '{stmt}'"
+                ));
             }
         }
-        let pattern = regex::Regex::new(&parts[0])
-            .map_err(|e| format!("alias pattern does not parse: {e}: '{stmt}'"))?;
+        let pattern = regex::Regex::new(&parts[0]).map_err(|e| {
+            refuse!(
+                MODEL_SYNTAX,
+                "alias",
+                "alias pattern does not parse: {e}: '{stmt}'"
+            )
+        })?;
         return Ok(AliasDecl {
             kind,
             rule: AliasRule::Subst {
@@ -358,7 +398,11 @@ fn parse_alias(body: &str, stmt: &str) -> Result<AliasDecl, String> {
         });
     }
     let (alias, original) = body.split_once(char::is_whitespace).ok_or_else(|| {
-        format!("alias needs 'NEW ORIGINAL' or 's/pattern/replacement/': '{stmt}'")
+        refuse!(
+            MODEL_SYNTAX,
+            "alias",
+            "alias needs 'NEW ORIGINAL' or 's/pattern/replacement/': '{stmt}'"
+        )
     })?;
     let strip = |t: &str| {
         t.trim()
@@ -619,7 +663,7 @@ fn split_acyclic(rest: &str) -> (&str, bool) {
 /// declaration, split off: the property names, `::` stripped, each
 /// with the unit of the typed form `::km<_km>`. The clause may stand
 /// before or after `acyclic`.
-fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), String> {
+fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), Refusal> {
     let t = rest.trim_end();
     let Some(head) = t.strip_suffix(')') else {
         return Ok((rest, Vec::new()));
@@ -635,7 +679,9 @@ fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), String> {
     for item in inner.split(';') {
         let item = item.trim();
         let Some(name) = item.strip_prefix("::") else {
-            return Err(format!(
+            return Err(refuse!(
+                MODEL_SYNTAX,
+                "weights",
                 "weights names the edge's weight properties as '::name', separated by ';': \
                  'weights(::duration; ::fare)' — found '{item}'"
             ));
@@ -643,12 +689,15 @@ fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), String> {
         let (name, unit) = match name.split_once('<') {
             Some((n, u)) => {
                 let Some(u) = u.trim().strip_suffix('>') else {
-                    return Err(format!(
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "weights",
                         "weights: '{item}' opens a unit with '<' and never closes it: a typed \
                          weight is '::km<_km>'"
                     ));
                 };
-                let u = split_unit_type(u.trim()).map_err(|e| format!("weights: '{item}' {e}"))?;
+                let u = split_unit_type(u.trim())
+                    .map_err(|e| refuse!(MODEL_SYNTAX, "weights", "weights: '{item}' {e}"))?;
                 (n.trim(), Some(u))
             }
             None => (name.trim(), None),
@@ -658,10 +707,18 @@ fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), String> {
                 .chars()
                 .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
         {
-            return Err(format!("weights: '{item}' is no property name"));
+            return Err(refuse!(
+                MODEL_SYNTAX,
+                "weights",
+                "weights: '{item}' is no property name"
+            ));
         }
         if names.iter().any(|n| n.prop == name) {
-            return Err(format!("weights names '::{name}' twice"));
+            return Err(refuse!(
+                DECLARED_TWICE,
+                "weights",
+                "weights names '::{name}' twice"
+            ));
         }
         names.push(WeightSpec {
             prop: name.to_string(),
@@ -669,7 +726,11 @@ fn split_weights(rest: &str) -> Result<(&str, Vec<WeightSpec>), String> {
         });
     }
     if names.is_empty() {
-        return Err("weights() names no property: 'weights(::km)'".to_string());
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "weights",
+            "weights() names no property: 'weights(::km)'"
+        ));
     }
     Ok((head[..open].trim_end(), names))
 }
@@ -707,7 +768,7 @@ fn split_unit_type(u: &str) -> Result<String, String> {
 }
 
 /// The weights clause and the acyclic word in either order.
-fn split_tail(rest: &str) -> Result<(&str, Vec<WeightSpec>, bool), String> {
+fn split_tail(rest: &str) -> Result<(&str, Vec<WeightSpec>, bool), Refusal> {
     let (rest, acyclic) = split_acyclic(rest);
     let (rest, weights) = split_weights(rest)?;
     let (rest, acyclic2) = split_acyclic(rest);
@@ -723,34 +784,52 @@ fn split_tail(rest: &str) -> Result<(&str, Vec<WeightSpec>, bool), String> {
 /// `graph SCOPE(step) { measure; measure(options); }`: the scope path
 /// up to the step's parentheses, the step inside them, the measures
 /// between the braces each ending in `;`.
-fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
+fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, Refusal> {
     let rest = rest.trim();
     let Some(open) = rest.find('{') else {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
             "graph takes its measures in braces: 'graph SCOPE(step) {{ pagerank; }};' — '{stmt}'"
         ));
     };
     let Some(close) = rest.rfind('}') else {
-        return Err(format!("graph: the braces do not close — '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
+            "graph: the braces do not close — '{stmt}'"
+        ));
     };
     if close < open {
-        return Err(format!("graph: the braces do not close — '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
+            "graph: the braces do not close — '{stmt}'"
+        ));
     }
     let head = rest[..open].trim();
     let Some(step_open) = head.rfind('(') else {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
             "graph takes the step in parentheses after the scope: 'graph /pages/*(->link) {{ … }};' — '{stmt}'"
         ));
     };
     if !head.ends_with(')') {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
             "graph takes the step in parentheses after the scope: 'graph /pages/*(->link) {{ … }};' — '{stmt}'"
         ));
     }
     let scope = head[..step_open].trim();
     let step = head[step_open + 1..head.len() - 1].trim();
     if scope.is_empty() || step.is_empty() {
-        return Err(format!("graph takes a scope path and a step — '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
+            "graph takes a scope path and a step — '{stmt}'"
+        ));
     }
     let mut measures = Vec::new();
     for m in rest[open + 1..close].split(';') {
@@ -763,22 +842,42 @@ fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
             || !name.chars().all(|c| c.is_alphanumeric() || c == '_')
             || (m.contains('(') && !m.ends_with(')'))
         {
-            return Err(format!(
+            return Err(refuse!(
+                UNKNOWN_MEASURE,
+                "graph",
                 "graph: '{m}' is no measure; write the command's name with its options as a query does, 'betweenness(--normalized)' — '{stmt}'"
+            ));
+        }
+        // a name the graph library does not have (the user's ruling
+        // of 2026-12-01: refused when the model is read; it loaded,
+        // matched no call, and the declaration did nothing)
+        let library = quarb::graph_measures();
+        if !library.contains(&name) {
+            return Err(refuse!(
+                UNKNOWN_MEASURE,
+                "graph",
+                "graph: '{name}' is no measure of the graph library; its measures: {}",
+                library.join(", ")
             ));
         }
         if measures
             .iter()
             .any(|x: &String| x.split('(').next() == Some(name))
         {
-            return Err(format!(
+            return Err(refuse!(
+                DECLARED_TWICE,
+                "graph",
                 "graph: the measure '{name}' is declared twice — '{stmt}'"
             ));
         }
         measures.push(m.to_string());
     }
     if measures.is_empty() {
-        return Err(format!("graph declares no measure — '{stmt}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "graph",
+            "graph declares no measure — '{stmt}'"
+        ));
     }
     Ok(GraphDecl {
         scope: scope.to_string(),
@@ -786,6 +885,21 @@ fn parse_graph(rest: &str, stmt: &str) -> Result<GraphDecl, String> {
         measures,
         stmt: stmt.to_string(),
     })
+}
+
+/// A model text's statements as the parser takes them: comments
+/// dropped, each statement without its closing `;`, trimmed, the
+/// empty ones left out. For a host that applies some of a cell's
+/// statements itself (a page that fetches what the mounts name): it
+/// splits the cell where the parser does, a `;` inside quotes or
+/// brackets being the statement's own. (The page split at every
+/// `;`.)
+pub fn model_statements(text: &str) -> Result<Vec<String>, Refusal> {
+    Ok(statements(&strip_comments(text)?)
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect())
 }
 
 fn statements(text: &str) -> Vec<String> {
@@ -866,7 +980,7 @@ fn statements(text: &str) -> Vec<String> {
 /// that balances it, newlines inside kept so the lines keep their
 /// numbers. Strings are opaque to both. A block comment no `)`
 /// balances is refused at its opener.
-fn strip_comments(text: &str) -> Result<String, String> {
+fn strip_comments(text: &str) -> Result<String, Refusal> {
     let b: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -898,7 +1012,9 @@ fn strip_comments(text: &str) -> Result<String, String> {
                 let mut depth = 0usize;
                 loop {
                     let Some(&c) = b.get(i) else {
-                        return Err(format!(
+                        return Err(refuse!(
+                            MODEL_SYNTAX,
+                            "model",
                             "unterminated comment ((!!…) at character {}: no ')' balances its opener",
                             open + 1
                         ));
@@ -933,7 +1049,7 @@ fn strip_comments(text: &str) -> Result<String, String> {
 /// scope and the typed name left of the first `=` outside brackets
 /// and quotes (a scope's predicate may carry one), the expression
 /// right of it; without `=` the bare form.
-fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
+fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, Refusal> {
     let rest = rest.trim();
     // the first `=` at depth zero splits the head from the expression
     let mut depth = 0i32;
@@ -958,7 +1074,9 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
         None => (rest, "", true),
     };
     let (scope, field) = split_field(head).map_err(|_| {
-        format!(
+        refuse!(
+            MODEL_SYNTAX,
+            "property",
             "property needs 'SCOPE-PATH::name<TRAIT>' before '=' (the declared property of the \
              scoped nodes): 'property /legs::speed<_mph> = ::distance_mi div ::time_hours;': \
              '{stmt}'"
@@ -967,7 +1085,9 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
     let (name, typing) = match field.split_once('<') {
         Some((n, t)) => {
             let Some(t) = t.trim().strip_suffix('>') else {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "property",
                     "property: '::{field}' opens a trait with '<' and never closes it: \
                      '::speed<_mph>', '::count<int>': '{stmt}'"
                 ));
@@ -975,7 +1095,9 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
             let t = t.trim();
             let typing = if t.starts_with('_') {
                 PropertyTyping::Unit(split_unit_type(t).map_err(|e| {
-                    format!(
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "property",
                         "property: '::{field}' {}: '{stmt}'",
                         e.replace(
                             "a typed weight is '::km<_km>'",
@@ -991,9 +1113,15 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
                     _ => {
                         // an offset's shape that names none (`<+19>`)
                         if let Some(Err(why)) = quarb::offset_word(t) {
-                            return Err(format!("property: '::{field}': {why}: '{stmt}'"));
+                            return Err(refuse!(
+                                MODEL_SYNTAX,
+                                "property",
+                                "property: '::{field}': {why}: '{stmt}'"
+                            ));
                         }
-                        return Err(format!(
+                        return Err(refuse!(
+                            MODEL_SYNTAX,
+                            "property",
                             "property: '::{field}' names no type between '<' and '>': a unit \
                              with its underscore ('<_km>'), an offset from UTC ('<+02:00>', \
                              '<Z>') or a type word ({}): '{stmt}'",
@@ -1011,14 +1139,18 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
             .chars()
             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
     {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "property",
             "property: '::{name}' is no property name: '{stmt}'"
         ));
     }
     let expr = if bare {
         format!("::{name}")
     } else if expr.is_empty() {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "property",
             "property: nothing stands right of '=': the value expression at each node \
              ('= ::distance_mi div ::time_hours'), or no '=' at all to type ::{name} in place: \
              '{stmt}'"
@@ -1028,8 +1160,11 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
     };
     // the scope and the expression parse now, so a load never meets
     // a malformed statement
-    quarb::ScopeSteps::parse(&scope).map_err(|e| format!("property: {e}: '{stmt}'"))?;
-    quarb::ValueExpr::parse(&expr).map_err(|e| format!("property ::{name}: {e}: '{stmt}'"))?;
+    quarb::ScopeSteps::parse(&scope)
+        .map_err(|e| Refusal::carrying(&e, "property", format!("property: {e}: '{stmt}'")))?;
+    quarb::ValueExpr::parse(&expr).map_err(|e| {
+        Refusal::carrying(&e, "property", format!("property ::{name}: {e}: '{stmt}'"))
+    })?;
     Ok(PropertyDecl {
         scope,
         name,
@@ -1040,24 +1175,32 @@ fn parse_property(rest: &str, stmt: &str) -> Result<PropertyDecl, String> {
     })
 }
 
-fn split_field(s: &str) -> Result<(String, String), String> {
+fn split_field(s: &str) -> Result<(String, String), Refusal> {
     let s = s.trim();
     match s.rfind("::") {
         Some(idx) => {
             let path = s[..idx].trim().to_string();
             let field = s[idx + 2..].trim().to_string();
             if path.is_empty() {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "ref",
                     "ref needs a path scope before '::{field}' \
                      (bare fields are refused): '{s}'"
                 ));
             }
             if field.is_empty() || field.contains(|c: char| c.is_whitespace()) {
-                return Err(format!("ref/edge field is not a bare property: '{s}'"));
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "ref",
+                    "ref/edge field is not a bare property: '{s}'"
+                ));
             }
             Ok((path, field))
         }
-        None => Err(format!(
+        None => Err(refuse!(
+            MODEL_SYNTAX,
+            "ref",
             "ref/edge needs a scoped '::field' (bare fields are refused): '{s}'"
         )),
     }
@@ -1082,13 +1225,29 @@ pub fn resolve_mount_target(target: &str, base_dir: Option<&std::path::Path>) ->
     let has_scheme = behind.split_once(':').is_some_and(|(s, _)| {
         s.len() > 1 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     });
-    let p = std::path::Path::new(behind);
+    // (a path in its quotes, one that holds a `?`, is joined as the
+    // path it is and put back in them, its options after it)
+    let (quoted, options) = match quarb::target_and_options(behind) {
+        (path, Some(options)) if path.starts_with('"') => (path, Some(options)),
+        (path, None) if path.starts_with('"') => (path, None),
+        _ => (behind, None),
+    };
+    let own = quarb::unquoted_target(quoted);
+    let p = std::path::Path::new(own.as_ref());
     if behind.is_empty() || has_scheme || p.is_absolute() || behind.starts_with("//") {
         return target.to_string();
     }
     match base_dir {
         Some(dir) if !dir.as_os_str().is_empty() => {
-            format!("{worn}{}", dir.join(behind).display())
+            if quoted.starts_with('"') {
+                let joined = quarb::requoted_target(&dir.join(p).display().to_string());
+                match options {
+                    Some(options) => format!("{worn}{joined}?{options}"),
+                    None => format!("{worn}{joined}"),
+                }
+            } else {
+                format!("{worn}{}", dir.join(behind).display())
+            }
         }
         _ => target.to_string(),
     }
@@ -1104,7 +1263,9 @@ const FILE_OPTIONS: [&str; 5] = ["conllu", "sentences", "desm", "cast", "places"
 /// `qua` did not, so a model's `?cast=FILE` was read against the
 /// working directory there.
 pub fn resolve_option_files(target: &str, base_dir: Option<&std::path::Path>) -> String {
-    let Some((path, query)) = target.rsplit_once('?') else {
+    // (the options open at the first `?` outside quotes, as every
+    // reader of a target has it; it split at the last)
+    let (path, Some(query)) = quarb::target_and_options(target) else {
         return target.to_string();
     };
     let pairs: Vec<String> = query
@@ -1204,15 +1365,21 @@ fn split_trailing_group(s: &str) -> Option<(String, String)> {
 
 /// Parse a `ref` target: `ips`, `/ips/ip`, or `/ips/ip[::id = $]` —
 /// the container, the role the path form names, and the key field.
-fn parse_ref_target(s: &str) -> Result<(String, String, Option<String>, Option<String>), String> {
+fn parse_ref_target(s: &str) -> Result<(String, String, Option<String>, Option<String>), Refusal> {
     let (path, key_field) = match split_trailing_group(s) {
         Some((path, group)) => {
             let inner = group.trim_start_matches('[').trim_end_matches(']').trim();
-            let (lhs, rhs) = inner
-                .split_once('=')
-                .ok_or_else(|| format!("ref target condition must be 'PROP = $': '{s}'"))?;
+            let (lhs, rhs) = inner.split_once('=').ok_or_else(|| {
+                refuse!(
+                    MODEL_SYNTAX,
+                    "ref",
+                    "ref target condition must be 'PROP = $': '{s}'"
+                )
+            })?;
             if rhs.trim() != "$" {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "ref",
                     "ref resolves by value, so its condition is 'PROP = $': '{s}'"
                 ));
             }
@@ -1221,7 +1388,9 @@ fn parse_ref_target(s: &str) -> Result<(String, String, Option<String>, Option<S
             // a navigation there would be looked up as a property
             // called `//creation/date::when` and match nothing.
             if key.contains('/') || key.contains("::") {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "ref",
                     "ref target condition names a property of the target node, \
                      '[::PROP = $]', not a path: '{s}' (aim the ref at the node \
                      that carries the property and climb from there, \
@@ -1237,7 +1406,9 @@ fn parse_ref_target(s: &str) -> Result<(String, String, Option<String>, Option<S
     // `acyclic`, both optional and in that order: any other
     // trailing words are a refusal, as a misspelt keyword is.
     if path.contains(char::is_whitespace) {
-        return Err(format!(
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "ref",
             "ref target carries trailing text: '{s}' (a ref is 'PATH::field --> \
              container[::PROP = $]', then an optional 'as NAME' and 'acyclic')"
         ));
@@ -1248,7 +1419,11 @@ fn parse_ref_target(s: &str) -> Result<(String, String, Option<String>, Option<S
     let container = segs.next().unwrap_or("").to_string();
     let role = segs.next().filter(|r| !r.is_empty()).map(str::to_string);
     if container.is_empty() {
-        return Err(format!("ref needs a target container: '{s}'"));
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "ref",
+            "ref needs a target container: '{s}'"
+        ));
     }
     Ok((container, path, role, key_field))
 }
@@ -1340,7 +1515,7 @@ fn is_notation_name(name: &str) -> bool {
     )
 }
 
-pub fn parse_model(text: &str) -> Result<Model, String> {
+pub fn parse_model(text: &str) -> Result<Model, Refusal> {
     parse_model_in(text, None, &mut Vec::new(), &mut Vec::new())
 }
 
@@ -1350,12 +1525,44 @@ pub fn parse_model(text: &str) -> Result<Model, String> {
 /// directory, so each model stays self-locating; its `node`, `ref`,
 /// `rel`, `edge`, `alias` and `def` statements join the includer's,
 /// ahead of them; a mount name declared twice is refused.
-pub fn parse_model_file(path: &std::path::Path) -> Result<Model, String> {
-    let text =
-        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+pub fn parse_model_file(path: &std::path::Path) -> Result<Model, Refusal> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Refusal::plain("model", format!("reading {}: {e}", path.display())))?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
     let mut visited = vec![path.canonicalize().unwrap_or_else(|_| path.to_path_buf())];
     let model = parse_model_in(&text, path.parent(), &mut visited, &mut Vec::new())?;
+    // In a model a source has a name, or it is the apex mount and
+    // stands alone (the user's ruling of 2026-12-01, "AD1 (a)"): a
+    // mount string with no name beside any other, from the same
+    // statement, another statement or a model this one uses, is
+    // refused. The model's statements are written from the root its
+    // sources give it, and a name the author never wrote (a file's
+    // stem, as a command line gives) would hang every path of the
+    // model on the file's name. (A session's line and a notebook's
+    // cell are no model file: there a source with no name beside
+    // others takes its file's name, as on a command line.)
+    if model.mounts.len() > 1
+        && let Some(at) = model
+            .mounts
+            .iter()
+            .position(|m| m.name.is_empty() && !m.target.starts_with('?'))
+    {
+        let apex = &model.mounts[at];
+        let beside = &model.mounts[if at == 0 { 1 } else { 0 }];
+        let beside = if beside.name.is_empty() {
+            beside.target.clone()
+        } else {
+            format!("{}={}", beside.name, beside.target)
+        };
+        return Err(refuse!(
+            APEX_NOT_ALONE,
+            "mount",
+            "a model's mount with no name is its apex mount and stands alone: '{}' has \
+             '{beside}' beside it; give each source a name ('mount NAME={} …;')",
+            apex.target,
+            apex.target
+        ));
+    }
     // `mount NAME: ?options` names no source: it is the line that
     // re-reads a mounted source under options, a session's (quai, a
     // notebook's cell). A file has nothing mounted to re-read; the
@@ -1365,12 +1572,18 @@ pub fn parse_model_file(path: &std::path::Path) -> Result<Model, String> {
         .iter()
         .find(|m| m.target.trim_start().starts_with('?'))
     {
-        return Err(format!(
-            "'mount {name}: {target}' names no source, only options: that line re-reads a \
-             mounted source in a session; a model file mounts a source by its target, \
-             'mount {name}: FILE{target}'",
-            name = m.name,
-            target = m.target.trim()
+        let (written, named) = if m.name.is_empty() {
+            (m.target.trim().to_string(), "NAME".to_string())
+        } else {
+            (format!("{}={}", m.name, m.target.trim()), m.name.clone())
+        };
+        return Err(refuse!(
+            MODEL_SYNTAX,
+            "mount",
+            "'mount {written}' names no source, only options: that line re-reads a mounted \
+             source in a session; a model file mounts a source by its target, 'mount \
+             {named}=FILE{}'",
+            m.target.trim()
         ));
     }
     Ok(model)
@@ -1381,7 +1594,7 @@ fn parse_model_in(
     base_dir: Option<&std::path::Path>,
     visited: &mut Vec<std::path::PathBuf>,
     done: &mut Vec<std::path::PathBuf>,
-) -> Result<Model, String> {
+) -> Result<Model, Refusal> {
     let mut model = Model::default();
     let mut defs = Vec::new();
     for raw in statements(&strip_comments(text)?) {
@@ -1395,12 +1608,18 @@ fn parse_model_in(
         };
         match head {
             "node" => {
-                let (head, query) = rest
-                    .split_once(':')
-                    .ok_or_else(|| format!("node needs '/container/role: query': '{stmt}'"))?;
+                let (head, query) = rest.split_once(':').ok_or_else(|| {
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "node",
+                        "node needs '/container/role: query': '{stmt}'"
+                    )
+                })?;
                 let (path, trait_name) = split_trait(head.trim());
                 let (name, role) = split_container_role(&path).ok_or_else(|| {
-                    format!(
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "node",
                         "node needs '/container/role', so a step can be \
                          labelled by the role it lands on: '{stmt}'"
                     )
@@ -1415,34 +1634,95 @@ fn parse_model_in(
                 });
             }
             "mount" => {
-                let (name, target) = rest
-                    .split_once(':')
-                    .ok_or_else(|| format!("mount needs 'NAME: target': '{stmt}'"))?;
-                let name = name.trim().to_string();
-                // a mount names its target: `mount x: ;` passed here
-                // and failed at the open as "reading  : No such file".
-                // (The name may be empty: a session's `mount: ?options`
-                // re-reads its one source, and is told here with no
-                // name.)
-                if target.trim().is_empty() {
-                    return Err(format!("mount needs 'NAME: target': '{stmt}'"));
+                // The statement takes mount strings, as a command
+                // line does (the user's rulings of 2026-12-01: "both
+                // forms to use NAME=SOURCE"; several in one
+                // statement, white space between them; the colon
+                // statement of 0.75 retired at once): `mount
+                // lib=shelf.json authors=authors.csv;`, `mount
+                // shelf.json;` for the one source at the root, and
+                // in a session `mount lib=?null=NA` / `mount
+                // ?null=NA` to read a mounted source again.
+                let strings = quarb::split_mount_strings(rest);
+                // the statement of 0.75, `mount NAME: target`: a
+                // word, a colon and white space, which no mount
+                // string looks like (a mount string that ends in a
+                // colon has its name in front, `sh=shell:`)
+                if let Some(first) = strings.first()
+                    && first.ends_with(':')
+                    && !first.ends_with("::")
+                    && !first.contains('=')
+                {
+                    let name = first.trim_end_matches(':');
+                    let target = rest.split_once(':').map_or("", |(_, t)| t.trim());
+                    let now = match (name.is_empty(), target.is_empty()) {
+                        (_, true) => "mount NAME=TARGET".to_string(),
+                        (true, false) => format!("mount {target}"),
+                        (false, false) => format!("mount {name}={target}"),
+                    };
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "mount",
+                        "the mount statement takes mount strings since 0.76, a name and its \
+                         target joined by '=': write '{now};' (it was '{stmt};')"
+                    ));
                 }
-                if model.mounts.iter().any(|m| m.name == name) {
-                    return Err(format!("mount '{name}' is already declared: '{stmt}'"));
+                if strings.is_empty() {
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "mount",
+                        "mount names no source: write a mount string, 'mount lib=shelf.json;', \
+                         or 'mount shelf.json;' for the one source at the root: '{stmt}'"
+                    ));
                 }
-                model.mounts.push(Mount {
-                    name,
-                    target: target.trim().to_string(),
-                });
+                for string in strings {
+                    // a name written in a name's characters that no
+                    // bare path step spells (`a--b=…`): refused by
+                    // name, as on a command line
+                    if let Some(e) = quarb::refused_mount_name(string) {
+                        return Err(Refusal::coded(
+                            MOUNT_NAME,
+                            "mount",
+                            format!("{}: '{stmt}'", e.message()),
+                        ));
+                    }
+                    // read for its shape here (its name, its quotes);
+                    // whether a word before a colon is a source this
+                    // build opens is the host's to say when it opens
+                    // the mount
+                    let read = quarb::read_mount_string(string, &|_| true).map_err(|e| {
+                        Refusal::carrying(&e, "mount", format!("{}: '{stmt}'", e.message()))
+                    })?;
+                    let name = read.name.unwrap_or_default();
+                    if !name.is_empty() && model.mounts.iter().any(|m| m.name == name) {
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "mount",
+                            "mount '{name}' is already declared: '{stmt}'"
+                        ));
+                    }
+                    model.mounts.push(Mount {
+                        name,
+                        target: read.target,
+                    });
+                }
             }
             "use" => {
                 let file = rest.trim().trim_matches(|c| c == '"' || c == '\'');
                 if file.is_empty() {
-                    return Err(format!("use needs a model file: '{stmt}'"));
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "use",
+                        "use needs a model file: '{stmt}'"
+                    ));
                 }
                 let Some(dir) = base_dir else {
-                    return Err(format!(
-                        "use needs a location to resolve '{file}' against: pass the model as a file (--model FILE)"
+                    return Err(Refusal::plain(
+                        "use",
+                        format!(
+                            "use needs a location to resolve '{file}' against: pass the model as \
+                             a file (--model FILE)"
+                        ),
                     ));
                 };
                 let path = {
@@ -1459,22 +1739,32 @@ fn parse_model_in(
                 // on another branch (two models over one base, used
                 // by a third) is in `done`, and is not read twice.
                 if visited.contains(&canon) {
-                    return Err(format!("use {file}: the model includes itself"));
+                    return Err(refuse!(
+                        USE_CYCLE,
+                        "use",
+                        "use {file}: the model includes itself"
+                    ));
                 }
                 if done.contains(&canon) {
                     continue;
                 }
                 visited.push(canon.clone());
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("use {file}: reading {}: {e}", path.display()))?;
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    Refusal::plain(
+                        "use",
+                        format!("use {file}: reading {}: {e}", path.display()),
+                    )
+                })?;
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
                 let sub = parse_model_in(&text, path.parent(), visited, done)
-                    .map_err(|e| format!("use {file}: {e}"))?;
+                    .map_err(|e| Refusal::within(&e, "use", format!("use {file}: {e}")))?;
                 visited.pop();
                 done.push(canon);
                 for m in sub.mounts {
                     if model.mounts.iter().any(|x| x.name == m.name) {
-                        return Err(format!(
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "use",
                             "use {file}: mount '{}' is already declared",
                             m.name
                         ));
@@ -1515,13 +1805,19 @@ fn parse_model_in(
                 model.units.extend(sub.units);
                 for f in sub.unit_files {
                     if model.unit_files.contains(&f) {
-                        return Err(format!("use {file}: a unit file is imported twice"));
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "use",
+                            "use {file}: a unit file is imported twice"
+                        ));
                     }
                     model.unit_files.push(f);
                 }
                 for t in sub.trees {
                     if model.trees.iter().any(|x| x.identity == t.identity) {
-                        return Err(format!(
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "use",
                             "use {file}: tree '{}' is already declared",
                             t.identity
                         ));
@@ -1530,7 +1826,9 @@ fn parse_model_in(
                 }
                 for t in sub.traits {
                     if model.traits.iter().any(|x| x.name == t.name) {
-                        return Err(format!(
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "use",
                             "use {file}: trait <{}> is already declared",
                             t.name
                         ));
@@ -1543,9 +1841,13 @@ fn parse_model_in(
             }
             "ref" => {
                 let (rest, weights, acyclic) = split_tail(rest)?;
-                let (left, container) = rest
-                    .split_once("-->")
-                    .ok_or_else(|| format!("ref needs 'PATH::field --> container': '{stmt}'"))?;
+                let (left, container) = rest.split_once("-->").ok_or_else(|| {
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "ref",
+                        "ref needs 'PATH::field --> container': '{stmt}'"
+                    )
+                })?;
                 let (scope, field) = split_field(left)?;
                 // `--> container as NAME` names the edge's label, as
                 // on an edge statement; `acyclic` follows it
@@ -1572,23 +1874,36 @@ fn parse_model_in(
                 });
             }
             "rel" => {
-                let (source, target) = split_arrow(rest)
-                    .ok_or_else(|| format!("rel needs 'SOURCE -> TARGET[cond]': '{stmt}'"))?;
+                let (source, target) = split_arrow(rest).ok_or_else(|| {
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "rel",
+                        "rel needs 'SOURCE -> TARGET[cond]': '{stmt}'"
+                    )
+                })?;
                 let (target, cond) = split_trailing_group(&target).ok_or_else(|| {
-                    format!(
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "rel",
                         "rel needs a condition — two node sets joined by \
                          nothing are a cross product: '{stmt}'"
                     )
                 })?;
                 if source.is_empty() {
-                    return Err(format!("rel needs a source path: '{stmt}'"));
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "rel",
+                        "rel needs a source path: '{stmt}'"
+                    ));
                 }
                 // The condition is evaluated per source with `$$0`
                 // bound; one that does not lex answers no pair, so a
                 // bare `$$` (the retired spelling of the position)
                 // declared a relation that silently held nowhere.
                 if has_bare_position(&cond) {
-                    return Err(format!(
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "rel",
                         "rel: a bare '$$' is no operand: the relation's source is '$$0' \
                          ('$$0::id'), the candidate the condition tests '$$_': '{stmt}'"
                     ));
@@ -1603,11 +1918,20 @@ fn parse_model_in(
                 let (rest, weights, acyclic) = split_tail(rest)?;
                 // the colon after the scope, outside any predicate
                 // the scope carries (`/flights/*[::carrier = "x"]:`)
-                let (scope_head, pair) = split_scope_colon(rest)
-                    .ok_or_else(|| format!("edge needs 'PATH: ::a -- ::b': '{stmt}'"))?;
-                let (a, b) = pair
-                    .split_once("--")
-                    .ok_or_else(|| format!("edge needs two fields 'a -- b': '{stmt}'"))?;
+                let (scope_head, pair) = split_scope_colon(rest).ok_or_else(|| {
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "edge",
+                        "edge needs 'PATH: ::a -- ::b': '{stmt}'"
+                    )
+                })?;
+                let (a, b) = pair.split_once("--").ok_or_else(|| {
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "edge",
+                        "edge needs two fields 'a -- b': '{stmt}'"
+                    )
+                })?;
                 let field_a = a.trim().trim_start_matches("::").trim().to_string();
                 // `::b as NAME` names the edge's label
                 let (b, label) = match b.rsplit_once(" as ") {
@@ -1640,17 +1964,33 @@ fn parse_model_in(
                     .rfind(": ")
                     .or_else(|| rest.rfind(":\t"))
                     .map(|i| (rest[..i].trim(), rest[i + 1..].trim()))
-                    .ok_or_else(|| format!("tree needs 'IDENTITY: PATH': '{stmt}'"))?;
+                    .ok_or_else(|| {
+                        refuse!(
+                            MODEL_SYNTAX,
+                            "tree",
+                            "tree needs 'IDENTITY: PATH': '{stmt}'"
+                        )
+                    })?;
                 if identity.is_empty() || path.is_empty() {
-                    return Err(format!("tree needs 'IDENTITY: PATH': '{stmt}'"));
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "tree",
+                        "tree needs 'IDENTITY: PATH': '{stmt}'"
+                    ));
                 }
                 if !path.starts_with('/') {
-                    return Err(format!(
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "tree",
                         "a tree stands at a path from the root ('/mount' or '/mount/…'): '{stmt}'"
                     ));
                 }
                 if model.trees.iter().any(|t| t.identity == identity) {
-                    return Err(format!("tree '{identity}' is declared twice: '{stmt}'"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "tree",
+                        "tree '{identity}' is declared twice: '{stmt}'"
+                    ));
                 }
                 model.trees.push(TreeDecl {
                     identity: identity.to_string(),
@@ -1671,7 +2011,9 @@ fn parse_model_in(
                     !body.is_empty() && body.chars().all(quarb::quantity::is_name_char)
                 };
                 if names.iter().any(|n| !good(n)) || names[0].ends_with('-') {
-                    return Err(format!(
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "unit",
                         "unit names are letters or currency symbols, separated by commas, a prefix alias ending in '-': '{stmt}'"
                     ));
                 }
@@ -1686,10 +2028,18 @@ fn parse_model_in(
                 };
                 let right = right.trim();
                 let (factor, expr) = right.split_once(char::is_whitespace).ok_or_else(|| {
-                    format!("unit needs a factor and a unit expression after '=': '{stmt}'")
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "unit",
+                        "unit needs a factor and a unit expression after '=': '{stmt}'"
+                    )
                 })?;
                 let factor = parse_factor(factor).ok_or_else(|| {
-                    format!("unit: '{factor}' is not a positive decimal or ratio: '{stmt}'")
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "unit",
+                        "unit: '{factor}' is not a positive decimal or ratio: '{stmt}'"
+                    )
                 })?;
                 let expr = expr.trim().to_string();
                 if quarb::quantity::scale_expr(&expr).is_none()
@@ -1699,7 +2049,11 @@ fn parse_model_in(
                             || matches!(c, '*' | '/' | '^')
                     })
                 {
-                    return Err(format!("unit: '{expr}' is not unit text: '{stmt}'"));
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "unit",
+                        "unit: '{expr}' is not unit text: '{stmt}'"
+                    ));
                 }
                 model.units.push(UnitDecl {
                     names,
@@ -1711,7 +2065,11 @@ fn parse_model_in(
             "units" => {
                 let file = rest.trim().trim_matches(|c| c == '"' || c == '\'');
                 if file.is_empty() {
-                    return Err(format!("units needs a file of unit declarations: '{stmt}'"));
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "units",
+                        "units needs a file of unit declarations: '{stmt}'"
+                    ));
                 }
                 let path = std::path::Path::new(file);
                 let path = match (path.is_absolute(), base_dir) {
@@ -1720,13 +2078,21 @@ fn parse_model_in(
                 };
                 let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
                 if model.unit_files.contains(&canon) {
-                    return Err(format!("units '{file}' is imported twice: '{stmt}'"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "units",
+                        "units '{file}' is imported twice: '{stmt}'"
+                    ));
                 }
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("units {file}: reading {}: {e}", path.display()))?;
+                let text = std::fs::read_to_string(&path).map_err(|e| {
+                    Refusal::plain(
+                        "units",
+                        format!("units {file}: reading {}: {e}", path.display()),
+                    )
+                })?;
                 let text = text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned();
                 let sub = parse_model_in(&text, path.parent(), visited, done)
-                    .map_err(|e| format!("units {file}: {e}"))?;
+                    .map_err(|e| Refusal::within(&e, "units", format!("units {file}: {e}")))?;
                 if !sub.mounts.is_empty()
                     || !sub.nodes.is_empty()
                     || !sub.refs.is_empty()
@@ -1738,14 +2104,20 @@ fn parse_model_in(
                     || !sub.traits.is_empty()
                     || !sub.defs_text.trim().is_empty()
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        MODEL_SYNTAX,
+                        "units",
                         "units {file}: a units file holds unit declarations only"
                     ));
                 }
                 model.unit_files.push(canon);
                 for f in sub.unit_files {
                     if model.unit_files.contains(&f) {
-                        return Err(format!("units {file}: a unit file is imported twice"));
+                        return Err(refuse!(
+                            DECLARED_TWICE,
+                            "units",
+                            "units {file}: a unit file is imported twice"
+                        ));
                     }
                     model.unit_files.push(f);
                 }
@@ -1758,7 +2130,11 @@ fn parse_model_in(
                     .iter()
                     .any(|g| g.scope == decl.scope && g.step == decl.step)
                 {
-                    return Err(format!("graph is declared twice: '{stmt}'"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "graph",
+                        "graph is declared twice: '{stmt}'"
+                    ));
                 }
                 model.graphs.push(decl);
             }
@@ -1769,14 +2145,23 @@ fn parse_model_in(
                     .iter()
                     .any(|d| d.scope == scope && d.property == property)
                 {
-                    return Err(format!("index is declared twice: '{stmt}'"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "index",
+                        "index is declared twice: '{stmt}'"
+                    ));
                 }
                 model.indexes.push(IndexDecl { scope, property });
             }
             "trait" => {
                 let decl = parse_trait(rest, stmt)?;
                 if model.traits.iter().any(|t| t.name == decl.name) {
-                    return Err(format!("trait <{}> is declared twice: '{stmt}'", decl.name));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "trait",
+                        "trait <{}> is declared twice: '{stmt}'",
+                        decl.name
+                    ));
                 }
                 // a notation's name is the notation's (spec: Notation
                 // traits, "no model declares a trait under one of
@@ -1785,7 +2170,9 @@ fn parse_model_in(
                 // <xml>: …` was taken, and the step's trait then held
                 // by the model's word, the leaf unread.)
                 if is_notation_name(&decl.name) {
-                    return Err(format!(
+                    return Err(refuse!(
+                        NAME_TAKEN,
+                        "trait",
                         "trait <{0}>: '{0}' is a notation's name, and '<{0}>' at a step reads \
                          what the step names in that notation; a model's trait takes another \
                          name: '{stmt}'",
@@ -1801,16 +2188,21 @@ fn parse_model_in(
                     .iter()
                     .any(|p| p.scope == decl.scope && p.name == decl.name)
                 {
-                    return Err(format!(
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "property",
                         "property ::{} is declared twice on {}: '{stmt}'",
-                        decl.name, decl.scope
+                        decl.name,
+                        decl.scope
                     ));
                 }
                 model.properties.push(decl);
             }
             "weight-potential" => {
                 let (scope, prop) = split_field(rest).map_err(|_| {
-                    format!(
+                    refuse!(
+                        MODEL_SYNTAX,
+                        "weight-potential",
                         "weight-potential needs 'SCOPE-PATH::prop' (the property of the scoped \
                          nodes that is the potential): '{stmt}'"
                     )
@@ -1819,13 +2211,17 @@ fn parse_model_in(
                 let (prop, unit) = match prop.split_once('<') {
                     Some((n, u)) => {
                         let Some(u) = u.trim().strip_suffix('>') else {
-                            return Err(format!(
+                            return Err(refuse!(
+                                MODEL_SYNTAX,
+                                "weight-potential",
                                 "weight-potential: '::{prop}' opens a unit with '<' and never \
                                  closes it: a typed potential is '::elevation<_m>': '{stmt}'"
                             ));
                         };
                         let u = split_unit_type(u.trim()).map_err(|e| {
-                            format!(
+                            refuse!(
+                                MODEL_SYNTAX,
+                                "weight-potential",
                                 "weight-potential: '::{prop}' {}: '{stmt}'",
                                 e.replace(
                                     "a typed weight is '::km<_km>'",
@@ -1842,7 +2238,11 @@ fn parse_model_in(
                     .iter()
                     .any(|p| p.scope == scope && p.prop == prop)
                 {
-                    return Err(format!("weight-potential is declared twice: '{stmt}'"));
+                    return Err(refuse!(
+                        DECLARED_TWICE,
+                        "weight-potential",
+                        "weight-potential is declared twice: '{stmt}'"
+                    ));
                 }
                 model.potentials.push(PotentialDecl {
                     scope,
@@ -1854,16 +2254,21 @@ fn parse_model_in(
             // `mount: ?options`, the name left out: the line that
             // re-reads the one mounted source of a session. No
             // statement of a model; said so, not "unknown".
+            // `mount: ?options` and `mount: target`, the nameless forms
+            // of the statement of 0.75
             "mount:" => {
-                return Err(format!(
-                    "'{stmt}' names no source, only options: that line re-reads a mounted \
-                     source in a session; a model mounts a source by a name and its target, \
-                     'mount NAME: FILE{}'",
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "mount",
+                    "the mount statement takes mount strings since 0.76: write 'mount {};' \
+                     (it was '{stmt};')",
                     rest.trim()
                 ));
             }
             other => {
-                return Err(format!(
+                return Err(refuse!(
+                    MODEL_SYNTAX,
+                    "model",
                     "unknown model statement '{other}' (expected {})",
                     STATEMENTS.join("/")
                 ));
@@ -1878,7 +2283,9 @@ fn parse_model_in(
     for edge in &model.edges {
         for field in [&edge.field_a, &edge.field_b] {
             if !model.refs.iter().any(|r| &r.field == field) {
-                return Err(format!(
+                return Err(refuse!(
+                    EDGE_WITHOUT_REF,
+                    "edge",
                     "edge field '::{field}' has no ref declaration — \
                      an edge connects the containers its fields \
                      resolve into, so declare \
@@ -1893,18 +2300,107 @@ fn parse_model_in(
 
 #[cfg(test)]
 mod tests {
-    /// A mount names its target, and may go without a name: a
-    /// session's `mount: ?options` re-reads its one source, and is
-    /// told to the model with no name. `mount x: ;` passed, and
-    /// failed at the open as "reading  : No such file".
+    /// The mount statement takes mount strings (the user's rulings of
+    /// 2026-12-01): a name and its target joined by `=`, the name
+    /// left out for the one source at the root, several strings in
+    /// one statement, a target with a space in quotes; a target that
+    /// is options alone reads a mounted source again (a session's).
     #[test]
-    fn a_mount_names_its_target_and_may_go_unnamed() {
-        let e = super::parse_model("mount x: ;\n").unwrap_err();
-        assert!(e.contains("mount needs 'NAME: target'"), "{e}");
-        let m = super::parse_model("mount : ?null=NA;\n").unwrap();
-        assert_eq!(m.mounts.len(), 1);
-        assert_eq!(m.mounts[0].name, "");
-        assert_eq!(m.mounts[0].target, "?null=NA");
+    fn a_mount_statement_takes_mount_strings() {
+        let m = super::parse_model("mount lib=shelf.json;\n").unwrap();
+        assert_eq!(
+            (m.mounts[0].name.as_str(), m.mounts[0].target.as_str()),
+            ("lib", "shelf.json")
+        );
+        // no name: the one source at the root
+        let m = super::parse_model("mount shelf.json;\n").unwrap();
+        assert_eq!(
+            (m.mounts[0].name.as_str(), m.mounts[0].target.as_str()),
+            ("", "shelf.json")
+        );
+        // a mount string that ends in a colon under its name is one
+        // (it was taken for the colon statement of 0.75)
+        let m = super::parse_model("mount topics=kafka:;\n").unwrap();
+        assert_eq!(
+            (m.mounts[0].name.as_str(), m.mounts[0].target.as_str()),
+            ("topics", "kafka:")
+        );
+        // several in one statement; a reading, options, quotes
+        let m = super::parse_model(
+            "mount lib=json2:shelf.json?root=/books docs=\"my docs/x.json\"\n  ga=bigquery://p/d?account=a@b.c;\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, &str)> = m
+            .mounts
+            .iter()
+            .map(|m| (m.name.as_str(), m.target.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("lib", "json2:shelf.json?root=/books"),
+                ("docs", "my docs/x.json"),
+                ("ga", "bigquery://p/d?account=a@b.c"),
+            ]
+        );
+        // a name is what a bare step spells
+        for good in ["data", "library.json", "ports-2026", "a_b", "日本", "v1.2"] {
+            let m = super::parse_model(&format!("mount {good}=f.csv;\n")).unwrap();
+            assert_eq!(m.mounts[0].name, good);
+        }
+        // a session's line: a mounted source read again
+        let m = super::parse_model("mount oncall=?null=NA;\n").unwrap();
+        assert_eq!(
+            (m.mounts[0].name.as_str(), m.mounts[0].target.as_str()),
+            ("oncall", "?null=NA")
+        );
+        let m = super::parse_model("mount ?null=NA&decimal=comma;\n").unwrap();
+        assert_eq!(
+            (m.mounts[0].name.as_str(), m.mounts[0].target.as_str()),
+            ("", "?null=NA&decimal=comma")
+        );
+        let m = super::parse_model("mount ?;\n").unwrap();
+        assert_eq!(m.mounts[0].target, "?");
+    }
+
+    /// What the statement refuses: no source; the colon statement of
+    /// 0.75, with the line that replaces it; a name written in a
+    /// name's characters that no bare step spells; a name declared
+    /// twice; a mount string that does not read.
+    #[test]
+    fn what_a_mount_statement_refuses() {
+        let e = super::parse_model("mount ;\n").unwrap_err();
+        assert!(e.contains("mount names no source"), "{e}");
+        assert_eq!(e.code(), Some("MODEL_SYNTAX"));
+        // the statement of 0.75
+        let e = super::parse_model("mount lib: shelf.json;\n").unwrap_err();
+        assert!(
+            e.contains("write 'mount lib=shelf.json;' (it was 'mount lib: shelf.json;')"),
+            "{e}"
+        );
+        assert_eq!(e.code(), Some("MODEL_SYNTAX"));
+        let e = super::parse_model("mount : shelf.json;\n").unwrap_err();
+        assert!(e.contains("write 'mount shelf.json;'"), "{e}");
+        let e = super::parse_model("mount: ?null=NA;\n").unwrap_err();
+        assert!(e.contains("write 'mount ?null=NA;'"), "{e}");
+        let e = super::parse_model("mount grain: ?null=NA;\n").unwrap_err();
+        assert!(e.contains("write 'mount grain=?null=NA;'"), "{e}");
+        // a name no bare step spells, written in a name's characters
+        let e = super::parse_model("mount a--b=f.csv;\n").unwrap_err();
+        assert!(
+            e.contains("mount 'a--b': no bare path step spells 'a--b'"),
+            "{e}"
+        );
+        assert_eq!(e.code(), Some("MOUNT_NAME"));
+        // one name twice, in one statement or two
+        let e = super::parse_model("mount a=x.csv a=y.csv;\n").unwrap_err();
+        assert!(e.contains("mount 'a' is already declared"), "{e}");
+        assert_eq!(e.code(), Some("DECLARED_TWICE"));
+        // a mount string that does not read: the reader's own
+        // sentence, under its code
+        let e = super::parse_model("mount docs=\"open.json;\n").unwrap_err();
+        assert!(e.contains("never closes"), "{e}");
+        assert_eq!(e.code(), Some("SYNTAX"));
     }
 
     #[test]
@@ -1937,7 +2433,10 @@ mod tests {
     #[test]
     fn every_statement_keyword_is_read() {
         for kw in STATEMENTS {
-            let err = parse_model(&format!("{kw} x;")).err().unwrap_or_default();
+            let err = parse_model(&format!("{kw} x;"))
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
             assert!(
                 !err.contains("unknown model statement"),
                 "'{kw}' is listed and the parser does not know it: {err}"
@@ -2007,7 +2506,7 @@ mod tests {
         let m = parse_model(
             r#"
             # the forum's implied graph
-            mount forum: posts.csv;
+            mount forum=posts.csv;
             node /ips/ip:         /forum/posts/*::ip    @| unique;
             node /cookies/cookie: /forum/posts/*::cookie @| unique;
             ref /forum/posts/*::ip     --> ips;

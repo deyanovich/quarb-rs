@@ -219,8 +219,9 @@ fn an_error_is_told_under_its_code_with_the_door_to_its_remedy() {
     assert_eq!(
         told(&["--quantifier-bound=2", "/a(/*)+", "deep.json"]),
         "error QUANTIFIER_BOUND (round 2): refused: quantifier bound reached at round 2 with \
-         edges still to take — the closure would be silently incomplete; raise \
-         --quantifier-bound. Give a bound: qua man QUANTIFIER_BOUND"
+         edges still to take — the closure would be silently incomplete; write a ceiling, \
+         '{1;n}' (a written ceiling stands above the bound), or raise --quantifier-bound. \
+         Give a bound: qua man QUANTIFIER_BOUND"
     );
     // a mount argument the engine refuses: the same record, the site
     // the mount (0.72.0 flattened the error to text on its way up and

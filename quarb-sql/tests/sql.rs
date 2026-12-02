@@ -1703,6 +1703,40 @@ fn a_text_comparison_is_written_for_the_dialects_collation() {
         sql("/t/*[::n = 5]::id", MySql).unwrap(),
         "SELECT id FROM t WHERE n = 5"
     );
+    // Oracle reads the empty text as NULL: a comparison against it
+    // stays with the engine, whole and as a partial plan alike.
+    // (`!= ""` was pushed as `(name <> '' OR name IS NULL)`, the
+    // NULL rows alone where the engine keeps every row.)
+    for q in [
+        "/t/*[::name = \"\"]::id",
+        "/t/*[::name != \"\"]::id",
+        "/t/*[\"\" < ::name]::id",
+    ] {
+        let refused = quarb_sql::pushdown_explained(q, Some(Oracle))
+            .map(|p| p.sql)
+            .unwrap_err();
+        let (_, reason) = refused.not_pushed().expect("a refusal of the push");
+        assert!(
+            reason.contains("the empty text is unknown for every row on Oracle"),
+            "{q}: {reason}"
+        );
+        assert!(
+            quarb_sql::partial_pushdown(q, Some(Oracle)).is_none(),
+            "{q}"
+        );
+        // the other servers store the empty text as a text
+        assert!(sql(q, Postgres).is_some(), "{q}");
+        assert!(sql(q, Sqlite).is_some(), "{q}");
+    }
+    // a text that is not empty is compared there as written
+    assert_eq!(
+        sql("/t/*[::name = 'holst']::id", Oracle).unwrap(),
+        "SELECT id FROM t WHERE name = 'holst'"
+    );
+    assert_eq!(
+        sql("/t/*[::name != 'holst']::id", Oracle).unwrap(),
+        "SELECT id FROM t WHERE (name <> 'holst' OR name IS NULL)"
+    );
     // PostgreSQL: `=` is exact, an order is the collation's unless
     // it is written under "C"
     assert_eq!(

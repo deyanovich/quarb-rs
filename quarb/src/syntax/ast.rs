@@ -1014,6 +1014,12 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     if matches!(op, Operand::GroupOrdinal) {
         return Some("thread");
     }
+    if matches!(op, Operand::ThreadCount) {
+        return Some("NTHREADS");
+    }
+    if matches!(op, Operand::GroupCount) {
+        return Some("nthreads");
+    }
     if matches!(op, Operand::LocalOrdinal) {
         return Some("ord");
     }
@@ -1148,8 +1154,9 @@ pub enum PushBody {
 /// each node once, at the fewest rounds, and runs to its fixpoint;
 /// every other group is an exact walk over acyclic walks: within one
 /// expansion path no node is visited twice (the start node
-/// included), the rounds capped by the adapter's quantifier bound
-/// and the paths in flight by the frontier bound.
+/// included), the rounds capped by the ceiling the quantifier
+/// writes, by the quantifier bound where it writes none, and the
+/// paths in flight by the frontier bound.
 #[derive(Debug, Clone)]
 pub struct Group {
     /// Alternative subpaths (at least one, each non-empty). Each
@@ -1188,7 +1195,9 @@ pub struct Group {
 }
 
 /// `{m,n}`-style repetition. `max` is `None` for the open-ended
-/// forms, clamped to the adapter's quantifier bound at execution.
+/// forms, which the quantifier bound limits at execution (a walk
+/// with edges left at the bound is refused, never cut); a written
+/// ceiling stands above the bound.
 /// A plain group is `{1,1}`; `+` is `{1,}`; `*` is `{0,}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Quant {
@@ -1789,6 +1798,19 @@ pub enum Operand {
     /// a cost budget alike. With no parentheses around it, it is
     /// refused when the query is parsed (`syntax::local_ordinal`).
     GroupOrdinal,
+    /// `$NTHREADS` — how many threads the query's context holds, the
+    /// number `$THREAD` runs up to (the user's ruling of 2026-12-01:
+    /// "$NTHREADS (= count(@_))"). It reads the context, so it is
+    /// read where the context stands, after a pipe, and it holds the
+    /// stream as `@_` does. Inside parentheses it stays the count of
+    /// the context at the top of the query, as `$THREAD` stays the
+    /// top thread's ordinal.
+    ThreadCount,
+    /// `$nthreads` — how many threads the parentheses around the
+    /// read have in flight, the number `$thread` runs up to: what
+    /// `(@_ | count)` answers there. With no parentheses around it,
+    /// it is refused when the query is parsed.
+    GroupCount,
     /// `$ord` — the ordinal within a construct (ruling 2026-11-23),
     /// where `$THREAD` is the thread's. Inside a condition in brackets
     /// it numbers what the condition is asked of, as a number

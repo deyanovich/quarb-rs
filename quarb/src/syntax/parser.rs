@@ -750,6 +750,8 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         | Operand::NamedCaptures
         | Operand::ThreadOrdinal
         | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
         | Operand::LocalOrdinal
         | Operand::WalkFact { .. }
         | Operand::StepsTaken
@@ -1839,6 +1841,9 @@ impl Parser<'_> {
                     "'{prev} {word}' is no expression: a literal head continues only with an \
                      operator — write {prev}_{word} for the quantity, \"{prev} {word}\" for the text"
                 )));
+            }
+            if let Some(e) = self.foreign_arithmetic() {
+                return Err(e);
             }
             return Err(QuarbError::parse(format!(
                 "unexpected trailing input at {}",
@@ -6062,6 +6067,9 @@ impl Parser<'_> {
                 Some(Token::Comma | Token::Semi) => self.pos += 1,
                 Some(Token::RParen) => {}
                 _ => {
+                    if let Some(e) = self.foreign_arithmetic() {
+                        return Err(e);
+                    }
                     return Err(QuarbError::parse(
                         "a list literal separates its items with ';': @(a; b)",
                     ));
@@ -7476,6 +7484,9 @@ impl Parser<'_> {
                 Some(Token::Comma | Token::Semi) => self.pos += 1,
                 Some(Token::RParen) => {}
                 _ => {
+                    if let Some(e) = self.foreign_arithmetic() {
+                        return Err(e);
+                    }
                     return Err(QuarbError::parse(
                         "a table row separates its items with ';': %(\"Braund\"; 22)",
                     ));
@@ -8280,7 +8291,7 @@ impl Parser<'_> {
                     } else {
                         args.push(self.func_arg()?);
                     }
-                    // `;` is the argument separator; `,` is sugar
+                    // `;` is the operand separator; `,` is sugar
                     // (spaced, so the decimal comma stays a number).
                     // Trailing, it is the empty last field.
                     if matches!(self.peek(), Some(Token::Comma | Token::Semi)) {
@@ -14513,6 +14524,27 @@ impl Parser<'_> {
                     self.pos += 1;
                     return Ok(Operand::GroupOrdinal);
                 }
+                // `$NTHREADS` — how many threads the query's
+                // context holds, the number `$THREAD` runs up
+                // to; `$nthreads` — how many the parentheses
+                // around it have in flight, where `$thread`
+                // counts (the user's rulings of 2026-12-01).
+                Some(Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                }) if text == "NTHREADS" => {
+                    self.pos += 1;
+                    return Ok(Operand::ThreadCount);
+                }
+                Some(Token::Name {
+                    text,
+                    quoted: false,
+                    ..
+                }) if text == "nthreads" => {
+                    self.pos += 1;
+                    return Ok(Operand::GroupCount);
+                }
                 // `$ord` — the ordinal within a construct
                 // (ruling 2026-11-23): of the nearest
                 // condition in brackets or map pipe
@@ -15485,9 +15517,56 @@ impl Parser<'_> {
         if self.peek() == Some(&tok) {
             self.pos += 1;
             Ok(())
+        } else if let Some(e) = self.foreign_arithmetic() {
+            Err(e)
         } else {
             Err(QuarbError::parse(format!("expected {what}")))
         }
+    }
+
+    /// Another language's arithmetic sign standing where nothing
+    /// continues: `/` and `//` written for a division, `%` for a
+    /// remainder. In Quarb the three are words (`div`, `idiv`,
+    /// `mod`); the signs are a path's steps and the record's opener,
+    /// so after a value they continue nothing, and the refusal said
+    /// "unexpected trailing input at '/'" or "expected ']' to close
+    /// a predicate" and named no remedy. `None` at any other token
+    /// and at a query's first. A `%` counts only before an operand
+    /// that is no parenthesis: `%(` is a record that lost its
+    /// separator as likely as a remainder.
+    fn foreign_arithmetic(&self) -> Option<QuarbError> {
+        if self.pos == 0 {
+            return None;
+        }
+        let message = match self.peek()? {
+            Token::Slash => {
+                "'/' is no division: divide with the word 'div' ('3 div 4'; 'idiv' truncates, \
+                 'mod' is the remainder); '/' is a path's child step and follows a node"
+            }
+            Token::SlashSlash => {
+                "'//' is no division: divide and truncate with the word 'idiv' ('7 idiv 2'; \
+                 'div' divides, 'mod' is the remainder); '//' is a path's descendant step and \
+                 follows a node"
+            }
+            Token::Percent
+                if !matches!(
+                    self.toks.get(self.pos + 1),
+                    None | Some(
+                        Token::LParen
+                            | Token::RParen
+                            | Token::RBracket
+                            | Token::Semi
+                            | Token::Comma
+                            | Token::Pipe
+                    )
+                ) =>
+            {
+                "'%' is no remainder: the remainder is the word 'mod' ('7 mod 2'); '%' opens a \
+                 record, '%(a = 1)'"
+            }
+            _ => return None,
+        };
+        Some(QuarbError::parse(message))
     }
 
     /// Try to parse a `<expr>` trait filter at the current position:
@@ -16080,12 +16159,26 @@ fn no_such_command_text(name: &str, agg_only: bool) -> String {
     }
 }
 
+/// The refusal of `@| shift`, with the push that reads the same
+/// neighbour and the command that stays.
+const SHIFT_RETIRED: &str = "'@| shift' is retired: the windowed push with a single offset \
+     reads a thread's neighbour, '| .name@[-1]($_)' for the thread before, and files its \
+     topic under the name on each thread, null at the edge; by a key, '| .k(key) | \
+     .name@{.k}[-1]($_)'. A list is shifted by '| shift(n)'";
+
 /// An `@|` command: the name must be an aggregate (any family), and
 /// its arguments pass the registry's check.
 fn agg_command(mut call: FnCall) -> Result<Command> {
     // An environment command runs once over the context after `@|`.
     if crate::syntax::registry::split_env(&call.name).is_some() {
         return Ok(Command::Agg(call));
+    }
+    // `@| shift` is retired at 0.76 (the user's rulings of 2026-11-25,
+    // the windowed push replaces it, and of 2026-12-01: "`| shift(n)`
+    // on a value stays, and `@| shift` leaves in 0.76 as planned"). It
+    // answered through 0.75 with a warning that said so.
+    if call.name == "shift" {
+        return Err(QuarbError::parse(SHIFT_RETIRED));
     }
     cast_integers(&mut call);
     if let Some(why) = fraction_refusal(&call) {
@@ -17067,10 +17160,8 @@ pub(crate) fn count_option_shape(call: &FnCall) -> std::result::Result<(), Strin
 
 /// Check the argument shapes of the commands that declare a check
 /// of their own at parse time. `shift` takes an integer distance
-/// (positive looks back, negative forward), then an optional
-/// partition key.
+/// (positive moves the values down, negative up).
 fn validate_window_shift(call: &FnCall) -> Result<()> {
-    let key_ok = |rest: &[Arg]| matches!(rest, [] | [Arg::Expr(_)]);
     // a size: a written integer no less than `least`, or an
     // expression read where the command runs
     let at_least = |a: &Arg, least: i64| match a {
@@ -17081,11 +17172,12 @@ fn validate_window_shift(call: &FnCall) -> Result<()> {
     match call.name.as_str() {
         // (a distance written as an expression is read where the
         // command runs: ruling 2026-11-24, here and below)
-        "shift" => match call.args.split_first() {
-            Some((Arg::Lit(Value::Int(_)) | Arg::Expr(_), rest)) if key_ok(rest) => Ok(()),
+        // (the partition key was `@| shift`'s, retired at 0.76)
+        "shift" => match call.args.as_slice() {
+            [] | [Arg::Lit(Value::Int(_)) | Arg::Expr(_)] => Ok(()),
             _ => Err(QuarbError::parse(
-                "shift takes an integer distance, then an optional partition \
-                 key: shift(1), shift(1, ::group)",
+                "shift takes the number of places to move the values of a list, a record or \
+                 a table: shift(1), shift(-1)",
             )),
         },
         // `ngrams(n)`, and its two named sizes; `frequencies[(k)]`.
@@ -18666,6 +18758,8 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
         | Operand::Seed
         | Operand::ThreadOrdinal
         | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
         | Operand::LocalOrdinal
         | Operand::WalkFact { .. }
         | Operand::StepsTaken
@@ -19851,6 +19945,10 @@ fn head_projections(op: &mut Operand) {
 pub(crate) fn node_free(op: &Operand) -> bool {
     match op {
         Operand::Lit(_) | Operand::Recall(_) => true,
+        // a count of the context is a number of what stands around
+        // the brackets, as a register is: `@| [$NTHREADS]` is the
+        // last thread, `@_[$NTHREADS]` the last topic
+        Operand::ThreadCount | Operand::GroupCount => true,
         Operand::List(items) => items.iter().all(node_free),
         Operand::Arith { left, right, .. } => node_free(left) && node_free(right),
         Operand::Neg(inner) | Operand::Desc(inner) => node_free(inner),
@@ -19915,6 +20013,8 @@ fn position_expr(op: &Operand) -> bool {
     match op {
         Operand::ThreadOrdinal
         | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
         | Operand::LocalOrdinal
         | Operand::StepsTaken
         | Operand::WalkFact { .. } => true,
@@ -20317,6 +20417,8 @@ impl visit::Visitor for Outer {
             | Operand::Topic
             | Operand::ThreadOrdinal
             | Operand::GroupOrdinal
+            | Operand::ThreadCount
+            | Operand::GroupCount
             | Operand::WalkFact { .. }
             | Operand::StepsTaken
             | Operand::Capture(_)
@@ -20364,6 +20466,69 @@ mod tests {
         assert_eq!(first("/a/* | ::artist_id-->::n * 2"), "expr");
         assert_eq!(first("/a/* | (::artist_id--> @| count)"), "expr");
         assert_eq!(first("/a/* | ->artist_id"), "nav");
+    }
+
+    #[test]
+    fn a_sign_written_for_arithmetic_names_the_word() {
+        // `/`, `//` and `%` are no arithmetic in Quarb: the refusal
+        // names the word wherever the sign stops the parse (lang's
+        // finding on 0.75.0: "unexpected trailing input at '/'",
+        // "expected ']' to close a predicate" said nothing of `div`).
+        let refuse = |q: &str| {
+            parse(&lexer::lex(q).unwrap())
+                .map(|_| ())
+                .unwrap_err()
+                .to_string()
+        };
+        for q in [
+            "= 3 / 4",
+            "= 3/4",
+            "= (//li @| count) / 4",
+            "/row | ::pages / 2",
+            "/row | $_ / 2",
+            "/row @| count / 2",
+            "/row[::pages / 2 > 100]",
+            "/row | %(half = ::pages / 2)",
+            "/row | @(::pages / 2)",
+            "/row | (::pages / 2)",
+            "/row | round(::pages / 2)",
+        ] {
+            let e = refuse(q);
+            assert!(
+                e.contains("'/' is no division") && e.contains("'div'"),
+                "{q}: {e}"
+            );
+        }
+        for q in ["= 7 // 2", "/row | ::pages // 2", "/row[::pages // 2 = 3]"] {
+            let e = refuse(q);
+            assert!(
+                e.contains("'//' is no division") && e.contains("'idiv'"),
+                "{q}: {e}"
+            );
+        }
+        for q in ["= 7 % 2", "/row | ::pages % 2", "/row[::pages % 2 = 1]"] {
+            let e = refuse(q);
+            assert!(
+                e.contains("'%' is no remainder") && e.contains("'mod'"),
+                "{q}: {e}"
+            );
+        }
+        // a `%` before a parenthesis or at the end keeps the refusal
+        // it had: a record that lost its separator, a sign alone
+        for q in ["= 50 %", "/row | %(a = 1 %(b = 2))"] {
+            let e = refuse(q);
+            assert!(!e.contains("is no remainder"), "{q}: {e}");
+        }
+        // the words themselves, and the signs where they are steps
+        for q in [
+            "= 3 div 4",
+            "= 7 idiv 2",
+            "= 7 mod 2",
+            "/a/b//c",
+            "/row | %",
+        ] {
+            parse(&lexer::lex(q).unwrap()).unwrap_or_else(|e| panic!("{q}: {e}"));
+        }
     }
 
     #[test]
@@ -20811,6 +20976,8 @@ fn doubled_remedy(e: &Operand, head: &str, src: &str, in_string: bool) -> Option
         Operand::Param(_) => ("a parameter", "without its dollar", false),
         Operand::ThreadOrdinal
         | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
         | Operand::LocalOrdinal
         | Operand::StepsTaken
         | Operand::WalkFact { .. } => ("an accessor", "without its dollar", false),

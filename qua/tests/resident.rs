@@ -192,7 +192,7 @@ fn a_session_mounts_what_its_model_states() {
     let dir = fixture("model");
     std::fs::write(
         dir.join("a/shelf.model"),
-        "mount f.json: f.json;\nmount notes-1.0: text:t.txt;\n",
+        "mount f.json=f.json;\nmount notes-1.0=text:t.txt;\n",
     )
     .unwrap();
     let a = dir.join("a");

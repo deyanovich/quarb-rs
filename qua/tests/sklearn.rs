@@ -9,6 +9,20 @@ use quarb::library::CommandLibrary;
 use quarb::{QueryResult, Value};
 use std::sync::Arc;
 
+/// One test at a time. Python refuses two threads that import modules
+/// which import each other ("deadlock detected by _ModuleLock"), and
+/// the scientific packages' submodules do; a test binary runs its
+/// tests on threads of one process, each importing as it goes. (The
+/// 0.76 candidate's gate went red on it once: scikit-learn's
+/// `metrics._dist_metrics`, two tests importing at the same moment.)
+static PYTHON: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn python() -> std::sync::MutexGuard<'static, ()> {
+    PYTHON
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
@@ -43,6 +57,7 @@ fn installed() -> bool {
 
 #[test]
 fn the_synopsis_is_checked_before_the_run() {
+    let _one_at_a_time = python();
     let e = refuse("/rows/* @| sklearn:pca(-n)");
     assert!(e.contains("takes a value"), "{e}");
     let e = refuse("/rows/* @| sklearn:kmeans(--k=2)");
@@ -60,6 +75,7 @@ fn the_synopsis_is_checked_before_the_run() {
 
 #[test]
 fn the_requirement_is_refused_by_name_where_it_is_missing() {
+    let _one_at_a_time = python();
     if installed() {
         return;
     }
@@ -72,6 +88,7 @@ fn the_requirement_is_refused_by_name_where_it_is_missing() {
 
 #[test]
 fn rows_project_and_cluster_with_their_labels() {
+    let _one_at_a_time = python();
     if !installed() {
         eprintln!("scikit-learn not importable; skipping");
         return;
@@ -95,6 +112,7 @@ fn rows_project_and_cluster_with_their_labels() {
 
 #[test]
 fn documents_give_their_terms_and_topics() {
+    let _one_at_a_time = python();
     if !installed() {
         return;
     }
@@ -121,6 +139,7 @@ fn documents_give_their_terms_and_topics() {
 /// missing module does, so the test holds where they are installed.
 #[test]
 fn a_bare_python_is_told_the_librarys_own_package() {
+    let _one_at_a_time = python();
     let dir = std::env::temp_dir().join(format!("quarb-sklearn-bare-{}", std::process::id()));
     for m in ["numpy", "sklearn"] {
         std::fs::create_dir_all(dir.join(m)).unwrap();

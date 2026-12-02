@@ -73,7 +73,7 @@ fn a_used_models_mounts_are_found_from_any_directory() {
     std::fs::copy(dir.join("books.csv"), lib.join("data/books.csv")).unwrap();
     std::fs::write(
         lib.join("data/catalogue.model"),
-        "mount books: books.csv;\nnode /library/book: /books/*;\n",
+        "mount books=books.csv;\nnode /library/book: /books/*;\n",
     )
     .unwrap();
     std::fs::write(
@@ -113,16 +113,66 @@ fn a_used_models_mounts_are_found_from_any_directory() {
 }
 
 /// A mount name is an identifier, and an identifier admits a dot:
-/// `mount library.json: …` names its mount `library.json`. The
+/// `mount library.json=…` names its mount `library.json`. The
 /// statement's name is carried as written; the command line's
 /// `NAME=TARGET` reading is narrower (so that `a=b.json` can be a
 /// file) and took the statement's name for a file name.
+/// A mount's name is one a bare path step spells, on the command
+/// line as in a model (the user's ruling of 2026-12-01): `a--b`
+/// mounted, and `/a--b/…` never reached it, a step reading the text
+/// as an edge. Refused by name under its code, before anything opens.
+#[test]
+fn a_named_target_under_a_name_no_step_spells_is_refused() {
+    let dir = fixture("oddname");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .env("NO_COLOR", "1")
+        .current_dir(&dir)
+        .args(["/*", "a--b=books.csv", "authors=authors.csv"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains("error MOUNT_NAME (mount): mount 'a--b': no bare path step spells 'a--b'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("('data=books.csv', read as '/data/…')"),
+        "{err}"
+    );
+    // and in a model's statement, where the refusal is the model's
+    std::fs::write(dir.join("odd.model"), "mount a--b=books.csv;\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .env("NO_COLOR", "1")
+        .current_dir(&dir)
+        .args(["--model", "odd.model", "/*"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{err}");
+    assert!(
+        err.contains(
+            "error MOUNT_NAME (mount): parsing model odd.model: mount 'a--b': no bare path step \
+             spells 'a--b' (a step reads that text as something else)"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.contains("Give a plain name: qua man MOUNT_NAME"),
+        "{err}"
+    );
+}
+
 #[test]
 fn a_model_mount_keeps_a_name_with_a_dot() {
     let dir = fixture("dotted");
     std::fs::write(
         dir.join("shelf.model"),
-        "mount books.csv: books.csv;\nmount writers-1.0: authors.csv;\n",
+        "mount books.csv=books.csv;\nmount writers-1.0=authors.csv;\n",
     )
     .unwrap();
     let run = |query: &str| {
@@ -145,16 +195,19 @@ fn a_model_mount_keeps_a_name_with_a_dot() {
     assert_eq!(run("/* | :name"), "books.csv\nwriters-1.0");
     assert_eq!(run("/books.csv/row[1]::title"), "The Iliad");
     assert_eq!(run("/writers-1.0/row[3]::name"), "Twain");
-    // on the command line the same spelling names a file, as before
+    // on the command line the same spelling is the same mount
+    // string (the rulings of 2026-12-01: one rule for a name
+    // wherever it is written; it named a file there, the command
+    // line taking a narrower set of names)
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
         .current_dir(&dir)
         .args(["/* | :name", "books.csv=books.csv"])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("reading books.csv=books.csv"), "{err}");
+    assert!(out.status.success(), "{err}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "books.csv");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

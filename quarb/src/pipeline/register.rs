@@ -130,26 +130,59 @@ pub(crate) fn session_recall(r: &RegRef) -> Value {
         );
         return Value::Null;
     };
-    let store = memory.borrow();
-    let memory = &store.memory;
-    match r {
-        RegRef::Session(name) => match memory.get(name) {
-            Some(v) => v.clone(),
-            None => {
-                let held: Vec<&str> = memory.keys().map(String::as_str).collect();
-                crate::value::ambient::record_refusal(format!(
-                    "no value ',{name}' in the session memory (it holds: {}); the capsa's regula is '$.{name}'",
-                    if held.is_empty() {
-                        "nothing".to_string()
-                    } else {
-                        held.join(", ")
-                    }
-                ));
-                Value::Null
+    let arbor = crate::pipeline::run_option(|o| o.arbor);
+    let RegRef::Session(name) = r else {
+        let store = memory.borrow();
+        // the whole memory holds every name: one that holds a node
+        // of another arbor refuses the read, by its name
+        if let Some(why) = store.memory.keys().find_map(|k| store.stale(k, arbor)) {
+            crate::value::ambient::record_refusal(why);
+            return Value::Null;
+        }
+        return Value::record(
+            store
+                .memory
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+    };
+    // The memory first: a pushed name wins over the host's. Its
+    // borrow ends before the host is asked: reading a host's value
+    // may run the host's code (a notebook's generator), which may
+    // run a query of its own on this session.
+    let held: Vec<String> = {
+        let store = memory.borrow();
+        if let Some(v) = store.memory.get(name) {
+            if let Some(why) = store.stale(name, arbor) {
+                crate::value::ambient::record_refusal(why);
+                return Value::Null;
             }
+            return v.clone();
+        }
+        store.memory.keys().cloned().collect()
+    };
+    let host = crate::pipeline::run_option(|o| o.host_names.clone());
+    let place = match &host {
+        Some(host) => match host.read(name) {
+            Some(Ok(v)) => return v,
+            Some(Err(why)) => {
+                crate::value::ambient::record_refusal(why);
+                return Value::Null;
+            }
+            None => format!(", and {} has no '{name}'", host.place()),
         },
-        _ => Value::record(memory.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-    }
+        None => String::new(),
+    };
+    crate::value::ambient::record_refusal(format!(
+        "no value ',{name}' in the session memory (it holds: {}){place}; the capsa's regula is '$.{name}'",
+        if held.is_empty() {
+            "nothing".to_string()
+        } else {
+            held.join(", ")
+        }
+    ));
+    Value::Null
 }
 
 /// The index of the one regula a reference names — the latest by

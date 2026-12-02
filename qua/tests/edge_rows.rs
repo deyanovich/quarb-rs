@@ -308,6 +308,103 @@ fn wildcards_skip_the_references_an_edge_consumed() {
     );
 }
 
+/// What a run answers and what it says beside the answer.
+fn told(dir: &Path, model: &str, query: &str) -> (Vec<String>, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(dir)
+        .args(["--model", model, query, "flights.db"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{query}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    )
+}
+
+/// A bare wildcard that walked no edge and skipped references an
+/// edge declaration consumed says so (REFERENCES_SKIPPED; the user's
+/// ruling of 2026-11-29, "Queue it for 0.76"; the sentence is
+/// lang's). From a flight row the wildcard has nothing but the two
+/// references the edge statement is built on, and it answered
+/// nothing without a word. One line a step, at the run's end, the
+/// references counted over the nodes the step was taken from.
+#[test]
+fn a_wildcard_that_walked_no_edge_names_the_references_it_skipped() {
+    let dir = fixture("skipped");
+    let q = |query: &str| told(&dir, "flights.model", query);
+    assert_eq!(
+        q("/flights/*->* @| count"),
+        (
+            vec!["0".to_string()],
+            "warning REFERENCES_SKIPPED (->*): the wildcard '->*' walked no edge: 10 references \
+             from /flights are consumed by an edge declaration, and the bare wildcard skips \
+             them; name the reference, '->dest' or '->origin'. Spell it another way: qua man \
+             REFERENCES_SKIPPED"
+                .to_string()
+        )
+    );
+    // the arrow is the step's own, in the opening and in the remedy
+    let (out, err) = q("/flights/1--* @| count");
+    assert_eq!(out, ["0"]);
+    assert!(
+        err.starts_with(
+            "warning REFERENCES_SKIPPED (--*): the wildcard '--*' walked no edge: 2 references \
+             from /flights are consumed"
+        ) && err.contains("name the reference, '--dest' or '--origin'"),
+        "{err}"
+    );
+    // the site is the step as written, the opening the bare wildcard
+    let (out, err) = q("/flights/1->*[::code = \"LHR\"] @| count");
+    assert_eq!(out, ["0"]);
+    assert!(
+        err.starts_with(
+            "warning REFERENCES_SKIPPED (->*[::code = \"LHR\"]): the wildcard '->*' walked no edge"
+        ),
+        "{err}"
+    );
+    // inside a quantified group, where the walk never starts
+    let (out, err) = q("/flights/1(->*)+ @| count");
+    assert_eq!(out, ["0"]);
+    assert!(err.contains("REFERENCES_SKIPPED (->*)"), "{err}");
+    // the remedy answers, and says nothing
+    assert_eq!(
+        q("/flights/1->origin::code"),
+        (vec!["LHR".to_string()], String::new())
+    );
+    // a wildcard that skipped nothing has nothing to say: no link
+    // reaches a flight row, so `<-*` from one finds none to skip
+    assert_eq!(
+        q("/flights/1<-* @| count"),
+        (vec!["0".to_string()], String::new())
+    );
+    // a wildcard that walked an edge is not told of what it skipped:
+    // from an airport the declared edges are walked, the references
+    // that reach it from the flight rows skipped (the wildcard's
+    // rule, and the answer the model's author asked for)
+    assert_eq!(
+        q("/airports/LHR--* @| count"),
+        (vec!["5".to_string()], String::new())
+    );
+    // nor one that walks an edge from some node of its context and
+    // none from another: the rows of both tables, the airports' walk
+    assert_eq!(q("/*/*--* @| count").1, "");
+    // a reference no edge consumed is the wildcard's to walk
+    assert_eq!(
+        told(&dir, "ref-only.model", "/flights/1->* @| count"),
+        (vec!["2".to_string()], String::new())
+    );
+}
+
 /// The edges an operand's path arrived by are its thread's in the
 /// operand's pipe, as they are in a subcontext's body: `(->flight |
 /// $-::minutes @| sum)` in a record's field. (The thread of the pipe

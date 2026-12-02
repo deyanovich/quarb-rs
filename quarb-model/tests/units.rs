@@ -46,8 +46,11 @@ fn refused(dir: &PathBuf) -> String {
 
 fn shop_(dir: &PathBuf) -> Result<ModelAdapter<JsonAdapter>, String> {
     let base = JsonAdapter::parse(DATA).unwrap();
-    let a = ModelAdapter::new(base, parse_model_file(&dir.join("m.model"))?);
-    a.check()?;
+    let a = ModelAdapter::new(
+        base,
+        parse_model_file(&dir.join("m.model")).map_err(|e| e.to_string())?,
+    );
+    a.check().map_err(|e| e.to_string())?;
     Ok(a)
 }
 
@@ -164,7 +167,7 @@ fn a_name_the_table_holds_is_refused_at_load() {
     let dir = fixture(
         "mixed",
         "units mery.model;\n",
-        "unit x = 1 m;\nmount a: b;\n",
+        "unit x = 1 m;\nmount a=b;\n",
     );
     let err = refused(&dir);
     assert!(err.contains("unit declarations only"), "{err}");

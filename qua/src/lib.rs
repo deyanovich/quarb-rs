@@ -39,7 +39,8 @@ use quarb_mysql::MysqlAdapter;
 use quarb_open::*;
 #[cfg(feature = "adapters")]
 pub use quarb_open::{
-    Mounted, OpenOpts, SourceCtx, open_target, split_database_url, target_options,
+    Mounted, OPENER_WORDS, OpenOpts, SourceCtx, default_mount_name, open_target, read_mount_string,
+    split_database_url, target_options, target_under_options,
 };
 #[cfg(feature = "adapters")]
 use quarb_oracle::OracleAdapter;
@@ -373,7 +374,7 @@ struct Cli {
     /// source(s): 'node /ips/ip: query;' derives a container whose
     /// children play the role 'ip', 'ref /path/*::f --> C;' a scoped
     /// reference, 'rel A -> B[cond];' a relation no value carries,
-    /// 'edge /path/*: ::a -- ::b;' pair edges, 'mount NAME: t;' a
+    /// 'edge /path/*: ::a -- ::b;' pair edges, 'mount NAME=t;' a
     /// source the model opens itself. Every step is named for the role
     /// it lands on. The graph the data only implies, made navigable —
     /// over any adapter.
@@ -542,7 +543,6 @@ struct OutputCtx {
     /// --budget, parsed.
     budget: Option<quarb::plan::Budget>,
     /// The --model file, parsed.
-    #[cfg(feature = "adapters")]
     model: Option<quarb_model::Model>,
     /// The output locale in force, with the layer that set it.
     locale: Option<(quarb::locale::OutputLocale, &'static str)>,
@@ -733,6 +733,131 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
 /// man SORT_NOT_TRANSLATED`; ruling 2026-11-17).
 #[derive(Debug)]
 struct Told(String);
+
+/// One mount of a model as the tool's input.
+#[cfg(feature = "adapters")]
+pub struct ModelInput {
+    /// The input as the tool takes it: `NAME=TARGET`, or the target
+    /// alone for a mount with no name.
+    pub input: String,
+    /// The name the model states, where it states one.
+    pub name: Option<String>,
+    /// The target, a relative one resolved against the model file's
+    /// folder.
+    pub target: String,
+}
+
+/// A model's mounts as the tool's inputs, in the order the model
+/// states them (the user's rulings of 2026-12-01). A mount with a
+/// name stands under it; one with no name is handed over as its
+/// target alone, so that it is the model's apex mount where it is the
+/// only source and takes its file's name beside others, as on a
+/// command line. Each target is read as a mount string by this
+/// build's openers: a word before a colon that is no reading and no
+/// source the build opens is refused here, never taken for a file.
+/// An environment is refused: a model mounts sources, never code.
+///
+/// The name an input with none takes among several: its file's stem.
+/// A mount no name can be had for is named by its place among the
+/// inputs, from one (ruling 2026-11-14). A path in its quotes, one
+/// that holds a `?`, is named by the path inside them.
+#[cfg(feature = "adapters")]
+fn input_name(p: &Path, i: usize) -> String {
+    if let Some(name) = p
+        .to_str()
+        .filter(|s| s.starts_with('"'))
+        .and_then(quarb_open::default_mount_name)
+    {
+        return name;
+    }
+    p.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| format!("doc{}", i + 1))
+}
+
+/// A model's apex mount stands alone: where the model's one mount has
+/// no name and the command line gives a source beside it (`given`),
+/// the run is refused naming both. The model's statements are written
+/// from that root, and the source beside it would move it under a
+/// name behind the author's back.
+#[cfg(feature = "adapters")]
+pub fn model_inputs(
+    model: &quarb_model::Model,
+    model_path: &Path,
+    given: &[String],
+) -> anyhow::Result<Vec<ModelInput>> {
+    let base_dir = model_path.parent();
+    if let [apex] = model.mounts.as_slice()
+        && apex.name.is_empty()
+        && let Some(beside) = given.first()
+    {
+        return Err(quarb::QuarbError::told(
+            quarb::diagnostic::APEX_NOT_ALONE,
+            "mount",
+            format!(
+                "model {} mounts '{}' at the root (its apex mount), and '{beside}' is given \
+                 beside it: an apex mount stands alone; give the model's source a name \
+                 ('mount NAME={};') to mount others beside it",
+                model_path.display(),
+                apex.target,
+                apex.target
+            ),
+        )
+        .into());
+    }
+    let mut inputs = Vec::new();
+    for m in &model.mounts {
+        let target = quarb_model::resolve_mount_target(&m.target, base_dir);
+        let target = quarb_model::resolve_option_files(&target, base_dir);
+        if quarb::Environment::is_environment_target(&target) {
+            anyhow::bail!(
+                "model {}: mount '{}' names an environment ({target}); environments are \
+                 mounted from the command line only",
+                model_path.display(),
+                if m.name.is_empty() {
+                    &m.target
+                } else {
+                    &m.name
+                }
+            );
+        }
+        // what stands before a colon is a reading or a source this
+        // build opens, or the mount is refused
+        quarb_open::read_mount_string(&target).map_err(|e| {
+            anyhow::Error::new(e.with_site("mount"))
+                .context(format!("model {}", model_path.display()))
+        })?;
+        inputs.push(if m.name.is_empty() {
+            ModelInput {
+                input: target.clone(),
+                name: None,
+                target,
+            }
+        } else {
+            ModelInput {
+                input: format!("{}={target}", m.name),
+                name: Some(m.name.clone()),
+                target,
+            }
+        });
+    }
+    Ok(inputs)
+}
+
+/// A model's refusal as the tool's error (the user's rulings of
+/// 2026-12-01, the family of the model's codes): where it bears a
+/// code, the engine's error under that code and the statement as its
+/// site, `context` in front of the sentence (`error DECLARED_TWICE
+/// (mount): parsing model lib.model: mount 'x' is already declared
+/// …`); where it bears none (a file that cannot be read), a plain
+/// failure, as a source that will not open is.
+pub fn model_refusal(context: impl Into<String>, e: quarb_model::Refusal) -> anyhow::Error {
+    let context = context.into();
+    match e.code() {
+        Some(_) => anyhow::Error::new(e.into_error()).context(context),
+        None => anyhow::anyhow!("{context}: {e}"),
+    }
+}
 
 impl std::fmt::Display for Told {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1409,12 +1534,23 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
 
     // A --model file declares derived arbor structure; parse it once
     // and `run` wraps every mounted source in the enrichment layer.
-    #[cfg(feature = "adapters")]
     let mut parsed_model: Option<quarb_model::Model> = None;
-    #[cfg(feature = "adapters")]
     if let Some(model_path) = &cli.model {
         let model = quarb_model::parse_model_file(model_path)
-            .map_err(|e| anyhow::anyhow!("parsing model {}: {e}", model_path.display()))?;
+            .map_err(|e| model_refusal(format!("parsing model {}", model_path.display()), e))?;
+        // The calculator reads a model for what holds with no source,
+        // its unit statements and its definitions (the user's ruling
+        // of 2026-12-01: "qua and qc should read the model file for
+        // unit definitions regardless of the source"). It opens no
+        // source, so a model that mounts one is qua's.
+        if profile == Profile::Calc && !model.mounts.is_empty() {
+            anyhow::bail!(
+                "qc is the calculator: model {} mounts a source ('mount {}'), which qc does \
+                 not open; run it with qua, or give qc a model of unit statements",
+                model_path.display(),
+                model.mounts[0].target
+            );
+        }
         // A model's `mount` statements name sources it opens itself:
         // inject them as `NAME=TARGET` inputs, resolving relative
         // targets against the model file's directory. They lead, so
@@ -1426,24 +1562,17 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         // answered the model's second mount before its first, where a
         // session answers them as stated.) The files a mount's
         // options name are resolved as the target is.
-        let base_dir = model_path.parent();
-        for m in model.mounts.iter().rev() {
-            let target = quarb_model::resolve_mount_target(&m.target, base_dir);
-            let target = quarb_model::resolve_option_files(&target, base_dir);
-            // An environment is mounted from the command line only:
-            // a model file mounts sources, never code.
-            if quarb::Environment::is_environment_target(&target) {
-                anyhow::bail!(
-                    "model {}: mount '{}' names an environment ({target}); environments \
-                     are mounted from the command line only",
-                    model_path.display(),
-                    m.name
-                );
+        #[cfg(feature = "adapters")]
+        {
+            let given: Vec<String> = cli.paths.iter().map(|p| p.display().to_string()).collect();
+            for m in model_inputs(&model, model_path, &given)?.into_iter().rev() {
+                let input = PathBuf::from(&m.input);
+                if let Some(name) = m.name {
+                    cli.stated
+                        .insert(input.clone(), (name, PathBuf::from(&m.target)));
+                }
+                cli.paths.insert(0, input);
             }
-            let input = PathBuf::from(format!("{}={}", m.name, target));
-            cli.stated
-                .insert(input.clone(), (m.name.clone(), PathBuf::from(&target)));
-            cli.paths.insert(0, input);
         }
         // A model's `def`/`macro` statements are its domain's
         // vocabulary: in scope for the query too, ahead of any
@@ -1540,7 +1669,6 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         calc: profile == Profile::Calc,
         topic: None,
         budget: cli.budget.as_deref().map(parse_budget).transpose()?,
-        #[cfg(feature = "adapters")]
         model: parsed_model,
         locale,
         #[cfg(feature = "adapters")]
@@ -1601,7 +1729,6 @@ fn calc_check_options(cli: &mut Cli) -> anyhow::Result<Option<String>> {
         cli.query = words.join(" ");
     }
     for (on, flag) in [
-        (cli.model.is_some(), "--model"),
         (!cli.desm.is_empty(), "--desm"),
         (cli.resident || cli.resident_serve, "--resident"),
         (cli.cache || cli.cache_dir.is_some(), "--cache"),
@@ -1704,6 +1831,28 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
         let adapter = ComposeAdapter::new(quarb::adapter::Bare)
             .on_demand_only()
             .with_string_reader(quarb_open::string_reader(&SourceCtx::default()));
+        // A model given with no source (the user's ruling of
+        // 2026-12-01: "qua and qc should read the model file for unit
+        // definitions regardless of the source"): its statements hold
+        // for the expression, its units among them. The model was
+        // passed over on this path, so `qua --model rack.model '= 3U +
+        // 2in'` answered null where the same line beside a source
+        // answered `4.14…_U`. A statement that needs a source (a
+        // `node`, a `ref`) is refused by the model's own check, as it
+        // is over a source that lacks what it names.
+        if let Some(model) = oc.model.clone() {
+            let enriched = quarb_model::ModelAdapter::new(quarb_model::Borrowed(&adapter), model);
+            enriched
+                .check()
+                .map_err(|e| model_refusal("reading the model", e))?;
+            return run_wrapped(
+                query,
+                &enriched,
+                |n| enriched.locator(n, |o| adapter.locator(o, |_| String::new())),
+                kaiv.then_some("stdin"),
+                oc,
+            );
+        }
         return run_wrapped(
             query,
             &adapter,
@@ -1715,6 +1864,20 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
     #[cfg(not(feature = "adapters"))]
     {
         let adapter = quarb::adapter::Bare;
+        // (a model's unit statements hold here too: `qc --model`)
+        if let Some(model) = oc.model.clone() {
+            let enriched = quarb_model::ModelAdapter::new(quarb_model::Borrowed(&adapter), model);
+            enriched
+                .check()
+                .map_err(|e| model_refusal("reading the model", e))?;
+            return run_wrapped(
+                query,
+                &enriched,
+                |n| enriched.locator(n, |_| String::new()),
+                kaiv.then_some("stdin"),
+                oc,
+            );
+        }
         run_wrapped(
             query,
             &adapter,
@@ -2688,14 +2851,7 @@ fn preflight(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<bool> {
     for (i, p) in cli.paths.iter().enumerate() {
         let (name, target) = match split_alias(p) {
             Some(alias) => alias,
-            None => (
-                p.file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    // a mount no name can be had for is named by its place
-                    // among the inputs, from one (ruling 2026-11-14)
-                    .unwrap_or_else(|| format!("doc{}", i + 1)),
-                p.clone(),
-            ),
+            None => (input_name(p, i), p.clone()),
         };
         let t = target.to_string_lossy().into_owned();
         if quarb_open::catalog_seen(&t, cap, seen).is_none() {
@@ -2907,7 +3063,31 @@ fn take_environments(cli: &mut Cli) -> anyhow::Result<(Vec<quarb::Environment>, 
     let mut kept = Vec::new();
     for p in std::mem::take(&mut cli.paths) {
         match quarb::Environment::parse_mount(&p.to_string_lossy()) {
-            None => kept.push(p),
+            // a source: `NAME=TARGET` under a name no bare path step
+            // spells is refused here, by name (it mounted, and
+            // `/a--b/…` never reached it)
+            None => {
+                // a path that is no text (bytes no encoding reads)
+                // is a path and nothing else
+                let Some(written) = p.to_str() else {
+                    kept.push(p);
+                    continue;
+                };
+                if let Some(e) = quarb::refused_mount_name(written) {
+                    return Err(e.with_site("mount").into());
+                }
+                // the mount string is read once, here, by its text
+                // alone, and handed on in the form that reads back
+                // as it was read
+                // (the calculator's build opens no source, and has
+                // no opener to ask what stands before a colon)
+                #[cfg(feature = "adapters")]
+                kept.push(PathBuf::from(
+                    quarb_open::read_mount_string(written)?.text(),
+                ));
+                #[cfg(not(feature = "adapters"))]
+                kept.push(PathBuf::from(written));
+            }
             Some(Ok(e)) => {
                 if environments.iter().any(|x| x.alias == e.alias) {
                     anyhow::bail!(
@@ -3041,24 +3221,20 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         for (i, p) in cli.paths.iter().enumerate() {
             let (name, target) = match split_alias(p) {
                 Some(alias) => alias,
-                None => (
-                    p.file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        // a mount no name can be had for is named by its place
-                        // among the inputs, from one (ruling 2026-11-14)
-                        .unwrap_or_else(|| format!("doc{}", i + 1)),
-                    p.clone(),
-                ),
+                None => (input_name(p, i), p.clone()),
             };
             // Mounts are addressed by name, so two inputs sharing one
             // would silently union under it with no way to target
             // either — refuse rather than merge distinct sources.
-            if mounts.iter().any(|m| m.name == name) {
-                anyhow::bail!(
-                    "input '{}' mounts as '{name}', colliding with an earlier input of the \
-                     same name; give one an explicit alias (NAME=TARGET)",
-                    p.display()
-                );
+            if let Some(at) = mounts.iter().position(|m| m.name == name) {
+                let earlier = &cli.paths[at];
+                return Err(quarb::mount_name_taken(
+                    &p.display().to_string(),
+                    &name,
+                    &earlier.display().to_string(),
+                    cli.stated.contains_key(earlier),
+                )
+                .into());
             }
             let Mounted {
                 adapter, render, ..
@@ -3083,7 +3259,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             |n| match adapter.decode(n) {
                 None => "/".to_string(),
                 Some((m, inner)) => {
-                    format!("/{}{}", adapter.mount_name(m), renders[m](inner))
+                    quarb_mount::mounted_locator(adapter.mount_name(m), &renders[m](inner))
                 }
             },
             cli.kaiv.then_some(sources.as_str()),
@@ -3264,7 +3440,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
                 anyhow::bail!(
                     "no input: give a directory, a file, or pipe a document to \
                      stdin — an expression head '= expr' runs without one; a \
-                     --model file opens its own sources with `mount NAME: target;`"
+                     --model file opens its own sources with `mount NAME=TARGET;`"
                 );
             }
             // The calculator: the bare root, the path `qc` runs.
@@ -5377,7 +5553,7 @@ fn run_modelled<A: AstAdapter>(
         let enriched = quarb_model::ModelAdapter::new(quarb_model::Borrowed(adapter), model);
         enriched
             .check()
-            .map_err(|e| anyhow::anyhow!("reading the model: {e}"))?;
+            .map_err(|e| model_refusal("reading the model", e))?;
         let base_render = &render;
         if documents {
             // a node constructor whose role wears the trait
@@ -5587,7 +5763,13 @@ fn run_wrapped<A: AstAdapter>(
         return Ok(());
     }
     let run_query = |q: &quarb::Query| -> anyhow::Result<quarb::Outcome> {
-        Ok(if oc.calc {
+        // The calculator runs with no arbor at all. A model gives it
+        // its units (`qc --model rack.model '3U + 2in'`), read from
+        // the model's layer over the bare root, and nothing else:
+        // the run and its refusals stay the calculator's own.
+        Ok(if oc.calc && oc.model.is_some() {
+            quarb::with_units_of(adapter, || q.run_calc(&run))?
+        } else if oc.calc {
             q.run_calc(&run)?
         } else {
             q.run(adapter, &run)?
@@ -5597,7 +5779,11 @@ fn run_wrapped<A: AstAdapter>(
         // what the run left beside its rows is told as a plain
         // run's is: under `--kaiv` every warning was lost
         let (rows, refs, diagnostics) = if oc.calc {
-            let (rows, diagnostics) = parsed.run_traced_told_calc(&run)?;
+            let (rows, diagnostics) = if oc.model.is_some() {
+                quarb::with_units_of(adapter, || parsed.run_traced_told_calc(&run))?
+            } else {
+                parsed.run_traced_told_calc(&run)?
+            };
             (rows, Vec::new(), diagnostics)
         } else {
             parsed.run_traced_told(adapter, &run)?
@@ -6225,8 +6411,27 @@ mod tests {
                 PathBuf::from("corpus:anna-karenina.atd")
             ))
         );
-        assert_eq!(split_alias(Path::new("2ga=x.json")), None);
+        // a name is what a bare path step spells (the rulings of
+        // 2026-12-01: one rule wherever a mount string is written):
+        // a digit first and a dot are in it, a slash is not
+        assert_eq!(
+            split_alias(Path::new("2ga=x.json")),
+            Some(("2ga".to_string(), PathBuf::from("x.json")))
+        );
+        assert_eq!(
+            split_alias(Path::new("books.csv=books.csv")),
+            Some(("books.csv".to_string(), PathBuf::from("books.csv")))
+        );
         assert_eq!(split_alias(Path::new("a/b=x.json")), None);
+        assert_eq!(split_alias(Path::new("a--b=x.json")), None);
+        // read by the text alone: a path that opens with a name and
+        // `=` is read so wherever it stands, and is written with
+        // `./` in front where the path is meant
+        assert_eq!(
+            split_alias(Path::new("year=2024/fleet.json")),
+            Some(("year".to_string(), PathBuf::from("2024/fleet.json")))
+        );
+        assert_eq!(split_alias(Path::new("./year=2024/fleet.json")), None);
     }
 
     #[test]

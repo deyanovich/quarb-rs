@@ -77,87 +77,6 @@ pub(crate) fn peer_lists<H: Host>(
     (lists, of)
 }
 
-/// `@| shift` is deprecated (the user's ruling of 2026-11-25: the
-/// windowed push replaces it; it answers as before through 0.75,
-/// with this warning, and leaves in 0.76). The message names the
-/// push that reads the same neighbour: its offset, and its selector
-/// where the command took a key. (`@| window`, deprecated with it,
-/// was retired in 0.75 by his ruling of 2026-11-29, and its warning
-/// left with it.)
-pub(crate) fn shift_deprecated(command: &Command, call: &FnCall) {
-    use crate::syntax::unparse;
-    let written = unparse::command(command);
-    let (n, key) = shift_args(call);
-    // `shift(n)` reads the thread n places back: the offset -n
-    let scope = format!("[{}]($_)", n.saturating_neg());
-    let push = match key {
-        None => format!("| .name@{scope}"),
-        Some(k) => format!("| .k({}) | .name@{{.k}}{scope}", unparse::operand(k)),
-    };
-    crate::value::ambient::record_diagnostic_once(crate::diagnostic::Diagnostic::warning(
-        crate::diagnostic::SHIFT_DEPRECATED,
-        "pipeline",
-        format!(
-            "'{written}' is deprecated and leaves in 0.76: the windowed push with a single \
-             offset reads the same neighbour, '{push}', and files its topic under the name \
-             on each thread, null at the edge; the thread keeps its own topic"
-        ),
-    ));
-}
-
-/// The offset and the key `@| shift(n[, key])` was written with.
-fn shift_args(call: &FnCall) -> (i64, Option<&Operand>) {
-    match call.args.split_first() {
-        Some((Arg::Lit(Value::Int(n)), rest)) => (
-            *n,
-            match rest.first() {
-                Some(Arg::Expr(e)) => Some(e),
-                _ => None,
-            },
-        ),
-        _ => (1, None),
-    }
-}
-
-/// `@| shift(n[, key])`: replace each thread's topic with the
-/// effective topic of the thread `n` positions back in its partition
-/// (negative `n` looks forward; null past the edge). Consumes any
-/// members — they no longer correspond to the topic.
-pub(crate) fn shift_command<H: Host>(
-    call: &FnCall,
-    caps: Vec<Thread<H::Ext>>,
-    host: &H,
-    trace: &H::Trace,
-    outer: Option<&Scope<'_, H::Ext>>,
-    peers: Option<&Peers<H::Ext>>,
-) -> Vec<Thread<H::Ext>> {
-    let (n, key) = shift_args(call);
-    let (lists, of) = peer_lists(&caps, key, host, trace, outer, peers);
-    let topics: Vec<(Value, Prov)> = of
-        .iter()
-        .map(|&(li, p)| {
-            let list = &lists[li];
-            // Saturating: `shift(i64::MIN)` must not overflow.
-            let idx = (p as i64).saturating_sub(n);
-            if idx < 0 || idx >= list.len() as i64 {
-                (Value::Null, Prov::default())
-            } else {
-                let src = &caps[list[idx as usize]];
-                (effective_topic(src, host), effective_prov(host, src))
-            }
-        })
-        .collect();
-    caps.into_iter()
-        .zip(topics)
-        .map(|(mut c, (t, p))| {
-            c.topic = Some(t);
-            c.prov = p;
-            c.members = Vec::new();
-            c
-        })
-        .collect()
-}
-
 /// `@| timeline(EXPR[; ANCHOR][; forward])` (spec: The Timeline): walk
 /// the context in order holding one period, the narrative point.
 /// `EXPR` names each thread's time expression — a `timex` record, or
@@ -266,7 +185,7 @@ pub(crate) fn timeline_command<H: Host>(
             fields.push(("when".to_string(), when.map_or(Value::Null, Value::period)));
             fields.push(("from".to_string(), from.map_or(Value::Null, Value::Int)));
             c.topic = Some(Value::Record(fields));
-            c.members = Vec::new();
+            c.members = crate::thread::Members::None;
             c
         })
         .collect()
@@ -524,7 +443,9 @@ pub(crate) fn graph_library_command<H: Host>(
     let seeds: Vec<<H::Ext as Attachment>::Key> = match &what {
         GraphTable::Distance { from, .. } | GraphTable::Route { from, .. } => {
             let seed = seed_capsa(&caps, host);
-            let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
+            let scope = seed
+                .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
+                .of_group();
             let root = host.unplaced_ext();
             discard(|| host.operand_keys(&root, from, trace, scope))
         }
@@ -702,7 +623,9 @@ fn scope_keys<H: Host>(
         return Err("a scope is one path".to_string());
     };
     let seed = seed_capsa(caps, host);
-    let scope = seed.scope_at(crate::pipeline::run::group_ordinal(), peers, outer);
+    let scope = seed
+        .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
+        .of_group();
     let root = host.unplaced_ext();
     Ok(discard(|| host.operand_keys(&root, &op, trace, scope)))
 }
@@ -917,7 +840,7 @@ pub(crate) fn outline_command<H: Host>(
                 format!("{}{text}", "  ".repeat(depth))
             };
             c.topic = Some(Value::Str(line));
-            c.members = Vec::new();
+            c.members = crate::thread::Members::None;
             c
         })
         .collect()
@@ -957,7 +880,7 @@ pub(crate) fn zscore_command<H: Host>(
         .map(|(mut c, z)| {
             c.prov = effective_prov(host, &c);
             c.topic = Some(z);
-            c.members = Vec::new();
+            c.members = crate::thread::Members::None;
             c
         })
         .collect()
@@ -1218,7 +1141,7 @@ pub(crate) fn association_command<H: Host>(
         // `@| sum(…) | $.n` answers 1)
         register: shared_register(&caps),
         topic: Some(value),
-        members: Vec::new(),
+        members: crate::thread::Members::None,
         captures: Vec::new(),
         named: Vec::new(),
         ext: node.clone(),

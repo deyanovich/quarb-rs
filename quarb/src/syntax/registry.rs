@@ -720,15 +720,12 @@ pub const SPECS: &[FnSpec] = &[
     // rows of the inventory, refused through the retired table)
     context("ungroup"),
     context("window"),
-    with_check(
-        // after `|` the value form: a list's items, a record's or an
-        // indexed table's values moved, the keys and labels kept
-        FnSpec {
-            scalar: true,
-            ..context("shift")
-        },
-        Check::Command,
-    ),
+    // `shift` is a command of one value: a list's items, a record's
+    // or an indexed table's values moved, the keys and labels kept.
+    // (It was a whole-context command too, `@| shift`, retired at
+    // 0.76 and refused where it is parsed; null and a lone value are
+    // refused in its own arm.)
+    with_check(with_null(scalar("shift"), OnNull::Keep), Check::Command),
     with_check(context("zscore"), Check::Command),
     with_check(context("outline"), Check::Command),
     with_check(context("timeline"), Check::Command),

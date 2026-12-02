@@ -42,12 +42,12 @@ fn fixture(tag: &str) -> PathBuf {
     );
     w(
         "trees.model",
-        "mount main: main.json;\n\
-         mount other: other.json;\n\
-         mount schema: schema.json;\n\
-         mount catalogue: catalogue.json;\n\
-         mount data: data.csv;\n\
-         mount docs: docs/;\n\
+        "mount main=main.json;\n\
+         mount other=other.json;\n\
+         mount schema=schema.json;\n\
+         mount catalogue=catalogue.json;\n\
+         mount data=data.csv;\n\
+         mount docs=docs/;\n\
          tree https://example.org/schema.json: /schema;\n\
          tree https://docs.example.org/: /docs;\n\
          tree urn:isbn:: /catalogue;\n",
@@ -122,14 +122,14 @@ fn a_tree_is_refused_where_its_path_names_no_node_or_is_declared_twice() {
     let dir = fixture("refuse");
     std::fs::write(
         dir.join("bad.model"),
-        "mount main: main.json;\ntree https://example.org/x: /nowhere;\n",
+        "mount main=main.json;\ntree https://example.org/x: /nowhere;\n",
     )
     .unwrap();
     let (_, err) = qua(&dir, &["--model", "bad.model", "/main"]);
     assert!(err.contains("names no node"), "{err}");
     std::fs::write(
         dir.join("twice.model"),
-        "mount main: main.json;\ntree https://example.org/x: /main;\ntree https://example.org/x: /main;\n",
+        "mount main=main.json;\ntree https://example.org/x: /main;\ntree https://example.org/x: /main;\n",
     )
     .unwrap();
     let (_, err) = qua(&dir, &["--model", "twice.model", "/main"]);

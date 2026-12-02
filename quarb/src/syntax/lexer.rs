@@ -1376,7 +1376,7 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             }
             // `s/pat/repl/mods` directly after a pipe — the
             // substitution command — or at the head of a call's body,
-            // after its `(` or an argument separator (`map(s/, m$//)`,
+            // after its `(` or an operand separator (`map(s/, m$//)`,
             // `map(s/a/b/; --to=:::keys)`; 2026-11-09). `\/` escapes a
             // literal slash.
             's' if at(i + 1) == Some('/')
@@ -3066,7 +3066,7 @@ fn lex_name(chars: &[char], mut i: usize, glued: bool, tokens: &mut Vec<Token>) 
         }
         // The decimal comma: in a digit run, `,` followed
         // by a digit is the decimal point (`1,5` is 1.5),
-        // taking precedence over the argument separator —
+        // taking precedence over the operand separator —
         // which is therefore written with a space after
         // it. A second one is a thousands separator, and
         // those are spelled `_` (`1_000_000`).
@@ -3708,11 +3708,14 @@ pub(crate) fn bare_expansion(chars: &[char], i: usize) -> Option<(String, usize)
 }
 
 /// Whether a word is an accessor's, as a string and an expansion's
-/// braces take it: `THREAD`, `thread`, `ord`, `STEPS`, and a
-/// quantifier's facts with their numbers (`iter`, `steps`, `total`).
+/// braces take it: `THREAD`, `thread`, `ord`, `STEPS`, the two
+/// counts `NTHREADS` and `nthreads`, and a quantifier's facts with
+/// their numbers (`iter`, `steps`, `total`).
 pub(crate) fn is_accessor_word(w: &str) -> bool {
-    matches!(w, "THREAD" | "thread" | "ord" | "STEPS")
-        || matches!(crate::syntax::ast::WalkFact::of_name(w), Ok(Some(_)))
+    matches!(
+        w,
+        "THREAD" | "thread" | "ord" | "STEPS" | "NTHREADS" | "nthreads"
+    ) || matches!(crate::syntax::ast::WalkFact::of_name(w), Ok(Some(_)))
 }
 
 fn read_interpolated_until(
@@ -5038,7 +5041,7 @@ mod glued_operator_tests {
         );
         assert!(lex("/a | @(1; 2)").is_ok());
         // A list literal glues to a call's opener and follows an
-        // argument separator; after a name it is still a stray.
+        // operand separator; after a name it is still a stray.
         assert!(lex("/a | f(@(1))").is_ok());
         assert!(lex("/a | f(1; @(1))").is_ok());
         assert!(

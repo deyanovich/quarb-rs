@@ -500,10 +500,16 @@ fn a_mounts_format_opens_its_leaves_with_or_without_the_flag() {
         quiet(&d, &["/play.json/lines::", "shelf?format=json"]),
         "1353"
     );
-    // a file that is not written in it stays the leaf it was
-    assert_eq!(
-        quiet(&d, &["/* | [:is-leaf] | :name", "shelf?format=json"]),
-        "note.dat"
+    // a file that is not written in it stays the leaf it was, and the
+    // run says that the notation the mount declared for it did not
+    // read it (READING, the user's ruling of 2026-12-01; it was
+    // silent)
+    let (out, err) = told(&d, &["/* | [:is-leaf] | :name", "shelf?format=json"]);
+    assert_eq!(out, "note.dat");
+    assert!(
+        err.starts_with("warning READING (/note.dat): '")
+            && err.contains("shelf/note.dat' could not be read as json: "),
+        "{err}"
     );
     // an archive's members the same
     assert_eq!(quiet(&d, &["/lines.dat/* @| count", "shelf.zip"]), "0");

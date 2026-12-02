@@ -58,6 +58,14 @@ impl PrettyMode {
 #[derive(Clone, Debug)]
 pub struct SessionStore {
     pub memory: std::collections::BTreeMap<String, Value>,
+    /// The names whose value holds a node reference, each with the
+    /// arbor the reference was read from ([`next_arbor`]) and the
+    /// first such node's locator: a node belongs to its arbor, and a
+    /// reference outlives it in the memory (the user's ruling of
+    /// 2026-12-01: read under another arbor it is refused, "push it
+    /// again". It answered, quietly, whatever node bore the same
+    /// number in the arbor that stood).
+    pub nodes_of: std::collections::BTreeMap<String, (u64, String)>,
     pub pretty: PrettyMode,
     /// `pretty`'s digits after the point for the session.
     pub precision: usize,
@@ -76,6 +84,7 @@ impl Default for SessionStore {
     fn default() -> Self {
         SessionStore {
             memory: Default::default(),
+            nodes_of: Default::default(),
             pretty: PrettyMode::Off,
             precision: 6,
             diagnostics: crate::diagnostic::Severity::Warning,
@@ -85,6 +94,35 @@ impl Default for SessionStore {
 }
 
 impl SessionStore {
+    /// File `value` under `name`, the push of `| ,name`. A value that
+    /// holds a node reference is marked with the arbor it was read
+    /// from, where the host tells arbors apart.
+    pub fn file(&mut self, name: &str, value: Value, arbor: Option<u64>) {
+        match (arbor, value.first_node()) {
+            (Some(arbor), Some(node)) => {
+                self.nodes_of
+                    .insert(name.to_string(), (arbor, node.locator.to_string()));
+            }
+            _ => {
+                self.nodes_of.remove(name);
+            }
+        }
+        self.memory.insert(name.to_string(), value);
+    }
+
+    /// Why a read of `name` under `arbor` is refused, where it is:
+    /// its value holds a reference to a node of another arbor.
+    pub fn stale(&self, name: &str, arbor: Option<u64>) -> Option<String> {
+        let (taken, locator) = self.nodes_of.get(name)?;
+        (arbor? != *taken).then(|| {
+            format!(
+                "',{name}' holds a reference to a node ({locator}) of the sources as they were \
+                 read before: the session's sources were mounted or read again since, and a \
+                 node belongs to the reading it was taken from; push it again"
+            )
+        })
+    }
+
     /// The settings as the record `session` alone answers.
     pub fn settings(&self) -> Value {
         let mut fields = vec![
@@ -107,6 +145,34 @@ impl SessionStore {
     }
 }
 
+/// The names a host keeps beside the session memory (spec: Session
+/// memory, the host's names): a notebook's variables, read as
+/// `$,name`. The host is asked only where the session memory holds
+/// no value under the name, so a pushed name wins; and it is asked
+/// when the query reads the name, never before, so the value is the
+/// variable's as it stands and nothing of the host's is filed into
+/// the memory (`%,` is the session's own).
+pub trait HostNames {
+    /// The value under `name`. `None`: the host has no such name.
+    /// `Some(Err)`: it has one that is no Quarb value (a function, a
+    /// module); the sentence is the refusal's.
+    fn read(&self, name: &str) -> Option<Result<Value, String>>;
+    /// Where the names live, as the sentence of a miss says it:
+    /// `the notebook`.
+    fn place(&self) -> &str;
+}
+// (A read is asked once for every thread that reads the name: a host
+// whose read costs, a frame converted to a table, keeps what it read
+// for the run it was given to.)
+
+/// A number of its own for an arbor a host builds (a session's
+/// standing arbor, one read anew for a line, a notebook's document):
+/// what a run is given as [`RunOptions::arbor`].
+pub fn next_arbor() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A fresh, empty session memory with the opening settings.
 pub fn session_memory() -> SessionMemory {
     std::rc::Rc::new(std::cell::RefCell::new(SessionStore::default()))
@@ -122,6 +188,10 @@ pub struct RunOptions {
     /// The session memory the run reads and files into, if the host
     /// keeps one; without it a session read refuses.
     pub session: Option<SessionMemory>,
+    /// The host's own names beside the session memory
+    /// ([`HostNames`]): asked where the memory holds no value under
+    /// a name. `None`: the memory is all a session read sees.
+    pub host_names: Option<std::rc::Rc<dyn HostNames>>,
     /// The invocation instant `now()` denotes, bound by the runner
     /// before evaluation (never a clock read during it); `None` when
     /// the runner bound none, and `now()` is null.
@@ -176,6 +246,13 @@ pub struct RunOptions {
     /// their declared prefix with no mount; the standard library is
     /// the prefix-less one and is not listed.
     pub libraries: Vec<std::sync::Arc<dyn crate::pipeline::library::CommandLibrary>>,
+    /// How this host mounts an environment, the words after
+    /// "environment 'X' is not mounted; " (`{alias}` stands for the
+    /// alias the query wrote). `None`: the command line's way.
+    pub environment_pointer: Option<String>,
+    /// The arbor the run reads, by its host's number
+    /// ([`next_arbor`]); `None` where the host tells none apart.
+    pub arbor: Option<u64>,
 }
 
 impl RunOptions {
@@ -264,18 +341,23 @@ pub(crate) struct RunState {
     /// `None` where the walk was handed no ordinals, and read once
     /// when the step's predicates build their scope
     /// ([`stepping_ordinal`]).
-    pub(crate) step_ordinal: Vec<Option<usize>>,
+    pub(crate) step_ordinal: Vec<Numbered>,
     /// Beside each of them, the number of the walk taking a step
     /// inside a group's repetition (`$thread` there), `None` for a
     /// step that stands in no group of its own.
-    pub(crate) group_walk: Vec<Option<usize>>,
+    pub(crate) group_walk: Vec<Numbered>,
     /// The thread at the top of the query (`$THREAD`) for each step
     /// whose predicates are being judged, innermost last. A path read
     /// as an operand inside such a predicate walks with no scope
     /// behind it (a navigation scope is not handed on), and its own
     /// steps read the number here: it read its own first thread, 1
     /// ([`judging_top`]).
-    pub(crate) judging_top: Vec<Option<usize>>,
+    pub(crate) judging_top: Vec<Numbered>,
+    // (Each of the three holds its count beside the number,
+    // [`Numbered`]: `$NTHREADS`, `$nthreads`; the user's ruling of
+    // 2026-12-02, "always pair $NTHREADS with $THREAD". How many
+    // threads take the element, how many walks the repetition has,
+    // how many threads the judged step's top thread is one of.)
     /// The step counts of the nodes an operand's path reached, where
     /// one is being gathered ([`gather_operand_steps`]): an operand
     /// answers nodes, and its threads are made from them afterwards.
@@ -303,6 +385,9 @@ pub(crate) struct RunState {
     /// a nested pipeline ([`fresh_group`]), whose own commands
     /// reduce their own context.
     pub(crate) fold_ordinal: Option<usize>,
+    /// The number of groups of that fold, which the ordinal runs up
+    /// to ([`group_count`]): set and set aside with it.
+    pub(crate) fold_count: Option<usize>,
     /// Whether the step in progress is that last one, with no test of
     /// its own that would thin the prefix after the adapter cut it.
     pub(crate) limit_armed: bool,
@@ -376,22 +461,110 @@ pub(crate) fn group_ordinal() -> usize {
     with_run(|s| s.fold_ordinal).unwrap_or(1)
 }
 
+/// The number of groups the reducing command now running is run for,
+/// the number [`group_ordinal`] runs up to: the fold's partitions
+/// under a fold, one where the command reduces the whole context.
+/// What `$NTHREADS` reads in a reducing command (the user's ruling of
+/// 2026-12-02: the number of values `$THREAD` takes where it stands).
+pub(crate) fn group_count() -> usize {
+    with_run(|s| s.fold_count).unwrap_or(1)
+}
+
+/// A number of the stepping stacks and the count that goes with it:
+/// one entry, so that a step taken pushes once for both (a stack of
+/// its own for each count made every row's step two pushes more).
+pub(crate) type Numbered = (Option<usize>, Option<Count>);
+
+/// How many threads a number counts among, where a count is kept
+/// beside the number and is not a context's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Count {
+    /// That many.
+    Of(usize),
+    /// Not at hand: a path resumed after a pipe is walked one thread
+    /// at a time, and past its first step the threads of the walks
+    /// still to come are not counted.
+    AcrossWalks,
+    /// Not at hand: the walks of a group's repetition are numbered
+    /// as they are taken.
+    GroupWalks,
+    /// Not at hand: one thread handed out of a context to a run of
+    /// its own.
+    Handed,
+}
+
+/// A [`Count`] or none, in four bytes: what a scope holds of the two
+/// counts. A scope is handed by value to every evaluation of every
+/// operand, and it is copied in line only up to 256 bytes; the two
+/// counts as options of [`Count`] took it to 264 (a step's condition
+/// over a million rows then cost 4% more instructions).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KeptCount(u32);
+
+impl KeptCount {
+    /// No count kept: the context's own, its snapshot's to say.
+    pub(crate) const NONE: KeptCount = KeptCount(0);
+
+    pub(crate) fn of(count: Option<Count>) -> KeptCount {
+        KeptCount(match count {
+            None => 0,
+            Some(Count::AcrossWalks) => 1,
+            Some(Count::GroupWalks) => 2,
+            Some(Count::Handed) => 3,
+            // (a context of four thousand million threads is held
+            // by no machine: the count is never cut here)
+            Some(Count::Of(n)) => u32::try_from(n)
+                .ok()
+                .and_then(|n| n.checked_add(4))
+                .unwrap_or(u32::MAX),
+        })
+    }
+
+    pub(crate) fn get(self) -> Option<Count> {
+        match self.0 {
+            0 => None,
+            1 => Some(Count::AcrossWalks),
+            2 => Some(Count::GroupWalks),
+            3 => Some(Count::Handed),
+            n => Some(Count::Of((n - 4) as usize)),
+        }
+    }
+}
+
+impl Count {
+    /// The count of a context whose command was handed `len` threads,
+    /// as a snapshot of them answers it (`Peers::counted`): their own
+    /// number, under a map pipe the holder's context, and none for
+    /// one thread handed out of a context.
+    pub(crate) fn of_context(len: usize) -> Count {
+        let counted = if items_of().is_some() {
+            items_among()
+        } else if handed_one() {
+            None
+        } else {
+            Some(len)
+        };
+        counted.map_or(Count::Handed, Count::Of)
+    }
+}
+
 /// A nested pipeline's own ground: the enclosing fold's ordinal is
 /// set aside until the guard drops, so a reducing command inside
 /// the nested pipeline stands for its own one group.
-pub(crate) struct FreshGroup(Option<usize>, Option<usize>);
+pub(crate) struct FreshGroup(Option<usize>, Option<usize>, Option<usize>);
 
 pub(crate) fn fresh_group() -> FreshGroup {
-    FreshGroup(
-        with_run(|s| s.fold_ordinal.take()),
-        ITEMS_OF.with(|c| c.take()),
-    )
+    let (ordinal, count) = with_run(|s| (s.fold_ordinal.take(), s.fold_count.take()));
+    FreshGroup(ordinal, ITEMS_OF.with(|c| c.take()), count)
 }
 
 impl Drop for FreshGroup {
     fn drop(&mut self) {
-        let before = self.0;
-        with_run(|s| s.fold_ordinal = before);
+        let (before, count) = (self.0, self.2);
+        with_run(|s| {
+            s.fold_ordinal = before;
+            s.fold_count = count;
+        });
         let items = self.1;
         ITEMS_OF.with(|c| c.set(items));
     }
@@ -442,6 +615,45 @@ thread_local! {
     /// begins: a run nested inside (a subcontext) is handed none and
     /// numbers its own threads from one.
     static HANDED_BASE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Whether the run of commands in progress was handed ONE thread
+    /// of a context (a held quarq applied thread by thread, a command
+    /// a thread computes): the threads it holds are not the context
+    /// that thread is numbered in, so a count of the context
+    /// (`$NTHREADS`) cannot be read off them. Set with the base, by
+    /// [`own_numbers`]; a run nested inside is handed none.
+    static HANDED_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many threads the context holds whose thread's items a map
+    /// pipe's command is handed: what `$NTHREADS` and `$nthreads`
+    /// count under `$|`, where `$THREAD` stays the holder's. `None`
+    /// where the map pipe itself runs on one handed thread. Read
+    /// under [`items_of`] alone, and written with it.
+    static ITEMS_AMONG: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the run of commands in progress holds one thread handed
+/// out of a context ([`hand_ordinal_base`]).
+pub(crate) fn handed_one() -> bool {
+    HANDED_ONE.with(|c| c.get())
+}
+
+/// The count of the context whose thread holds the items a map
+/// pipe's command is visiting; meaningful under [`items_of`].
+pub(crate) fn items_among() -> Option<usize> {
+    ITEMS_AMONG.with(|c| c.get())
+}
+
+/// [`items_among`] over the span of a guard.
+pub(crate) struct ItemsAmong(Option<usize>);
+
+pub(crate) fn items_among_of(count: Option<usize>) -> ItemsAmong {
+    ItemsAmong(ITEMS_AMONG.with(|c| c.replace(count)))
+}
+
+impl Drop for ItemsAmong {
+    fn drop(&mut self) {
+        let before = self.0;
+        ITEMS_AMONG.with(|c| c.set(before));
+    }
 }
 
 /// The number of threads that stand before this run's first.
@@ -457,17 +669,22 @@ pub(crate) fn hand_ordinal_base(before: usize) {
 
 /// A run of commands numbers its threads from the base it was
 /// handed, or from one, until the guard drops.
-pub(crate) struct OwnNumbers(usize);
+pub(crate) struct OwnNumbers(usize, bool);
 
 pub(crate) fn own_numbers() -> OwnNumbers {
-    let handed = HANDED_BASE.with(|c| c.take()).unwrap_or(0);
-    OwnNumbers(ORDINAL_BASE.with(|c| c.replace(handed)))
+    let handed = HANDED_BASE.with(|c| c.take());
+    OwnNumbers(
+        ORDINAL_BASE.with(|c| c.replace(handed.unwrap_or(0))),
+        HANDED_ONE.with(|c| c.replace(handed.is_some())),
+    )
 }
 
 impl Drop for OwnNumbers {
     fn drop(&mut self) {
         let before = self.0;
         ORDINAL_BASE.with(|c| c.set(before));
+        let one = self.1;
+        HANDED_ONE.with(|c| c.set(one));
     }
 }
 
@@ -782,12 +999,17 @@ impl SteppingBase {
 
     /// A thread taking a step: its count with the step, and its
     /// ordinal among the threads taking it (`None` where the walk
-    /// was handed none), for the step's own predicates.
-    pub(crate) fn taking(steps: Option<usize>, ordinal: Option<usize>) -> SteppingBase {
+    /// was handed none) with their number, for the step's own
+    /// predicates.
+    pub(crate) fn taking(
+        steps: Option<usize>,
+        ordinal: Option<usize>,
+        among: Option<Count>,
+    ) -> SteppingBase {
         with_run(|s| {
             s.steps_base.push(steps);
-            s.step_ordinal.push(ordinal);
-            s.group_walk.push(None);
+            s.step_ordinal.push((ordinal, among));
+            s.group_walk.push((None, None));
         });
         SteppingBase { ordinal: true }
     }
@@ -810,7 +1032,7 @@ impl Drop for SteppingBase {
 /// step's own predicates and a group's guard: `None` outside a walk
 /// that numbers its threads.
 pub(crate) fn stepping_ordinal() -> Option<usize> {
-    with_run(|s| s.step_ordinal.last().copied().flatten())
+    with_run(|s| s.step_ordinal.last().and_then(|n| n.0))
 }
 
 /// The thread taking the step in progress, and the walk taking it
@@ -820,8 +1042,8 @@ pub(crate) fn stepping_ordinal() -> Option<usize> {
 pub(crate) fn stepping() -> (Option<usize>, Option<usize>) {
     with_run(|s| {
         (
-            s.step_ordinal.last().copied().flatten(),
-            s.group_walk.last().copied().flatten(),
+            s.step_ordinal.last().and_then(|n| n.0),
+            s.group_walk.last().and_then(|n| n.0),
         )
     })
 }
@@ -831,7 +1053,12 @@ pub(crate) fn stepping() -> (Option<usize>, Option<usize>) {
 pub(crate) struct GroupWalk;
 
 pub(crate) fn walking_as(number: Option<usize>) -> GroupWalk {
-    with_run(|s| s.group_walk.push(number));
+    with_run(|s| {
+        // the walks of a repetition are numbered as they are taken:
+        // their count is not at hand when a walk's condition asks
+        s.group_walk
+            .push((number, number.map(|_| Count::GroupWalks)));
+    });
     GroupWalk
 }
 
@@ -841,6 +1068,60 @@ impl Drop for GroupWalk {
             s.group_walk.pop();
         });
     }
+}
+
+/// The counts that go with the numbers of [`stepping`] and of the
+/// top thread a step's predicates read, for the scope those
+/// predicates are judged in: the first is `$NTHREADS`'s where the
+/// scope stands under no other (`under` false: under a scope the top
+/// thread is that scope's, and so is its count), the second
+/// `$nthreads`'s.
+pub(crate) fn stepping_counts(under: bool) -> (Option<Count>, Option<Count>) {
+    let at = stepping_now(under);
+    (at.thread_count, at.group_count)
+}
+
+/// What the predicates of the step in progress read of the thread
+/// taking it, in one read of the run's state: a step's predicates
+/// are judged for every node of every row, and each read of the
+/// state is a borrow of its own.
+#[derive(Clone, Copy)]
+pub(crate) struct SteppingNow {
+    /// [`stepping`]'s two numbers.
+    pub(crate) taking: Option<usize>,
+    pub(crate) walking: Option<usize>,
+    /// [`judging_top`].
+    pub(crate) judging_top: Option<usize>,
+    /// [`stepping_counts`]'s two counts.
+    pub(crate) thread_count: Option<Count>,
+    pub(crate) group_count: Option<Count>,
+}
+
+pub(crate) fn stepping_now(under: bool) -> SteppingNow {
+    with_run(|s| {
+        let (taking, taking_count) = s.step_ordinal.last().copied().unwrap_or_default();
+        let (walking, walk_count) = s.group_walk.last().copied().unwrap_or_default();
+        let (judging_top, judging_count) = s.judging_top.last().copied().unwrap_or_default();
+        let thread_count = if under {
+            None
+        } else if judging_top.is_some() {
+            judging_count
+        } else {
+            taking_count
+        };
+        let group_count = if walking.is_some() {
+            walk_count
+        } else {
+            taking_count
+        };
+        SteppingNow {
+            taking,
+            walking,
+            judging_top,
+            thread_count,
+            group_count,
+        }
+    })
 }
 
 /// The stepping thread's ordinal over the span of a guard, with no
@@ -853,14 +1134,14 @@ pub(crate) struct SteppingOrdinal {
     hides: bool,
 }
 
-pub(crate) fn stepping_as(ordinal: Option<usize>) -> SteppingOrdinal {
+pub(crate) fn stepping_as(ordinal: Option<usize>, among: Option<Count>) -> SteppingOrdinal {
     // where a test stands on no thread, none is at the top either
     let hides = ordinal.is_none();
     with_run(|s| {
-        s.step_ordinal.push(ordinal);
-        s.group_walk.push(None);
+        s.step_ordinal.push((ordinal, among));
+        s.group_walk.push((None, None));
         if hides {
-            s.judging_top.push(None);
+            s.judging_top.push((None, None));
         }
     });
     SteppingOrdinal { hides }
@@ -883,14 +1164,16 @@ impl Drop for SteppingOrdinal {
 /// are being judged, where one is: what a walk with no scope behind
 /// it reads as `$THREAD`.
 pub(crate) fn judging_top() -> Option<usize> {
-    with_run(|s| s.judging_top.last().copied().flatten())
+    with_run(|s| s.judging_top.last().and_then(|n| n.0))
 }
 
 /// [`judging_top`] over the span of a guard.
 pub(crate) struct JudgingFor;
 
-pub(crate) fn judging_for(top: Option<usize>) -> JudgingFor {
-    with_run(|s| s.judging_top.push(top));
+pub(crate) fn judging_for(top: Option<usize>, among: Option<Count>) -> JudgingFor {
+    with_run(|s| {
+        s.judging_top.push((top, among));
+    });
     JudgingFor
 }
 
@@ -1254,7 +1537,7 @@ pub(crate) fn take_refs() -> Vec<String> {
 /// host did not mount.
 pub(crate) fn gate(query: &Query, run: &RunOptions) -> crate::Result<()> {
     if uses_shell_query(query) && !run.shell_allowed() {
-        return Err(crate::QuarbError::unsupported(
+        return Err(crate::QuarbError::refused(
             "the sh(cmd) command is retired: mount the shell, sh=shell:, and write sh:tr(a-z; A-Z)",
         ));
     }
@@ -1269,14 +1552,14 @@ pub(crate) fn gate(query: &Query, run: &RunOptions) -> crate::Result<()> {
         if let Some(lib) = run.library(prefix) {
             if !checked.iter().any(|p| p == prefix) {
                 lib.available().map_err(|why| {
-                    crate::QuarbError::unsupported(format!(
+                    crate::QuarbError::refused(format!(
                         "library '{prefix}' is not usable here: {why}"
                     ))
                 })?;
                 checked.push(prefix.to_string());
             }
             crate::pipeline::library::check(lib, name, &call, agg)
-                .map_err(crate::QuarbError::unsupported)?;
+                .map_err(crate::QuarbError::refused)?;
         } else if let Some(env) = run.environment(prefix) {
             // a mounted directory of programs has the program before
             // anything runs, as the alias is mounted before anything
@@ -1286,9 +1569,17 @@ pub(crate) fn gate(query: &Query, run: &RunOptions) -> crate::Result<()> {
             // Not a linked library either: the same refusal names
             // the mount, which is the opt-in a user can grant; a
             // library's absence is the build's.
-            return Err(crate::QuarbError::unsupported(format!(
-                "environment '{prefix}' is not mounted; mount it from the command line \
-                 ('{prefix}=exec:DIR', '{prefix}=shell:')"
+            // How one is mounted is the host's to say: the command
+            // line's way where the host gives none (a notebook has
+            // its own, a browser's session has no environment).
+            let how = match &run.environment_pointer {
+                Some(how) => how.replace("{alias}", prefix),
+                None => format!(
+                    "mount it from the command line ('{prefix}=exec:DIR', '{prefix}=shell:')"
+                ),
+            };
+            return Err(crate::QuarbError::refused(format!(
+                "environment '{prefix}' is not mounted; {how}"
             )));
         }
     }

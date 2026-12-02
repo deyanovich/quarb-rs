@@ -390,6 +390,8 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         | Operand::NamedCaptures
         | Operand::ThreadOrdinal
         | Operand::GroupOrdinal
+        | Operand::ThreadCount
+        | Operand::GroupCount
         | Operand::LocalOrdinal
         | Operand::WalkFact { .. }
         | Operand::StepsTaken

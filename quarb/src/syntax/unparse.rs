@@ -644,7 +644,7 @@ fn trait_lit(lit: &str) -> String {
 }
 
 /// A name, quoted when it does not lex as a bare name.
-fn name_text(n: &str) -> String {
+pub(crate) fn name_text(n: &str) -> String {
     // a name expansion prints as written (design paper: the
     // quasiquote)
     if let Some((_, t)) = crate::syntax::ast::name_hole(n) {
@@ -653,7 +653,14 @@ fn name_text(n: &str) -> String {
     let bare = !n.is_empty()
         && n.chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+' | '·'))
-        && !n.starts_with('.');
+        && !n.starts_with('.')
+        // The characters allow more than a bare step spells:
+        // `/"a--b"/x` was written back as `/a--b/x`, which reads as
+        // an edge; `/"5_km"/x` as `/5_km/x`, which reads as one step
+        // named "5_km/x"; `/"_"/x` as `/_/x`, which does not parse.
+        // A name of letters and digits alone is spelled bare; any
+        // other is asked of the parser.
+        && (n.chars().all(char::is_alphanumeric) || crate::bare_step_spells(n));
     if bare {
         n.to_string()
     } else {
@@ -1400,6 +1407,8 @@ fn operand_in(o: &Operand) -> String {
         ),
         Operand::ThreadOrdinal => "$THREAD".to_string(),
         Operand::GroupOrdinal => "$thread".to_string(),
+        Operand::ThreadCount => "$NTHREADS".to_string(),
+        Operand::GroupCount => "$nthreads".to_string(),
         Operand::LocalOrdinal => "$ord".to_string(),
         Operand::WalkFact { fact, level } => fact.spelling(*level),
         Operand::StepsTaken => "$STEPS".to_string(),
@@ -1441,6 +1450,8 @@ fn operand_in(o: &Operand) -> String {
                     Operand::Param(_)
                     | Operand::ThreadOrdinal
                     | Operand::GroupOrdinal
+                    | Operand::ThreadCount
+                    | Operand::GroupCount
                     | Operand::LocalOrdinal
                     | Operand::StepsTaken
                     | Operand::WalkFact { .. } => written.starts_with('$'),

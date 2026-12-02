@@ -20,7 +20,7 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::write(
         dir.join("lib.model"),
         format!(
-            "(!! the model's header )\nmount t: {}; (!! the rows )\n",
+            "(!! the model's header )\nmount t={}; (!! the rows )\n",
             dir.join("rows.csv").display()
         ),
     )
@@ -95,7 +95,7 @@ fn a_comment_stands_in_a_definitions_file_and_a_model_file() {
     let d = fixture("files");
     assert_eq!(ok(&d, &["--defs", "lib.quarb", "= &three"]), "3");
     assert_eq!(ok(&d, &["--model", "lib.model", "/t/row @| count"]), "2");
-    std::fs::write(d.join("bad.model"), "mount t: rows.csv; (!! open (x \n").unwrap();
+    std::fs::write(d.join("bad.model"), "mount t=rows.csv; (!! open (x \n").unwrap();
     let (success, _, err) = qua(&d, &["--model", "bad.model", "/t/row @| count"]);
     assert!(!success);
     assert!(err.contains("unterminated comment"), "{err}");

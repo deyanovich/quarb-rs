@@ -170,11 +170,15 @@ pub(crate) struct Thread<X: Attachment> {
     pub(crate) topic: Option<Value>,
     /// Where the topic's value was read (per field for a record).
     pub(crate) prov: Prov,
-    /// A group's member threads. Nothing fills it since `@| window`
-    /// was retired in 0.75 (`@| group` on 2026-11-04): it is empty
-    /// everywhere, and what reads it leaves with the cleanup queued
-    /// for 0.76.
-    pub(crate) members: Vec<Thread<X>>,
+    /// The group's member threads, where the thread stands for a
+    /// group ([`Members`]). No thread of the pipeline does since
+    /// `@| window` was retired in 0.75 (`@| group` on 2026-11-04).
+    /// One place still gives a thread members: the seed of a body
+    /// fed its context as a whole, where the body's first command
+    /// reads each member (`sum(--of=::n)`, a keyed command, an
+    /// association; `eval_operand`'s arm on `reads_each_member`).
+    /// The commands of the body read them and drop them.
+    pub(crate) members: Members<X>,
     /// The groups of the last successful pattern match in a filter
     /// command (`$1` … `$9`); empty until one matches.
     pub(crate) captures: Vec<String>,
@@ -182,6 +186,40 @@ pub(crate) struct Thread<X: Attachment> {
     pub(crate) named: Vec<(String, String)>,
     /// The layer above's state for this thread.
     pub(crate) ext: X,
+}
+
+/// The member threads of a group, on the thread that stands for it.
+/// Read through [`Thread::members_in`] and its kin, which take the
+/// scope the thread's command is read in.
+#[derive(Clone)]
+pub(crate) enum Members<X: Attachment> {
+    /// A thread that stands for itself.
+    None,
+    /// The thread's own members, in hand: a keyed command's, in the
+    /// order it left them.
+    Own(Vec<Thread<X>>),
+    /// The members of the scope the thread's body is read in
+    /// (`Scope::members`), read in place. The seed of a body fed its
+    /// context as a whole held a copy of every thread of its group
+    /// for its first command to read each of: a reducer under
+    /// `--of=` reads them where they stand, and the copy is made
+    /// only for a command that keeps or reorders them
+    /// ([`Thread::take_members`]). (`@|{.::k} %($.k; n =
+    /// sum(--of=::x))`, the count by group the pages teach, cost an
+    /// eighth more instructions than the reducer written after the
+    /// fold, the copy being most of it: lang's timing on 0.75.0.)
+    OfScope,
+}
+
+impl<X: Attachment> Members<X> {
+    /// Members in hand, or none where the list is empty.
+    pub(crate) fn own(members: Vec<Thread<X>>) -> Members<X> {
+        if members.is_empty() {
+            Members::None
+        } else {
+            Members::Own(members)
+        }
+    }
 }
 
 impl<X: Attachment> Thread<X> {
@@ -197,7 +235,7 @@ impl<X: Attachment> Thread<X> {
             register,
             topic,
             prov,
-            members: Vec::new(),
+            members: Members::None,
             captures: Vec::new(),
             named: Vec::new(),
             ext,
@@ -210,7 +248,7 @@ impl<X: Attachment> Thread<X> {
             register: Vec::new(),
             topic,
             prov: Prov::default(),
-            members: Vec::new(),
+            members: Members::None,
             captures: Vec::new(),
             named: Vec::new(),
             ext,
@@ -229,7 +267,7 @@ impl<X: Attachment + Clone> Thread<X> {
             register: self.register.clone(),
             topic,
             prov,
-            members: Vec::new(),
+            members: Members::None,
             captures: self.captures.clone(),
             named: self.named.clone(),
             ext: self.ext.clone(),

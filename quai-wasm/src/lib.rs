@@ -43,6 +43,88 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// The notation a format word names on the page: those of every
+/// host's `?format=` option, and the ones the page's session reads
+/// besides (a treebank, kaiv and daiv, TeX, a SQLite file fetched
+/// with no name that says so).
+fn page_format(word: &str) -> Option<&'static str> {
+    quarb::format_word(word).or(match word {
+        "conllu" => Some("conllu"),
+        "kaiv" => Some("kaiv"),
+        "daiv" => Some("daiv"),
+        "tex" | "latex" => Some("tex"),
+        "sqlite" | "db" => Some("sqlite"),
+        _ => None,
+    })
+}
+
+/// A notebook's model cell as the engine reads it, for the page that
+/// fetches what the cell mounts: a JSON object `{"error", "mounts",
+/// "rest"}`. `mounts` holds one object for each mount string of the
+/// cell's `mount` statements, in order: `"name"` (the name written,
+/// null where the string has none), `"default"` (the name a source
+/// with none takes beside others, its file's; null where the target
+/// gives none), `"target"` (the readings, the target and its options
+/// as written) and `"reread"` (true for `NAME=?options`, which
+/// fetches nothing: the session reads a mounted source again when
+/// the cell is replayed). `rest` is the cell's other statements,
+/// each closed with `;`, a line each: the model the page hands over
+/// with the sources. `error` is the engine's own sentence where the
+/// cell does not read (the colon statement of 0.75 among them, with
+/// the line that replaces it), and null otherwise.
+///
+/// The page read the cell by a pattern of its own (`mount NAME:
+/// TARGET;`, one source a statement, split at every `;`): a second
+/// reader of the mount statement, which the one reader of mount
+/// strings retired.
+#[wasm_bindgen(js_name = modelCell)]
+pub fn model_cell(text: &str) -> String {
+    model_cell_read(text).to_string()
+}
+
+fn model_cell_read(text: &str) -> serde_json::Value {
+    let refused = |why: String| json!({"error": why, "mounts": [], "rest": ""});
+    // the cell reads as a model's text, or the parser says why not
+    if let Err(e) = quarb_model::parse_model(text) {
+        return refused(e.to_string());
+    }
+    let statements = match quarb_model::model_statements(text) {
+        Ok(statements) => statements,
+        Err(e) => return refused(e.to_string()),
+    };
+    let mut mounts = Vec::new();
+    let mut rest = Vec::new();
+    for stmt in statements {
+        let strings = stmt
+            .strip_prefix("mount")
+            .filter(|after| after.starts_with(char::is_whitespace))
+            .map(quarb::split_mount_strings);
+        let Some(strings) = strings else {
+            rest.push(format!("{stmt};"));
+            continue;
+        };
+        for string in strings {
+            // the page opens no source of a scheme of its own: before
+            // a colon stands a reading, and a format is the target's
+            // option, `?format=csv` (the user's ruling of 2026-12-02:
+            // the page took a format word there through 0.75, and
+            // no other host did)
+            let read = match quarb::read_mount_string_with(string, &|_| false, &page_format) {
+                Ok(read) => read,
+                Err(e) => return refused(e.to_string()),
+            };
+            let reread = read.target.starts_with('?');
+            mounts.push(json!({
+                "name": read.name,
+                "default": if reread { None } else { default_name(&read.target) },
+                "target": read.target,
+                "reread": reread,
+            }));
+        }
+    }
+    json!({"error": null, "mounts": mounts, "rest": rest.join("\n")})
+}
+
 /// Convert a JS `Date.now()` millisecond value to the engine's
 /// `(seconds, nanos)` invocation instant.
 fn now_parts(now_millis: f64) -> (i64, u32) {
@@ -91,7 +173,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 
 /// A source as the page handed it over, kept by the session: the
 /// page fetched the bytes and the engine cannot, so a
-/// `mount NAME: ?options` line re-reads from here.
+/// `mount NAME=?options` line re-reads from here.
 #[derive(Clone)]
 struct Kept {
     name: String,
@@ -167,7 +249,7 @@ fn parse_sources(sources_json: &str) -> Result<Vec<Kept>, String> {
 /// options, the composing layer). A single source mounts path-bare
 /// at the root, as one source on the command line does; several
 /// mount as named children — and so does a single source carrying
-/// `named`, the way a model cell's `mount NAME: TARGET;` always
+/// `named`, the way a model cell's `mount NAME=TARGET;` always
 /// names its root (spec: .quai).
 fn build(
     sources: &[Kept],
@@ -229,7 +311,13 @@ fn executor_of(
     model: Option<&str>,
     now_millis: f64,
 ) -> Result<LocalExecutor, String> {
-    let (doc, roots) = build(sources)?;
+    // a session whose last mount was taken away has no source, as a
+    // calculator's: a bare root
+    let (doc, roots) = if sources.is_empty() {
+        (Doc::bare(), Default::default())
+    } else {
+        build(sources)?
+    };
     let model = match model {
         Some(text) => {
             Some(quarb_model::parse_model(text).map_err(|e| format!("parsing model: {e}"))?)
@@ -242,7 +330,7 @@ fn executor_of(
 }
 
 /// The statements of a line or a cell that re-read mounted sources
-/// under options: `mount NAME: ?options` (the name left out where
+/// under options: `mount NAME=?options` (the name left out where
 /// one source is mounted), one or several, a `;` after each or
 /// none. On a line every statement must be one: `None` where the
 /// text is anything else. In a notebook's model cell (`in_file`)
@@ -255,21 +343,109 @@ fn remount_statements(text: &str, in_file: bool) -> Option<Vec<(String, String)>
         if stmt.is_empty() {
             continue;
         }
-        let re_read = stmt
+        // the mount strings of 0.76: `mount NAME=?options`, `mount
+        // ?options` for the one source, several in a statement
+        let re_read: Option<Vec<(String, String)>> = stmt
             .strip_prefix("mount")
-            .filter(|rest| rest.starts_with(|c: char| c.is_whitespace() || c == ':'))
-            .and_then(|rest| rest.split_once(':'))
-            .and_then(|(name, target)| {
-                let options = target.trim().strip_prefix('?')?;
-                Some((name.trim().to_string(), options.to_string()))
+            .filter(|rest| rest.starts_with(char::is_whitespace))
+            .map(quarb::split_mount_strings)
+            .filter(|strings| !strings.is_empty())
+            .and_then(|strings| {
+                strings
+                    .iter()
+                    .map(|string| {
+                        let read = quarb::read_mount_string(string, &|_| true).ok()?;
+                        let options = read.target.strip_prefix('?')?;
+                        Some((read.name.unwrap_or_default(), options.to_string()))
+                    })
+                    .collect()
             });
         match re_read {
-            Some(pair) => out.push(pair),
+            Some(pairs) => out.extend(pairs),
             None if in_file => continue,
             None => return None,
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// A kept source as the session's mounting rules see it
+/// ([`quarb_session::mounting`]): its name where it has one (a source
+/// alone that did not ask for its name is the apex mount), and what
+/// tells it from another, the URL it came from or its name.
+fn standing_of(sources: &[Kept]) -> Vec<quarb_session::mounting::Standing> {
+    let named = sources.len() > 1 || sources.iter().any(|s| s.named);
+    sources
+        .iter()
+        .map(|s| quarb_session::mounting::Standing {
+            name: named.then(|| s.name.clone()),
+            target: s.url.clone().unwrap_or_else(|| s.name.clone()),
+        })
+        .collect()
+}
+
+/// A mount string's target as the page fetches it, and the mount
+/// options it carries. Of a URL the pairs after its LAST `?` are the
+/// mount's (ruling 2026-11-14): a URL's own query stands before a
+/// second one, `…/api?page=2?format=json`, and `…/api?page=2?` is a
+/// URL with a query and a mount with no option. It is the rule the
+/// page's notebooks have had; the session's own line took a URL
+/// whole with no options, so the same string read two ways on one
+/// page. Of any other target the options open at the first `?`.
+fn fetch_and_options(target: &str) -> (std::borrow::Cow<'_, str>, &str) {
+    use std::borrow::Cow;
+    if target.contains("://") {
+        // (a fragment is the URL's: no option stands in it, and it
+        // stays on the URL)
+        let (body, fragment) = match target.find('#') {
+            Some(at) => (&target[..at], &target[at..]),
+            None => (target, ""),
+        };
+        match body.rfind('?') {
+            Some(at) if fragment.is_empty() => (Cow::Borrowed(&body[..at]), &body[at + 1..]),
+            Some(at) => (
+                Cow::Owned(format!("{}{fragment}", &body[..at])),
+                &body[at + 1..],
+            ),
+            None => (Cow::Borrowed(target), ""),
+        }
+    } else {
+        let (path, options) = quarb::target_and_options(target);
+        (Cow::Borrowed(path), options.unwrap_or_default())
+    }
+}
+
+/// The name a target with none takes beside other sources: the stem
+/// of its last path segment.
+fn default_name(target: &str) -> Option<String> {
+    // the readings in front are no part of the file's name (`mount
+    // text:oncall.txt` beside another source is `/oncall`; the word
+    // was taken into the stem, which no step spells, and the mount
+    // was refused for want of a name)
+    let mut target = target;
+    while let Some((word, rest)) = target.split_once(':') {
+        if rest.starts_with("//") || !quarb::source::READINGS.contains(&word) {
+            break;
+        }
+        target = rest;
+    }
+    let (path, _) = fetch_and_options(target);
+    let path = path.split(['?', '#']).next().unwrap_or(&path);
+    let last = path.trim_end_matches('/').rsplit('/').next()?;
+    let stem = last.rsplit_once('.').map_or(last, |(stem, _)| stem);
+    (!stem.is_empty() && quarb::bare_step_spells(stem)).then(|| stem.to_string())
+}
+
+/// Where the session's sources stand, as a mount line's note says it.
+fn mounted_line(sources: &[Kept]) -> String {
+    match sources {
+        [one] if !one.named => "/ (an apex mount: the one source is the root)".to_string(),
+        many => many
+            .iter()
+            .map(|s| format!("/{}", s.name))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
 }
 
 /// The web level over pages in memory, riding the session's Boxed
@@ -448,7 +624,7 @@ fn envelope_full(
 pub struct QuaiSession {
     session: Session,
     /// What the session is mounted from, for a re-read under
-    /// options (`mount NAME: ?options`).
+    /// options (`mount NAME=?options`).
     sources: Vec<Kept>,
     /// The model the page handed over with the sources.
     model: Option<String>,
@@ -471,11 +647,253 @@ impl QuaiSession {
         })
     }
 
-    /// `mount NAME: ?options` (spec: .quai, the mount line; ruling
+    /// The mount strings of a mount line that brings sources, read by
+    /// the model's parser, or the sentence that refuses the line: one
+    /// that does not read (the colon statement of 0.75, in the
+    /// parser's words, with the line that replaces it), one that
+    /// mixes re-reads with new sources, an environment.
+    fn brought_by(&self, text: &str) -> Result<Vec<quarb::MountString>, String> {
+        let model = quarb_model::parse_model(text).map_err(|e| e.to_string())?;
+        let mut incoming = Vec::new();
+        for m in &model.mounts {
+            if m.target.starts_with('?') {
+                return Err(
+                    "a mount line either reads mounted sources again ('mount NAME=?options') \
+                     or brings sources ('mount NAME=TARGET'): write the two on lines of their own"
+                        .into(),
+                );
+            }
+            if quarb::Environment::is_environment_target(&m.target) {
+                return Err(format!(
+                    "mount '{}' names an environment ({}); a browser's session mounts sources, \
+                     and an environment is mounted from a command line",
+                    m.name, m.target
+                ));
+            }
+            incoming.push(quarb::MountString {
+                name: (!m.name.is_empty()).then(|| m.name.clone()),
+                target: m.target.clone(),
+            });
+        }
+        if incoming.is_empty() {
+            return Err(
+                "a mount line brings sources, 'mount NAME=TARGET', or reads mounted ones again \
+                 under options, 'mount NAME=?null=NA&decimal=comma'"
+                    .into(),
+            );
+        }
+        Ok(incoming)
+    }
+
+    /// What the session's rules make of a line's mount strings over
+    /// the sources that stand ([`quarb_session::mounting`]: a mount
+    /// over an apex mount drops it, named mounts add up, a standing
+    /// name is replaced).
+    fn ruled(
+        &self,
+        incoming: &[quarb::MountString],
+    ) -> Result<quarb_session::mounting::Mounting, String> {
+        let host = quarb_session::mounting::Host {
+            default_name: &default_name,
+            under_options: &quarb_session::mounting::under_options,
+        };
+        quarb_session::mounting::mount_into(&standing_of(&self.sources), incoming, &host)
+    }
+
+    /// The reply to a mount line that brings sources, `mount
+    /// NAME=TARGET` (the user's rulings of 2026-12-01: the statement
+    /// is a session's line). The session cannot fetch, so it asks the
+    /// page: the envelope's `"fetch"` lists what to fetch, each
+    /// `{"name", "target", "options"}` in the order written (`name`
+    /// the one the source will stand under, null for an apex mount),
+    /// and the page then calls [`addSources`](Self::add_sources) with
+    /// what it got, in that order, and this line. Nothing is
+    /// committed yet. The envelope's `"error"` still says that a new
+    /// source is the page's to add: a page that knows `"fetch"` acts
+    /// on it and shows no error, and one that does not shows a
+    /// sentence that is true of it. What can be refused before the
+    /// fetch is.
+    fn mount_asked(&self, text: &str) -> String {
+        let refused = |why: String| envelope("", vec![], None, Some(why));
+        let incoming = match self.brought_by(text) {
+            Ok(incoming) => incoming,
+            Err(why) => return refused(why),
+        };
+        let mounting = match self.ruled(&incoming) {
+            Ok(mounting) => mounting,
+            Err(why) => return refused(why),
+        };
+        let fetch: Vec<serde_json::Value> = incoming
+            .iter()
+            .enumerate()
+            .map(|(nth, m)| {
+                let name = mounting
+                    .origin
+                    .iter()
+                    .position(|o| *o == quarb_session::mounting::Origin::Brought(nth))
+                    .and_then(|at| mounting.sources[at].name.clone());
+                let (target, options) = fetch_and_options(&m.target);
+                json!({"name": name, "target": target, "options": options})
+            })
+            .collect();
+        json!({
+            "label": "",
+            "lines": Vec::<String>::new(),
+            "html": null,
+            "note": null,
+            "diagnostics": Vec::<serde_json::Value>::new(),
+            "error": "a mount line reads a mounted source again under options, \
+                      'mount NAME=?null=NA&decimal=comma'; a new source is the page's to add",
+            "refs": Vec::<String>::new(),
+            "fetch": fetch,
+        })
+        .to_string()
+    }
+
+    /// The reply to `remount` (the user's ruling of 2026-12-01: every
+    /// source read again, "re-reading the file from disk for example,
+    /// or reloading the page"). The session cannot fetch: where a
+    /// source came from a URL it asks the page, as a mount line does
+    /// (`"fetch"`, each `{"name", "target", "options"}`, and
+    /// `"remount": true`), and the page hands what it got to
+    /// [`addSources`](Self::add_sources) with the line `remount`.
+    /// Where no source has a URL the session reads again what it
+    /// holds and says so.
+    fn remount_asked(&mut self, line: &str) -> String {
+        let fetch: Vec<serde_json::Value> = self
+            .sources
+            .iter()
+            .filter_map(|s| {
+                let url = s.url.as_ref()?;
+                Some(json!({"name": s.name, "target": url, "options": s.options}))
+            })
+            .collect();
+        if fetch.is_empty() {
+            return self.remounted(Vec::new(), line);
+        }
+        json!({
+            "label": "",
+            "lines": Vec::<String>::new(),
+            "html": null,
+            "note": null,
+            "diagnostics": Vec::<serde_json::Value>::new(),
+            "error": "remount reads every source again, and the page fetches them: this page \
+                      does not",
+            "refs": Vec::<String>::new(),
+            "fetch": fetch,
+            "remount": true,
+        })
+        .to_string()
+    }
+
+    /// `remount` with what the page fetched again, each in place of
+    /// the source of its name; a source that was not fetched is read
+    /// again from what the session holds.
+    fn remounted(&mut self, fetched: Vec<Kept>, line: &str) -> String {
+        let refused = |why: String| envelope("", vec![], None, Some(why));
+        let mut sources = self.sources.clone();
+        for new in fetched {
+            let Some(old) = sources.iter_mut().find(|s| s.name == new.name) else {
+                return refused(format!(
+                    "no source is mounted as '{}'; the sources: {}",
+                    new.name,
+                    self.sources
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            };
+            old.format = new.format;
+            old.text = new.text;
+            old.bytes = new.bytes;
+            if !new.files.is_empty() {
+                old.files = new.files;
+            }
+        }
+        self.stand(
+            sources,
+            line,
+            |stands| format!("remounted: {}", mounted_line(stands)),
+            Vec::new(),
+        )
+    }
+
+    /// `unmount NAME …` (the user's ruling of 2026-12-01): the named
+    /// mounts leave the session; what it holds of the others stays,
+    /// and so do the history and what the session pushed.
+    fn unmounted(&mut self, gone: &[String], line: &str) -> String {
+        use quarb_session::mounting::{Host, Origin, unmount_from};
+        let host = Host {
+            default_name: &default_name,
+            under_options: &quarb_session::mounting::under_options,
+        };
+        let left = match unmount_from(&standing_of(&self.sources), gone, &host) {
+            Ok(left) => left,
+            Err(why) => return envelope("", vec![], None, Some(why)),
+        };
+        let sources: Vec<Kept> = left
+            .origin
+            .iter()
+            .filter_map(|origin| match origin {
+                Origin::Kept(was) => {
+                    // one named mount left stays a named mount
+                    let mut kept = self.sources[*was].clone();
+                    kept.named = true;
+                    Some(kept)
+                }
+                _ => None,
+            })
+            .collect();
+        let gone = gone
+            .iter()
+            .map(|n| format!("/{n}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let again = quarb_session::mounting::read_again_said(&left.read_again);
+        self.stand(
+            sources,
+            line,
+            |stands| match stands {
+                [] => format!("unmounted: {gone}; nothing is mounted"),
+                some => format!("unmounted: {gone}; mounted: {}{again}", mounted_line(some)),
+            },
+            left.warnings,
+        )
+    }
+
+    /// Put `sources` in the session's place: the executor rebuilt over
+    /// them, the session's settings and what it pushed kept, the line
+    /// committed. Refused, the session is as it was and the line
+    /// takes no label.
+    fn stand(
+        &mut self,
+        sources: Vec<Kept>,
+        line: &str,
+        said: impl FnOnce(&[Kept]) -> String,
+        warnings: Vec<quarb::Diagnostic>,
+    ) -> String {
+        let executor = match executor_of(&sources, self.model.as_deref(), self.now_millis) {
+            Ok(executor) => executor,
+            Err(e) => return envelope("", vec![], None, Some(e)),
+        };
+        let executor = match self.session.session_memory() {
+            Some(memory) => executor.with_session(memory),
+            None => executor,
+        };
+        self.sources = sources;
+        self.session.set_executor(Box::new(executor));
+        let label = format!("&{}", self.session.line_no());
+        self.session.commit(line.trim(), Vec::new());
+        let note = said(&self.sources);
+        envelope_full(&label, vec![], Some(note), None, Vec::new(), None, warnings)
+    }
+
+    /// `mount NAME=?options` (spec: .quai, the mount line; ruling
     /// 2026-11-12): re-read the named source under the options, the
-    /// history and the labels kept. In a session the page mounted
-    /// the sources, so a mount line can only re-read one; a line
-    /// that names a target is told so. In a notebook's replay
+    /// history and the labels kept. A line that brings a source asks
+    /// the page to fetch it ([`mount_asked`](Self::mount_asked)): the
+    /// page holds the door to the network. In a notebook's replay
     /// (`in_file`) a model cell that names targets was applied when
     /// the session opened and is left to that. `None` for any other
     /// text.
@@ -491,16 +909,8 @@ impl QuaiSession {
             if in_file {
                 return None;
             }
-            return Some(envelope(
-                "",
-                vec![],
-                None,
-                Some(
-                    "a mount line re-reads a mounted source under options, \
-                     'mount NAME: ?null=NA&decimal=comma'; a new source is the page's to add"
-                        .into(),
-                ),
-            ));
+            // one that brings a source asks the page to fetch it
+            return Some(self.mount_asked(text));
         };
         let names = || {
             self.sources
@@ -519,7 +929,7 @@ impl QuaiSession {
                         vec![],
                         None,
                         Some(format!(
-                            "name the source to re-read, 'mount NAME: ?{options}'; the \
+                            "name the source to re-read, 'mount NAME=?{options}'; the \
                              sources: {}",
                             names()
                         )),
@@ -568,18 +978,22 @@ impl QuaiSession {
         self.session.set_executor(Box::new(executor));
         let label = format!("&{}", self.session.line_no());
         self.session.commit(text, Vec::new());
-        let note = changes
+        // Where the sources stand, and which were read again beside
+        // the line's own: the status every mount line gives, in every
+        // host (it said `NAME re-read under OPTIONS` here and nothing
+        // in the others).
+        let again: Vec<String> = self
+            .sources
             .iter()
-            .map(|(at, options)| {
-                let name = &self.sources[*at].name;
-                if options.is_empty() {
-                    format!("{name} re-read with no options")
-                } else {
-                    format!("{name} re-read under {options}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
+            .enumerate()
+            .filter(|(at, _)| !changes.iter().any(|(changed, _)| changed == at))
+            .map(|(_, s)| s.name.clone())
+            .collect();
+        let note = format!(
+            "mounted: {}{}",
+            mounted_line(&self.sources),
+            quarb_session::mounting::read_again_said(&again)
+        );
         let mounts: Vec<serde_json::Value> = changes
             .iter()
             .map(|(at, options)| json!({"name": self.sources[*at].name, "options": options}))
@@ -699,6 +1113,88 @@ impl QuaiSession {
         self.session.pretty_mode().word().to_string()
     }
 
+    /// Hand over what the page fetched for a mount line, or for
+    /// `remount`, and commit the line (the user's rulings of
+    /// 2026-12-01). The line's reply named what to fetch (`"fetch"`);
+    /// `sources_json` is those sources in that order, as
+    /// [`mount`](Self::mount) takes them. A mount line is applied
+    /// under the session's rules: a mount over an apex mount drops it
+    /// (the reply's diagnostics carry APEX_DROPPED), named mounts add
+    /// up, a mount under a name that stands takes its place
+    /// (MOUNT_REPLACED). The history, the labels and what the session
+    /// pushed stay. A refusal leaves the session as it was and
+    /// commits nothing.
+    #[wasm_bindgen(js_name = addSources)]
+    pub fn add_sources(&mut self, sources_json: &str, line: &str) -> String {
+        let refused = |why: String| envelope("", vec![], None, Some(why));
+        let line = line.trim();
+        if line.trim_end_matches(';').trim_end() == "remount" {
+            // (an empty array: nothing was fetched again)
+            let fetched = match parse_sources(sources_json) {
+                Ok(fetched) => fetched,
+                Err(e) if e == "no sources to mount" => Vec::new(),
+                Err(e) => return refused(e),
+            };
+            return self.remounted(fetched, line);
+        }
+        let incoming = match self.brought_by(line) {
+            Ok(incoming) => incoming,
+            Err(why) => return refused(why),
+        };
+        let fetched = match parse_sources(sources_json) {
+            Ok(fetched) => fetched,
+            Err(e) => return refused(e),
+        };
+        if fetched.len() != incoming.len() {
+            return refused(format!(
+                "addSources: the line brings {} source(s) and {} were handed over",
+                incoming.len(),
+                fetched.len()
+            ));
+        }
+        let mounting = match self.ruled(&incoming) {
+            Ok(mounting) => mounting,
+            Err(why) => return refused(why),
+        };
+        use quarb_session::mounting::Origin;
+        let mut sources = Vec::with_capacity(mounting.sources.len());
+        for (source, origin) in mounting.sources.iter().zip(&mounting.origin) {
+            sources.push(match *origin {
+                // (a line that brings sources reads none again)
+                Origin::Kept(was) | Origin::Reread(was) => {
+                    let mut kept = self.sources[was].clone();
+                    if let Some(name) = &source.name {
+                        kept.name = name.clone();
+                        kept.named = true;
+                    }
+                    kept
+                }
+                Origin::Brought(nth) => {
+                    let mut new = fetched[nth].clone();
+                    let (target, options) = fetch_and_options(&incoming[nth].target);
+                    if let Some(name) = &source.name {
+                        new.name = name.clone();
+                    }
+                    new.named = source.name.is_some();
+                    if new.options.is_empty() {
+                        new.options = options.to_string();
+                    }
+                    if new.url.is_none() && target.contains("://") {
+                        new.url = Some(target.into_owned());
+                    }
+                    new
+                }
+            });
+        }
+        let again = quarb_session::mounting::read_again_said(&mounting.read_again);
+        self.stand(
+            sources,
+            line,
+            |stands| format!("mounted: {}{again}", mounted_line(stands)),
+            mounting.warnings,
+        )
+    }
+
     /// The `&N` a fresh line will claim.
     #[wasm_bindgen(getter)]
     pub fn line(&self) -> usize {
@@ -775,9 +1271,9 @@ impl QuaiSession {
             // the page applied when it opened the session
             // (`mountWithModel`). Here it takes its ordinal, so the
             // labels match the file's, and answers nothing.
-            quarb_session::Read::Model(_)
-            | quarb_session::Read::Remount(_)
-            | quarb_session::Read::MountTarget => {
+            quarb_session::Read::Remount => self.remount_asked(t),
+            quarb_session::Read::Unmount(gone) => self.unmounted(&gone, t),
+            quarb_session::Read::Model(_) | quarb_session::Read::Mount(_) => {
                 if let Some(reply) = self.remount(t, true) {
                     return reply;
                 }
@@ -844,14 +1340,17 @@ impl QuaiSession {
                 Ok(text) => envelope("", text.lines().map(String::from).collect(), None, None),
                 Err(e) => envelope("", vec![], None, Some(e)),
             },
-            // `mount NAME: ?options`: re-read a mounted source under
-            // options (ruling 2026-11-12). It takes its ordinal, as a
-            // notebook's model cell does, and answers nothing. A
-            // mount line that names a target is told what the line
-            // is for.
-            quarb_session::Read::Remount(_) | quarb_session::Read::MountTarget => self
+            // The mount statement as a line. `mount NAME=?options`
+            // re-reads a mounted source under options (ruling
+            // 2026-11-12): it takes its ordinal, as a notebook's
+            // model cell does, and answers nothing. One that brings a
+            // source asks the page to fetch it. `remount` reads every
+            // source again.
+            quarb_session::Read::Mount(_) => self
                 .remount(line, false)
                 .unwrap_or_else(|| envelope("", vec![], None, None)),
+            quarb_session::Read::Remount => self.remount_asked(line),
+            quarb_session::Read::Unmount(gone) => self.unmounted(&gone, line),
             quarb_session::Read::Refused(e) => envelope("", vec![], None, Some(e)),
             // A definition extends the table but is not run; it takes
             // its ordinal all the same.
@@ -950,6 +1449,329 @@ mod tests {
             "{doc}"
         );
         assert!(rich_css().contains(".quarb-table th .type"));
+    }
+
+    /// The mount statement is a session's line (the user's rulings of
+    /// 2026-12-01): the session cannot fetch, so a line that brings a
+    /// source asks the page (`"fetch"`), and the page hands what it
+    /// got to `addSources`, which applies the session's rules: a
+    /// mount over an apex mount drops it, named mounts add up, a
+    /// standing name is replaced. The history and what the session
+    /// pushed stay. `remount` asks for every source that has a URL.
+    #[test]
+    fn a_mount_line_asks_the_page_and_takes_what_it_fetched() {
+        let org =
+            r#"[{"name": "org", "format": "json", "text": "{\"teams\": [{\"name\": \"core\"}]}"}]"#;
+        let mut s = QuaiSession::mount(org, 1_753_500_000_000.0).unwrap();
+        let said = |r: &str| -> serde_json::Value { serde_json::from_str(r).unwrap() };
+        assert_eq!(said(&s.run("/teams/* @| count"))["lines"][0], "1");
+        // (a push answers nothing)
+        assert!(said(&s.run("= 5 | ,x"))["error"].is_null());
+        // the line asks; nothing is committed yet
+        let line = "mount duty=https://example.org/duty.csv";
+        let r = said(&s.run(line));
+        assert_eq!(
+            r["fetch"],
+            json!([{"name": "duty", "target": "https://example.org/duty.csv", "options": ""}]),
+            "{r}"
+        );
+        assert_eq!(s.line(), 3);
+        // the page hands what it fetched: the apex mount is dropped,
+        // and the reply says so under its code
+        let duty = r#"[{"name": "duty", "format": "csv", "text": "who,day\nada,mon\n"}]"#;
+        let r = said(&s.add_sources(duty, line));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(r["label"], "&3", "{r}");
+        assert_eq!(r["note"], "mounted: /duty", "{r}");
+        assert_eq!(r["diagnostics"][0]["code"], "APEX_DROPPED", "{r}");
+        assert_eq!(
+            r["diagnostics"][0]["message"],
+            "'org' stood at the root with no name, an apex mount, and left the session: an apex \
+             mount stands alone, and 'duty=https://example.org/duty.csv' was mounted over it; \
+             to have both, 'mount org=org duty=https://example.org/duty.csv'",
+            "{r}"
+        );
+        assert_eq!(said(&s.run("/duty/row @| count"))["lines"][0], "1");
+        // what the session pushed and its history stand
+        assert_eq!(said(&s.run("= $,x"))["lines"][0], "5");
+        assert!(
+            s.history().contains("def &1: /teams/* @| count ;"),
+            "{}",
+            s.history()
+        );
+        // named mounts add up; a source with no name takes its file's
+        // (The URL's own query stands before a second `?`, the pairs
+        // after the last one being the mount's, ruling 2026-11-14:
+        // the line took a URL whole, where a notebook's cell on the
+        // same page read `?v=2` as the mount's options.)
+        let line = "mount https://example.org/data/org.json?v=2?";
+        let r = said(&s.run(line));
+        assert_eq!(r["fetch"][0]["name"], "org", "{r}");
+        assert_eq!(
+            r["fetch"][0]["target"], "https://example.org/data/org.json?v=2",
+            "{r}"
+        );
+        let r = said(&s.add_sources(org, line));
+        // (what stood and stays is read again with the line: the
+        // note says so, and an info does)
+        assert_eq!(r["note"], "mounted: /duty, /org (read again: /duty)", "{r}");
+        assert_eq!(r["diagnostics"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["diagnostics"][0]["code"], "SOURCES_REMOUNTED", "{r}");
+        assert_eq!(said(&s.run("/org/teams/* @| count"))["lines"][0], "1");
+        // a mount under a name that stands takes its place, and says so
+        let line = "mount duty=https://example.org/other.csv";
+        let other = r#"[{"name": "x", "format": "csv", "text": "who,day\nada,mon\nbob,tue\n"}]"#;
+        assert_eq!(said(&s.run(line))["fetch"][0]["name"], "duty");
+        let r = said(&s.add_sources(other, line));
+        assert_eq!(r["note"], "mounted: /duty, /org (read again: /org)", "{r}");
+        assert_eq!(r["diagnostics"][0]["code"], "MOUNT_REPLACED", "{r}");
+        assert_eq!(said(&s.run("/duty/row @| count"))["lines"][0], "2");
+        // refused before any fetch: a name no bare step spells (it is
+        // no name, and what is written is no target this line can
+        // name), an environment, a line that mixes the two acts
+        let r = said(&s.run("mount sh=shell:"));
+        assert!(r["fetch"].is_null(), "{r}");
+        assert!(
+            r["error"]
+                .as_str()
+                .unwrap()
+                .contains("names an environment"),
+            "{r}"
+        );
+        let r = said(&s.run("mount duty=?null=NA more=https://example.org/more.csv"));
+        assert!(r["fetch"].is_null(), "{r}");
+        assert!(
+            r["error"]
+                .as_str()
+                .unwrap()
+                .contains("write the two on lines of their own"),
+            "{r}"
+        );
+        // at the hand-over: the count is held
+        let before = s.line();
+        let r = said(&s.add_sources(
+            org,
+            "mount a=https://a.example/a.json b=https://a.example/b.json",
+        ));
+        assert_eq!(
+            r["error"], "addSources: the line brings 2 source(s) and 1 were handed over",
+            "{r}"
+        );
+        assert_eq!(s.line(), before);
+        // `remount`: every source that came from a URL is asked for
+        // again, and what the page hands over stands in its place
+        let r = said(&s.run("remount"));
+        assert_eq!(r["remount"], true, "{r}");
+        assert_eq!(
+            r["fetch"],
+            json!([
+                {"name": "duty", "target": "https://example.org/other.csv", "options": ""},
+                {"name": "org", "target": "https://example.org/data/org.json?v=2", "options": ""}
+            ]),
+            "{r}"
+        );
+        let again =
+            r#"[{"name": "duty", "format": "csv", "text": "who,day\nada,mon\nbob,tue\ncy,wed\n"}]"#;
+        let r = said(&s.add_sources(again, "remount"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(r["note"], "remounted: /duty, /org", "{r}");
+        assert_eq!(said(&s.run("/duty/row @| count"))["lines"][0], "3");
+        assert_eq!(said(&s.run("= $,x"))["lines"][0], "5");
+    }
+
+    /// A model cell as the page asks for it: the mount strings of
+    /// its `mount` statements and its other statements, read by the
+    /// engine's readers; the colon statement of 0.75 is the parser's
+    /// refusal, in its words.
+    #[test]
+    fn a_model_cell_is_read_for_the_page() {
+        let r = model_cell_read(
+            "mount org=https://quarb.org/x/org.json duty=text:oncall.txt?notes=omit;\n\
+             mount \"my shelf.json\";  # a comment; with a semicolon\n\
+             def &odd: /org/teams/*[::name = \"a;b\"];\n",
+        );
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(
+            r["mounts"],
+            json!([
+                {"name": "org", "default": "org", "target": "https://quarb.org/x/org.json",
+                 "reread": false},
+                {"name": "duty", "default": "oncall", "target": "text:oncall.txt?notes=omit",
+                 "reread": false},
+                {"name": null, "default": null, "target": "my shelf.json", "reread": false},
+            ]),
+            "{r}"
+        );
+        // a cell of its own that reads a mounted source again under
+        // options: nothing to fetch
+        let again = model_cell_read("mount org=?null=NA;");
+        assert_eq!(
+            again["mounts"],
+            json!([{"name": "org", "default": null, "target": "?null=NA", "reread": true}]),
+            "{again}"
+        );
+        // the other statements as they stand, a `;` inside a string
+        // the statement's own
+        assert_eq!(
+            r["rest"], "def &odd: /org/teams/*[::name = \"a;b\"];",
+            "{r}"
+        );
+        // the statement of 0.75, and a word that is no reading
+        let r = model_cell_read("mount org: https://quarb.org/x/org.json;");
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("mount org=https://quarb.org/x/org.json")),
+            "{r}"
+        );
+        let r = model_cell_read("mount x=foo:data.txt;");
+        assert!(
+            r["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("'foo:' is no reading")),
+            "{r}"
+        );
+        // a format word before a colon is refused with the string
+        // that replaces it (the page took one through 0.75): the
+        // format is the target's option
+        for (written, replaced) in [
+            (
+                "mount x=csv:https://quarb.org/data;",
+                "x=https://quarb.org/data?format=csv",
+            ),
+            (
+                "mount md:https://quarb.org/notes?v=2?;",
+                "https://quarb.org/notes?v=2?format=markdown",
+            ),
+            (
+                "mount g=text:tsv:grain.txt?null=NA;",
+                "g=text:grain.txt?null=NA&format=tsv",
+            ),
+            // (a notation the page's session reads beyond every
+            // host's)
+            (
+                "mount db=sqlite:https://quarb.org/blog;",
+                "db=https://quarb.org/blog?format=sqlite",
+            ),
+        ] {
+            let r = model_cell_read(written);
+            assert!(
+                r["error"].as_str().is_some_and(|e| e.contains(
+                    "is no reading: a format is an option of the target, written after it"
+                ) && e.ends_with(&format!("'{replaced}'"))),
+                "{written}: {r}"
+            );
+        }
+        // the option is the one spelling
+        let r = model_cell_read("mount x=https://quarb.org/data?format=csv;");
+        assert_eq!(
+            r["mounts"][0]["target"], "https://quarb.org/data?format=csv",
+            "{r}"
+        );
+    }
+
+    /// A URL's own query stands before a second `?`, and the pairs
+    /// after its last one are the mount's (ruling 2026-11-14): one
+    /// rule for a notebook's cell and for the session's own line.
+    #[test]
+    fn a_urls_options_open_at_its_last_question_mark() {
+        let split = |t: &str| {
+            let (url, options) = fetch_and_options(t);
+            (url.into_owned(), options.to_string())
+        };
+        let s = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(split("https://x.org/a.csv"), s("https://x.org/a.csv", ""));
+        assert_eq!(
+            split("https://x.org/a.csv?null=NA"),
+            s("https://x.org/a.csv", "null=NA")
+        );
+        assert_eq!(
+            split("https://x.org/api?page=2?format=json"),
+            s("https://x.org/api?page=2", "format=json")
+        );
+        assert_eq!(
+            split("https://x.org/api?page=2?"),
+            s("https://x.org/api?page=2", "")
+        );
+        assert_eq!(
+            split("text:https://x.org/p.html?notes=omit#top"),
+            s("text:https://x.org/p.html#top", "notes=omit")
+        );
+        // a path's options open at its first `?`
+        assert_eq!(
+            split("docs?include=?ride.txt"),
+            s("docs", "include=?ride.txt")
+        );
+        assert_eq!(
+            default_name("https://x.org/api?page=2?format=json").as_deref(),
+            Some("api")
+        );
+    }
+
+    /// `unmount NAME …`: the named mounts leave, what is held of the
+    /// others stays, and the last one away leaves a session with no
+    /// source, from which a source with no name is an apex mount again.
+    #[test]
+    fn unmount_takes_named_mounts_away() {
+        let two = r#"[{"name": "org", "format": "json", "text": "{\"n\": 1}"},
+                      {"name": "duty", "format": "csv", "text": "who\nada\n"}]"#;
+        let mut s = QuaiSession::mount(two, 1_753_500_000_000.0).unwrap();
+        let said = |r: &str| -> serde_json::Value { serde_json::from_str(r).unwrap() };
+        assert!(said(&s.run("= 5 | ,x"))["error"].is_null());
+        let r = said(&s.run("unmount duty"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(
+            r["note"], "unmounted: /duty; mounted: /org (read again: /org)",
+            "{r}"
+        );
+        assert_eq!(r["diagnostics"][0]["code"], "SOURCES_REMOUNTED", "{r}");
+        assert_eq!(r["diagnostics"][0]["severity"], "info", "{r}");
+        assert_eq!(r["label"], "&2", "{r}");
+        // one named mount left stays at its name
+        assert_eq!(said(&s.run("/org/n::"))["lines"][0], "1");
+        let r = said(&s.run("unmount wheat"));
+        assert_eq!(
+            r["error"], "no source is mounted as 'wheat'; the sources: org",
+            "{r}"
+        );
+        let r = said(&s.run("unmount org;"));
+        assert_eq!(r["note"], "unmounted: /org; nothing is mounted", "{r}");
+        assert_eq!(said(&s.run("= $,x + 1"))["lines"][0], "6");
+        assert_eq!(said(&s.run("unmount org"))["error"], "nothing is mounted");
+        // an apex mount has no name to unmount it by
+        let one = r#"[{"name": "org", "format": "json", "text": "{\"n\": 1}"}]"#;
+        let mut s = QuaiSession::mount(one, 1_753_500_000_000.0).unwrap();
+        assert_eq!(
+            said(&s.run("unmount org"))["error"],
+            "the session's source is an apex mount and has no name; a mount over it takes its \
+             place ('mount NAME=TARGET')"
+        );
+    }
+
+    /// `remount` where no source came from a URL reads again what the
+    /// session holds; the colon statement of 0.75 is refused in the
+    /// model's words.
+    #[test]
+    fn remount_of_held_sources_and_the_retired_statement() {
+        let grain = r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,7\n"}]"#;
+        let mut s = QuaiSession::mount(grain, 1_753_500_000_000.0).unwrap();
+        let said = |r: &str| -> serde_json::Value { serde_json::from_str(r).unwrap() };
+        let r = said(&s.run("remount"));
+        assert!(r["error"].is_null(), "{r}");
+        assert!(r["fetch"].is_null(), "{r}");
+        assert_eq!(
+            r["note"], "remounted: / (an apex mount: the one source is the root)",
+            "{r}"
+        );
+        assert_eq!(r["label"], "&1", "{r}");
+        let r = said(&s.run("mount grain: https://example.org/grain.csv"));
+        assert_eq!(
+            r["error"],
+            "the mount statement takes mount strings since 0.76, a name and its target joined by \
+             '=': write 'mount grain=https://example.org/grain.csv;' (it was 'mount grain: \
+             https://example.org/grain.csv;')",
+            "{r}"
+        );
     }
 
     /// `man sort` as a line and as a cell (the user, 2026-11-12): the
@@ -1206,7 +2028,7 @@ mod tests {
         );
     }
 
-    /// `mount NAME: ?options` (ruling 2026-11-12): a line of the
+    /// `mount NAME=?options` (ruling 2026-11-12): a line of the
     /// session re-reads a mounted source under the options a native
     /// mount writes after `?`. It takes its ordinal and answers
     /// nothing; the history and the labels stay, and the reply
@@ -1219,11 +2041,13 @@ mod tests {
         assert_eq!(lines(&r), ["NA", "1,5"], "{r}");
         assert_eq!(r["label"], "&1");
         // the name left out with one source
-        let r = read(s.run("mount: ?null=NA&decimal=comma"));
+        let r = read(s.run("mount ?null=NA&decimal=comma"));
         assert!(r["error"].is_null(), "{r}");
         assert_eq!(r["label"], "&2", "{r}");
+        // where the sources stand, as every mount line says it (it
+        // said `grain re-read under null=NA&decimal=comma`)
         assert_eq!(
-            r["note"], "grain re-read under null=NA&decimal=comma",
+            r["note"], "mounted: / (an apex mount: the one source is the root)",
             "{r}"
         );
         assert_eq!(r["mount"][0]["name"], "grain", "{r}");
@@ -1235,14 +2059,17 @@ mod tests {
         let r = read(s.run("&1"));
         assert_eq!(lines(&r), ["null", "1.5"], "{r}");
         // by name, with a closing semicolon; no options resets
-        let r = read(s.run("mount grain: ?;"));
-        assert_eq!(r["note"], "grain re-read with no options", "{r}");
+        let r = read(s.run("mount grain=?;"));
+        assert_eq!(
+            r["note"], "mounted: / (an apex mount: the one source is the root)",
+            "{r}"
+        );
         let r = read(s.run("/row[1] | ::tons"));
         assert_eq!(lines(&r), ["NA"], "{r}");
         // an option the source does not take is refused, the source
         // left as it was, no label taken
         let before = s.line();
-        let r = read(s.run("mount grain: ?nulls=NA"));
+        let r = read(s.run("mount grain=?nulls=NA"));
         assert!(
             r["error"]
                 .as_str()
@@ -1255,22 +2082,22 @@ mod tests {
         let r = read(s.run("/row[1] | ::tons"));
         assert_eq!(lines(&r), ["NA"], "{r}");
         // a name that mounts nothing; a line that names a target
-        let r = read(s.run("mount wheat: ?null=NA"));
+        let r = read(s.run("mount wheat=?null=NA"));
         assert_eq!(
             r["error"], "no source is mounted as 'wheat'; the sources: grain",
             "{r}"
         );
-        let r = read(s.run("mount more: https://example.org/more.csv"));
+        let r = read(s.run("mount more=https://example.org/more.csv"));
         assert!(
             r["error"]
                 .as_str()
                 .unwrap()
-                .starts_with("a mount line re-reads a mounted source"),
+                .starts_with("a mount line reads a mounted source again under options"),
             "{r}"
         );
         // the session's settings stay with it across a re-read
         s.set_pretty("structures").unwrap();
-        s.run("mount: ?null=NA");
+        s.run("mount ?null=NA");
         assert_eq!(s.pretty(), "structures");
 
         // a semicolon file opens under the option the page hands over
@@ -1281,14 +2108,14 @@ mod tests {
         let r = read(s.run("/grain/row | ::tons"));
         assert_eq!(lines(&r), ["1.5"], "{r}");
         // several sources: the name is asked for
-        let r = read(s.run("mount: ?decimal=point"));
+        let r = read(s.run("mount ?decimal=point"));
         assert_eq!(
             r["error"],
-            "name the source to re-read, 'mount NAME: ?decimal=point'; the sources: grain, ports",
+            "name the source to re-read, 'mount NAME=?decimal=point'; the sources: grain, ports",
             "{r}"
         );
         // an option of another format is told so
-        let r = read(s.run("mount ports: ?delimiter=semicolon"));
+        let r = read(s.run("mount ports=?delimiter=semicolon"));
         assert_eq!(
             r["error"],
             "'ports': \"delimiter=semicolon\" is a CSV option, and this source is read as json",
@@ -1297,7 +2124,7 @@ mod tests {
         // a page grabbed as plain text is read again as what it is
         let sources = r#"[{"name": "page1", "format": "text", "text": "port,tons\nPiraeus,5\n"}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
-        let r = read(s.run("mount: ?format=csv"));
+        let r = read(s.run("mount ?format=csv"));
         assert!(r["error"].is_null(), "{r}");
         let r = read(s.run("/row | ::tons"));
         assert_eq!(lines(&r), ["5"], "{r}");
@@ -1306,13 +2133,13 @@ mod tests {
         let sources = r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,NA\n", "named": true}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
         let r = read(
-            s.replay_cell("mount grain: https://example.org/grain.csv;\nmount grain: ?null=NA;"),
+            s.replay_cell("mount grain=https://example.org/grain.csv;\nmount grain=?null=NA;"),
         );
         assert_eq!(r["label"], "&1", "{r}");
-        assert_eq!(r["note"], "grain re-read under null=NA", "{r}");
+        assert_eq!(r["note"], "mounted: /grain", "{r}");
         let r = read(s.replay_cell("/grain/row | ::tons"));
         assert_eq!(lines(&r), ["null"], "{r}");
-        let r = read(s.replay_cell("mount grain: https://example.org/grain.csv;"));
+        let r = read(s.replay_cell("mount grain=https://example.org/grain.csv;"));
         assert_eq!(
             r["note"], "model cell — applied when the session opened",
             "{r}"
@@ -1321,7 +2148,7 @@ mod tests {
         let sources =
             r#"[{"name": "trip", "format": "csv", "text": "leg,distance_km\na,12\nb,30\n"}]"#;
         let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
-        s.run("mount: ?autounits");
+        s.run("mount ?autounits");
         let r = read(s.run("/row | ::distance @| sum"));
         assert_eq!(lines(&r), ["42_km"], "{r}");
     }
@@ -1646,11 +2473,11 @@ mod tests {
         .unwrap();
         let r = read(s.run("/book//token[::prosopon] @| count"));
         assert_eq!(lines(&r), ["2"], "{r}");
-        let r = read(s.run("mount book: ?conllu=book.conllu"));
+        let r = read(s.run("mount book=?conllu=book.conllu"));
         assert!(r["error"].is_null(), "{r}");
         let r = read(s.run(r#"/book//token[::upos = "VERB"] @| count"#));
         assert_eq!(lines(&r), ["2"], "{r}");
-        let r = read(s.run("mount book: ?places=places.csv"));
+        let r = read(s.run("mount book=?places=places.csv"));
         assert!(
             r["error"]
                 .as_str()

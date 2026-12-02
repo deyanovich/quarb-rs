@@ -37,7 +37,7 @@ qua 'mt:/path/to/vault' '/paths/docs/a.md/*[::kind = "core/path"] | ::path'
   contain `/`): a single-field body unwraps to a typed scalar,
   a multi-field body reads as canonical JSON.
 - Crosslinks: state `->previous` / `<-previous` (successor) /
-  `::previous~>`; state `->added` (the fact events it
+  `::previous-->`; state `->added` (the fact events it
   introduced); fact `->state` / `->entry`.
 - Traits: `<state>` `<genesis>` `<head>` `<dir>` `<entry>`
   `<orphan>` (no live path at the coordinate) `<changed>` (a

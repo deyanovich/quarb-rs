@@ -86,8 +86,6 @@ fn a_source_is_refused_by_name() {
     );
     let (ok, text) = qc(&["= (/rows/*::x) | count"]);
     assert!(!ok && text.contains("reads a document"), "{text}");
-    let (ok, text) = qc(&["--model", "x.model", "= 1"]);
-    assert!(!ok && text.contains("--model"), "{text}");
     let (ok, text) = qc(&["= 1 +"]);
     assert!(!ok && text.contains("parse error"), "{text}");
 }
@@ -244,12 +242,22 @@ fn the_quantifier_bound_option_reaches_the_calculator() {
         ]),
         (true, "41\n".to_string())
     );
+    // a written ceiling stands above the bound (ruling 2026-11-28),
+    // and an open loop is told the bound the option set
+    assert_eq!(
+        qc(&[
+            "--quantifier-bound",
+            "2",
+            &format!("{logistic}{{1;3}} | @. | count")
+        ]),
+        (true, "4\n".to_string())
+    );
     let (ok, e) = qc(&[
         "--quantifier-bound",
         "2",
-        &format!("{logistic}{{1;3}} | @. | count"),
+        &format!("{logistic}{{1;}} | @. | count"),
     ]);
-    assert!(!ok && e.contains("exceeds the quantifier bound (2)"), "{e}");
+    assert!(!ok && e.contains("quantifier bound (2)"), "{e}");
 }
 
 /// The root word `version` (ruling 2026-11-21): the calculator names
@@ -358,4 +366,59 @@ fn with_input_the_topic_is_let_through_and_a_projection_refused() {
         qc_in(&["= $_ | decode(json) | :a"], Some(r#"{"a": 1}"#)),
         (true, "1\n".to_string())
     );
+}
+
+/// A model gives the calculator its units (the user's ruling of
+/// 2026-12-01: "qua and qc should read the model file for unit
+/// definitions regardless of the source"; `--model` was refused here
+/// as a flag that opens a source). The run stays the calculator's
+/// own, with its refusals; a model that mounts a source is qua's.
+#[test]
+fn a_model_gives_the_calculator_its_units() {
+    let dir = std::env::temp_dir().join(format!("qc-model-units-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let rack = dir.join("rack.model");
+    std::fs::write(&rack, "unit U = 44.45 mm;\n").unwrap();
+    let rack = rack.to_str().unwrap();
+    assert_eq!(
+        qc(&["--model", rack, "3U + 2in"]),
+        (true, "4.14285714285714_U\n".to_string())
+    );
+    assert_eq!(
+        qc(&["--model", rack, "3U | convert(mm)"]),
+        (true, "133.35_mm\n".to_string())
+    );
+    // with no model the unit is unknown, and the built-in ones hold
+    // under one
+    assert_eq!(qc(&["3U + 2in"]).1, "null\n");
+    assert_eq!(
+        qc(&["--model", rack, "3in | convert(mm)"]),
+        (true, "76.2_mm\n".to_string())
+    );
+    // the piped text is the topic as without a model
+    assert_eq!(
+        qc_in(&["--model", rack, "| words @| count"], Some("a b c\n")),
+        (true, "3\n".to_string())
+    );
+    // the calculator's refusals are its own under a model too
+    let (ok, text) = qc(&["--model", rack, "/rows/*::x"]);
+    assert!(!ok && text.contains("reads a document"), "{text}");
+    let (ok, text) = qc_in(&["--model", rack, "= $_ | ::x"], Some("a"));
+    assert!(
+        !ok && text.contains("qc is the calculator and has no source"),
+        "{text}"
+    );
+    // a model that mounts a source is qua's
+    let mounts = dir.join("mounts.model");
+    std::fs::write(&mounts, "unit U = 44.45 mm;\nmount lib=lib.json;\n").unwrap();
+    let (ok, text) = qc(&["--model", mounts.to_str().unwrap(), "3U + 2in"]);
+    assert!(
+        !ok && text.contains("mounts a source ('mount lib.json'), which qc does not open"),
+        "{text}"
+    );
+    // a model file that is not there
+    let (ok, text) = qc(&["--model", "nosuch.model", "= 1"]);
+    assert!(!ok && text.contains("parsing model nosuch.model"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

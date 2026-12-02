@@ -1420,6 +1420,18 @@ fn eval_operand_in<H: Host>(
                 .map(|i| Value::Int(i as i64))
                 .unwrap_or(Value::Null),
         ],
+        // `$NTHREADS`: the number of values `$THREAD` takes where it
+        // stands (the user's rulings of 2026-12-01, "$NTHREADS
+        // (= count(@_))", and of 2026-12-02, "always pair $NTHREADS
+        // with $THREAD"): the count of the context at the top of the
+        // query, read off its snapshot; and where the ordinal numbers
+        // something else, the count the scope at the top carries for
+        // it, the threads taking a step, the groups of a fold, the
+        // partitions of a push. `$nthreads`: the same of `$thread`,
+        // on the nearest scope. Where no thread is numbered the read
+        // is refused in so many words.
+        Operand::ThreadCount => vec![thread_count(scope)],
+        Operand::GroupCount => vec![group_count(scope)],
         // `$ord`: the ordinal within the nearest condition in
         // brackets or map pipe around the read (ruling
         // 2026-11-23). The check after the parse leaves no read
@@ -1616,7 +1628,7 @@ fn eval_operand_in<H: Host>(
                 prov,
                 register: scope.register.to_vec(),
                 topic,
-                members: Vec::new(),
+                members: crate::thread::Members::None,
                 captures: scope.captures.to_vec(),
                 named: scope.named.to_vec(),
                 ext: x,
@@ -1722,11 +1734,24 @@ fn eval_operand_in<H: Host>(
                         .iter()
                         .map(|m| crate::pipeline::effective_topic(m, host))
                         .collect();
+                    // The thread stands for the scope's members. A
+                    // command of the plain pipe reads them where
+                    // they stand, in this scope, which is the one
+                    // the tail's commands are read in
+                    // (`Members::OfScope`): a reducer under `--of=`
+                    // copies none, a keyed command or an association
+                    // takes its copy. A command of the aggregation
+                    // pipe is handed the thread as its context, and
+                    // gets the members in hand as it always did.
+                    let members = match commands.first() {
+                        Some(Command::Func(_)) => crate::thread::Members::OfScope,
+                        _ => crate::thread::Members::own(scope.members.to_vec()),
+                    };
                     vec![Thread::<H::Ext> {
                         prov: scope.prov.cloned().unwrap_or_else(|| host.prov_at(ext)),
                         register: scope.register.to_vec(),
                         topic: Some(Value::list(topics)),
-                        members: scope.members.to_vec(),
+                        members,
                         captures: scope.captures.to_vec(),
                         named: scope.named.to_vec(),
                         ext: host.restate(&scope, ext),
@@ -2079,6 +2104,25 @@ fn eval_operand_in<H: Host>(
             if let Some(refusal) = product_past_bound(ls.len(), rs.len()) {
                 crate::pipeline::record_refusal(refusal);
                 return vec![Value::Null];
+            }
+            // A literal the query wrote that is a number glued to
+            // letters which name no unit the run knows (`3U`) is a
+            // text, and the operator reads nothing from it: the
+            // answer is null, and the run says so with the literal
+            // and its letters (UNKNOWN_UNIT, a warning; the user's
+            // rulings of 2026-12-01: it was silent, `= 3U + 2in`
+            // answered null with no word). The query's own literal
+            // alone: a text a read brings is the data's matter.
+            for side in [left.as_ref(), right.as_ref()] {
+                if let Operand::Lit(Value::Str(text)) = side
+                    && let Some(letters) = crate::stdlib::arith::unknown_unit_of(text, &scale)
+                {
+                    crate::value::ambient::record_warning_once(
+                        crate::diagnostic::UNKNOWN_UNIT,
+                        &crate::syntax::unparse::operand(operand),
+                        unknown_unit_said(text, letters),
+                    );
+                }
             }
             let mut out = Vec::with_capacity(ls.len() * rs.len());
             // (A text beside the operator is read as what it writes
@@ -4790,5 +4834,105 @@ pub(crate) fn through<H: Host>(host: &H, v: &Value, projection: &Projection) -> 
             _ => Value::Null,
         },
         _ => Value::Null,
+    }
+}
+
+/// What UNKNOWN_UNIT says of a literal: it is a text, its letters
+/// name no unit the run knows, and what read it answers null.
+pub(crate) fn unknown_unit_said(text: &str, letters: &str) -> String {
+    format!(
+        "'{text}' is the text \"{text}\": '{letters}' is no unit this run knows, and what reads \
+         it answers null; write a unit the run knows, or declare this one in a model ('unit \
+         {letters} = …;')"
+    )
+}
+
+/// The count a context word reads (`$NTHREADS`, `$nthreads`), or the
+/// refusal: `absent` where no context stands, and where the peers
+/// are one thread handed out of a context (a held quarq applied
+/// thread by thread, a command a thread computes) a sentence that
+/// names the way round. Never a number of something else: the
+/// items of a list, the one thread of a run.
+/// `$NTHREADS` in `scope`. Apart from the evaluator's own function,
+/// which every operand of every row passes through: the refusals'
+/// sentences made it larger for all of them.
+#[inline(never)]
+fn thread_count<X: crate::thread::Attachment>(scope: Scope<'_, X>) -> Value {
+    let top = scope.outermost();
+    match top.thread_count.get() {
+        Some(count) => kept_count(count, "$NTHREADS"),
+        None => context_count(
+            top.peers,
+            "$NTHREADS",
+            "'$NTHREADS' is the number of threads '$THREAD' numbers, and none is numbered \
+             here: the test stands on no thread (a trait's declaration, an edge of the graph \
+             library)",
+        ),
+    }
+}
+
+/// `$nthreads` in `scope` ([`thread_count`]).
+#[inline(never)]
+fn group_count<X: crate::thread::Attachment>(scope: Scope<'_, X>) -> Value {
+    match scope.group_count.get() {
+        Some(count) => kept_count(count, "$nthreads"),
+        None => context_count(
+            scope.context(),
+            "$nthreads",
+            "'$nthreads' is the number of threads '$thread' numbers, and none is numbered \
+             here: the test stands on no thread",
+        ),
+    }
+}
+
+/// A count kept beside its number (`Scope::thread_count`,
+/// `Scope::group_count`): the number, or where it is not at hand the
+/// refusal that says why and names the way round.
+fn kept_count(count: crate::pipeline::Count, word: &str) -> Value {
+    use crate::pipeline::Count;
+    let why = match count {
+        Count::Of(n) => return Value::Int(n as i64),
+        Count::AcrossWalks => format!(
+            "'{word}' is the number of threads taking the step, and a path resumed after a \
+             pipe is walked one thread at a time: past its first step the threads of the \
+             walks still to come are not counted. Write the path with no pipe before it, or \
+             read the count after the path ('… @| [$NTHREADS]')"
+        ),
+        Count::GroupWalks => format!(
+            "'{word}' is read in a repeated group of a path, where '$thread' numbers the \
+             walks of a repetition as they are taken: the count of the walks is not at hand \
+             until the repetition is whole"
+        ),
+        Count::Handed => format!(
+            "'{word}' is read where a command runs on one thread at a time (a held quarq \
+             applied to each thread, a command a thread computes), and the count of the \
+             context does not reach it; push it before that command, '| .n({word})', and \
+             read '$.n'"
+        ),
+    };
+    record_refusal(why);
+    Value::Null
+}
+
+fn context_count<X: crate::thread::Attachment>(
+    peers: Option<&crate::pipeline::Peers<X>>,
+    word: &str,
+    absent: &str,
+) -> Value {
+    let Some(peers) = peers else {
+        record_refusal(absent.to_string());
+        return Value::Null;
+    };
+    match peers.counted() {
+        Some(n) => Value::Int(n as i64),
+        None => {
+            record_refusal(format!(
+                "'{word}' is read where a command runs on one thread at a time (a held quarq \
+                 applied to each thread, a command a thread computes), and the count of the \
+                 context does not reach it; push it before that command, '| .n({word})', and \
+                 read '$.n'"
+            ));
+            Value::Null
+        }
     }
 }

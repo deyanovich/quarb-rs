@@ -12,20 +12,24 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 homepage.workspace = true
+# A program with no library: docs.rs has nothing to build ("no
+# library targets found in package `quai`"). Its documentation is the
+# guide.
+documentation = "https://quarb.org/guides/quai.html"
 
 [[bin]]
 name = "quai"
 path = "src/main.rs"
 
 [dependencies]
-quarb-http = { path = "../quarb-http", version = "0.75.0" }
-quarb = { path = "../quarb", version = "0.75.0" }
-quarb-session = { path = "../quarb-session", version = "0.75.0" }
+quarb-http = { path = "../quarb-http", version = "0.76.0" }
+quarb = { path = "../quarb", version = "0.76.0" }
+quarb-session = { path = "../quarb-session", version = "0.76.0" }
 syndesmos = { version = "0.3.1", default-features = false, features = ["uax29"] }
-quarb-model = { path = "../quarb-model", version = "0.75.0" }
-quarb-relational = { path = "../quarb-relational", version = "0.75.0" }
+quarb-model = { path = "../quarb-model", version = "0.76.0" }
+quarb-relational = { path = "../quarb-relational", version = "0.76.0" }
 # The full mounting dispatch — quai opens every target qua opens.
-qua = { path = "../qua", version = "0.75.0" }
+qua = { path = "../qua", version = "0.76.0" }
 clap.workspace = true
 anyhow.workspace = true
 rustyline = "14"

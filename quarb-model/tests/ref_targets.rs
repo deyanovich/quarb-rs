@@ -46,13 +46,30 @@ fn the_bare_target_names_a_root_level_container_of_the_source() {
     assert_eq!(values(&b, "/books/3::author-->::name"), ["Jane Austen"]);
 }
 
+/// A derived container named as a child the root holds already is
+/// refused when the model is held against its source (the user's
+/// ruling of 2026-12-01). It loaded, and this test held that the
+/// declared container "still wins the name" for a reference's target;
+/// a step by the name answered the source's nodes and the
+/// container's together. Under a name of its own the container is
+/// the reference's target as before.
 #[test]
-fn a_declared_container_still_wins_the_name() {
+fn a_container_named_as_the_sources_own_child_is_refused() {
     let a = shelf(
         "node /authors/writer: /books/*::author @| unique;\nref /books/*::author --> authors;",
     );
-    a.check().unwrap();
-    assert_eq!(values(&a, "/books/1->writer"), ["writer"]);
+    let err = a.check().unwrap_err();
+    assert!(
+        err.contains(
+            "node /authors/writer: the root holds 'authors' already, the source's own child"
+        ),
+        "{err}"
+    );
+    let b = shelf(
+        "node /writers/writer: /books/*::author @| unique;\nref /books/*::author --> writers;",
+    );
+    b.check().unwrap();
+    assert_eq!(values(&b, "/books/1->writer"), ["writer"]);
 }
 
 #[test]

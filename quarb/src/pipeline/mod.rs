@@ -79,6 +79,23 @@ pub(crate) struct Peers<X: Attachment> {
     /// thread ([`Peers::reduction`]), by their text, each with the
     /// origins its evaluation notes into an empty frame.
     reductions: std::cell::RefCell<Vec<Reduction>>,
+    /// What the threads are of the context a count is asked of
+    /// ([`Peers::counted`]).
+    of: PeersOf,
+}
+
+/// What a snapshot's threads are, for the counts `$NTHREADS` and
+/// `$nthreads`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PeersOf {
+    /// The context itself: a command's whole input, a fold's
+    /// partition, a window.
+    Context,
+    /// The items of one thread's list under a map pipe: the context
+    /// is that thread's.
+    Items,
+    /// One thread handed out of a context to a run of its own.
+    Handed,
 }
 
 /// A kept reduction: its text, its value, the origins its evaluation
@@ -108,6 +125,38 @@ impl<X: Attachment> Peers<X> {
             tables: Default::default(),
             columns: Default::default(),
             reductions: Default::default(),
+            of: PeersOf::Context,
+        }
+    }
+
+    /// The snapshot of a command's input, which knows what its
+    /// threads are: a list's items where a map pipe runs the command
+    /// over them, one handed thread where a run was given one of a
+    /// context, the context otherwise.
+    fn snapshot(caps: Vec<Thread<X>>) -> Peers<X> {
+        let of = if crate::pipeline::run::items_of().is_some() {
+            PeersOf::Items
+        } else if crate::pipeline::run::handed_one() {
+            PeersOf::Handed
+        } else {
+            PeersOf::Context
+        };
+        Peers {
+            of,
+            ..Peers::new(caps)
+        }
+    }
+
+    /// How many threads the context holds that these peers belong
+    /// to (`$NTHREADS`, `$nthreads`): their own number where they are
+    /// the context; under a map pipe the holder's context, the items
+    /// being one thread's; `None` where one thread was handed out of
+    /// a context whose count did not come with it.
+    pub(crate) fn counted(&self) -> Option<usize> {
+        match self.of {
+            PeersOf::Context => Some(self.caps.len()),
+            PeersOf::Items => crate::pipeline::run::items_among(),
+            PeersOf::Handed => None,
         }
     }
 
@@ -222,6 +271,45 @@ impl<X: Attachment> Peers<X> {
 }
 
 impl<X: Attachment> Thread<X> {
+    /// The members this thread stands for, as a command read in
+    /// `outer` meets them: its own, or the scope's read in place
+    /// ([`crate::thread::Members`]); none for a thread that stands
+    /// for itself.
+    pub(crate) fn members_in<'a>(&'a self, outer: Option<&'a Scope<'a, X>>) -> &'a [Thread<X>] {
+        match &self.members {
+            crate::thread::Members::None => &[],
+            crate::thread::Members::Own(own) => own,
+            crate::thread::Members::OfScope => outer.map_or(&[], |o| o.members),
+        }
+    }
+
+    /// Whether the thread stands for a group, read in `outer`.
+    pub(crate) fn has_members(&self, outer: Option<&Scope<'_, X>>) -> bool {
+        match &self.members {
+            crate::thread::Members::None => false,
+            crate::thread::Members::Own(own) => !own.is_empty(),
+            crate::thread::Members::OfScope => outer.is_some_and(|o| !o.members.is_empty()),
+        }
+    }
+
+    /// Whether the members are the scope's, read in place.
+    pub(crate) fn members_of_scope(&self) -> bool {
+        matches!(self.members, crate::thread::Members::OfScope)
+    }
+
+    /// The members in hand, the thread left with none: its own, or a
+    /// copy of the scope's for a command that keeps or reorders them.
+    pub(crate) fn take_members(&mut self, outer: Option<&Scope<'_, X>>) -> Vec<Thread<X>>
+    where
+        X: Clone,
+    {
+        match std::mem::replace(&mut self.members, crate::thread::Members::None) {
+            crate::thread::Members::None => Vec::new(),
+            crate::thread::Members::Own(own) => own,
+            crate::thread::Members::OfScope => outer.map_or_else(Vec::new, |o| o.members.to_vec()),
+        }
+    }
+
     /// The scope a pipeline command evaluates this thread's
     /// expressions in: its topic, register, members, captures and
     /// the attachment's view, at `ordinal` (1-based) in the
@@ -274,7 +362,7 @@ impl<X: Attachment> Thread<X> {
             whole: false,
             prov: Some(&self.prov),
             register: &self.register,
-            members: &self.members,
+            members: self.members_in(outer),
             topic: self.topic.as_ref(),
             group_ordinal: ordinal,
             // inside a subcontext the thread at the top is the one
@@ -283,6 +371,9 @@ impl<X: Attachment> Thread<X> {
                 Some(by) => by.thread_ordinal,
                 None => ordinal,
             },
+            // the count of the thread's context is its snapshot's
+            thread_count: KeptCount::NONE,
+            group_count: KeptCount::NONE,
             local_ordinal: ord,
             seat: ord.or(ordinal),
             captures: &self.captures,
@@ -324,6 +415,20 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// is `group_ordinal`; a scope made inside parentheses takes it
     /// from the scope of the thread that entered.
     pub(crate) thread_ordinal: Option<usize>,
+    /// The count that goes with `thread_ordinal` (`$NTHREADS`) and
+    /// with `group_ordinal` (`$nthreads`), where it is not the count
+    /// of the scope's own context (the user's ruling of 2026-12-02:
+    /// `$NTHREADS` is the number of values `$THREAD` takes where it
+    /// stands): the threads taking a step, in the step's condition;
+    /// the groups of a fold and the partitions of a push, in what is
+    /// computed for one; the whole context, in a window's body.
+    /// None kept: the context's own count, its snapshot's
+    /// ([`Peers::counted`]). `thread_count` is read on the outermost
+    /// scope, as `thread_ordinal` is that scope's number. Four bytes
+    /// each ([`KeptCount`]): the scope stays within what is copied
+    /// in line.
+    pub(crate) thread_count: KeptCount,
+    pub(crate) group_count: KeptCount,
     /// The ordinal within the construct this scope judges for
     /// (`$ord`, ruling 2026-11-23): a condition in brackets, or a
     /// map pipe's command. `None` where it judges for neither;
@@ -482,6 +587,41 @@ impl<'a, X: Attachment> Scope<'a, X> {
         }
     }
 
+    /// The scope at the top of the query that this one stands under:
+    /// the one whose thread `$THREAD` numbers.
+    pub(crate) fn outermost(&self) -> &Scope<'a, X> {
+        let mut at = self;
+        while let Some(outer) = at.outer {
+            at = outer;
+        }
+        at
+    }
+
+    /// This scope with its number counted among `count`: the scope of
+    /// what is computed once for a part of a context, whose number is
+    /// the part's and not a thread's place in the scope's own context
+    /// (a group of a fold among the groups, a partition of a push
+    /// among the partitions, a window's thread among the whole
+    /// context). `$nthreads` reads it here, and `$NTHREADS` where the
+    /// scope is the top one. Under a map pipe the number is the
+    /// holder's and the count its context's, the snapshot's to say.
+    pub(crate) fn among(mut self, count: Count) -> Scope<'a, X> {
+        if crate::pipeline::run::items_of().is_some() {
+            return self;
+        }
+        self.group_count = KeptCount::of(Some(count));
+        if self.outer.is_none() {
+            self.thread_count = self.group_count;
+        }
+        self
+    }
+
+    /// The scope of a reducing command's seed: the group's ordinal
+    /// its number, the number of groups its count.
+    pub(crate) fn of_group(self) -> Scope<'a, X> {
+        self.among(Count::Of(crate::pipeline::run::group_count()))
+    }
+
     /// The empty scope at an attachment: no thread exists yet.
     pub(crate) fn at(ext: &'a X) -> Scope<'a, X> {
         Scope {
@@ -492,6 +632,8 @@ impl<'a, X: Attachment> Scope<'a, X> {
             topic: None,
             group_ordinal: None,
             thread_ordinal: None,
+            thread_count: KeptCount::NONE,
+            group_count: KeptCount::NONE,
             local_ordinal: None,
             seat: None,
             captures: &[],
@@ -505,6 +647,38 @@ impl<'a, X: Attachment> Scope<'a, X> {
             walk: None,
             witness: None,
         }
+    }
+}
+
+/// The most rounds a ceiling the query writes may ask for. A written
+/// ceiling stands whatever the quantifier bound (the user's ruling of
+/// 2026-11-28: "a ceiling the query writes stands"): `{m;n}` and
+/// `{n}`, on a walk and on a quantified push, run to what is written,
+/// and the bound guards the open forms alone (`+`, `*`, `{m;}`),
+/// where the author gave no limit. Past this many rounds the ceiling
+/// is refused up front and the refusal names the switch, the one way
+/// past: an exact loop runs every one of its rounds whatever the
+/// data, and a walk copies its path each time it grows it. (A
+/// ceiling above the bound was refused up front, 33 as 100,000: a
+/// notebook cell, a playground link and the extension carry the
+/// query alone and cannot raise the bound.)
+pub(crate) const WRITTEN_CEILING: usize = 100_000;
+
+/// Whether a written ceiling of `n` rounds stands under the
+/// quantifier bound `n_max`: within the bound, or within
+/// [`WRITTEN_CEILING`].
+pub(crate) fn ceiling_stands(n: usize, n_max: usize) -> bool {
+    n <= n_max.max(WRITTEN_CEILING)
+}
+
+/// The ceiling an open quantifier's refusal recommends, written
+/// over the quantifier's own floor: `{1;n}`, `{;n}` where the floor
+/// is zero. The ceiling is named before the switch (the same
+/// ruling): it is the remedy a query can carry with it.
+pub(crate) fn ceiling_form(min: usize) -> String {
+    match min {
+        0 => "{;n}".to_string(),
+        m => format!("{{{m};n}}"),
     }
 }
 

@@ -338,9 +338,12 @@ impl Doc {
         self.base_dyn().refresh();
         let base = quarb_model::Borrowed(self.base_dyn());
         let enriched = quarb_model::ModelAdapter::new(base, model.clone());
-        enriched
-            .check()
-            .map_err(|e| quarb::QuarbError::parse(format!("reading the model: {e}")))?;
+        // under the code of its reason and the statement as its
+        // site (it was a parse error of the query, SYNTAX)
+        enriched.check().map_err(|e| {
+            e.map_message(|m| format!("reading the model: {m}"))
+                .into_error()
+        })?;
         quarb::Query::parse_with(query, &quarb::Defs::default(), &enriched, run)?
             .run(&enriched, run)
     }
@@ -353,7 +356,10 @@ impl Doc {
         self.base_dyn().refresh();
         quarb_model::ModelAdapter::new(quarb_model::Borrowed(self.base_dyn()), model.clone())
             .check()
-            .map_err(|e| anyhow::anyhow!("reading the model: {e}"))
+            .map_err(|e| match e.code() {
+                Some(_) => anyhow::Error::new(e.into_error()).context("reading the model"),
+                None => anyhow::anyhow!("reading the model: {e}"),
+            })
     }
 
     /// Render a node from a model-enriched run: `/container/value`
@@ -495,7 +501,9 @@ impl Doc {
             Doc::Sqlite(a) => a.locator(node),
             Doc::Mount(a, renders) => match a.decode(node) {
                 None => "/".to_string(),
-                Some((m, inner)) => format!("/{}{}", a.mount_name(m), renders[m](inner)),
+                Some((m, inner)) => {
+                    quarb_mount::mounted_locator(a.mount_name(m), &renders[m](inner))
+                }
             },
             Doc::Boxed(_, render, _) => render(node),
         }
@@ -697,12 +705,14 @@ impl Doc {
                     // among the inputs, from one (ruling 2026-11-14)
                     .unwrap_or_else(|| format!("doc{}", i + 1))
             });
-            if mounts.iter().any(|m| m.name == name) {
-                bail!(
-                    "input '{}' mounts as '{name}', colliding with an earlier input of the \
-                     same name; give each a distinct basename (or a NAME=TARGET alias)",
-                    spec.path.display()
-                );
+            if let Some(at) = mounts.iter().position(|m| m.name == name) {
+                return Err(quarb::mount_name_taken(
+                    &spec.path.display().to_string(),
+                    &name,
+                    &specs[at].path.display().to_string(),
+                    false,
+                )
+                .into());
             }
             let (adapter, render) = Doc::open(&spec.path, opts)?.into_mounted()?;
             renders.push(render);

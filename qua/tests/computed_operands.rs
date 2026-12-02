@@ -44,20 +44,11 @@ fn qua(q: &str, file: &str) -> (bool, String, String) {
     )
 }
 
-/// The answer of a query that answers with nothing said beside it,
-/// but that the command leaves, where it is `shift` or `window`:
-/// both are deprecated from 0.75 and say so.
+/// The answer of a query that answers with nothing said beside it.
 fn answer(q: &str, file: &str) -> String {
     let (ok, out, err) = qua(q, file);
     assert!(ok, "{q}: {err}");
-    let said: Vec<&str> = err
-        .lines()
-        .filter(|l| {
-            !l.starts_with("warning SHIFT_DEPRECATED")
-                && !l.starts_with("warning WINDOW_DEPRECATED")
-        })
-        .collect();
-    assert!(said.is_empty(), "{q}: {err}");
+    assert!(err.is_empty(), "{q}: {err}");
     out
 }
 
@@ -70,12 +61,11 @@ fn refused(q: &str, file: &str) -> String {
 
 /// The calls, each written with a computed value and with the
 /// number it comes to.
-const TWINS: [(&str, &str); 22] = [
+const TWINS: [(&str, &str); 21] = [
     ("first(1 + 1)", "first(2)"),
     ("last(1 + 1)", "last(2)"),
     ("top(1 + 1; $_)", "top(2; $_)"),
     ("bottom(1 + 1; $_)", "bottom(2; $_)"),
-    ("shift(1 + 1)", "shift(2)"),
     ("frequencies(0 + 1)", "frequencies(1)"),
     ("bins(1 + 1)", "bins(2)"),
     ("histogram(1 + 1)", "histogram(2)"),
@@ -121,10 +111,11 @@ fn a_computed_value_answers_as_the_written_number() {
         answer("/rows/*::n @| histogram(1 + 1) | lines @| count", f),
         "2\n"
     );
-    // what stands on the whole context alone
+    // `shift` moves the items of a list (`@| shift` is retired at
+    // 0.76): its distance is computed as any count is
     assert_eq!(
-        answer("/rows/*::n @| shift(0 + 1)", f),
-        answer("/rows/*::n @| shift(1)", f)
+        answer("/rows/1::v | shift(0 + 1)", f),
+        answer("/rows/1::v | shift(1)", f)
     );
     assert_eq!(
         answer("= #(@(a; b); %(1; 2); %(3; 4)) | cell(1 + 1; 0 + 1)", f),

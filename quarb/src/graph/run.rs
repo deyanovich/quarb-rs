@@ -17,6 +17,10 @@ use std::rc::Rc;
 pub struct Run {
     /// The session memory (`| ,name`, `$,name`, `%,`), the host's.
     pub session: Option<crate::pipeline::SessionMemory>,
+    /// The host's names beside the session memory
+    /// ([`crate::pipeline::HostNames`]): a notebook's variables,
+    /// read as `$,name` where the memory holds none.
+    pub host_names: Option<Rc<dyn crate::pipeline::HostNames>>,
     pub now: Option<(i64, u32)>,
     /// The seed of the run's random values (`qua --seed N`); `None`
     /// draws one from the invocation instant.
@@ -46,6 +50,19 @@ pub struct Run {
     pub topic: Option<Value>,
     pub environments: Vec<crate::pipeline::env::Environment>,
     pub libraries: Vec<std::sync::Arc<dyn crate::pipeline::library::CommandLibrary>>,
+    /// How this host mounts an environment, for the refusal of one
+    /// that is not mounted (`{alias}` stands for the alias written):
+    /// a notebook's way, a browser's "none". `None`: the command
+    /// line's.
+    pub environment_pointer: Option<String>,
+    /// The arbor the run reads, by the number its host gave it
+    /// ([`crate::next_arbor`]): a session's standing arbor, one read
+    /// anew for a line, the arbor after a mount. A node reference
+    /// filed in the session memory belongs to the arbor it was read
+    /// from, and a read of it under another is refused. `None`: the
+    /// host tells no arbors apart (one arbor for the life of its
+    /// memory).
+    pub arbor: Option<u64>,
 }
 
 impl Run {
@@ -62,6 +79,7 @@ impl Run {
     pub fn options(&self) -> RunOptions {
         RunOptions {
             session: self.session.clone(),
+            host_names: self.host_names.clone(),
             now: self.now,
             seed: self.seed,
             allow_shell: self.allow_shell,
@@ -75,6 +93,8 @@ impl Run {
             topic: self.topic.clone(),
             environments: self.environments.clone(),
             libraries: self.libraries.clone(),
+            environment_pointer: self.environment_pointer.clone(),
+            arbor: self.arbor,
         }
     }
 }

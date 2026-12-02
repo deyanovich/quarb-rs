@@ -30,7 +30,7 @@ fn fixture(tag: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("two.model"),
-        "mount lib: works.json;\nmount more: more.json;\n",
+        "mount lib=works.json;\nmount more=more.json;\n",
     )
     .unwrap();
     std::fs::write(
@@ -38,7 +38,7 @@ fn fixture(tag: &str) -> PathBuf {
         "Sing, goddess, the anger of Achilles.\n",
     )
     .unwrap();
-    std::fs::write(dir.join("prefixed.model"), "mount p: lines:proem.txt;\n").unwrap();
+    std::fs::write(dir.join("prefixed.model"), "mount p=lines:proem.txt;\n").unwrap();
     dir
 }
 
@@ -150,7 +150,7 @@ fn a_models_mounts_stand_in_the_order_stated() {
     let d = fixture("order");
     let (ok, out, err) = run(&d, &["--model", "two.model", "/*"]);
     assert!(ok, "{err}");
-    assert_eq!(out, "/lib/\n/more/");
+    assert_eq!(out, "/lib\n/more");
 }
 
 /// A model's mount behind a reading prefix is the file beside the

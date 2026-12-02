@@ -102,7 +102,7 @@ fn the_parses_checks_reach_a_values_brackets() {
     );
     let e = refused(&f, "= @(1;2)[($_ | nosuch:cmd) = 1]");
     assert!(
-        e.contains("UNSUPPORTED") && e.contains("environment 'nosuch' is not mounted"),
+        e.contains("REFUSED") && e.contains("environment 'nosuch' is not mounted"),
         "{e}"
     );
     // what is written rightly there still answers

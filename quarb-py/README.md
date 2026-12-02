@@ -94,13 +94,44 @@ license at your option. Both texts are bundled in the package.
 
 ```
 %load_ext quarb.ipython
-%quarb_mount fleet.daiv
-%quarb /@hosts/*[::power > 0.2kW]::name
+%quarb_mount fleet.json
+%quarb /hosts/*[::power<_kW> > 200_W]::name
 ```
 
-`%%quarb [NAME]` runs a cell-sized query against a named mount;
-results render as HTML tables, iterate as typed values
-(quantities keep magnitude + unit), and convert with `.df` /
+The line of `%quarb` reaches the engine as written: IPython's own
+`$name` and `{expr}` are not filled into it, so a query keeps its
+`$_`, its `$$0` and its `{2}`. A query that ran is kept under the
+number of its cell: `&7` is the query of `In [7]`, `&_` the last
+query that ran, `&-2` the one before it.
+
+The notebook's Python is in reach of a query, from the load of the
+extension:
+
+```
+least = 100
+def shout(s, mark="!"):
+    return s.upper() + mark
+
+%quarb /hosts/*[::disk > $,least]::name | py:shout
+```
+
+A variable is read as `$,name` wherever the session holds no value
+pushed under that name (a pushed name wins): a number, a text, a
+list, a `dict` as a record, a `datetime` as an instant, a
+`timedelta` as a duration, a `DataFrame` as a table. The answer of
+an earlier `%quarb` cell is `$,_5` (IPython's name for `Out[5]`;
+`$,_` is the last one). A function is a command under `py:`: the
+thread's value is its first parameter, operands are the parameters
+after it, options the keywords (`| py:shout(--mark="?")`), and
+`@| py:total` calls it once over the whole stream. A function, a
+class and a module are no values: `$,shout` is refused toward
+`| py:shout`.
+
+`%%quarb [NAME]` runs a cell-sized query against a named mount.
+A result closing in `@| pretty` renders as an HTML table (a table
+value as its grid on its own; a record stream without it prints
+its records); every result iterates as typed values (quantities
+keep magnitude + unit) and converts with `.df` /
 `.df_magnitudes()`. A query closing in a drawing renders rich
 too: `@| tree` as a folding outline (every node with children
 opens and closes, with *expand all* / *collapse all* on top),
@@ -119,9 +150,10 @@ python -m quarb.kernel demo      # writes quarb-demo.ipynb to try
 Cells are queries; `%mount`, `%connect`, `%use`, `%docs`,
 `%translate`, and `%python` (an escape hatch — the rest of the
 cell is Python, with the live `session` and the last result `_`
-in scope) are the directives. Tab-completion offers the mounted arbor's real child names,
-and the bundled JupyterLab extension highlights Quarb syntax
-in cells automatically. `%connect NAME PATH...` (magic:
+in scope) are the directives. Tab-completion offers the mounted
+arbor's real child names, and the bundled JupyterLab extension
+highlights Quarb syntax in cells automatically.
+`%connect NAME PATH...` (magic:
 `%quarb_connect`) attaches to a `qua --resident` daemon — for
 arbors too large to rebuild per notebook, queried from a
 standing session. `pip install quarb[jupyter]` pulls IPython,
