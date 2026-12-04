@@ -11,7 +11,7 @@ fn fixture(tag: &str) -> PathBuf {
         dir.join("books.json"),
         r#"{"books":[{"t":"Iliad","author":"Homer","tags":["war","gods"]},
                      {"t":"Odyssey","author":"Homer","tags":["sea","gods"]},
-                     {"t":"Emma","author":"Austen","tags":["court"]}]}"#,
+                     {"t":"Anna Karenina","author":"Tolstoy","tags":["court"]}]}"#,
     )
     .unwrap();
     std::fs::write(
@@ -190,7 +190,7 @@ fn collapse_gathers_a_list_valued_regula_whole() {
                 "books.json"
             ]
         ),
-        "@(\"Homer\"; \"Austen\")"
+        "@(\"Homer\"; \"Tolstoy\")"
     );
     // and one value shared by all stays the value
     assert_eq!(
@@ -456,8 +456,8 @@ fn a_numeric_command_leaves_a_cell_and_nulls_a_lone_value() {
         r#"@(12.18; "n/a"; 5_km)"#
     );
     for q in [
-        r#"= #(@(t; n); %("Iliad"; 16); %("Emma"; "n/a")) | sqrt | $_[2]:n"#,
-        r#"= #(@(t; n); %("Iliad"; 16); %("Emma"; "n/a")) | map(sqrt) | $_[2]:n"#,
+        r#"= #(@(t; n); %("Iliad"; 16); %("Anna Karenina"; "n/a")) | sqrt | $_[2]:n"#,
+        r#"= #(@(t; n); %("Iliad"; 16); %("Anna Karenina"; "n/a")) | map(sqrt) | $_[2]:n"#,
         r#"= @(16; "n/a") | map(sqrt) | $_[2]"#,
     ] {
         let (success, out, err) = qua(&d, &[q]);
@@ -1184,7 +1184,7 @@ fn a_nested_predicate_reads_the_outer_threads_captures() {
     );
     assert_eq!(
         q(r"/books/*[::t == (/^(\w)/)] | (^/books/*[::t == (/^(O)/)] @| count) | $1"),
-        "I\nO\nE"
+        "I\nO\nA"
     );
     // a step's later predicate reads its own capture, across a
     // positional one, as before
@@ -2091,13 +2091,13 @@ fn a_message_shows_a_token_as_written() {
     // statement after it is read as one
     std::fs::write(
         d.join("open.model"),
-        "node /novels/novel: /books/*[::author = \"Austen\";\n\
+        "node /novels/novel: /books/*[::author = \"Tolstoy\";\n\
          ref /books/*::author --> /books/*;\n",
     )
     .unwrap();
     let e = refused(&d, &["--model", "open.model", "/novels/*", "books.json"]);
     assert!(
-        e.contains(r#"node /novels/novel: the query '/books/*[::author = "Austen"' is refused"#)
+        e.contains(r#"node /novels/novel: the query '/books/*[::author = "Tolstoy"' is refused"#)
             && e.contains("expected ']' to close a predicate"),
         "{e}"
     );

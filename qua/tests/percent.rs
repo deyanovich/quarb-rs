@@ -167,11 +167,23 @@ fn a_percent_title_declares_the_column_and_mixed_columns_are_numbers() {
     // `clean` makes `12_%` of "12 %"; a column mixing it with counts
     // types as numbers, the percent as its ratio
     assert_eq!(
-        ok(&d, &["//table[1] | # | clean | :2023", "shares.html"]),
+        ok(
+            &d,
+            &[
+                "//table[1] | # | clean(--locale=\"en\") | :2023",
+                "shares.html"
+            ]
+        ),
         "@(5200000.0; 0.12; null)"
     );
     assert_eq!(
-        ok(&d, &["//table[1] | # | clean | :2023 | sum", "shares.html"]),
+        ok(
+            &d,
+            &[
+                "//table[1] | # | clean(--locale=\"en\") | :2023 | sum",
+                "shares.html"
+            ]
+        ),
         "5200000.12"
     );
     assert_eq!(

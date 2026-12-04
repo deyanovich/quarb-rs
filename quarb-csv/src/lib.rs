@@ -129,7 +129,7 @@ fn first_invalid_utf8(path: &std::path::Path) -> std::io::Result<Option<usize>> 
 pub struct CsvOptions {
     /// `?delimiter=`, decided before anything is read.
     pub delimiter: Option<u8>,
-    /// `?decimal=`; `point` when the source says nothing.
+    /// `?decimal=`; the canonical form when the source says nothing.
     pub decimal: Decimal,
     /// `?null=NA,n/a`: the cell texts read as missing values, beside
     /// the empty cell (ruling 2026-11-08); none by default, so a `-`
@@ -234,7 +234,7 @@ impl CsvAdapter {
             // Without the option the refusal has nowhere to go:
             // read as the caller asked, and let the ragged rows say
             // so (the message before this crate decided anything).
-            Err(_) => Self::read(text, delimiter, Decimal::Point, Vec::new()),
+            Err(_) => Self::read(text, delimiter, Decimal::Canonical, Vec::new()),
         }
     }
 
@@ -318,11 +318,12 @@ impl CsvAdapter {
     }
 
     /// The cell's text as the engine reads it: canonical numeric
-    /// form under `?decimal=comma` when the cell reads as a number
-    /// that way, the text as written otherwise.
+    /// form under a declared convention (`?decimal=point`,
+    /// `?decimal=comma`) when the cell reads as a number that way,
+    /// the text as written otherwise.
     fn canonical(&self, cell: &str) -> String {
-        if self.decimal == Decimal::Comma
-            && let Some(c) = quarb::number::canonical(cell.trim(), Decimal::Comma)
+        if self.decimal != Decimal::Canonical
+            && let Some(c) = quarb::number::canonical(cell.trim(), self.decimal)
         {
             return c;
         }
@@ -445,7 +446,7 @@ impl AstAdapter for CsvAdapter {
         else {
             return false;
         };
-        if self.decimal == Decimal::Comma || !self.nulls.is_empty() {
+        if self.decimal != Decimal::Canonical || !self.nulls.is_empty() {
             let owned: Vec<String> = row
                 .iter()
                 .map(|c| {
@@ -481,6 +482,7 @@ impl AstAdapter for CsvAdapter {
                 "decimal" => {
                     return Some(Value::Str(
                         match self.decimal {
+                            Decimal::Canonical => "canonical",
                             Decimal::Point => "point",
                             Decimal::Comma => "comma",
                         }
@@ -663,8 +665,8 @@ impl CsvStream {
     }
 
     fn canonical(&self, cell: &str) -> String {
-        if self.decimal == Decimal::Comma
-            && let Some(c) = quarb::number::canonical(cell.trim(), Decimal::Comma)
+        if self.decimal != Decimal::Canonical
+            && let Some(c) = quarb::number::canonical(cell.trim(), self.decimal)
         {
             return c;
         }
@@ -866,13 +868,13 @@ impl AstAdapter for CsvStream {
     }
 
     /// The row's cells from the record as parsed, borrowed — the
-    /// canonical form made only under a declared decimal comma.
+    /// canonical form made only under a declared convention.
     fn row_text(&self, node: NodeId, f: &mut dyn FnMut(&[&str])) -> bool {
         if node.0 == 0 {
             return false;
         }
         self.with_row(node.0, |r| {
-            if self.decimal == Decimal::Comma || !self.nulls.is_empty() {
+            if self.decimal != Decimal::Canonical || !self.nulls.is_empty() {
                 let owned: Vec<String> = r
                     .iter()
                     .map(|c| {
@@ -911,6 +913,7 @@ impl AstAdapter for CsvStream {
                 "delimiter" => Some(Value::Str((self.delimiter as char).to_string())),
                 "decimal" => Some(Value::Str(
                     match self.decimal {
+                        Decimal::Canonical => "canonical",
                         Decimal::Point => "point",
                         Decimal::Comma => "comma",
                     }

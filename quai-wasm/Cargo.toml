@@ -20,13 +20,17 @@ crate-type = ["cdylib", "rlib"]
 # document, TEI and the other vocabularies at the text level) are
 # asked for by name; both are pure Rust.
 quarb-session = { path = "../quarb-session", default-features = false, features = ["sqlite", "compose", "koine", "xlsx", "archives", "docx", "odt"] }
-quarb-model = { path = "../quarb-model", version = "0.76.0" }
+quarb-model = { path = "../quarb-model", version = "0.77.0" }
 quarb = { path = "../quarb" }
 # The web level over pages held in memory (a site loaded from its
 # sitemap by the browser extension). The session's reader also opens
-# a site's tarball (`web:…/site.tgz` in a notebook's mount line)
+# a site's tarball (`web:…/site.tar.gz` in a notebook's mount line)
 # through quarb-web's archive store, which quarb-session links.
 quarb-web = { path = "../quarb-web", default-features = false }
+# The packer of a result's files (`--save NAME.zip` in qua): a
+# line's download as an archive. Linked already, as the session's
+# archive reader.
+quarb-archive = { path = "../quarb-archive" }
 quarb-mount = { path = "../quarb-mount" }
 wasm-bindgen = "0.2"
 serde_json.workspace = true
@@ -36,3 +40,7 @@ anyhow.workspace = true
 # scraper (via quarb-html, pulled in by quarb-session) → ahash →
 # getrandom: the JS backend must be opted in on wasm32-unknown-unknown.
 getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[dev-dependencies]
+# reading back the archive the test packs
+tar.workspace = true

@@ -6,7 +6,7 @@ fn expand_sees_the_models_definitions() {
     let dir = std::env::temp_dir().join(format!("quarb-expand-model-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("books.csv"), "id,title\nemma,Emma\n").unwrap();
+    std::fs::write(dir.join("books.csv"), "id,title\nkarenina,Anna Karenina\n").unwrap();
     std::fs::write(
         dir.join("desk.model"),
         "mount books=books.csv;\ndef &titled($t): /books/*[::title = $t];\n",
@@ -18,7 +18,7 @@ fn expand_sees_the_models_definitions() {
             "--model",
             dir.join("desk.model").to_str().unwrap(),
             "--expand",
-            r#"&titled("Emma")::id"#,
+            r#"&titled("Anna Karenina")::id"#,
         ])
         .stdin(std::process::Stdio::null())
         .output()
@@ -30,7 +30,7 @@ fn expand_sees_the_models_definitions() {
     );
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        r#"/books/*[::title = "Emma"]::id"#
+        r#"/books/*[::title = "Anna Karenina"]::id"#
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

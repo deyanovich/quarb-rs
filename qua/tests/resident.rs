@@ -387,7 +387,7 @@ fn a_session_is_keyed_by_its_level_and_a_client_paints() {
 /// Through a resident session a refusal is told as the one-off run
 /// tells it: the code, the site and the message (ruling 2026-11-18:
 /// "qua and quai should get the same line"). The bare message
-/// travelled, and the client printed `Error: parse error: …`.
+/// was sent, and the client printed `Error: parse error: …`.
 #[test]
 fn a_sessions_refusal_keeps_its_code() {
     let dir = fixture("coded");

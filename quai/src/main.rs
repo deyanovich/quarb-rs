@@ -27,9 +27,10 @@ use std::path::{Path, PathBuf};
     version,
     about,
     after_help = "The manual: `quai man` lists the commands, `quai man NAME` prints a command's page, \
-                  `quai man '<=>'` a glyph's (a pipe, a sigil, an operator), `quai man syntax [KIND]` \
-                  lists the glyphs; `--ru` for Russian. Inside a session: `man NAME`. The build: \
-                  `quai version`, and `version` inside a session."
+                  `quai man '<=>'` a glyph's (a pipe, a sigil, an operator), by its marks or by its \
+                  name (`quai man star unit`), `quai man syntax [KIND]` lists the glyphs; `--ru` for \
+                  Russian. Inside a session: `man NAME`. The build: `quai version`, and `version` \
+                  inside a session."
 )]
 struct Cli {
     /// Source paths: a directory (filesystem), a document

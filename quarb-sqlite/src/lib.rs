@@ -37,7 +37,9 @@ fn to_value(v: ValueRef<'_>) -> Value {
         ValueRef::Integer(n) => Value::Int(n),
         ValueRef::Real(f) => Value::Float(f),
         ValueRef::Text(t) => Value::Str(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => Value::Str(format!("<blob {} bytes>", b.len())),
+        // a blob holds bytes (spec: Bytes); until 0.76.0 the cell
+        // answered a text naming its size, "<blob 16 bytes>"
+        ValueRef::Blob(b) => Value::bin(b.to_vec()),
     }
 }
 
@@ -707,7 +709,17 @@ fn column_catalog_on(
             );
             let holds_numbers =
                 numeric_affinity(&declared) && !(numeric.contains(&name) && texts(table, &name)?);
-            catalog.push((name, holds_numbers, json, !collated));
+            // A column declared a blob holds bytes, which to the
+            // engine have no text (spec: Bytes): a substring test
+            // matches none of them, where SQLite's `instr` and LIKE
+            // search a blob's bytes. No text comparison of such a
+            // column is the scan's, so none is taken to compare
+            // exactly. (`[::image *= "PNG"]` was pushed as
+            // `instr(image, 'PNG') > 0` and answered the row whose
+            // blob holds those three bytes, where the scan answered
+            // none: found on 0.76.0 while the bytes kind was built.)
+            let blob = declared.to_ascii_uppercase().contains("BLOB");
+            catalog.push((name, holds_numbers, json, !collated && !blob));
         }
     }
     Ok(catalog)

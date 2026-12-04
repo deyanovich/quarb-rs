@@ -311,6 +311,7 @@ fn scoped(blocks: Vec<Block>, href: &str) -> Vec<Block> {
                 target,
                 text,
                 internal,
+                at,
             } => {
                 let target = if let Some(frag) = target.strip_prefix('#') {
                     format!("{href}#{frag}")
@@ -323,10 +324,12 @@ fn scoped(blocks: Vec<Block>, href: &str) -> Vec<Block> {
                     target
                 };
                 let internal = internal || is_in_package(&target);
+                // (the chapter's HTML reader said where the link stands)
                 Block::Ref {
                     target,
                     text,
                     internal,
+                    at,
                 }
             }
             other => other,

@@ -108,6 +108,8 @@ fn kaiv_scalar(v: &Value) -> (&'static str, String) {
         Value::Int(n) => ("int", n.to_string()),
         Value::Float(f) => ("float", crate::value::format_float(*f)),
         Value::Str(s) => ("str", s.clone()),
+        // bytes in their interchange form, base64 (spec: Bytes)
+        Value::Bytes(b) => ("str", crate::value::encoding::base64(b)),
         Value::List(_) | Value::Record(_) => ("str", v.to_json()),
         // The fallback route: instants normally emit typed
         // (std/time, in `kaiv_leaf`); durations have no kaiv type

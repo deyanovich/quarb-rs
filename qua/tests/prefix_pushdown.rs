@@ -11,7 +11,7 @@ fn fixture(tag: &str) -> PathBuf {
     let db = rusqlite::Connection::open(dir.join("lib.db")).unwrap();
     db.execute_batch(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER);
-         INSERT INTO books VALUES (1,'Iliad',300),(2,'Emma',400),(3,'Odyssey',350),(4,'Persuasion',250);
+         INSERT INTO books VALUES (1,'Iliad',300),(2,'Anna Karenina',400),(3,'Odyssey',350),(4,'Resurrection',250);
          CREATE TABLE notes (n TEXT, about INTEGER);
          INSERT INTO notes VALUES ('x',1),('y',2),('z',3);",
     )
@@ -54,7 +54,7 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
             "lib.db",
         ],
     );
-    assert_eq!(out, "Iliad\nEmma");
+    assert_eq!(out, "Iliad\nAnna Karenina");
     // the whole plan takes the cut since 0.69 (the driver writes the
     // key's order and the LIMIT after it); a selection that is no
     // head of the context is still read by the prefix
@@ -68,7 +68,7 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
         &d,
         &["--diagnostics=info", "/books/* @| [2] | ::title", "lib.db"],
     );
-    assert_eq!(out, "Emma");
+    assert_eq!(out, "Anna Karenina");
     // and the line that tells of it says what the run asks for: it
     // closed on "scanning", of a table whose first two rows are read
     assert_eq!(
@@ -108,7 +108,7 @@ fn a_prefix_over_a_relational_mount_answers_the_whole_reads_first_rows() {
     }
     assert_eq!(
         qua(&d, &["/books/* @| first(3) | ::title", "lib.db"]).0,
-        "Iliad\nEmma\nOdyssey"
+        "Iliad\nAnna Karenina\nOdyssey"
     );
     assert_eq!(qua(&d, &["/notes/* @| [..2] | ::n", "lib.db"]).0, "x\ny");
     assert_eq!(qua(&d, &["/books/* @| count", "lib.db"]).0, "4");
@@ -135,7 +135,7 @@ fn a_prefix_through_a_models_mount_reads_the_same() {
             &["--model", "lib.model", "/lib/books/* @| [..2] | ::title"]
         )
         .0,
-        "Iliad\nEmma"
+        "Iliad\nAnna Karenina"
     );
     assert_eq!(
         qua(&d, &["--model", "lib.model", "/lib/books/* @| count"]).0,

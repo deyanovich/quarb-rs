@@ -10,7 +10,7 @@ fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-comment-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("rows.csv"), "id,title\n1,Iliad\n2,Emma\n").unwrap();
+    std::fs::write(dir.join("rows.csv"), "id,title\n1,Iliad\n2,Anna Karenina\n").unwrap();
     std::fs::write(
         dir.join("lib.quarb"),
         "# the header line\ndef &two: = 1 (!! a comment; with ; and (parens) ) + 1;\n\
@@ -65,7 +65,7 @@ fn a_comment_is_whitespace_in_query_text() {
                 "rows.csv"
             ]
         ),
-        "Emma"
+        "Anna Karenina"
     );
     assert_eq!(
         ok(

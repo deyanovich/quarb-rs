@@ -17,7 +17,7 @@ import quarb
 
 BOOKS_JSON = """{
   "books": [
-    {"title": "Emma", "price": 25},
+    {"title": "Anna Karenina", "price": 25},
     {"title": "Iliad", "price": 18}
   ]
 }"""
@@ -30,7 +30,7 @@ BOOKS_JSON = """{
 
 def test_json_values():
     got = quarb.run('/books/*[/price:: > 20]/title::', BOOKS_JSON, "json")
-    assert got == ["Emma"]
+    assert got == ["Anna Karenina"]
 
 
 def test_json_nodes_render_as_pointers():
@@ -72,7 +72,7 @@ def test_version():
 def test_run_file_str_and_pathlike(tmp_path):
     p = tmp_path / "books.json"
     p.write_text(BOOKS_JSON)
-    want = ["Emma", "Iliad"]
+    want = ["Anna Karenina", "Iliad"]
     assert quarb.run_file("/books/*/title::", str(p)) == want
     assert quarb.run_file("/books/*/title::", pathlib.Path(p)) == want
 
@@ -123,7 +123,7 @@ def test_unknown_format():
 def test_document_values_are_typed():
     doc = quarb.loads(BOOKS_JSON, "json")
     assert doc.values("/books/*/price::") == [25, 18]
-    assert doc.values("/books/*/title::") == ["Emma", "Iliad"]
+    assert doc.values("/books/*/title::") == ["Anna Karenina", "Iliad"]
 
 
 def test_document_value_scalar():
@@ -147,7 +147,7 @@ def test_document_records_are_dicts():
     doc = quarb.loads(BOOKS_JSON, "json")
     got = doc.records('/books/* | %(t = /title::; p = /price::)')
     assert got == [
-        {"t": "Emma", "p": 25},
+        {"t": "Anna Karenina", "p": 25},
         {"t": "Iliad","p": 18},
     ]
 
@@ -157,7 +157,7 @@ def test_document_plan_and_budget():
     plan = doc.plan("/books/*")
     assert plan.startswith(".!kaiv")
     assert "contract=quarb/plan" in plan and "nodes-min=" in plan
-    assert doc.values("/books/*/title::", budget="nodes=100") == ["Emma", "Iliad"]
+    assert doc.values("/books/*/title::", budget="nodes=100") == ["Anna Karenina", "Iliad"]
     with pytest.raises(ValueError, match="budget allows 1"):
         doc.values("/books/*/title::", budget="nodes=1")
     with pytest.raises(ValueError, match="budget takes"):
@@ -228,10 +228,10 @@ def test_document_table_is_the_grid_rule():
     assert quarb.closes_with_table(q)
     assert not quarb.closes_with_table("/books/*/title::")
     rows, text, html = doc.table(q)
-    assert rows == [{"t": "Emma", "p": 25}, {"t": "Iliad", "p": 18}]
+    assert rows == [{"t": "Anna Karenina", "p": 25}, {"t": "Iliad", "p": 18}]
     assert text.splitlines()[0].split() == ["t", "p"]
     assert html.startswith('<table class="quarb-table">')
-    assert '<td>Emma</td><td class="num">25</td>' in html
+    assert '<td>Anna Karenina</td><td class="num">25</td>' in html
     assert ".quarb-table" in quarb.TABLE_CSS
     with pytest.raises(ValueError, match="does not close"):
         doc.table("/books/*/title::")

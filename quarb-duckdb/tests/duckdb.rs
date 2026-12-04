@@ -257,8 +257,8 @@ fn a_plans_own_order_is_the_scans() {
             "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER,
                                  price DECIMAL(8,2), year BIGINT);
              INSERT INTO books VALUES
-               (7, 'Emma', 320, 9.50, 1815), (2, 'Iliad', NULL, 12.00, -750),
-               (5, 'Persuasion', 250, 9.50, 1817), (1, 'Odyssey', 320, NULL, -725),
+               (7, 'Anna Karenina', 320, 9.50, 1877), (2, 'Iliad', NULL, 12.00, -750),
+               (5, 'Resurrection', 250, 9.50, 1899), (1, 'Odyssey', 320, NULL, -725),
                (9, 'Aeneid', 250, 7.25, -19), (4, 'Tom Sawyer', NULL, 7.25, 1876),
                (3, 'Histories', 700, 15.00, -430);",
         )

@@ -56,6 +56,10 @@ const CORPUS: &[&str] = &[
     "//page[::pagerank > 0.2]::title",
     "/sites/example.org/tags/JSON<-page::title",
     "/sites/example.org/pages/index.html//paragraph//ref-->",
+    // the length of each page's source, recorded by the index
+    "//page | %(::path; :::size)",
+    "//page | :::size @| sum",
+    "//dir | :::size | type",
 ];
 
 #[test]

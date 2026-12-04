@@ -298,7 +298,7 @@ fn scalar_arrays_are_list_properties() {
 fn property_reading() {
     use quarb_json::Reading;
     let doc = r##"{"server": {"port": 8080, "host": "x", "tags": ["a", "b"], "n": null},
-                 "users": [{"name": "Emma", "age": 21}, {"name": "Tom", "age": 12}],
+                 "users": [{"name": "Kitty", "age": 21}, {"name": "Tom", "age": 12}],
                  "mixed": [1, {"x": 2}, "s"],
                  "ref": {"$ref": "#/users/0"}}"##;
     let a = JsonAdapter::parse_as(doc, Reading::Property).unwrap();
@@ -323,13 +323,13 @@ fn property_reading() {
         run("/server | %(::port; ::host; ::tags; ::n)"),
         [r#"%(port = 8080; host = "x"; tags = @("a"; "b"); n = null)"#]
     );
-    assert_eq!(run("//*[::age > 15]::name"), ["Emma"]);
+    assert_eq!(run("//*[::age > 15]::name"), ["Kitty"]);
     // A mixed array: a node for the container, its scalars as `::`.
     assert_eq!(run("/mixed::"), ["1, s"]);
     assert_eq!(run("/mixed/*::x"), ["2"]);
     // Length counts fields and children alike; the ref still resolves.
     assert_eq!(run("/server:::length"), ["4"]);
-    assert_eq!(run(r##"/ref::"$ref"-->::name"##), ["Emma"]);
+    assert_eq!(run(r##"/ref::"$ref"-->::name"##), ["Kitty"]);
     // Roots that are values.
     let l = JsonAdapter::parse_as("[1, 2, 3]", Reading::Property).unwrap();
     match quarb::run("::", &l).unwrap() {

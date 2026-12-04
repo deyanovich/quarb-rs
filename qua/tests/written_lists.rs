@@ -12,7 +12,7 @@ use quarb::{QueryResult, Value};
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"r":{"a":{"c":{"e":1},"d":2},"b":{"f":3}},
-            "books":[{"title":"Emma","year":1815},{"title":"Iliad","year":-750}]}"#,
+            "books":[{"title":"Anna Karenina","year":1877},{"title":"Iliad","year":-750}]}"#,
     )
     .unwrap()
 }
@@ -138,7 +138,7 @@ fn a_definition_is_refused_where_a_list_is_written_into_it() {
 fn what_the_data_decides_is_left_to_the_run() {
     for (q, answer, warned) in [
         // threads handed by a path
-        ("= 1 | (^/books/*::year @| sum)", "1065", false),
+        ("= 1 | (^/books/*::year @| sum)", "1127", false),
         // an ordinal names an item
         ("/books/* @| (@@_[1] @| count)", "1", false),
         // the top level, outside parentheses

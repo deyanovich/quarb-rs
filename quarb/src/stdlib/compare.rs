@@ -385,6 +385,20 @@ pub(crate) fn compare_noting(
 /// One operator over two values that are no list, projector or
 /// quarq: the scalar rules.
 fn scalar(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
+    // Bytes (spec: Bytes): two are equal when their octets are, and
+    // they are not ordered. A regex, a pattern and a substring are
+    // tests of a text, and a bytes value has none: it takes no part
+    // in them, as a null takes none, so a walk that tests the text
+    // of every file passes over an image as it passes over a folder.
+    if matches!(a, Value::Bytes(_)) || matches!(b, Value::Bytes(_)) {
+        let same = matches!((a, b), (Value::Bytes(x), Value::Bytes(y)) if x == y);
+        return match op {
+            CmpOp::Eq => same,
+            CmpOp::Ne => !same,
+            CmpOp::NotMatch => true,
+            _ => false,
+        };
+    }
     match op {
         CmpOp::Eq => value_eq(a, b, scale),
         CmpOp::Ne => !value_eq(a, b, scale),
@@ -565,7 +579,8 @@ pub(crate) fn within(a: &Value, b: &Value, scale: UnitScale) -> bool {
 /// never matches (mirroring `*=`); everything else tests its
 /// string rendering, as the substring operator always has.
 pub(crate) fn pattern_test(segs: &[PatSeg], v: &Value) -> bool {
-    if matches!(v, Value::Null) {
+    // (a bytes value has no text to test: spec, Bytes)
+    if matches!(v, Value::Null | Value::Bytes(_)) {
         return false;
     }
     glob_match(segs, &v.to_string())
@@ -722,6 +737,8 @@ pub(crate) fn value_eq(a: &Value, b: &Value, scale: UnitScale) -> bool {
         (Value::Str(x), Value::Str(y)) => x == y,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Null, Value::Null) => true,
+        // two bytes values are equal when their octets are
+        (Value::Bytes(x), Value::Bytes(y)) => x == y,
         // two records are equal item by item (spec: Record): the
         // keys as values and the values, in order
         (Value::Record(x), Value::Record(y)) => {

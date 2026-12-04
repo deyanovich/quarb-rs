@@ -63,14 +63,14 @@ impl AstAdapter for People {
 fn people() -> People {
     let s = |text: &str| Value::Str(text.to_string());
     People(vec![
-        vec![("name", s("Elizabeth")), ("age", Value::Int(20))],
+        vec![("name", s("Anna")), ("age", Value::Int(20))],
         vec![
-            ("name", s("Darcy")),
+            ("name", s("Levin")),
             ("age", Value::Int(28)),
             ("heir", Value::Bool(true)),
         ],
-        vec![("name", s("Lydia")), ("age", Value::Int(15))],
-        vec![("name", s("Collins"))],
+        vec![("name", s("Kitty")), ("age", Value::Int(15))],
+        vec![("name", s("Karenin"))],
     ])
 }
 
@@ -125,15 +125,12 @@ const TOLD: &str = "negates '::age' alone, '!' taking what stands right after it
 #[test]
 fn a_negation_takes_the_atom_after_it() {
     // an atom: a flag, a negation, a parenthesized comparison
-    assert_eq!(quiet("/people/*[!::heir]::name"), "Elizabeth Lydia Collins");
-    assert_eq!(quiet("/people/*[!!::heir]::name"), "Darcy");
-    assert_eq!(quiet("/people/*[!(::age > 18)]::name"), "Lydia Collins");
-    assert_eq!(
-        quiet("/people/*[!/x]::name"),
-        "Elizabeth Darcy Lydia Collins"
-    );
+    assert_eq!(quiet("/people/*[!::heir]::name"), "Anna Kitty Karenin");
+    assert_eq!(quiet("/people/*[!!::heir]::name"), "Levin");
+    assert_eq!(quiet("/people/*[!(::age > 18)]::name"), "Kitty Karenin");
+    assert_eq!(quiet("/people/*[!/x]::name"), "Anna Levin Kitty Karenin");
     // and nothing more of a conjunction, as before
-    assert_eq!(quiet("/people/*[!::heir && ::age > 18]::name"), "Elizabeth");
+    assert_eq!(quiet("/people/*[!::heir && ::age > 18]::name"), "Anna");
     // written in parentheses it is a group, a boolean beside a
     // number, and nothing is told of what was written out
     assert_eq!(quiet("/people/*[(!::age) > 18]::name"), "");
@@ -155,7 +152,7 @@ fn a_bare_negation_before_a_comparison_is_told() {
     // the answer is the one the query asks for: the one person with
     // no age
     let (answer, line) = one_line("/people/*[!::age = true]::name");
-    assert_eq!(answer, "Collins");
+    assert_eq!(answer, "Karenin");
     assert!(
         line.contains(&format!(
             "'!::age = true' {TOLD} '!(::age = true)' or '::age != true'"
@@ -200,17 +197,11 @@ fn a_bare_negation_before_a_comparison_is_told() {
 #[test]
 fn the_word_is_taken_wherever_the_mark_is() {
     // in a predicate, binding as the mark does
-    assert_eq!(
-        quiet("/people/*[.not. ::heir]::name"),
-        "Elizabeth Lydia Collins"
-    );
-    assert_eq!(
-        quiet("/people/*[.non. ::heir]::name"),
-        "Elizabeth Lydia Collins"
-    );
+    assert_eq!(quiet("/people/*[.not. ::heir]::name"), "Anna Kitty Karenin");
+    assert_eq!(quiet("/people/*[.non. ::heir]::name"), "Anna Kitty Karenin");
     assert_eq!(
         quiet("/people/*[.not. (::age > 18)]::name"),
-        "Lydia Collins"
+        "Kitty Karenin"
     );
     let (answer, line) = one_line("/people/*[.not. ::age > 18]::name");
     assert_eq!(answer, "");
@@ -242,25 +233,19 @@ fn every_ordering_has_a_negative_form() {
     // `a !op b` is `!(a op b)`: it holds wherever the ordering does
     // not, so it keeps the one with no age, whom the complement
     // leaves out
-    assert_eq!(quiet("/people/*[::age !> 18]::name"), "Lydia Collins");
-    assert_eq!(quiet("/people/*[!(::age > 18)]::name"), "Lydia Collins");
-    assert_eq!(quiet("/people/*[::age <= 18]::name"), "Lydia");
-    assert_eq!(
-        quiet("/people/*[::age !< 20]::name"),
-        "Elizabeth Darcy Collins"
-    );
-    assert_eq!(quiet("/people/*[::age >= 20]::name"), "Elizabeth Darcy");
-    assert_eq!(quiet("/people/*[::age !<= 20]::name"), "Darcy Collins");
-    assert_eq!(quiet("/people/*[::age !>= 20]::name"), "Lydia Collins");
+    assert_eq!(quiet("/people/*[::age !> 18]::name"), "Kitty Karenin");
+    assert_eq!(quiet("/people/*[!(::age > 18)]::name"), "Kitty Karenin");
+    assert_eq!(quiet("/people/*[::age <= 18]::name"), "Kitty");
+    assert_eq!(quiet("/people/*[::age !< 20]::name"), "Anna Levin Karenin");
+    assert_eq!(quiet("/people/*[::age >= 20]::name"), "Anna Levin");
+    assert_eq!(quiet("/people/*[::age !<= 20]::name"), "Levin Karenin");
+    assert_eq!(quiet("/people/*[::age !>= 20]::name"), "Kitty Karenin");
     // a null and a pair with no order are among the cases
     assert_eq!(quiet("= null !< 1"), "true");
     assert_eq!(quiet(r#"= "a" !< 1"#), "true");
     assert_eq!(quiet("= 1 !>= 2"), "true");
     // in a chain, as any comparison operator
-    assert_eq!(
-        quiet("/people/*[15 !>= ::age !> 20]::name"),
-        "Elizabeth Collins"
-    );
+    assert_eq!(quiet("/people/*[15 !>= ::age !> 20]::name"), "Anna Karenin");
     // the short comparison, where a value is judged
     assert_eq!(quiet("/people/*::age @| [!> 18]"), "15 null");
     assert_eq!(quiet("/people/*::age | !> 18"), "false false true true");
@@ -290,7 +275,7 @@ fn every_ordering_has_a_negative_form() {
 fn a_negated_ordering_is_spaced_on_both_sides() {
     // glued to a name, the two characters are what they were: the
     // negation, then the sibling step (no following sibling)
-    assert_eq!(quiet("/people/*[!>person]::name"), "Collins");
+    assert_eq!(quiet("/people/*[!>person]::name"), "Karenin");
     for (q, said) in [
         (
             "/people/*[::age!> 18]::name",
@@ -332,16 +317,13 @@ fn a_bracket_reads_the_null_default_as_a_pipe_does() {
     // a step's bracket: a missing age defaults
     assert_eq!(
         quiet("/people/*[::age ?? true]::name"),
-        "Elizabeth Darcy Lydia Collins"
+        "Anna Levin Kitty Karenin"
     );
-    assert_eq!(
-        quiet("/people/*[::age > 18 ?? true]::name"),
-        "Elizabeth Darcy"
-    );
+    assert_eq!(quiet("/people/*[::age > 18 ?? true]::name"), "Anna Levin");
     // the negation's truth value, defaulted, as after a pipe
     assert_eq!(
         quiet("/people/*[!::heir ?? false]::name"),
-        "Elizabeth Lydia Collins"
+        "Anna Kitty Karenin"
     );
     assert_eq!(
         quiet("/people/* | !::heir ?? false"),
@@ -350,12 +332,12 @@ fn a_bracket_reads_the_null_default_as_a_pipe_does() {
     // the default's right side is the rest of the condition
     assert_eq!(
         quiet("/people/*[::heir ?? ::age < 18]::name"),
-        "Darcy Lydia"
+        "Levin Kitty"
     );
     // the thread filter and a value's brackets read it too
     assert_eq!(
         quiet("/people/* @| [::age ?? false] | ::name"),
-        "Elizabeth Darcy Lydia"
+        "Anna Levin Kitty"
     );
     assert_eq!(quiet("/people/*::age @| @[$_ > 18 ?? true]"), "@(20; 28)");
     // it prints in parentheses, which read the same (a space after
@@ -363,5 +345,5 @@ fn a_bracket_reads_the_null_default_as_a_pipe_does() {
     let once = printed("/people/*[!::heir ?? false]::name");
     assert_eq!(once, "/people/*[( (!::heir) ?? false)]::name");
     assert_eq!(printed(&once), once);
-    assert_eq!(quiet(&once), "Elizabeth Lydia Collins");
+    assert_eq!(quiet(&once), "Anna Kitty Karenin");
 }

@@ -76,8 +76,8 @@ fn a_lone_plus_or_minus_names_no_step() {
     let dir = scratch("plus");
     std::fs::write(
         dir.join("k.json"),
-        r#"{"books": [{"title": "Emma", "chapters": [1, 2]},
-                      {"title": "Persuasion", "chapters": [1]}],
+        r#"{"books": [{"title": "Anna Karenina", "chapters": [1, 2]},
+                      {"title": "Resurrection", "chapters": [1]}],
             "+": 5, "-": 6, "a-b": 1, "c++": 2, "a+b": 3}"#,
     )
     .unwrap();

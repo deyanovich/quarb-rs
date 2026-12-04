@@ -620,6 +620,54 @@ fn envelope_full(
     .to_string()
 }
 
+/// How many results a line answered, when every one of them is a
+/// file record, a record with the fields `path` and `content`
+/// (`| file(PATH)` makes one): what [`QuaiSession::archive`] packs.
+fn file_records(cells: &[quarb_session::Cell]) -> Option<usize> {
+    let is_file = |c: &quarb_session::Cell| match c {
+        quarb_session::Cell::Value(quarb::Value::Record(r)) => {
+            r.get("path").is_some() && r.get("content").is_some()
+        }
+        _ => false,
+    };
+    (!cells.is_empty() && cells.iter().all(is_file)).then_some(cells.len())
+}
+
+/// The envelope with its `files` member: the count of
+/// [`file_records`], written only where there is one, so a page
+/// offers the archive where the member is a number.
+fn with_files(envelope: String, files: Option<usize>) -> String {
+    match (files, envelope.strip_suffix('}')) {
+        (Some(n), Some(open)) => format!("{open},\"files\":{n}}}"),
+        _ => envelope,
+    }
+}
+
+/// The files a line's results name, packed into the archive `name`
+/// asks for by its ending (`.zip`, `.tar`, `.tar.gz`, `.tgz`) and
+/// stamped `now_millis`, by the code `qua --save NAME.zip` packs
+/// with. The error is the line to show.
+fn packed(cells: &[quarb_session::Cell], name: &str, now_millis: f64) -> Result<Vec<u8>, String> {
+    use quarb_archive::pack::{Packing, files, pack};
+    let packing = Packing::of_name(name)
+        .ok_or_else(|| format!("{name}: an archive's name ends in .zip, .tar, .tar.gz or .tgz"))?;
+    let values: Vec<quarb::Value> = cells
+        .iter()
+        .map(|c| match c {
+            quarb_session::Cell::Value(v) => v.clone(),
+            // a node is no file record: the packer says so, by its
+            // locator
+            quarb_session::Cell::Node(locator) => quarb::Value::Str(locator.clone()),
+        })
+        .collect();
+    let files = files(&values)?;
+    pack(
+        &files,
+        packing,
+        (now_millis / 1000.0).floor().max(0.0) as u64,
+    )
+}
+
 #[wasm_bindgen]
 pub struct QuaiSession {
     session: Session,
@@ -1314,6 +1362,28 @@ impl QuaiSession {
         reply
     }
 
+    /// The files the results of line `n` name, as one archive's
+    /// bytes (the user's ruling of 2026-12-03: a cell's download
+    /// offers the archive `qua --save NAME.zip` writes when its
+    /// results are file records). `n` is the ordinal of the line's
+    /// label, `&n`; the line's envelope said how many files there
+    /// are (`files`). Thrown, as the line to show: a line with no
+    /// stored result, a result that is no file record, a path that
+    /// leaves the archive or stands twice, a name that asks for no
+    /// archive.
+    pub fn archive(&self, n: usize, name: &str, now_millis: f64) -> Result<Vec<u8>, JsError> {
+        self.archive_of(n, name, now_millis)
+            .map_err(|why| JsError::new(&why))
+    }
+
+    fn archive_of(&self, n: usize, name: &str, now_millis: f64) -> Result<Vec<u8>, String> {
+        let cells = self
+            .session
+            .frozen(n)
+            .ok_or_else(|| format!("&{n} has no stored result (line {n} hasn't run)"))?;
+        packed(cells, name, now_millis)
+    }
+
     /// Run one input line, returning a JSON envelope (label, lines,
     /// note, error). Mirrors the native REPL's dispatch: `def`/`macro`
     /// definitions, `&N=` stored result, `&N!` live re-read, and
@@ -1402,13 +1472,15 @@ impl QuaiSession {
             Ok((cells, html)) => {
                 let refs = self.session.refs();
                 let lines = cells.iter().map(|c| c.display()).collect();
+                let files = file_records(&cells);
                 let note = if self.session.commit(query, cells) {
                     None
                 } else {
                     Some(format!("{label} is not referenceable"))
                 };
                 let diagnostics = self.session.diagnostics();
-                envelope_full(label, lines, note, None, refs, html, diagnostics)
+                let envelope = envelope_full(label, lines, note, None, refs, html, diagnostics);
+                with_files(envelope, files)
             }
             Err(e) => error_envelope("", &e),
         }
@@ -1418,6 +1490,72 @@ impl QuaiSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A line whose results are file records says how many, and
+    /// its stored result packs into the archive a name asks for.
+    #[test]
+    fn a_lines_files_pack_into_an_archive() {
+        use std::io::Read as _;
+        let poem = "# The poem\n\nThree canticles.\n\n## The frame\n\nLast words.\n";
+        let mut s = QuaiSession::new("text-markdown", poem, 1_764_747_000_000.0).unwrap();
+        let r: serde_json::Value = serde_json::from_str(
+            &s.run("//section | markdown | file((::lemma | slug('-')) ++ '.md')"),
+        )
+        .unwrap();
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(r["files"], 2, "{r}");
+        let n: usize = r["label"].as_str().unwrap()[1..].parse().unwrap();
+        let tar = s.archive_of(n, "poem.tar", 1_764_747_000_000.0).unwrap();
+        let mut ar = tar::Archive::new(&tar[..]);
+        let members: Vec<(String, String)> = ar
+            .entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().into_owned();
+                let mut text = String::new();
+                e.read_to_string(&mut text).unwrap();
+                (name, text)
+            })
+            .collect();
+        assert_eq!(
+            members,
+            [
+                (
+                    "the-poem.md".to_string(),
+                    "# The poem\n\nThree canticles.\n\n## The frame\n\nLast words.".to_string()
+                ),
+                (
+                    "the-frame.md".to_string(),
+                    "## The frame\n\nLast words.".to_string()
+                ),
+            ]
+        );
+        assert!(s.archive_of(n, "poem.zip", 0.0).unwrap().starts_with(b"PK"));
+        assert!(
+            s.archive_of(n, "poem.tar.gz", 0.0)
+                .unwrap()
+                .starts_with(&[0x1f, 0x8b])
+        );
+        // a line of other results has no such member, and says why
+        // it packs nothing
+        let r: serde_json::Value = serde_json::from_str(&s.run("//section::lemma")).unwrap();
+        assert!(r.get("files").is_none(), "{r}");
+        let m: usize = r["label"].as_str().unwrap()[1..].parse().unwrap();
+        assert_eq!(
+            s.archive_of(m, "poem.zip", 0.0).unwrap_err(),
+            "result 1 is a text: a file is a record with the fields 'path' and 'content' \
+             ('| file(PATH)' makes one)"
+        );
+        assert_eq!(
+            s.archive_of(n, "poem.db", 0.0).unwrap_err(),
+            "poem.db: an archive's name ends in .zip, .tar, .tar.gz or .tgz"
+        );
+        assert_eq!(
+            s.archive_of(99, "poem.zip", 0.0).unwrap_err(),
+            "&99 has no stored result (line 99 hasn't run)"
+        );
+    }
 
     #[test]
     fn the_envelope_carries_the_rich_form_under_the_setting() {
@@ -1698,10 +1836,7 @@ mod tests {
             s("text:https://x.org/p.html#top", "notes=omit")
         );
         // a path's options open at its first `?`
-        assert_eq!(
-            split("docs?include=?ride.txt"),
-            s("docs", "include=?ride.txt")
-        );
+        assert_eq!(split("docs?include=?ar.txt"), s("docs", "include=?ar.txt"));
         assert_eq!(
             default_name("https://x.org/api?page=2?format=json").as_deref(),
             Some("api")

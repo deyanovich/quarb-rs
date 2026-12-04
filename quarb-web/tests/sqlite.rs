@@ -535,3 +535,52 @@ fn the_degree_columns_are_the_page_graphs() {
         assert_eq!(&lines(&db, q), want, "sqlite: {q}");
     }
 }
+
+/// The index records the length of each page's source and answers it
+/// as `:::size`, as the store it was written from does. An index
+/// built before 0.77 has no such table, and its pages answer null.
+#[test]
+fn the_index_records_a_pages_size() {
+    let mut sizes = std::collections::HashMap::new();
+    sizes.insert("guides/jq.html".to_string(), 4096u64);
+    let mem = WebAdapter::new(MemoryStore::build_sized(
+        SiteInput {
+            base_url: "https://example.org/".into(),
+            snapshot: None,
+        },
+        files(),
+        &sizes,
+    ));
+    let path = tmp("sizes.db");
+    let _ = std::fs::remove_file(&path);
+    SqliteStore::create(&path, mem.store()).unwrap();
+    let db = WebAdapter::new(SqliteStore::open(&path).unwrap());
+    assert_eq!(
+        lines(&db, r#"//page[::path = "guides/jq.html"] | :::size"#),
+        ["4096_B"]
+    );
+    for q in [
+        "//page | %(::path; :::size)",
+        "//page[:::size > 1_KiB]::path",
+        "//page | :::size @| sum",
+        "//dir | :::size",
+    ] {
+        assert_eq!(lines(&db, q), lines(&mem, q), "{q}");
+    }
+    drop(db);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DROP TABLE page_size", []).unwrap();
+    drop(conn);
+    let before = WebAdapter::new(SqliteStore::open(&path).unwrap());
+    assert_eq!(
+        lines(
+            &before,
+            r#"//page[::path = "guides/jq.html"] | :::size | type"#
+        ),
+        ["null"]
+    );
+    assert_eq!(
+        lines(&before, "//page @| count"),
+        lines(&mem, "//page @| count")
+    );
+}

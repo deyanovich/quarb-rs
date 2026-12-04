@@ -128,11 +128,32 @@ fn the_table_reads_its_cells_as_text_and_keeps_the_footer_out() {
         ok(&d, &["//table[1] | #[[\"Koper\"]]", "ports.html"]),
         r#"%(Port = "Koper"; "2022" = "1,017,788"; "2023" = null; Country = "Slovenia")"#
     );
-    // numeric text sums where the column stayed text (a percent text
-    // is text until `clean` lifts it)
+    // The cells group their thousands with the comma, and that is a
+    // convention the query declares (the user's ruling of
+    // 2026-12-03: a text is read in the canonical form unless the
+    // source or the query says otherwise). Declared, numeric text
+    // sums where the column stayed text (a percent text is text
+    // until `clean` lifts it). Until 0.76.0 the comma grouped by
+    // default.
     assert_eq!(
-        ok(&d, &["//table[1] | # | :\"2023\" | sum", "ports.html"]),
+        ok(
+            &d,
+            &[
+                "//table[1] | #(--locale=\"en\") | :\"2023\" | sum",
+                "ports.html"
+            ]
+        ),
         "5200000"
+    );
+    // undeclared, the grouped cell is no number, and the reading
+    // says which locale-written cells it met
+    let (_, _, told) = qua(&d, &["//table[1] | # | count", "ports.html"]);
+    assert!(
+        told.contains(
+            "column '2023' falls to text: row 1 holds \"5,200,000\" (a number under a \
+             locale: --locale)"
+        ),
+        "{told}"
     );
     // the Markdown table lowers to the same shape
     let md = ok(&d, &["//*<tabula>[1] | #", "ports.md"]);
@@ -154,7 +175,7 @@ fn the_sections_read_as_tables_of_their_rows() {
     );
     assert_eq!(ok(&d, &["//table[1]/tbody | # | count", "ports.html"]), "4");
     assert_eq!(
-        ok(&d, &["//table[1]/tfoot | #", "ports.html"]),
+        ok(&d, &["//table[1]/tfoot | #(--locale=\"en\")", "ports.html"]),
         "#(@(Port; \"2022\"; \"2023\"; Country);\n  %(\"Total\"; 6348288; null; null))"
     );
     assert_eq!(
@@ -216,7 +237,7 @@ fn the_options_apply_on_the_node() {
         ok(
             &d,
             &[
-                "//table[1] | #(--null=@(\"—\"; \"n/a\"; \"330.5 k\"; \"12 %\")) | :::header",
+                "//table[1] | #(--locale=\"en\" --null=@(\"—\"; \"n/a\"; \"330.5 k\"; \"12 %\")) | :::header",
                 "ports.html"
             ]
         ),
@@ -273,7 +294,13 @@ fn the_options_apply_on_the_node() {
 #[test]
 fn a_column_that_falls_to_text_is_told() {
     let d = fixture("warn");
-    let (_, _, err) = qua(&d, &["//table[1] | #(--null=@()) | count", "ports.html"]);
+    let (_, _, err) = qua(
+        &d,
+        &[
+            "//table[1] | #(--locale=\"en\" --null=@()) | count",
+            "ports.html",
+        ],
+    );
     assert!(
         err.contains(
             "warning TABLE_TEXT (/html/body/table[1]): column '2023' falls to text: row 2 holds \
@@ -306,18 +333,56 @@ fn a_column_that_falls_to_text_is_told() {
     let (_, out, err) = qua(
         &d,
         &[
-            "//table[1] | #(--null=@()) | clean | :\"2023\" | sum",
+            "//table[1] | #(--null=@()) | clean(--locale=\"en\") | :\"2023\" | sum",
             "ports.html",
         ],
     );
     assert_eq!(out, "5200000.12");
     assert!(!err.contains("TABLE_TEXT"), "{err}");
+    // a `clean` that names no locale leaves the grouped numbers of
+    // the column it worked on, and says so in place of the reading's
+    // line: the warning is answered when the column is (lang's
+    // replay of 2026-12-04, D1: the column stayed text and standard
+    // error was empty)
     let (_, _, err) = qua(
         &d,
         &["//table[1] | # | clean(:\"2022\") | count", "ports.html"],
     );
-    assert!(!err.contains("column '2022'"), "{err}");
-    assert!(err.contains("column '2023'"), "{err}");
+    assert!(!err.contains("column '2022' falls to text"), "{err}");
+    assert!(
+        err.contains(
+            "warning TABLE_TEXT (clean): column '2022' stays text after clean: row 1 holds \
+             \"5,000,000\" (a number under a locale: --locale), row 2 holds \"1,017,788\" (a \
+             number under a locale: --locale); cleanup: clean(--locale=…)"
+        ),
+        "{err}"
+    );
+    assert!(err.contains("column '2023' falls to text"), "{err}");
+    // with the locale named the column is clean, and a second call
+    // answers what the first left
+    for query in [
+        "//table[1] | # | clean(:\"2022\"; --locale=\"en\") | count",
+        "//table[1] | # | clean(:\"2022\") | clean(:\"2022\"; --locale=\"en\") | count",
+    ] {
+        let (_, _, err) = qua(&d, &[query, "ports.html"]);
+        assert!(!err.contains("column '2022'"), "{query}: {err}");
+        assert!(
+            err.contains("column '2023' falls to text"),
+            "{query}: {err}"
+        );
+    }
+    // the reading's own line names the remedy that mends every cell
+    // it shows: plain `| clean` leaves a number under a locale
+    let (_, _, err) = qua(&d, &["//table[1] | # | count", "ports.html"]);
+    assert!(
+        err.contains(
+            "column '2022' falls to text: row 1 holds \"5,000,000\" (a number under a locale: \
+             --locale), row 2 holds \"1,017,788\" (a number under a locale: --locale), row 3 \
+             holds \"330.5 k\" (a scale suffix); cleanup: | clean(--locale=…) (or \
+             #(--locale=…), or map(number; --to=:2022) after the suffix is split off)"
+        ),
+        "{err}"
+    );
     let (_, _, err) = qua(
         &d,
         &[
@@ -336,7 +401,13 @@ fn clean_turns_a_scraped_tables_text_into_values() {
     assert_eq!(ok(&d, &["= \"12 %\" | clean"]), "12_%");
     assert_eq!(ok(&d, &["= \"+2.2 %\" | clean"]), "2.2_%");
     assert_eq!(ok(&d, &["= \"0.5%\" | clean"]), "0.5_%");
-    assert_eq!(ok(&d, &["= \"5,200,000[1]\" | clean"]), "5200000");
+    // grouped digits are a locale's, named to `clean` as to `#`
+    assert_eq!(
+        ok(&d, &["= \"5,200,000[1]\" | clean(--locale=\"en\")"]),
+        "5200000"
+    );
+    assert_eq!(ok(&d, &["= \"5,200,000[1]\" | clean"]), "5,200,000");
+    assert_eq!(ok(&d, &["= \"5_200_000[1]\" | clean"]), "5200000");
     assert_eq!(ok(&d, &["= \"n/a\" | clean"]), "null");
     assert_eq!(ok(&d, &["= \"—\" | clean(--null=@())"]), "—");
     assert_eq!(
@@ -353,7 +424,7 @@ fn clean_turns_a_scraped_tables_text_into_values() {
     let header = ok(
         &d,
         &[
-            "//table[1] | #(--null=@()) | clean | :::header",
+            "//table[1] | #(--null=@()) | clean(--locale=\"en\") | :::header",
             "ports.html",
         ],
     );
@@ -365,7 +436,7 @@ fn clean_turns_a_scraped_tables_text_into_values() {
         ok(
             &d,
             &[
-                "//table[1] | #(--null=@()) | clean | :\"2023\"",
+                "//table[1] | #(--null=@()) | clean(--locale=\"en\") | :\"2023\"",
                 "ports.html"
             ]
         ),
@@ -377,7 +448,7 @@ fn clean_turns_a_scraped_tables_text_into_values() {
     let one = ok(
         &d,
         &[
-            "//table[1] | #(--null=@()) | clean(:\"2023\") | :::header",
+            "//table[1] | #(--null=@()) | clean(:\"2023\"; --locale=\"en\") | :::header",
             "ports.html",
         ],
     );

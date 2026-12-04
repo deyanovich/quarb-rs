@@ -25,7 +25,7 @@ fn fixture(tag: &str) -> PathBuf {
     );
     w(
         "catalogue.json",
-        r#"{"0141439513": {"title": "Pride and Prejudice"}}"#,
+        r#"{"0141439513": {"title": "War and Peace"}}"#,
     );
     w("data.csv", "id,name\n1,ada\n2,bo\n");
     w(
@@ -96,7 +96,7 @@ fn declared_trees_exact_base_urn_and_locator() {
     // a base over a directory of pages: the remainder is the path
     assert_eq!(run("/main/page-->//h1::"), "Intro");
     // a base whose separator is not `/`
-    assert_eq!(run("/main/book-->::title"), "Pride and Prejudice");
+    assert_eq!(run("/main/book-->::title"), "War and Peace");
     // the engine's own locator boundary, a Quarb path inside the tree
     assert_eq!(run("/main/row-->::name"), "bo");
     // an identity nothing answers is reported under --diagnostics=info

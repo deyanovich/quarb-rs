@@ -11,7 +11,10 @@ fn scratch() -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("shelf")).unwrap();
     for (name, text) in [
-        ("emma.txt", "Emma Woodhouse, handsome, clever, and rich"),
+        (
+            "karenina.txt",
+            "Everything was in confusion in the Oblonskys' house.",
+        ),
         ("iliad.txt", "Sing, O goddess, the anger of Achilles"),
         ("odyssey.txt", "Tell me, O Muse, of that ingenious hero"),
     ] {
@@ -49,7 +52,7 @@ fn a_shelf_is_priced_from_the_tarballs_headers() {
         &dir,
         &[
             "--plan",
-            "/books/*[::name = \"emma.txt\"]",
+            "/books/*[::name = \"karenina.txt\"]",
             "books=books.tar.gz",
         ],
     );
@@ -79,7 +82,7 @@ fn a_directory_is_priced_from_its_listing() {
     let (out, err, ok) = qua(&dir, &["--plan", "/*", "corpus:shelf"]);
     assert!(ok, "{err}");
     assert!(out.contains("nodes-max=3"), "{out}");
-    assert!(out.contains("bytes-max=119"), "{out}");
+    assert!(out.contains("bytes-max=129"), "{out}");
 }
 
 #[test]
@@ -99,16 +102,16 @@ fn a_budget_refuses_before_opening_and_admits_within() {
     );
     let (out, err, ok) = qua(&dir, &["--budget", "bytes=500", "/*", "corpus:shelf"]);
     assert!(ok, "{err}");
-    assert!(out.contains("emma.txt"), "{out}");
+    assert!(out.contains("karenina.txt"), "{out}");
     // A plain file's node count is unknown before the reading: a
     // rows budget passes the catalog's pricing, and the opened
     // reading prices it exactly — under strict too, which refuses
     // only what stays unknown or unbounded once the inputs are open.
-    let (_, err, ok) = qua(&dir, &["--budget", "nodes=1", "/*", "shelf/emma.txt"]);
+    let (_, err, ok) = qua(&dir, &["--budget", "nodes=1", "/*", "shelf/karenina.txt"]);
     assert!(ok, "{err}");
     let (_, err, ok) = qua(
         &dir,
-        &["--budget", "nodes=1,strict", "/*", "shelf/emma.txt"],
+        &["--budget", "nodes=1,strict", "/*", "shelf/karenina.txt"],
     );
     assert!(ok, "{err}");
 }
@@ -126,13 +129,13 @@ fn a_budget_takes_units_and_two_inputs_are_priced_together() {
         &[
             "--plan",
             "//*",
-            "text:shelf/emma.txt",
+            "text:shelf/karenina.txt",
             "text:shelf/iliad.txt",
         ],
     );
     assert!(ok, "{err}");
     assert!(out.contains("(/plan/estimate)"), "{out}");
-    assert!(out.contains("bytes-min=80"), "{out}");
+    assert!(out.contains("bytes-min=90"), "{out}");
 }
 
 /// A database file is its store's to price: the pre-flight leaves
@@ -154,7 +157,7 @@ fn a_database_is_priced_by_its_store_once_open() {
     for i in 0..500 {
         conn.execute(
             "INSERT INTO loans (book) VALUES (?1)",
-            [if i % 5 == 0 { "Emma" } else { "Iliad" }],
+            [if i % 5 == 0 { "Anna Karenina" } else { "Iliad" }],
         )
         .unwrap();
     }
@@ -209,7 +212,7 @@ fn a_narrower_path_lowers_the_estimate() {
     // The whole tree, then one folder, then one file.
     let (out, err, ok) = qua(&dir, &["--plan", "//*", "corpus:shelf"]);
     assert!(ok, "{err}");
-    assert!(out.contains("bytes-max=119"), "{out}");
+    assert!(out.contains("bytes-max=129"), "{out}");
     let (out, err, ok) = qua(&dir, &["--plan", "/verse//*", "corpus:shelf"]);
     assert!(ok, "{err}");
     assert!(
@@ -232,7 +235,7 @@ fn a_narrower_path_lowers_the_estimate() {
     assert!(ok, "{err}");
     let (_, err, ok) = qua(&dir, &["--budget", "bytes=100", "//*", "corpus:shelf"]);
     assert!(!ok);
-    assert!(err.contains("119 bytes"), "{err}");
+    assert!(err.contains("129 bytes"), "{err}");
 }
 
 #[test]
@@ -253,7 +256,7 @@ fn a_listing_prices_a_size_filter_and_statistics_price_a_key() {
     // Priced by the listing, still the engine's to run.
     assert!(out.contains("conjunct=::size > 40_B (unknown)\n"), "{out}");
     assert!(
-        out.contains("nodes-min=0\n!int\nnodes-max=1\n!int\nbytes-min=42\n!int\nbytes-max=42"),
+        out.contains("nodes-min=0\n!int\nnodes-max=1\n!int\nbytes-min=52\n!int\nbytes-max=52"),
         "{out}"
     );
     // A store's statistics: one value of an indexed column selects
@@ -269,7 +272,7 @@ fn a_listing_prices_a_size_filter_and_statistics_price_a_key() {
     for i in 0..500 {
         conn.execute(
             "INSERT INTO loans (book, reader) VALUES (?1, ?2)",
-            (if i % 5 == 0 { "Emma" } else { "Iliad" }, i % 50),
+            (if i % 5 == 0 { "Anna Karenina" } else { "Iliad" }, i % 50),
         )
         .unwrap();
     }
@@ -279,7 +282,10 @@ fn a_listing_prices_a_size_filter_and_statistics_price_a_key() {
     assert!(ok, "{err}");
     assert!(out.contains("conjunct=::reader = 7 (residual)\n"), "{out}");
     assert!(out.contains("nodes-min=0\n!int\nnodes-max=10\n"), "{out}");
-    let (out, err, ok) = qua(&dir, &["--plan", "/loans/*[::book = \"Emma\"]", "loans.db"]);
+    let (out, err, ok) = qua(
+        &dir,
+        &["--plan", "/loans/*[::book = \"Anna Karenina\"]", "loans.db"],
+    );
     assert!(ok, "{err}");
     assert!(out.contains("(pushed)"), "{out}");
     assert!(out.contains("nodes-min=0\n!int\nnodes-max=250\n"), "{out}");
@@ -397,7 +403,7 @@ fn a_parse_error_prints_one_line_with_or_without_a_target() {
         "{head}"
     );
     assert!(!head.contains("Caused by"), "{head}");
-    let (_, target, ok) = qua(&dir, &["/* | upper(::name)", "shelf/emma.txt"]);
+    let (_, target, ok) = qua(&dir, &["/* | upper(::name)", "shelf/karenina.txt"]);
     assert!(!ok);
     assert!(
         target.starts_with("error SYNTAX (query): parse error: 'upper' takes no operand, 1 given"),

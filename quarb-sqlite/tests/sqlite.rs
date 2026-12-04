@@ -837,7 +837,7 @@ fn a_plans_own_order_is_the_scans() {
         r#"
         CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER, year INTEGER);
         INSERT INTO books VALUES
-          (7, 'Emma', 320, 1815), (2, 'Iliad', NULL, -750), (5, 'Persuasion', 250, 1817),
+          (7, 'Anna Karenina', 320, 1877), (2, 'Iliad', NULL, -750), (5, 'Resurrection', 250, 1899),
           (1, 'Odyssey', 320, -725), (9, 'Aeneid', 250, -19), (4, 'Tom Sawyer', NULL, 1876),
           (3, 'Histories', 700, -430), (8, 'La divina commedia', 3000, 1320);
         CREATE TABLE loose (n INTEGER, t TEXT);

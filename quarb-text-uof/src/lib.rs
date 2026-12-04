@@ -67,8 +67,12 @@ pub fn is_uof(bytes: &[u8]) -> bool {
 }
 
 fn root_is_uof(xml: &str) -> bool {
-    let head = &xml[..xml.len().min(4096)];
-    head.contains(":UOF") || head.contains("<UOF")
+    // The head by bytes: a cut at a fixed byte may fall inside a
+    // character (the format's own element names are Chinese), and
+    // a `str` cut there panics.
+    let head = &xml.as_bytes()[..xml.len().min(4096)];
+    let holds = |mark: &[u8]| head.windows(mark.len()).any(|w| w == mark);
+    holds(b":UOF") || holds(b"<UOF")
 }
 
 /// The document's XML: the file itself, or the member of a UOF 2.0
@@ -809,6 +813,7 @@ impl<'a> Lower<'a> {
                     target: target.clone(),
                     text: Some(text.clone()).filter(|t| !t.is_empty()),
                     internal: *internal,
+                    at: None,
                 }),
                 Apparatus::Anchor(onym) => self.out.push(Block::Anchor { onym: onym.clone() }),
             }

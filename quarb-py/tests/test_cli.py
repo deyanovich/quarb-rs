@@ -25,18 +25,18 @@ def test_stdin_is_json_by_default(capsys, monkeypatch):
         ["/books/*/title::"],
         capsys,
         monkeypatch,
-        stdin='{"books": [{"title": "Emma"}, {"title": "Iliad"}]}',
+        stdin='{"books": [{"title": "Anna Karenina"}, {"title": "Iliad"}]}',
     )
-    assert (code, out, err) == (0, "Emma\nIliad\n", "")
+    assert (code, out, err) == (0, "Anna Karenina\nIliad\n", "")
 
 
 def test_stdin_format_and_its_direct_flag(capsys, monkeypatch):
-    text = "books:\n  - title: Emma\n  - title: Iliad\n"
+    text = "books:\n  - title: Anna Karenina\n  - title: Iliad\n"
     for flags in (["--format", "yaml"], ["-f", "yaml"], ["--yaml"]):
         code, out, err = run(
             ["/books/*/title::", *flags], capsys, monkeypatch, stdin=text
         )
-        assert (code, out, err) == (0, "Emma\nIliad\n", ""), flags
+        assert (code, out, err) == (0, "Anna Karenina\nIliad\n", ""), flags
 
 
 def test_stdin_not_json_is_refused_not_sniffed(capsys, monkeypatch):
@@ -47,7 +47,7 @@ def test_stdin_not_json_is_refused_not_sniffed(capsys, monkeypatch):
 
 def test_a_text_file_by_its_extension(tmp_path, capsys, monkeypatch):
     p = tmp_path / "books.json"
-    p.write_text('{"books": [{"title": "Emma"}]}')
+    p.write_text('{"books": [{"title": "Anna Karenina"}]}')
     # node results keep the text formats' own rendering (the path,
     # a list item named from one)
     code, out, err = run(["/books/*", str(p)], capsys, monkeypatch)
@@ -56,11 +56,11 @@ def test_a_text_file_by_its_extension(tmp_path, capsys, monkeypatch):
 
 def test_a_file_under_another_format(tmp_path, capsys, monkeypatch):
     p = tmp_path / "books.dat"
-    p.write_text('{"books": [{"title": "Emma"}]}')
+    p.write_text('{"books": [{"title": "Anna Karenina"}]}')
     code, out, err = run(
         ["/books/*/title::", str(p), "--format", "json"], capsys, monkeypatch
     )
-    assert (code, out, err) == (0, "Emma\n", "")
+    assert (code, out, err) == (0, "Anna Karenina\n", "")
 
 
 def test_a_path_opens_as_open_opens_it(tmp_path, capsys, monkeypatch):
@@ -69,12 +69,12 @@ def test_a_path_opens_as_open_opens_it(tmp_path, capsys, monkeypatch):
     con = sqlite3.connect(db)
     con.executescript(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);"
-        "INSERT INTO books VALUES (1, 'Emma'), (2, 'Iliad');"
+        "INSERT INTO books VALUES (1, 'Anna Karenina'), (2, 'Iliad');"
     )
     con.commit()
     con.close()
     code, out, err = run(["/books/* | ::title", str(db)], capsys, monkeypatch)
-    assert (code, out, err) == (0, "Emma\nIliad\n", "")
+    assert (code, out, err) == (0, "Anna Karenina\nIliad\n", "")
     # a directory
     (tmp_path / "notes").mkdir()
     (tmp_path / "notes" / "a.txt").write_text("x")

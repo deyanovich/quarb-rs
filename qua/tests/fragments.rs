@@ -10,7 +10,7 @@ fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
             {"name":"Iliad","pages":683},
-            {"name":"Emma","pages":474},
+            {"name":"Anna Karenina","pages":474},
             {"name":"Odyssey","pages":541}]}"#,
     )
     .unwrap()
@@ -46,7 +46,7 @@ fn a_bound_literal_is_the_count_the_command_reads() {
     );
     assert_eq!(
         rows("def &band($r): @| first($r) | ::name; /rows/* @| &band(2..3)"),
-        vec!["Emma", "Odyssey"]
+        vec!["Anna Karenina", "Odyssey"]
     );
 }
 
@@ -108,11 +108,11 @@ fn a_predicate_fragment_after_a_pipe_is_its_brackets_written_there() {
     // an ordinal predicate selects threads after `@|`
     assert_eq!(
         rows("def &second: [2]; /rows/* @| &second | ::name"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     assert_eq!(
         rows("def &upto($n): [..$n]; /rows/* @| &upto(2) | ::name"),
-        vec!["Iliad", "Emma"]
+        vec!["Iliad", "Anna Karenina"]
     );
     assert_eq!(
         rows("def &ends: [1; 3]; /rows/* @| &ends | ::name"),
@@ -168,7 +168,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
     // and after `@|`, in a query fragment, in a pipeline fragment
     assert_eq!(
         rows("def &nth($n): [$n]; /rows/*&nth(2)::name"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     assert_eq!(
         rows("def &nth($n): [$n]; /rows/*&nth(-1)::name"),
@@ -176,7 +176,7 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
     );
     assert_eq!(
         rows("def &nth($n): [$n]; /rows/* @| &nth(2) | ::name"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     assert_eq!(
         rows("def &row($n): /rows/*[$n]::name; &row(3)"),
@@ -188,16 +188,16 @@ fn a_bound_lone_parameter_in_a_bracket_is_the_written_bracket() {
     );
     assert_eq!(
         rows("macro &nth($n): q([$n]); /rows/* @| &nth(2) | ::name"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     // a condition stays the condition
     assert_eq!(
         rows("def &nth($n): [$n]; /rows/*&nth(::pages < 500)::name"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     assert_eq!(
         rows("def &f($c): | [$c] | ::name; /rows/* | &f(::pages < 500)"),
-        vec!["Emma"]
+        vec!["Anna Karenina"]
     );
     // an ordinal predicate after the plain pipe is refused as the written one
     // is, in a predicate fragment and in a pipeline fragment

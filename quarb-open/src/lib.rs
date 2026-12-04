@@ -637,7 +637,7 @@ pub fn mail_decoding(ctx: &SourceCtx) -> anyhow::Result<quarb::source::SourceDec
 /// before it stood on disk and the one before the last did not, so
 /// that the same text read one way beside its file and another way
 /// away from it. An option's value may hold a `?` of its own (the
-/// wildcard of `DIR?include=?ride.txt`): it comes after the first.
+/// wildcard of `DIR?include=?ar.txt`): it comes after the first.
 /// A target whose path holds a `?` is refused where the mount string
 /// is read ([`quarb::read_mount_string`]).
 pub fn target_options(target: &str) -> Option<(&str, &str)> {

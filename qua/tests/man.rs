@@ -232,6 +232,38 @@ fn a_pipe_is_its_page_and_its_commands() {
     }
 }
 
+/// A term is found by its words: a page of the reference by its name
+/// written with spaces, a row of the index by its own name, with
+/// quotes or without (quarb/src/syntax/man.rs,
+/// `a_name_is_found_by_its_words`, holds the rest).
+#[test]
+fn a_name_in_several_words() {
+    let (page, ok) = qua(&["man", "weighted-quantifier"]);
+    assert!(
+        ok && page.starts_with("{;⟨100_km⟩} — budget quantifier\n"),
+        "{page}"
+    );
+    assert_eq!(
+        qua(&["man", "weighted", "quantifier"]),
+        (page.clone(), true)
+    );
+    assert_eq!(qua(&["man", "weighted quantifier"]), (page, true));
+    let (row, ok) = qua(&["man", "star", "unit"]);
+    assert!(ok && row.starts_with("{*_⟨km⟩} — star unit\n"), "{row}");
+    let (ru, ok) = qua(&["man", "--ru", "звёздочная", "единица"]);
+    assert!(
+        ok && ru.starts_with("{*_⟨km⟩} — звёздочная единица\n"),
+        "{ru}"
+    );
+    let (missing, ok) = qua(&["man", "budget"]);
+    assert!(
+        !ok && missing.contains(
+            "no command 'budget', and no glyph; the names it is part of: `budget quantifier`"
+        ),
+        "{missing}"
+    );
+}
+
 /// A word neither table has: the commands near it, the glyphs it is
 /// part of, or both doors named.
 #[test]

@@ -12,13 +12,13 @@ fn scratch() -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("shelf/verse")).unwrap();
     std::fs::write(
-        dir.join("shelf/emma.txt"),
-        "Emma Woodhouse, handsome, clever, and rich",
+        dir.join("shelf/karenina.txt"),
+        "Happy families are all alike",
     )
     .unwrap();
     std::fs::write(
-        dir.join("shelf/persuasion.txt"),
-        "Sir Walter Elliot, of Kellynch Hall",
+        dir.join("shelf/resurrection.txt"),
+        "Though hundreds of thousands had done their very best",
     )
     .unwrap();
     std::fs::write(
@@ -31,7 +31,7 @@ fn scratch() -> PathBuf {
         flate2::Compression::default(),
     );
     let mut ar = tar::Builder::new(gz);
-    for name in ["emma.txt", "persuasion.txt", "verse/iliad.txt"] {
+    for name in ["karenina.txt", "resurrection.txt", "verse/iliad.txt"] {
         ar.append_path_with_name(dir.join("shelf").join(name), name)
             .unwrap();
     }
@@ -43,7 +43,7 @@ fn scratch() -> PathBuf {
 fn a_directory_is_listed_not_read() {
     let dir = scratch();
     let shelf = dir.join("shelf");
-    let total: u64 = ["emma.txt", "persuasion.txt", "verse/iliad.txt"]
+    let total: u64 = ["karenina.txt", "resurrection.txt", "verse/iliad.txt"]
         .iter()
         .map(|n| std::fs::metadata(shelf.join(n)).unwrap().len())
         .sum();
@@ -70,10 +70,10 @@ fn an_archive_is_counted_from_its_table() {
 #[test]
 fn a_plain_file_is_its_size_and_a_database_is_its_adapters() {
     let dir = scratch();
-    let emma = dir.join("shelf/emma.txt");
-    let c = quarb_open::catalog(emma.to_str().unwrap(), Cap::NONE).unwrap();
+    let karenina = dir.join("shelf/karenina.txt");
+    let c = quarb_open::catalog(karenina.to_str().unwrap(), Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, u64::MAX));
-    assert_eq!(c.bytes, Some((42, 42)));
+    assert_eq!(c.bytes, Some((28, 28)));
     assert_eq!(c.confidence, Confidence::Bound);
     assert_eq!(
         quarb_open::catalog("postgres://db.test/library", Cap::NONE),
@@ -116,9 +116,9 @@ fn a_path_under_the_directory_narrows_the_listing() {
     let c = quarb_open::catalog_at(shelf.to_str().unwrap(), &["verse"], Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, 1));
     assert_eq!(c.bytes, Some((38, 38)));
-    let c = quarb_open::catalog_at(shelf.to_str().unwrap(), &["emma.txt"], Cap::NONE).unwrap();
+    let c = quarb_open::catalog_at(shelf.to_str().unwrap(), &["karenina.txt"], Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, u64::MAX));
-    assert_eq!(c.bytes, Some((42, 42)));
+    assert_eq!(c.bytes, Some((28, 28)));
     assert_eq!(
         quarb_open::catalog_at(shelf.to_str().unwrap(), &["prose"], Cap::NONE),
         None
@@ -150,11 +150,11 @@ fn a_listing_applies_size_and_kind_filters() {
         conjuncts: &[Conjunct::Compare("size", Cmp::Gt, &forty)],
         traits: &["file"],
     };
-    // emma.txt (42 bytes) alone passes; the directory and the two
+    // resurrection.txt (53 bytes) alone passes; the directory and the two
     // shorter files do not.
     let c = quarb_open::catalog_for(shelf.to_str().unwrap(), &ask).unwrap();
     assert_eq!(c.entries, (1, 1));
-    assert_eq!(c.bytes, Some((42, 42)));
+    assert_eq!(c.bytes, Some((53, 53)));
     assert_eq!(c.applied, vec![true]);
     assert!(c.traits_applied);
     // A property the listing does not have stays the engine's.
@@ -177,7 +177,7 @@ fn a_listing_applies_size_and_kind_filters() {
     };
     let c = quarb_open::catalog_for(tar.to_str().unwrap(), &ask).unwrap();
     assert_eq!(c.entries, (1, 1));
-    assert_eq!(c.bytes, Some((42, 42)));
+    assert_eq!(c.bytes, Some((53, 53)));
 }
 
 #[test]
@@ -186,13 +186,13 @@ fn a_listing_counts_what_the_mount_exposes() {
     let shelf = dir.join("shelf");
     // An ignore file covers a subtree and a file; a hidden note
     // and the ignore file itself are hidden entries.
-    std::fs::write(shelf.join(".gitignore"), "verse/\npersuasion.txt\n").unwrap();
+    std::fs::write(shelf.join(".gitignore"), "verse/\nresurrection.txt\n").unwrap();
     std::fs::write(shelf.join(".notes"), "not a book").unwrap();
     let size = |n: &str| std::fs::metadata(shelf.join(n)).unwrap().len();
-    // Listed as the mount walks it: emma.txt alone.
+    // Listed as the mount walks it: karenina.txt alone.
     let c = quarb_open::catalog(shelf.to_str().unwrap(), Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, 1));
-    assert_eq!(c.bytes, Some((size("emma.txt"), size("emma.txt"))));
+    assert_eq!(c.bytes, Some((size("karenina.txt"), size("karenina.txt"))));
     assert_eq!(c.confidence, Confidence::Exact);
     // The reading prefix changes nothing: the folder is the same.
     let c = quarb_open::catalog(&format!("text:{}", shelf.display()), Cap::NONE).unwrap();
@@ -204,8 +204,8 @@ fn a_listing_counts_what_the_mount_exposes() {
     };
     let c = quarb_open::catalog_seen(shelf.to_str().unwrap(), Cap::NONE, all).unwrap();
     assert_eq!(c.entries, (6, 6));
-    let total = size("emma.txt")
-        + size("persuasion.txt")
+    let total = size("karenina.txt")
+        + size("resurrection.txt")
         + size("verse/iliad.txt")
         + size(".gitignore")
         + size(".notes");

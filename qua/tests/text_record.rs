@@ -83,8 +83,8 @@ fn an_entry_lists_its_campi_under_their_keys() {
     let d = fixture("entry");
     std::fs::write(
         d.join("refs.md"),
-        "# Sources\n\nThe frame is Austen [1]; the war is Homer [2].\n\n## References\n\n\
-         1. Austen, Jane. Emma. London: John Murray, 1815.\n\
+        "# Sources\n\nThe frame is Tolstoy [1]; the war is Homer [2].\n\n## References\n\n\
+         1. Tolstoy, Leo. War and Peace. Moscow: T. Ris, 1869.\n\
          2. Homer. The Iliad. Translated by Samuel Butler. London: Longmans, 1898.\n",
     )
     .unwrap();
@@ -100,7 +100,7 @@ fn an_entry_lists_its_campi_under_their_keys() {
     // the alias answers by name, as it did
     assert_eq!(
         entry("//bib[1] | %(::author; ::auctor)"),
-        r#"%(author = "Austen, Jane"; auctor = "Austen, Jane")"#
+        r#"%(author = "Tolstoy, Leo"; auctor = "Tolstoy, Leo")"#
     );
 }
 

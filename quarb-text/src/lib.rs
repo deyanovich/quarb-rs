@@ -207,11 +207,18 @@ pub enum Block {
     /// producer's declaration that the target names a label in
     /// *this* document (`#fragment`, a `\ref` key) rather than
     /// another document. A mention, not an attachment: refs do
-    /// not carry `<deixis>`.
+    /// not carry `<deixis>`. `at` is where the link's text starts in
+    /// the text of the flow block it stands in, counted as a
+    /// callout's place is ([`Block::NoteRef`]): the length of the
+    /// producer's buffer where it met the link. `None` where the
+    /// producer does not know. The node answers it as `:::at`, in
+    /// characters of the block's prose, and a serializer writes the
+    /// link there (the user's ruling of 2026-12-03).
     Ref {
         target: String,
         text: Option<String>,
         internal: bool,
+        at: Option<u32>,
     },
     /// A point anchor — an invisible in-flow node bearing an
     /// `onym` at this position (LaTeX's mid-flow `\label`, an
@@ -303,24 +310,57 @@ pub enum Block {
 /// label a row-shaped dialect attaches directly (an infobox row's
 /// `th`). Grid dialects leave `label` empty and let the lowering
 /// zip the header row on by ordinal.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A cell that spans columns or rows says so (`colspan`, `rowspan`;
+/// 0 and 1 both mean the cell's own place), and the lowering lays
+/// the table out by them: a cell is named by the column it stands
+/// in. A header cell that stands as a cell of a body row, a row's
+/// header in a table that has a header row too, is `head`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Cell {
     pub label: Option<String>,
     pub text: String,
+    pub colspan: u16,
+    pub rowspan: u16,
+    pub head: bool,
 }
 
-impl From<&str> for Cell {
-    fn from(text: &str) -> Self {
+impl Cell {
+    /// A cell of one column and one row: its text, and the label a
+    /// row-shaped dialect attaches to it.
+    pub fn new(label: Option<String>, text: impl Into<String>) -> Cell {
         Cell {
-            label: None,
-            text: text.to_string(),
+            label,
+            text: text.into(),
+            ..Cell::default()
         }
     }
 }
 
+impl From<&str> for Cell {
+    fn from(text: &str) -> Self {
+        Cell::new(None, text)
+    }
+}
+
+/// A table as `| #` reads it (spec: The Table, the constructor on a
+/// node), kept on the table's node at the lowering: what the node
+/// answers under [`quarb::adapter::TABLE_GRID`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TableGrid {
+    /// The header row's texts by column, or the labels of a table of
+    /// labeled rows; none for a table that has neither.
+    header: Option<Vec<String>>,
+    /// Every body row opens with a header cell: the table's index.
+    index: bool,
+    /// The cells' texts by column, a spanning cell repeated across
+    /// its span, an empty cell the empty text.
+    rows: Vec<Vec<String>>,
+}
+
 impl From<String> for Cell {
     fn from(text: String) -> Self {
-        Cell { label: None, text }
+        Cell::new(None, text)
     }
 }
 
@@ -723,6 +763,8 @@ struct Node {
     prose: String,
     /// The node heads a denormalized table (`<table>` trait).
     table: bool,
+    /// The table as `| #` reads it, on the node that heads it.
+    grid: Option<Box<TableGrid>>,
     /// The node is a denormalized table row (`<row>` trait).
     row: bool,
     /// The node is a denormalized table cell (`<cell>` trait).
@@ -1239,6 +1281,7 @@ impl Node {
             text: String::new(),
             prose: String::new(),
             table: false,
+            grid: None,
             row: false,
             cell: false,
             onym: None,
@@ -2369,6 +2412,7 @@ impl TextModel {
                     target,
                     text,
                     internal,
+                    at,
                 } => {
                     let parent = last_flow.unwrap_or(root);
                     let id = push(&mut nodes, Kind::Ref, parent);
@@ -2376,6 +2420,43 @@ impl TextModel {
                     n.internal = internal;
                     n.target = Some(target.trim().to_string()).filter(|t| !t.is_empty());
                     n.text = text.map(|t| normalize_ws(&t)).unwrap_or_default();
+                    // (the place in the text as handed, moved to the
+                    // text as folded, as a callout's is; kept only
+                    // where the block's text has the link's words
+                    // there, so `:::at` is never a guess)
+                    if last_flow.is_some()
+                        && let Some(a) = at
+                    {
+                        let lo = match &flow_raw {
+                            Some((base, handed)) => {
+                                (*base + normalized_offset(handed, a as usize)) as u32
+                            }
+                            None => a,
+                        };
+                        let words = nodes[id.0 as usize].text.clone();
+                        let host = &nodes[parent.0 as usize];
+                        let in_part = match flow_part {
+                            Some(Part::Lemma) => host.lemma.as_deref().unwrap_or(""),
+                            Some(Part::Hypograph) => host.hypograph.as_deref().unwrap_or(""),
+                            // (a heading's text is its section's lemma)
+                            _ if host.kind == Kind::Section => host.lemma.as_deref().unwrap_or(""),
+                            _ => host.text.as_str(),
+                        };
+                        // a link that opens with white space starts
+                        // after it in the folded text
+                        let found = [lo, lo + 1].into_iter().find(|&s| {
+                            !words.is_empty()
+                                && in_part
+                                    .get(s as usize..)
+                                    .is_some_and(|rest| rest.starts_with(words.as_str()))
+                        });
+                        if let Some(s) = found {
+                            let n = &mut nodes[id.0 as usize];
+                            n.at = Some((s, s + words.len() as u32));
+                            n.at_in_lemma = flow_part == Some(Part::Lemma);
+                            n.at_in_hypograph = flow_part == Some(Part::Hypograph);
+                        }
+                    }
                 }
                 Block::Cite { target, locator } => {
                     let parent = last_flow.unwrap_or(root);
@@ -4942,14 +5023,87 @@ fn lower_table(
         n.table = true;
         n.lemma = lemma.map(|l| normalize_ws(&l)).filter(|l| !l.is_empty());
     }
+    let headers: Option<Vec<String>> = headers.map(|h| h.iter().map(|c| normalize_ws(c)).collect());
+    // The table laid out as its spans say (the HTML table model): a
+    // cell stands in the first column of its row that no span from a
+    // row above still covers, and covers `colspan` columns there and
+    // `rowspan` rows down. `covered[j]` is the rows a span from above
+    // still fills in column `j`, with the cell's text and whether it
+    // is a header cell. (A cell was named by its place among the
+    // row's cells: the one after a spanning cell took the next
+    // header by count.)
+    let mut covered: Vec<(u16, String, bool)> = Vec::new();
+    let mut grid: Vec<Vec<(String, bool)>> = Vec::with_capacity(rows.len());
+    // A table of labeled rows (an infobox): no header row, and
+    // every row of two or more cells is a label and its cells, at
+    // least one of them with a value in it. The producer hands a
+    // labeled row over as its cells, each carrying the label, and a
+    // label whose cells are all empty as the label alone, a head
+    // cell. One plain row of several cells and the table is a grid
+    // without a header, where a labeled row reads with its label
+    // standing first. The format's own tree is read by the same
+    // test (`tabula`), so `| #` answers one table on both levels.
+    let labeled_row = |r: &[Cell]| !r.is_empty() && r.iter().all(|c| c.label.is_some());
+    let label_alone = |r: &[Cell]| {
+        r.first().is_some_and(|c| c.head && c.label.is_none())
+            && r[1..]
+                .iter()
+                .all(|c| !c.head && c.label.is_none() && c.text.trim().is_empty())
+    };
+    let valued = |r: &[Cell]| r.iter().any(|c| !c.text.trim().is_empty());
+    let labeled = headers.is_none()
+        && rows.iter().any(|r| labeled_row(r) && valued(r))
+        && !rows
+            .iter()
+            .any(|r| r.len() >= 2 && !labeled_row(r) && !label_alone(r));
+    let mut by_label: Vec<(String, Vec<String>)> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let item = push(nodes, Kind::OrderedItem, list);
         nodes[item.0 as usize].taxis = Some(i as i64 + 1);
         nodes[item.0 as usize].row = true;
         let cells = push(nodes, Kind::UnorderedList, item);
         let mut placed_row = Vec::with_capacity(row.len());
-        for (j, cell) in row.into_iter().enumerate() {
+        let mut line: Vec<(String, bool)> = Vec::new();
+        // the row's label, where it is a labeled row: a column of
+        // the table of labeled rows (a row with no value adds
+        // nothing to it), and the first cell of a grid's row
+        let row_label = (headers.is_none() && labeled_row(&row))
+            .then(|| normalize_ws(row[0].label.as_deref().unwrap_or("")));
+        let row_valued = valued(&row);
+        if !labeled && let Some(l) = &row_label {
+            line.push((l.clone(), true));
+        }
+        let take_covered = |line: &mut Vec<(String, bool)>,
+                            covered: &mut Vec<(u16, String, bool)>| {
+            while line.len() < covered.len() && covered[line.len()].0 > 0 {
+                let j = line.len();
+                covered[j].0 -= 1;
+                line.push((covered[j].1.clone(), covered[j].2));
+            }
+        };
+        for cell in row {
+            take_covered(&mut line, &mut covered);
+            let column = line.len();
             let value = normalize_ws(&cell.text);
+            let across = usize::from(cell.colspan.max(1));
+            let down = cell.rowspan.max(1);
+            for j in column..column + across {
+                line.push((value.clone(), cell.head));
+                if covered.len() <= j {
+                    covered.resize(j + 1, (0, String::new(), false));
+                }
+                covered[j] = (down - 1, value.clone(), cell.head);
+            }
+            // (an empty cell keeps its place in its label's column)
+            if labeled
+                && row_valued
+                && let Some(l) = &row_label
+            {
+                match by_label.iter_mut().find(|(name, _)| name == l) {
+                    Some((_, cells)) => cells.push(value.clone()),
+                    None => by_label.push((l.clone(), vec![value.clone()])),
+                }
+            }
             if value.is_empty() {
                 placed_row.push(None);
                 continue;
@@ -4957,7 +5111,12 @@ fn lower_table(
             let label = cell
                 .label
                 .as_deref()
-                .or_else(|| headers.as_ref().and_then(|h| h.get(j)).map(|h| h.as_str()))
+                .or_else(|| {
+                    headers
+                        .as_ref()
+                        .and_then(|h| h.get(column))
+                        .map(|h| h.as_str())
+                })
                 .map(normalize_ws)
                 .filter(|h| !h.is_empty());
             let cell_item = push(nodes, Kind::UnorderedItem, cells);
@@ -4967,8 +5126,56 @@ fn lower_table(
             n.text = value;
             placed_row.push(Some((cell_item, cell.text)));
         }
+        take_covered(&mut line, &mut covered);
+        grid.push(line);
         placed.push(placed_row);
     }
+    let table_grid = if labeled {
+        // the labels are the columns, and each column of cells a
+        // row: an infobox is one row
+        let depth = by_label.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+        TableGrid {
+            header: Some(by_label.iter().map(|(l, _)| l.clone()).collect()),
+            index: false,
+            rows: (0..depth)
+                .map(|k| {
+                    by_label
+                        .iter()
+                        .map(|(_, c)| c.get(k).cloned().unwrap_or_default())
+                        .collect()
+                })
+                .collect(),
+        }
+    } else {
+        let width = grid
+            .iter()
+            .map(Vec::len)
+            .chain(headers.iter().map(Vec::len))
+            .max()
+            .unwrap_or(0);
+        let header = headers.map(|mut h| {
+            h.resize(width, String::new());
+            h
+        });
+        TableGrid {
+            index: header.is_some()
+                && width > 1
+                && !grid.is_empty()
+                && grid
+                    .iter()
+                    .all(|r| r.first().is_some_and(|(_, head)| *head)),
+            header,
+            rows: grid
+                .into_iter()
+                .map(|r| {
+                    let mut texts: Vec<String> = r.into_iter().map(|(t, _)| t).collect();
+                    texts.resize(width, String::new());
+                    texts
+                })
+                .collect(),
+        }
+    };
+    nodes[list.0 as usize].grid = Some(Box::new(table_grid));
     (list, placed)
 }
 
@@ -7085,11 +7292,27 @@ impl AstAdapter for TextModel {
                 (
                     format!("<{UNDEF_UNTIL_075}>"),
                     Value::Str(format!(
-                        "no node of a text reading wears '{UNDEF_UNTIL_075}': an \
-                         undefined reference wears '{UNDEF}ref' since 0.75"
+                        "no node of a text reading carries '{UNDEF_UNTIL_075}': an \
+                         undefined reference carries '{UNDEF}ref' since 0.75"
                     )),
                 ),
             ])),
+            // a table's grid as its producer laid it out, for `| #`
+            quarb::adapter::TABLE_GRID => n.grid.as_ref().map(|g| {
+                let texts =
+                    |row: &[String]| Value::list(row.iter().cloned().map(Value::Str).collect());
+                Value::record(vec![
+                    (
+                        "header".to_string(),
+                        g.header.as_deref().map(texts).unwrap_or(Value::Null),
+                    ),
+                    ("index".to_string(), Value::Bool(g.index)),
+                    (
+                        "rows".to_string(),
+                        Value::list(g.rows.iter().map(|r| texts(r)).collect()),
+                    ),
+                ])
+            }),
             "level" => n.level.map(|l| Value::Int(l as i64)),
             // A verbatim block's declared language; on the
             // literary reading, the genos after `foreign`

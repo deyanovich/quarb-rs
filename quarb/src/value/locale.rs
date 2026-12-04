@@ -114,6 +114,49 @@ pub fn for_tag(tag: &str) -> Option<OutputLocale> {
     })
 }
 
+/// A canonical number's text (`-1234.5`) with the digits of its
+/// integer part grouped by threes under `group`, where one is given
+/// and the part has more than three digits beyond CLDR's minimum
+/// (`min_grouping`: `1` groups 1234, `2` leaves it and groups
+/// 12345), and its decimal point written as `decimal`. The sign and
+/// the fraction are kept as they are. An exponent form, `NaN` and
+/// `inf` are left as they are. The one routine under a locale's
+/// numbers ([`OutputLocale::number`]) and `nfmt`.
+pub fn regroup(canonical: &str, group: Option<&str>, decimal: char, min_grouping: usize) -> String {
+    if canonical.contains(['e', 'E', 'N', 'i']) {
+        return canonical.to_string();
+    }
+    let (sign, rest) = match canonical.strip_prefix('-') {
+        Some(r) => ("-", r),
+        None => ("", canonical),
+    };
+    let (int, frac) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let mut out = String::from(sign);
+    match group {
+        Some(sep) if int.len() > 3 + min_grouping.saturating_sub(1) => {
+            let first = int.len() % 3;
+            if first > 0 {
+                out.push_str(&int[..first]);
+            }
+            for (i, chunk) in int[first..].as_bytes().chunks(3).enumerate() {
+                if first > 0 || i > 0 {
+                    out.push_str(sep);
+                }
+                out.push_str(std::str::from_utf8(chunk).unwrap());
+            }
+        }
+        _ => out.push_str(int),
+    }
+    if let Some(f) = frac {
+        out.push(decimal);
+        out.push_str(f);
+    }
+    out
+}
+
 /// Whether a tag names the canonical form (`C`, `POSIX`, empty).
 pub fn is_canonical(tag: &str) -> bool {
     let t = tag.trim();
@@ -125,38 +168,12 @@ impl OutputLocale {
     /// (`-1234.5`, `1e21`) regrouped and remarked. An exponent form
     /// is left as it is.
     pub fn number(&self, canonical: &str) -> String {
-        if canonical.contains(['e', 'E', 'N', 'i']) {
-            return canonical.to_string();
-        }
-        let (sign, rest) = match canonical.strip_prefix('-') {
-            Some(r) => ("-", r),
-            None => ("", canonical),
-        };
-        let (int, frac) = match rest.split_once('.') {
-            Some((i, f)) => (i, Some(f)),
-            None => (rest, None),
-        };
-        let mut out = String::from(sign);
-        match self.group {
-            Some(sep) if self.grouping && int.len() > 3 + (self.min_grouping - 1) => {
-                let first = int.len() % 3;
-                if first > 0 {
-                    out.push_str(&int[..first]);
-                }
-                for (i, chunk) in int[first..].as_bytes().chunks(3).enumerate() {
-                    if first > 0 || i > 0 {
-                        out.push_str(sep);
-                    }
-                    out.push_str(std::str::from_utf8(chunk).unwrap());
-                }
-            }
-            _ => out.push_str(int),
-        }
-        if let Some(f) = frac {
-            out.push(self.decimal);
-            out.push_str(f);
-        }
-        out
+        regroup(
+            canonical,
+            self.group.filter(|_| self.grouping),
+            self.decimal,
+            self.min_grouping,
+        )
     }
 
     /// An instant under the locale's medium date and time pattern,

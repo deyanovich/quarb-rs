@@ -51,12 +51,12 @@ fn a_scalar_broadcasts_over_a_list_a_record_and_a_table() {
     );
     assert_eq!(one("= %(a = 1; b = 2) * 10"), "%(a = 10; b = 20)");
     assert_eq!(
-        one(r#"= #(@(title; price); %("Emma"; 10); %("Hamlet"; 20)) * 2 | :price"#),
+        one(r#"= #(@(title; price); %("Anna Karenina"; 10); %("Hamlet"; 20)) * 2 | :price"#),
         "@(20; 40)"
     );
     assert_eq!(
-        one(r#"= #(@(title; price); %("Emma"; 10); %("Hamlet"; 20)) * 2 | :title"#),
-        r#"@("Emma"; "Hamlet")"#
+        one(r#"= #(@(title; price); %("Anna Karenina"; 10); %("Hamlet"; 20)) * 2 | :title"#),
+        r#"@("Anna Karenina"; "Hamlet")"#
     );
     // the columns re-type after the operation
     assert_eq!(one(r#"= #(@(a); %(1); %(2)) div 2 | type"#), "float");
@@ -91,7 +91,7 @@ fn two_structures_of_one_shape_combine_cell_by_cell() {
     assert_eq!(one("= %(a = 1; b = 2) + @(10; 20)"), "%(a = 11; b = 22)");
     // a null coordinate leaves its column as it is
     assert_eq!(
-        one(r#"= #(@(title; price); %("Emma"; 10)) * @(null; 3) | :price"#),
+        one(r#"= #(@(title; price); %("Anna Karenina"; 10)) * @(null; 3) | :price"#),
         "@(30)"
     );
 }
@@ -109,7 +109,7 @@ fn a_shape_mismatch_is_refused_naming_the_dimensions() {
         e.contains("a list of 3 against a table of 2 columns"),
         "{e}"
     );
-    let e = refuse(r#"= #(@(title; price); %("Emma"; 10)) * @(2; 2)"#);
+    let e = refuse(r#"= #(@(title; price); %("Anna Karenina"; 10)) * @(2; 2)"#);
     assert!(e.contains("column 'title' is text"), "{e}");
     let e = refuse("= %(a = 1) + @(1; 2)");
     assert!(
@@ -126,7 +126,7 @@ fn an_operator_in_command_position_takes_the_topic() {
     assert_eq!(one("= 5 | + 1 * 2"), "7");
     assert_eq!(one("= 7 | mod 3"), "1");
     assert_eq!(
-        one(r#"= #(@(title; price); %("Emma"; 10)) | * 2 | :price"#),
+        one(r#"= #(@(title; price); %("Anna Karenina"; 10)) | * 2 | :price"#),
         "@(20)"
     );
     assert_eq!(one("= #(%(1; 2); %(3; 4)) | x @(1; 1)"), "@(3; 7)");

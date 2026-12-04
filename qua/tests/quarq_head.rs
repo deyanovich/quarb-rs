@@ -17,7 +17,7 @@ fn shelf(tag: &str) -> (PathBuf, String) {
     let file = dir.join("shelf.json");
     std::fs::write(
         &file,
-        r#"{"books": [{"title": "Emma"}, {"title": "Persuasion"}, {"title": "Ivanhoe"}]}"#,
+        r#"{"books": [{"title": "Anna Karenina"}, {"title": "Resurrection"}, {"title": "Ivanhoe"}]}"#,
     )
     .unwrap();
     let path = file.to_str().unwrap().to_string();
@@ -50,8 +50,8 @@ fn the_aggregation_pipe_heads_a_quarqs_body() {
     // the space is not read there, as it is not after a command
     assert_eq!(spliced("q(@ | count)"), "3");
     // more than one, and a selection of threads
-    assert_eq!(spliced("q(@| sort @| first)"), "Emma");
-    assert_eq!(spliced("q(@| [1])"), "Emma");
+    assert_eq!(spliced("q(@| sort @| first)"), "Anna Karenina");
+    assert_eq!(spliced("q(@| [1])"), "Anna Karenina");
     // a fold at the head, as it was: one group a title
     assert_eq!(spliced("q(@|{.::title} count)"), "1\n1\n1");
     // the view at the head, after the body's own pipe: each thread's

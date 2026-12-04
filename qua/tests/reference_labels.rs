@@ -21,7 +21,7 @@ fn fixture(tag: &str) -> PathBuf {
            authorId INTEGER REFERENCES employees(id),
            editor INTEGER REFERENCES employees(id),
            editor_id INTEGER REFERENCES employees(id));
-         INSERT INTO books VALUES (1, 'Emma', 2, 3, 4);",
+         INSERT INTO books VALUES (1, 'Anna Karenina', 2, 3, 4);",
     )
     .unwrap();
     std::fs::write(

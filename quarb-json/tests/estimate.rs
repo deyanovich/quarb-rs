@@ -5,8 +5,7 @@ use quarb_json::JsonAdapter;
 
 #[test]
 fn the_arena_counts_what_a_step_reaches() {
-    let doc =
-        r#"{"books": [{"t": "Emma", "p": 12}, {"t": "Iliad", "p": 9}, {"t": "Odyssey", "p": 9}]}"#;
+    let doc = r#"{"books": [{"t": "Anna Karenina", "p": 12}, {"t": "Iliad", "p": 9}, {"t": "Odyssey", "p": 9}]}"#;
     let a = JsonAdapter::parse(doc).unwrap();
     let plan = quarb::Query::parse("/books/*[::t = \"Iliad\"]", &a)
         .unwrap()
@@ -26,8 +25,7 @@ fn the_arena_counts_what_a_step_reaches() {
 
 #[test]
 fn the_walk_stops_at_the_first_node_past_the_budget() {
-    let doc =
-        r#"{"books": [{"t": "Emma"}, {"t": "Iliad"}, {"t": "Odyssey"}, {"t": "Persuasion"}]}"#;
+    let doc = r#"{"books": [{"t": "Anna Karenina"}, {"t": "Iliad"}, {"t": "Odyssey"}, {"t": "Resurrection"}]}"#;
     let a = JsonAdapter::parse(doc).unwrap();
     let budget = quarb::plan::Budget {
         nodes: Some(2),

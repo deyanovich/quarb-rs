@@ -864,9 +864,22 @@ pub(crate) fn zscore_command<H: Host>(
         _ => None,
     });
     let (lists, _) = peer_lists(&caps, key, host, trace, outer, peers);
+    // a thread whose value is no number answers null and stands
+    // outside the mean and the spread: the run says how many did
+    // (NOT_NUMERIC, in the words of a lone value; a column of
+    // texts answered null on every thread with no word)
     let readings: Vec<Option<f64>> = caps
         .iter()
-        .map(|c| effective_topic(c, host).numeric())
+        .map(|c| {
+            let topic = effective_topic(c, host);
+            let reading = topic.numeric();
+            if reading.is_none() && !matches!(topic, Value::Null) {
+                crate::value::ambient::record_untaken(&call.name, "a number or a quantity", || {
+                    stdlib::shown(&topic)
+                });
+            }
+            reading
+        })
         .collect();
     let mut scores = vec![Value::Null; caps.len()];
     for list in &lists {
@@ -936,6 +949,24 @@ fn pair_readings_noting<H: Host>(
             if let Some(list) = [&a, &b].into_iter().find(|v| matches!(v, Value::List(_))) {
                 lists.count += 1;
                 lists.first.get_or_insert_with(|| list.clone());
+            }
+            // A read that is no number leaves its thread unpaired,
+            // and the run says how many it left, as a numeric
+            // reducer does (NOT_NUMERIC; spec: "A numeric command
+            // that left a text out as no number says so when the
+            // run ends"). `corr(::teu; ::quay)` over a column of
+            // "5,200,000" answered null with no word (lang's replay
+            // of 2026-12-04, D2: a grouped number is a text since
+            // the canonical reading). A null is no value, and a
+            // list has its own line.
+            for v in [&a, &b] {
+                if !matches!(v, Value::Null | Value::List(_)) && v.numeric().is_none() {
+                    crate::value::ambient::record_left_out(
+                        &call.name,
+                        "numbers and quantities",
+                        || stdlib::shown(v),
+                    );
+                }
             }
             Some((a.numeric()?, b.numeric()?))
         })

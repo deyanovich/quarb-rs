@@ -12,7 +12,7 @@ use quarb::{Defs, QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
-        r#"{"books":[{"title":"Emma","tags":["novel"]},
+        r#"{"books":[{"title":"Anna Karenina","tags":["novel"]},
                      {"title":"Iliad","tags":["epic","verse"]}],
             "shelf":{"a":1}}"#,
     )
@@ -28,13 +28,16 @@ fn answers(q: &str) -> Vec<String> {
 
 #[test]
 fn a_step_takes_its_name_from_a_regula() {
-    assert_eq!(answers(r#"= "books" | .k | /"${$.k}"/1/title::"#), ["Emma"]);
+    assert_eq!(
+        answers(r#"= "books" | .k | /"${$.k}"/1/title::"#),
+        ["Anna Karenina"]
+    );
     assert_eq!(answers(r#"= "books" | .k | /"${$.k}"/* @| count"#), ["2"]);
     assert_eq!(answers(r#"= "shelf" | .k | /"${$.k}"/a::"#), ["1"]);
     // a part of the name, a later step, the descendant axis
     assert_eq!(
         answers(r#"= "tit" | .k | /books/*/"${$.k}le"::"#),
-        ["Emma", "Iliad"]
+        ["Anna Karenina", "Iliad"]
     );
     assert_eq!(answers(r#"= "books" | .k | //"${$.k}" @| count"#), ["1"]);
     // inside a predicate's path
@@ -48,7 +51,7 @@ fn a_step_takes_its_name_from_a_regula() {
         ["0"]
     );
     // a quoted name with nothing to expand is the name it was
-    assert_eq!(answers(r#"/"books"/1/title::"#), ["Emma"]);
+    assert_eq!(answers(r#"/"books"/1/title::"#), ["Anna Karenina"]);
 }
 
 #[test]

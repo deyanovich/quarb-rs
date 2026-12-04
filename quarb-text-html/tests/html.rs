@@ -165,7 +165,11 @@ fn a_callout_is_filed_on_its_own_block_at_its_place() {
             // (the table stands before its cells)
             r#"%(onym = "n6"; at = null; from = "ordered-list")"#,
             r#"%(onym = "n4"; at = 12; from = "unordered-item")"#,
-            r#"%(onym = "n7"; at = 14; from = "unordered-item")"#,
+            // (the row's header `Одиссея` is a cell of its own in a
+            // table that has a header row, so the count stands in the
+            // cell `lines: 12109`; the header was taken for the label
+            // of that cell, `Одиссея: 12109`, and the place was 14)
+            r#"%(onym = "n7"; at = 12; from = "unordered-item")"#,
             r#"%(onym = "n5"; at = 3; from = "section")"#,
         ]
     );
@@ -178,7 +182,7 @@ fn a_callout_is_filed_on_its_own_block_at_its_place() {
             "οὐλομένην",
             "πολλὰς δ᾽ ἰφθίμους",
             "work: Илиада",
-            "Одиссея: 12109",
+            "lines: 12109",
             "Сон",
         ]
     );

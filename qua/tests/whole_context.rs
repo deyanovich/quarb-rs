@@ -17,7 +17,7 @@ fn books() -> quarb_json::JsonAdapter {
         r#"{"books":[
             {"title":"Iliad","genre":"epic","year":-750},
             {"title":"Odyssey","genre":"epic","year":-725},
-            {"title":"Emma","genre":"novel","year":1815},
+            {"title":"Anna Karenina","genre":"novel","year":1877},
             {"title":"Hamlet","genre":"tragedy","year":1603}]}"#,
     )
     .unwrap()
@@ -51,31 +51,31 @@ fn rows(q: &str) -> Vec<String> {
 #[test]
 fn a_projection_is_the_list_of_the_members_properties() {
     // one value, the list, in the context's order
-    assert_eq!(rows("/books/* @| (::year)"), ["@(-750; -725; 1815; 1603)"]);
+    assert_eq!(rows("/books/* @| (::year)"), ["@(-750; -725; 1877; 1603)"]);
     // what the context operand answers
     assert_eq!(
         rows("/books/* @| (@@_::year)"),
-        ["@(-750; -725; 1815; 1603)"]
+        ["@(-750; -725; 1877; 1603)"]
     );
     // so a command on it reduces the members through the plain pipe;
     // the aggregation pipe meets one thread, which holds the list
     // (ruling 2026-11-22), and the spread hands it the members
-    assert_eq!(rows("/books/* @| (::year | sum)"), ["1943"]);
+    assert_eq!(rows("/books/* @| (::year | sum)"), ["2005"]);
     assert_eq!(rows("/books/* @| (::year | count)"), ["4"]);
-    assert_eq!(rows("/books/* @| (::year | ... @| sum)"), ["1943"]);
+    assert_eq!(rows("/books/* @| (::year | ... @| sum)"), ["2005"]);
     assert_eq!(rows("/books/* @| (::year @| count)"), ["1"]);
     // a record's fields after the aggregation pipe
     assert_eq!(
         rows("/books/* @| %(s = (::year | sum); n = count; all = ::title)"),
-        ["%(s = 1943; n = 4; all = @(\"Iliad\"; \"Odyssey\"; \"Emma\"; \"Hamlet\"))"]
+        ["%(s = 2005; n = 4; all = @(\"Iliad\"; \"Odyssey\"; \"Anna Karenina\"; \"Hamlet\"))"]
     );
     // a context of one member is a list of one, as its topic is
     assert_eq!(
         rows("/books/*[::genre = \"novel\"] @| (::year)"),
-        ["@(1815)"]
+        ["@(1877)"]
     );
     // threads that hold a value read their nodes all the same
-    assert_eq!(rows("/books/* | ::title @| (::year | sum)"), ["1943"]);
+    assert_eq!(rows("/books/* | ::title @| (::year | sum)"), ["2005"]);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn a_fold_reads_its_partitions_members_as_a_field_reads_their_records() {
         rows("/books/* | .g(::genre) @|{.g} %($.g; t = ::title)"),
         [
             "%(g = \"epic\"; t = @(\"Iliad\"; \"Odyssey\"))",
-            "%(g = \"novel\"; t = @(\"Emma\"))",
+            "%(g = \"novel\"; t = @(\"Anna Karenina\"))",
             "%(g = \"tragedy\"; t = @(\"Hamlet\"))"
         ]
     );
@@ -97,7 +97,7 @@ fn a_fold_reads_its_partitions_members_as_a_field_reads_their_records() {
         ),
         [
             "%(g = \"epic\"; t = @(\"Iliad\"; \"Odyssey\"))",
-            "%(g = \"novel\"; t = @(\"Emma\"))",
+            "%(g = \"novel\"; t = @(\"Anna Karenina\"))",
             "%(g = \"tragedy\"; t = @(\"Hamlet\"))"
         ]
     );
@@ -106,7 +106,7 @@ fn a_fold_reads_its_partitions_members_as_a_field_reads_their_records() {
         rows("/books/* | .g(::genre) @|{.g} %($.g; t = (::title | first))"),
         [
             "%(g = \"epic\"; t = \"Iliad\")",
-            "%(g = \"novel\"; t = \"Emma\")",
+            "%(g = \"novel\"; t = \"Anna Karenina\")",
             "%(g = \"tragedy\"; t = \"Hamlet\")"
         ]
     );
@@ -114,7 +114,7 @@ fn a_fold_reads_its_partitions_members_as_a_field_reads_their_records() {
         rows("/books/* | .g(::genre) @|{.g} %($.g; y = (::year | sum); m = max(--of=::year))"),
         [
             "%(g = \"epic\"; y = -1475; m = -725)",
-            "%(g = \"novel\"; y = 1815; m = 1815)",
+            "%(g = \"novel\"; y = 1877; m = 1877)",
             "%(g = \"tragedy\"; y = 1603; m = 1603)"
         ]
     );
@@ -124,14 +124,14 @@ fn a_fold_reads_its_partitions_members_as_a_field_reads_their_records() {
 fn an_aggregate_pushs_body_reads_every_member() {
     // `sum(::year)` in the body is `(::year | sum)` (ruling
     // 2026-11-04): the members' sum, where it was the first year
-    assert_eq!(rows("/books/* | .y@(sum(::year)) | $.y @| first"), ["1943"]);
+    assert_eq!(rows("/books/* | .y@(sum(::year)) | $.y @| first"), ["2005"]);
     // per partition of the selector
     assert_eq!(
         rows("/books/* | .g(::genre) | .y@{.g}(sum(::year)) | %($.g; $.y)"),
         [
             "%(g = \"epic\"; y = -1475)",
             "%(g = \"epic\"; y = -1475)",
-            "%(g = \"novel\"; y = 1815)",
+            "%(g = \"novel\"; y = 1877)",
             "%(g = \"tragedy\"; y = 1603)"
         ]
     );
@@ -140,7 +140,7 @@ fn an_aggregate_pushs_body_reads_every_member() {
         [
             "@(\"Iliad\"; \"Odyssey\")",
             "@(\"Iliad\"; \"Odyssey\")",
-            "@(\"Emma\")",
+            "@(\"Anna Karenina\")",
             "@(\"Hamlet\")"
         ]
     );
@@ -153,20 +153,20 @@ fn a_reducers_of_and_a_key_are_read_on_each_member_inside_a_body() {
     // as the greatest
     assert_eq!(
         rows("/books/* @| %(s = sum(--of=::year); m = max(--of=::year))"),
-        ["%(s = 1943; m = 1815)"]
+        ["%(s = 2005; m = 1877)"]
     );
-    assert_eq!(rows("/books/* @| (sum(--of=::year))"), ["1943"]);
+    assert_eq!(rows("/books/* @| (sum(--of=::year))"), ["2005"]);
     assert_eq!(
         rows("/books/* | .y@(mean(--of=::year)) | $.y @| first"),
-        ["485.75"]
+        ["501.25"]
     );
     // as the pipe's own command reads it, which was right
-    assert_eq!(rows("/books/* @| sum(--of=::year)"), ["1943"]);
+    assert_eq!(rows("/books/* @| sum(--of=::year)"), ["2005"]);
     // a key: the titles ordered by their own nodes' years (every
     // key was the first node's, the order unchanged)
     assert_eq!(
         rows("/books/* | ::title @| ($_ | sort_by(::year) | last)"),
-        ["Emma"]
+        ["Anna Karenina"]
     );
 }
 

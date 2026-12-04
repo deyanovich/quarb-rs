@@ -10,7 +10,7 @@ fn fixture(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("store.json"),
-        r#"{"books": [{"t": "Dracula", "p": 9}, {"t": "Emma", "p": 7}]}"#,
+        r#"{"books": [{"t": "Dracula", "p": 9}, {"t": "Anna Karenina", "p": 7}]}"#,
     )
     .unwrap();
     std::fs::write(dir.join("names.csv"), "name,qty\nAda,2\nBo,1\n").unwrap();
@@ -30,7 +30,10 @@ fn grafts_parse_lazily_and_compose() {
     let dir = fixture("lazy");
     let a = ComposeAdapter::new(FsAdapter::with_options(&dir, FsOptions::default()).unwrap());
     // Through the boundary: fs path, then json path.
-    assert_eq!(values(&a, "/store.json/books/*[/p:: < 8]/t::"), ["Emma"]);
+    assert_eq!(
+        values(&a, "/store.json/books/*[/p:: < 8]/t::"),
+        ["Anna Karenina"]
+    );
     // CSV grafts too.
     assert_eq!(values(&a, "/names.csv/*[::qty > 1]::name"), ["Ada"]);
     // A plain text file grafts at the text level: blank-line

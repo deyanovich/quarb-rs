@@ -368,7 +368,7 @@ fn pivots_column_keys_are_classed_as_values() {
 }
 
 /// A quoted key in a record array is its text: the marker a quoted
-/// key travels with stayed in the field's name, so a read by the name
+/// key carries stayed in the field's name, so a read by the name
 /// missed the field, and a header column of that name stood beside it
 /// as a second field.
 #[test]
@@ -381,7 +381,7 @@ fn a_quoted_key_in_a_record_array_is_its_text() {
 }
 
 /// A row's key is its text and whether it was quoted, one value from
-/// the parser to the row's reader. The quoting travelled as a NUL at
+/// the parser to the row's reader. The quoting was written as a NUL at
 /// the head of the name, which each reader had to take off, and three
 /// did not: a node overwritten by a quoted key was refused for a
 /// property named by the byte and the text, the refusal of the

@@ -154,8 +154,8 @@ fn the_text_runs_export_as_text() {
         "count(//book/title/text())"
     );
     assert_eq!(
-        x("//book[/title:::texts = \"Emma\"]::id"),
-        "//book[title/text() = \"Emma\"]/@id"
+        x("//book[/title:::texts = \"Anna Karenina\"]::id"),
+        "//book[title/text() = \"Anna Karenina\"]/@id"
     );
     // without `--lenient` the text runs are refused by their code:
     // `text()` keeps the white space `:::texts` leaves out

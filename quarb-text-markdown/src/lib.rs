@@ -136,12 +136,14 @@ fn drain_cites(cites: &mut Vec<(String, Option<String>)>, out: &mut Vec<Block>) 
 }
 
 /// Emit the block's mentions after it, in source order.
-fn drain_refs(refs: &mut Vec<(String, String, bool)>, out: &mut Vec<Block>) {
-    for (target, text, internal) in refs.drain(..) {
+fn drain_refs(refs: &mut Vec<(String, String, bool, Option<u32>)>, out: &mut Vec<Block>) {
+    for (target, text, internal, at) in refs.drain(..) {
         out.push(Block::Ref {
             target,
             text: Some(text).filter(|t| !t.is_empty()),
             internal,
+            // where the link's text starts in its block's text
+            at,
         });
     }
 }
@@ -336,7 +338,12 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                         let buf = cap.as_deref().unwrap_or(&run);
                         let text = buf.get(at..).unwrap_or_default().trim().to_string();
                         let internal = dest.starts_with('#');
-                        marks.refs.push((dest, text, internal));
+                        // (a link that opens with white space starts
+                        // after it)
+                        let lead = buf.get(at..).map_or(0, |s| s.len() - s.trim_start().len());
+                        marks
+                            .refs
+                            .push((dest, text, internal, Some((at + lead) as u32)));
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -379,7 +386,7 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                         let row = std::mem::take(&mut t.row);
                         t.rows.push(
                             row.into_iter()
-                                .map(|text| quarb_text::Cell { label: None, text })
+                                .map(|text| quarb_text::Cell::new(None, text))
                                 .collect(),
                         );
                     }
@@ -397,6 +404,9 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                                 for c in met.callouts.iter_mut() {
                                     c.1 = None;
                                 }
+                            }
+                            for r in met.refs.iter_mut() {
+                                r.3 = None;
                             }
                             out.push(Block::AtCell { row, cell });
                             met.drain(&mut out);
@@ -468,7 +478,8 @@ struct Marks {
     /// (onym, its place in the block's text, where it stands in the
     /// source)
     callouts: Vec<(String, Option<u32>, Option<u32>)>,
-    refs: Vec<(String, String, bool)>,
+    /// (target, text, in-document, its place in the block's text)
+    refs: Vec<(String, String, bool, Option<u32>)>,
     cites: Vec<(String, Option<String>)>,
 }
 

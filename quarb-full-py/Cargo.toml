@@ -21,8 +21,8 @@ crate-type = ["cdylib"]
 # qua's adapters come through this crate's default feature, so the
 # module's own code can be checked without them
 # (`cargo check -p quarb-full-py --no-default-features`).
-qua = { path = "../qua", version = "0.76.0", default-features = false }
-quarb-pyvalue = { path = "../quarb-pyvalue", version = "0.76.0" }
+qua = { path = "../qua", version = "0.77.0", default-features = false }
+quarb-pyvalue = { path = "../quarb-pyvalue", version = "0.77.0" }
 pyo3 = { version = "0.28", features = ["abi3-py38"] }
 
 [features]

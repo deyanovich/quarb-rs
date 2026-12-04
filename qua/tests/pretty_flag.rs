@@ -15,7 +15,7 @@ fn dir(tag: &str) -> PathBuf {
         dir.join("shelf.csv"),
         "title,author,pages,price\n\
          Iliad,Homer,704,12.5\n\
-         Emma,Austen,474,7\n\
+         Anna Karenina,Tolstoy,474,7\n\
          Histories,Herodotus,716,22.75\n\
          Odyssey,Homer,,9.125\n\
          Aeneid,Virgil,12345,1234.5\n",
@@ -89,13 +89,13 @@ fn the_pretty_flag_prints_what_the_command_prints() {
     // missing number an empty cell
     assert_eq!(
         printed(&d, &["--pretty", RECORDS]),
-        "title      pages     price\n\
-         ---------  -----  --------\n\
-         Iliad        704    12.5\n\
-         Emma         474     7\n\
-         Histories    716    22.75\n\
-         Odyssey              9.125\n\
-         Aeneid     12345  1234.5\n"
+        "title          pages     price\n\
+         -------------  -----  --------\n\
+         Iliad            704    12.5\n\
+         Anna Karenina    474     7\n\
+         Histories        716    22.75\n\
+         Odyssey                  9.125\n\
+         Aeneid         12345  1234.5\n"
     );
     assert_eq!(
         printed(&d, &["--pretty", "/row | (::price | number)"]),
@@ -116,7 +116,7 @@ fn the_pretty_flag_prints_what_the_command_prints() {
                 "/row[..2] | %(::title; price = (::price | number))"
             ]
         ),
-        "title,price\nIliad,12.5\nEmma,7\n"
+        "title,price\nIliad,12.5\nAnna Karenina,7\n"
     );
 }
 
@@ -147,7 +147,7 @@ fn a_bare_node_is_drawn_as_its_locator() {
     // (a CSV's cells are text, so the column stays left)
     assert_eq!(
         printed(&d, &["/row[..2] @| pretty(title; pages)"]),
-        "title  pages\n-----  -----\nIliad  704\nEmma   474\n"
+        "title          pages\n-------------  -----\nIliad          704\nAnna Karenina  474\n"
     );
     // a reduction reads a bare node as null, as it did
     assert_eq!(printed(&d, &["/row[..2] @| count"]), "2\n");
@@ -205,41 +205,44 @@ fn under_a_locale_the_column_aligns_on_the_locales_mark() {
             &["--locale", "de-DE", &format!("{thirds} @| pretty(-p=1)")]
         )
     );
-    assert_eq!(computed, "title    r\n-----  ---\nIliad  4,2\nEmma   2,3\n");
+    assert_eq!(
+        computed,
+        "title            r\n-------------  ---\nIliad          4,2\nAnna Karenina  2,3\n"
+    );
     assert_eq!(
         printed(&d, &["--locale", "de-DE", "--pretty", RECORDS]),
-        "title      pages     price\n\
-         ---------  -----  --------\n\
-         Iliad        704    12,5\n\
-         Emma         474     7\n\
-         Histories    716    22,75\n\
-         Odyssey              9,125\n\
-         Aeneid     12345  1234,5\n"
+        "title          pages     price\n\
+         -------------  -----  --------\n\
+         Iliad            704    12,5\n\
+         Anna Karenina    474     7\n\
+         Histories        716    22,75\n\
+         Odyssey                  9,125\n\
+         Aeneid         12345  1234,5\n"
     );
     assert_eq!(
         printed(
             &d,
             &["--locale", "de-DE", "--grouping", "--pretty", RECORDS]
         ),
-        "title       pages     price\n\
-         ---------  ------  --------\n\
-         Iliad         704    12,5\n\
-         Emma          474     7\n\
-         Histories     716    22,75\n\
-         Odyssey               9,125\n\
-         Aeneid     12.345  1234,5\n"
+        "title           pages     price\n\
+         -------------  ------  --------\n\
+         Iliad             704    12,5\n\
+         Anna Karenina     474     7\n\
+         Histories         716    22,75\n\
+         Odyssey                   9,125\n\
+         Aeneid         12.345  1234,5\n"
     );
     assert_eq!(
         printed(
             &d,
             &["--locale", "en-US", "--grouping", "--pretty", RECORDS]
         ),
-        "title       pages     price\n\
-         ---------  ------  --------\n\
-         Iliad         704    12.5\n\
-         Emma          474     7\n\
-         Histories     716    22.75\n\
-         Odyssey               9.125\n\
-         Aeneid     12,345  1234.5\n"
+        "title           pages     price\n\
+         -------------  ------  --------\n\
+         Iliad             704    12.5\n\
+         Anna Karenina     474     7\n\
+         Histories         716    22.75\n\
+         Odyssey                   9.125\n\
+         Aeneid         12,345  1234.5\n"
     );
 }

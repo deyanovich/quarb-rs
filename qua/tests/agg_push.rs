@@ -13,7 +13,7 @@ fn doc() -> quarb_json::JsonAdapter {
         r#"{"books":[
             {"title":"Iliad","genre":"epic","year":-750},
             {"title":"Odyssey","genre":"epic","year":-725},
-            {"title":"Emma","genre":"novel","year":1815},
+            {"title":"Anna Karenina","genre":"novel","year":1877},
             {"title":"Hamlet","genre":"tragedy","year":1603}]}"#,
     )
     .unwrap()
@@ -45,7 +45,7 @@ fn the_body_runs_over_the_whole_context_and_files_on_every_thread() {
         [
             "%(y = -750; n = 4)",
             "%(y = -725; n = 4)",
-            "%(y = 1815; n = 4)",
+            "%(y = 1877; n = 4)",
             "%(y = 1603; n = 4)"
         ]
     );
@@ -53,12 +53,12 @@ fn the_body_runs_over_the_whole_context_and_files_on_every_thread() {
     // it (no stdin-slot question on the aggregate push)
     assert_eq!(
         rows("/books/* | ::title | .all@(join(\", \")) | $.all @| first"),
-        ["Iliad, Odyssey, Emma, Hamlet"]
+        ["Iliad, Odyssey, Anna Karenina, Hamlet"]
     );
     // the nameless push pushes under the dot
     assert_eq!(
         rows("/books/* | ::year | .@(sum) | $."),
-        ["1943", "1943", "1943", "1943"]
+        ["2005", "2005", "2005", "2005"]
     );
 }
 
@@ -69,7 +69,7 @@ fn per_partition_the_body_runs_over_each_group_in_the_threads_order() {
         [
             "%(g = \"epic\"; y = -750; n = 2)",
             "%(g = \"epic\"; y = -725; n = 2)",
-            "%(g = \"novel\"; y = 1815; n = 1)",
+            "%(g = \"novel\"; y = 1877; n = 1)",
             "%(g = \"tragedy\"; y = 1603; n = 1)"
         ]
     );
@@ -84,7 +84,7 @@ fn per_partition_the_body_runs_over_each_group_in_the_threads_order() {
     // the body sees the partition's stream
     assert_eq!(
         rows("/books/* | .g(::genre) | ::title | .all@{.g}(join(\"+\")) | $.all @| unique"),
-        ["Iliad+Odyssey", "Emma", "Hamlet"]
+        ["Iliad+Odyssey", "Anna Karenina", "Hamlet"]
     );
 }
 
@@ -103,7 +103,7 @@ fn per_partition_the_context_operands_are_the_partitions() {
         [
             "%(g = \"epic\"; y = -1475)",
             "%(g = \"epic\"; y = -1475)",
-            "%(g = \"novel\"; y = 1815)",
+            "%(g = \"novel\"; y = 1877)",
             "%(g = \"tragedy\"; y = 1603)"
         ]
     );
@@ -111,7 +111,7 @@ fn per_partition_the_context_operands_are_the_partitions() {
         rows("/books/* | .g(::genre) @|{.g} %($.g; y = (@@_::year | sum))"),
         [
             "%(g = \"epic\"; y = -1475)",
-            "%(g = \"novel\"; y = 1815)",
+            "%(g = \"novel\"; y = 1877)",
             "%(g = \"tragedy\"; y = 1603)"
         ]
     );
@@ -127,7 +127,7 @@ fn per_partition_the_context_operands_are_the_partitions() {
     // with no selector the one partition is the context
     assert_eq!(
         rows("/books/* | .y@(@@_::year | sum) | $.y @| first"),
-        ["1943"]
+        ["2005"]
     );
 }
 
@@ -136,14 +136,14 @@ fn the_aggregation_pipe_push_collapses_to_the_one_thread_the_pipe_answers() {
     // standing nowhere, its topic the list it was handed, the regula on it
     assert_eq!(
         rows("/books/* | ::year @| .n(count) | %(n = $.n; t = $_)"),
-        ["%(n = 4; t = @(-750; -725; 1815; 1603))"]
+        ["%(n = 4; t = @(-750; -725; 1877; 1603))"]
     );
     // under a fold, one thread per partition
     assert_eq!(
         rows("/books/* | .g(::genre) | ::year @|{.g} .n(count) | %(g = $.g; n = $.n; t = $_)"),
         [
             "%(g = \"epic\"; n = 2; t = @(-750; -725))",
-            "%(g = \"novel\"; n = 1; t = @(1815))",
+            "%(g = \"novel\"; n = 1; t = @(1877))",
             "%(g = \"tragedy\"; n = 1; t = @(1603))"
         ]
     );
@@ -224,15 +224,15 @@ fn the_rounded_spelling_is_the_sigil_spelling() {
 fn a_body_call_with_a_surplus_operand_reads_it_as_the_input() {
     assert_eq!(
         rows("/books/* | %(n = ::year) | .tot@(sum(:n)) | $.tot @| first"),
-        ["1943"]
+        ["2005"]
     );
     assert_eq!(
         rows("/books/* | .g(::genre) | %(n = ::year) | .tot@{.g}(sum(:n)) | $.tot @| unique"),
-        ["-1475", "1815", "1603"]
+        ["-1475", "1877", "1603"]
     );
     assert_eq!(
         rows("/books/* | %(n = ::year) @| .tot(sum(:n)) | $.tot"),
-        ["1943"]
+        ["2005"]
     );
     // room for the operand: the stream is the input
     assert_eq!(
@@ -250,6 +250,6 @@ fn a_nested_record_keeps_the_context_in_reach() {
         rows(
             "/books/* @| %(y = %(min = (@@_::year | min); max = (@@_::year | max)); n = (@@_ | count))"
         ),
-        ["%(y = %(min = -750; max = 1815); n = 4)"]
+        ["%(y = %(min = -750; max = 1877); n = 4)"]
     );
 }

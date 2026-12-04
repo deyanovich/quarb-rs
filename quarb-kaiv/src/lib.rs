@@ -629,8 +629,8 @@ impl AstAdapter for KaivAdapter {
     /// The resolved data-provenance triple (`:source` /
     /// `:instant` / `:dpid`): the leaf's anchoring (first)
     /// entry, with the source id resolved through the document's
-    /// `.?` declarations to its URI (the id alone does not travel
-    /// across mounts; the raw id stays on `:source`) and the
+    /// `.?` declarations to its URI (the id alone names nothing in
+    /// another mount; the raw id stays on `:source`) and the
     /// timestamp — dashed, or the deprecated compact form — bridged
     /// to a typed Instant. Containers answer nothing — a mount layer
     /// above fills what it knows.

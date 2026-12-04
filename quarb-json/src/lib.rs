@@ -2142,7 +2142,7 @@ mod array_tests {
     //! node for node, under a key and at the root.
     use super::*;
 
-    const KEYED: &str = "{\"meta\": {\"n\": 2, \"tags\": [\"x\"]},\n \"books\": [\n  {\"title\": \"Iliad\", \"year\": -750, \"people\": [{\"name\": \"Homer\"}]},\n  {\"title\": \"Emma\", \"year\": 1815, \"ref\": \"#/books/0\"},\n  {\"title\": \"Odyssey\"}\n ],\n \"note\": \"end\"}\n";
+    const KEYED: &str = "{\"meta\": {\"n\": 2, \"tags\": [\"x\"]},\n \"books\": [\n  {\"title\": \"Iliad\", \"year\": -750, \"people\": [{\"name\": \"Homer\"}]},\n  {\"title\": \"Anna Karenina\", \"year\": 1877, \"ref\": \"#/books/0\"},\n  {\"title\": \"Odyssey\"}\n ],\n \"note\": \"end\"}\n";
     const ROOT: &str = "[{\"a\": 1, \"b\": [1, 2]}, {\"a\": \"two\"}, 3, \"four\", null]";
 
     fn file(name: &str, text: &str) -> std::path::PathBuf {
@@ -2217,8 +2217,8 @@ mod array_tests {
         assert_eq!(s.count(books, &plan), Some(3));
         assert_eq!(s.select(books, &plan).map(|sel| sel.nodes.len()), Some(2));
         // the fragment reference across elements
-        let emma = s.children(books)[1];
-        let target = s.resolve(emma, "ref", None).expect("resolves");
+        let karenina = s.children(books)[1];
+        let target = s.resolve(karenina, "ref", None).expect("resolves");
         assert_eq!(
             s.property(target, "title"),
             Some(Value::Str("Iliad".into()))

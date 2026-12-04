@@ -1,21 +1,32 @@
 //! The numeric reading of text (spec: The Numeric Fragment, and
 //! chapter 7's "Delimited Text"): the canonical form — digits, an
 //! optional sign, `.` as the decimal point, an optional exponent,
-//! no grouping — and, under a declared convention, grouped digits.
-//! Under `point` (the default) `,` groups thousands; under `comma`
-//! `,` is the decimal point and `.` groups; under either a space,
-//! U+00A0, U+202F and the apostrophe group. A group is exactly
-//! three digits, so `12,50` under `point` has no reading (an
-//! aggregate omits it rather than counting it wrong) and `1,234`
-//! reads 1234.
+//! and the underscore between two digits as the one group
+//! separator, as in the language's own literals — and, under a
+//! declared convention, grouped digits. A source that declares no
+//! convention is read in the canonical form (the user's ruling of
+//! 2026-12-03): `1_234` reads 1234 and `1,234` has no reading.
+//! Under `point` `,` groups thousands; under `comma` `,` is the
+//! decimal point and `.` groups; under either a space, U+00A0,
+//! U+202F and the apostrophe group. A group is exactly three
+//! digits, so `12,50` under `point` has no reading (an aggregate
+//! omits it rather than counting it wrong) and `1,234` reads 1234.
+//! Until 0.76.0 `point` was the convention of a source that
+//! declared none.
 
 use crate::value::Value;
 
-/// Which character is the decimal point: the source's declaration
-/// (`?decimal=`), `point` when it says nothing.
+/// The convention a text's numbers are read under: the canonical
+/// form where the source declares none, or the source's declaration
+/// (`?decimal=`, a locale named in the query), which says which
+/// character is the decimal point and admits the convention's group
+/// separators.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Decimal {
+    /// None declared: the point, and the underscore between two
+    /// digits as the one group separator.
     #[default]
+    Canonical,
     Point,
     Comma,
 }
@@ -70,9 +81,40 @@ pub fn read(text: &str, decimal: Decimal) -> Option<Value> {
 /// — groups only in the integer part, each exactly three digits
 /// after the first group of one to three.
 pub fn canonical(text: &str, decimal: Decimal) -> Option<String> {
+    // The canonical form's one group separator stands between two
+    // digits, of the integer part or of the fraction, as in a
+    // literal (`1_000.000_1`); nowhere else, and never in the
+    // exponent.
+    let ungrouped;
+    let text = if decimal == Decimal::Canonical && text.contains('_') {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut exponent = false;
+        for (k, &c) in chars.iter().enumerate() {
+            if c == '_' {
+                let between = !exponent
+                    && k > 0
+                    && chars[k - 1].is_ascii_digit()
+                    && chars.get(k + 1).is_some_and(|n| n.is_ascii_digit());
+                if !between {
+                    return None;
+                }
+                continue;
+            }
+            exponent |= c == 'e' || c == 'E';
+            out.push(c);
+        }
+        ungrouped = out;
+        ungrouped.as_str()
+    } else {
+        text
+    };
+    // (the decimal mark, and the convention's own group mark beside
+    // the spaces and the apostrophes a declared convention admits)
     let (dec, group) = match decimal {
-        Decimal::Point => ('.', ','),
-        Decimal::Comma => (',', '.'),
+        Decimal::Canonical => ('.', None),
+        Decimal::Point => ('.', Some(',')),
+        Decimal::Comma => (',', Some('.')),
     };
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -91,12 +133,13 @@ pub fn canonical(text: &str, decimal: Decimal) -> Option<String> {
             int_digits.push(c);
             *groups.last_mut().unwrap() += 1;
             chars.next();
-        } else if c == group
-            || c == ' '
-            || c == '\u{A0}'
-            || c == '\u{202F}'
-            || c == '\''
-            || c == '\u{2019}'
+        } else if group.is_some()
+            && (Some(c) == group
+                || c == ' '
+                || c == '\u{A0}'
+                || c == '\u{202F}'
+                || c == '\''
+                || c == '\u{2019}')
         {
             if *groups.last().unwrap() == 0 {
                 return None;
@@ -248,6 +291,41 @@ mod tests {
         assert!(matches!(r("nan"), Some(Value::Float(f)) if f.is_nan()));
         assert_eq!(r("Infinity"), None);
         assert_eq!(r("NaN"), None);
+    }
+
+    /// None declared (the user's ruling of 2026-12-03): the point,
+    /// and the underscore between two digits as in a literal. The
+    /// comma, the space and the apostrophe group under a declared
+    /// convention only.
+    #[test]
+    fn the_canonical_form_where_none_is_declared() {
+        let r = |s: &str| read(s, Decimal::Canonical);
+        assert_eq!(r("42"), Some(Value::Int(42)));
+        assert_eq!(r("-7"), Some(Value::Int(-7)));
+        assert_eq!(r("+3.5"), Some(Value::Float(3.5)));
+        assert_eq!(r("1e3"), Some(Value::Float(1000.0)));
+        assert_eq!(r(".5"), Some(Value::Float(0.5)));
+        // the underscore, wherever a literal takes it
+        assert_eq!(r("1_234"), Some(Value::Int(1234)));
+        assert_eq!(r("-1_234_567.5"), Some(Value::Float(-1234567.5)));
+        assert_eq!(r("12_34_5"), Some(Value::Int(12345)));
+        assert_eq!(r("0.000_1"), Some(Value::Float(0.0001)));
+        assert_eq!(r("1__0"), None);
+        assert_eq!(r("_1"), None);
+        assert_eq!(r("1_"), None);
+        assert_eq!(r("1_.5"), None);
+        assert_eq!(r("1e1_0"), None);
+        // no other group separator
+        assert_eq!(r("1,234"), None);
+        assert_eq!(r("1,234,567.89"), None);
+        assert_eq!(r("1 234"), None);
+        assert_eq!(r("1\u{A0}234"), None);
+        assert_eq!(r("1'234.5"), None);
+        assert_eq!(r("12,50"), None);
+        assert_eq!(Decimal::default(), Decimal::Canonical);
+        // a declared convention does not admit the underscore
+        assert_eq!(read("1_234", Decimal::Point), None);
+        assert_eq!(read("1_234", Decimal::Comma), None);
     }
 
     #[test]

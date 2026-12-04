@@ -5,9 +5,9 @@ use quarb::QueryResult;
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
-        r#"{"books":[{"title":"Emma","year":1815,"pages":474},
-                     {"title":"Persuasion","year":1817},
-                     {"title":"Lady Susan, a novel","year":1871,"pages":80}]}"#,
+        r#"{"books":[{"title":"Anna Karenina","year":1877,"pages":474},
+                     {"title":"Resurrection","year":1899},
+                     {"title":"Hadji Murat, a novel","year":1912,"pages":80}]}"#,
     )
     .unwrap()
 }
@@ -26,7 +26,7 @@ fn one(q: &str) -> String {
 fn csv_is_one_document_with_its_header() {
     assert_eq!(
         one("/books/* | %(::title; ::year; ::pages) @| csv"),
-        "title,year,pages\nEmma,1815,474\nPersuasion,1817,\n\"Lady Susan, a novel\",1871,80"
+        "title,year,pages\nAnna Karenina,1877,474\nResurrection,1899,\n\"Hadji Murat, a novel\",1912,80"
     );
 }
 
@@ -34,12 +34,12 @@ fn csv_is_one_document_with_its_header() {
 fn named_columns_select_and_order() {
     assert_eq!(
         one("/books/* | %(::title; ::year; ::pages) @| csv(year; title)"),
-        "year,title\n1815,Emma\n1817,Persuasion\n1871,\"Lady Susan, a novel\""
+        "year,title\n1877,Anna Karenina\n1899,Resurrection\n1912,\"Hadji Murat, a novel\""
     );
     // a column no record has is a column of empty cells
     assert_eq!(
         one("/books/* | %(::title) @| [..2] @| csv(title; isbn)"),
-        "title,isbn\nEmma,\nPersuasion,"
+        "title,isbn\nAnna Karenina,\nResurrection,"
     );
 }
 
@@ -47,17 +47,17 @@ fn named_columns_select_and_order() {
 fn table_aligns_under_a_rule() {
     assert_eq!(
         one("/books/* | %(::title; ::year) @| [..2] @| pretty"),
-        "title       year\n----------  ----\nEmma        1815\nPersuasion  1817"
+        "title          year\n-------------  ----\nAnna Karenina  1877\nResurrection   1899"
     );
     assert_eq!(
         one("/books/* | %(::title; ::year) @| [..2] @| pretty(year)"),
-        "year\n----\n1815\n1817"
+        "year\n----\n1877\n1899"
     );
 }
 
 #[test]
 fn scalars_ride_a_value_column() {
-    assert_eq!(one("/books/* | ::year @| csv"), "value\n1815\n1817\n1871");
+    assert_eq!(one("/books/* | ::year @| csv"), "value\n1877\n1899\n1912");
 }
 
 #[test]

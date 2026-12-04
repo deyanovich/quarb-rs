@@ -1440,7 +1440,7 @@ impl AstAdapter for RelationalModel {
     }
 
     /// A child step under a table with one leading equality on a
-    /// column (`/invoices/*[::customer = "Emma"]`): the rows holding
+    /// column (`/invoices/*[::customer = "Kitty"]`): the rows holding
     /// the value, read by key when the table is not whole, in the
     /// table's order — the keyed read the model already makes for
     /// a resolution, offered to the plan.

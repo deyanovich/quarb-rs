@@ -27,6 +27,7 @@ pub fn open_dir_with_decoding(
     decoding: SourceDecoding,
 ) -> std::io::Result<WebAdapter<MemoryStore>> {
     let mut files = Vec::new();
+    let mut sizes = std::collections::HashMap::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let mut entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
@@ -52,10 +53,12 @@ pub fn open_dir_with_decoding(
                 .map(|c| c.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join("/");
+            let bytes = std::fs::read(&p)?;
             let html = decoding
-                .decode(&rel, &std::fs::read(&p)?)
+                .decode(&rel, &bytes)
                 .map_err(|e| std::io::Error::other(format!("{}: {e}", p.display())))?
                 .text;
+            sizes.insert(rel.clone(), bytes.len() as u64);
             files.push(PageFile { path: rel, html });
         }
     }
@@ -64,11 +67,12 @@ pub fn open_dir_with_decoding(
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs().to_string());
-    Ok(WebAdapter::new(MemoryStore::build(
+    Ok(WebAdapter::new(MemoryStore::build_sized(
         SiteInput {
             base_url: base_url.to_string(),
             snapshot,
         },
         files,
+        &sizes,
     )))
 }

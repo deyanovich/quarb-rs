@@ -486,15 +486,20 @@ impl AstAdapter for FsAdapter {
         out
     }
 
-    /// The default projection of a file is its text content; a
+    /// The default projection of a file is its content: a text
+    /// where the file is UTF-8, and its bytes where it is not (spec:
+    /// Bytes; until 0.76.0 such a file answered nothing). A
     /// directory has none.
     fn default_value(&self, node: NodeId) -> Option<Value> {
         let path = &self.paths[node.0 as usize];
-        if path.is_file() {
-            std::fs::read_to_string(path).ok().map(Value::Str)
-        } else {
-            None
+        if !path.is_file() {
+            return None;
         }
+        let octets = std::fs::read(path).ok()?;
+        Some(match String::from_utf8(octets) {
+            Ok(text) => Value::Str(text),
+            Err(no_text) => Value::bin(no_text.into_bytes()),
+        })
     }
 
     /// The `:::` keys this adapter answers (`:meta` lists the ones

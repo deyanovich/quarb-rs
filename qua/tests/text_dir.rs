@@ -120,7 +120,11 @@ fn a_step_that_asks_for_dialogue_is_told_the_speech() {
     let play =
         "@@@!litogramma\n\n@#() A Play\n\n@: Tom\nHello there.\n:@\n\n@: Huck\nHello.\n:@\n\n#@\n";
     std::fs::write(dir.join("editions/play.atd"), play).unwrap();
-    std::fs::write(dir.join("books.json"), r#"{"books": [{"title": "Emma"}]}"#).unwrap();
+    std::fs::write(
+        dir.join("books.json"),
+        r#"{"books": [{"title": "Anna Karenina"}]}"#,
+    )
+    .unwrap();
     const NOTE: &str = "warning KIND_RENAMED (//dialogue): no node of a text reading is named \
                         'dialogue': the drama speech is 'speech' since 0.75. Spell it another \
                         way: qua man KIND_RENAMED";
@@ -384,8 +388,8 @@ fn a_step_that_filters_by_dangling_is_told_the_undefined_reference() {
          </body></html>\n",
     )
     .unwrap();
-    const TOLD: &str = "warning KIND_RENAMED (//*<dangling>): no node of a text reading wears \
-                        'dangling': an undefined reference wears 'undef-ref' since 0.75. Spell \
+    const TOLD: &str = "warning KIND_RENAMED (//*<dangling>): no node of a text reading carries \
+                        'dangling': an undefined reference carries 'undef-ref' since 0.75. Spell \
                         it another way: qua man KIND_RENAMED";
     let said = |query: &str, source: &str| {
         let (ok, out, err) = qua_full(&[query, source]);
@@ -731,8 +735,8 @@ fn a_folders_leaves_and_an_office_file_take_the_mounts_options() {
     let dir = std::env::temp_dir().join(format!("quarb-leaves-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("shelf")).unwrap();
-    let refs = "# Sources\n\nThe frame is Austen [1]; the war is Homer [2].\n\n## References\n\n\
-                1. Austen, Jane. Emma. London: John Murray, 1815.\n\
+    let refs = "# Sources\n\nThe frame is Tolstoy [1]; the war is Homer [2].\n\n## References\n\n\
+                1. Tolstoy, Leo. War and Peace. Moscow: T. Ris, 1869.\n\
                 2. Homer. The Iliad. Translated by Samuel Butler. London: Longmans, 1898.\n";
     std::fs::write(dir.join("shelf/refs.md"), refs).unwrap();
     std::fs::write(

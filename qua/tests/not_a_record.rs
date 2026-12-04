@@ -22,7 +22,7 @@ fn sources(tag: &str) -> (PathBuf, String, String) {
     .unwrap();
     std::fs::write(
         dir.join("books.json"),
-        r#"{"books": [{"title": "Emma"}, {"title": "Persuasion"}, {"title": "Ivanhoe"}]}"#,
+        r#"{"books": [{"title": "Anna Karenina"}, {"title": "Resurrection"}, {"title": "Ivanhoe"}]}"#,
     )
     .unwrap();
     let rows = dir.join("rows.csv").to_str().unwrap().to_string();
@@ -124,7 +124,7 @@ fn what_asks_nothing_stays_quiet_and_a_record_keeps_its_own_line() {
         assert_eq!(lines, [""; 0], "{query}");
     }
     // a record that lacks the field is told as it was
-    let (answer, lines) = told(&["= %(title = \"Emma\") | :titel", &rows]);
+    let (answer, lines) = told(&["= %(title = \"Anna Karenina\") | :titel", &rows]);
     assert_eq!(answer, ["null"]);
     assert_eq!(
         lines,
@@ -140,7 +140,7 @@ fn what_asks_nothing_stays_quiet_and_a_record_keeps_its_own_line() {
     assert_eq!(lines, [""; 0]);
     // and a record read for a field it has
     let (answer, lines) = told(&["/books/* | %(::title) | :title", &books]);
-    assert_eq!(answer, ["Emma", "Persuasion", "Ivanhoe"]);
+    assert_eq!(answer, ["Anna Karenina", "Resurrection", "Ivanhoe"]);
     assert_eq!(lines, [""; 0]);
 }
 

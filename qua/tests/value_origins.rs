@@ -13,7 +13,7 @@ fn dir(tag: &str) -> PathBuf {
  {"title": "Iliad", "pages": 683, "tags": ["epic", "war"]},
  {"title": "Odyssey", "pages": 541, "tags": ["epic"]},
  {"title": "Faust", "pages": 503, "tags": ["drama"]},
- {"title": "Emma", "pages": 474, "tags": ["novel"]},
+ {"title": "Anna Karenina", "pages": 474, "tags": ["novel"]},
  {"title": "Histories", "pages": 716, "tags": ["history"]}
 ]}"#,
     )

@@ -160,7 +160,7 @@ impl InstantFrom {
 impl Provenance {
     /// Component-wise layering: `self` (inner, more specific) wins;
     /// missing components fill from `outer`. The instant and its
-    /// rung travel together.
+    /// rung are taken together.
     pub fn or(self, outer: Provenance) -> Provenance {
         let (instant, instant_from) = if self.instant.is_some() {
             (self.instant, self.instant_from)
@@ -688,7 +688,7 @@ impl<'a> Ask<'a> {
 pub struct Unopened(pub CatalogLookup);
 
 /// A catalog by literal path from a source's root: `&[]` is the
-/// whole source, `&["shelf", "emma.txt"]` one entry under it (a
+/// whole source, `&["shelf", "karenina.txt"]` one entry under it (a
 /// folder's own listing, one member's header), `None` where the
 /// path names nothing the catalog can see. The cap says where
 /// counting may stop.
@@ -967,6 +967,21 @@ pub fn arena_estimate<A: AstAdapter + ?Sized>(
 /// reading that answers it.
 pub const KINDS_RENAMED: &str = "kinds-renamed";
 
+/// The metadata key under which a table node of a text reading
+/// answers its grid as its producer laid it out, for `| #` (spec:
+/// The Table, the constructor on a node; the Readings, "Tables
+/// Denormalize into Lists"): a record of `header`, the header row's
+/// texts by column or null; `index`, whether every body row opens
+/// with a header cell; and `rows`, each a list of the cells' texts
+/// by column, a spanning cell repeated across its span and an empty
+/// cell the empty text. The lowered tree keeps no node for an empty
+/// cell and names a spanning cell once, so the grid cannot be read
+/// off it. Metadata, and no method of its own, for the reason
+/// [`KINDS_RENAMED`] is: every wrapper hands a node's metadata on.
+/// The key opens with a character no query can write after `:::`,
+/// so it is the layers' alone and no part of what a query reads.
+pub const TABLE_GRID: &str = "\u{0}table-grid";
+
 /// [`AstAdapter::select`]'s default, through the individual hooks:
 /// a child step by `children_named`; a descendant search by
 /// `descendants_where` when the plan leads with an equality the
@@ -1047,6 +1062,7 @@ pub fn value_kind(v: &crate::Value) -> &'static str {
         Value::Record(_) => "map",
         Value::List(_) => "array",
         Value::Str(_) => "string",
+        Value::Bytes(_) => "bytes",
         Value::Int(_) | Value::Float(_) => "number",
         Value::Bool(_) => "boolean",
         Value::Null => "null",

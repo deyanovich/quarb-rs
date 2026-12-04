@@ -979,6 +979,7 @@ fn emit_callouts(para: &Para, out: &mut Vec<Block>) {
                 target: target.clone(),
                 text: Some(text.clone()).filter(|t| !t.is_empty()),
                 internal: *internal,
+                at: None,
             }),
             Apparatus::Point(onym) => out.push(Block::Anchor { onym: onym.clone() }),
             Apparatus::Cite(target, locator) => out.push(Block::Cite {
@@ -1454,6 +1455,7 @@ fn read_table(
                                 cells.push(Cell {
                                     text: quarb_text::normalize_ws(&text),
                                     label: None,
+                                    ..Default::default()
                                 });
                             }
                         }

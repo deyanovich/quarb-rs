@@ -1117,6 +1117,39 @@ fn apply_scalar_inner(
             }
         }
     }
+    // A bytes value (spec: Bytes) has no text and no number: the
+    // commands defined on octets take it, the commands that take a
+    // value of any kind take it as it is, and under every other
+    // command it answers as a null does there, with one warning for
+    // the command that counts them and names the remedy, `decode`
+    // (NOT_TEXT; the user's ruling of 2026-12-03, for a walk over a
+    // folder or an archive meets an image as a matter of course. For
+    // one commit the whole query was refused.)
+    if let Value::Bytes(octets) = &topic {
+        use crate::value::encoding as enc;
+        match call.name.as_str() {
+            "bc" => return vec![Value::Int(octets.len() as i64)],
+            "sha256" => return vec![Value::Str(enc::sha256_hex(octets))],
+            "base64" => return vec![Value::Str(enc::base64(octets))],
+            "base64url" => return vec![Value::Str(enc::base64url(octets))],
+            "base32" => return vec![Value::Str(enc::base32(octets))],
+            "crockford32" => return vec![Value::Str(enc::crockford32(octets))],
+            "hex" => return vec![Value::Str(enc::hex(octets))],
+            "decode" => return vec![decode_octets(call, octets)],
+            // of any kind, as it is
+            "file" | "default" | "not" | "json" | "jsonl" | "kaiv" | "copy" | "rnd" | "rec"
+            | "record" => {}
+            name => {
+                crate::value::ambient::record_no_text(name, name, false, &topic);
+                // (an expander answers no thread for a null, and so
+                // for this)
+                return match crate::syntax::registry::spec(name).map(|s| s.null) {
+                    Some(crate::syntax::registry::OnNull::Nothing) => Vec::new(),
+                    _ => vec![Value::Null],
+                };
+            }
+        }
+    }
     // A null topic has no coercion (spec: the inventory's rule): a
     // scalar reading it answers null, an expander nothing; the
     // commands that read null on purpose (`default`, `type`, the
@@ -1137,7 +1170,8 @@ fn apply_scalar_inner(
         "number" => {
             let locale = arg_str(call, 0, "");
             let decimal = if locale.is_empty() {
-                Some(crate::value::number::Decimal::Point)
+                // no locale named: the canonical form
+                Some(crate::value::number::Decimal::Canonical)
             } else {
                 crate::value::number::locale_convention(locale)
             };
@@ -1749,10 +1783,21 @@ fn encoding_scalars(
                     ));
                     Value::Null
                 }
-                _ => crate::value::encoding::decode(scheme, &text)
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .map(Value::Str)
-                    .unwrap_or(Value::Null),
+                // a character encoding's name: the text's own
+                // bytes, read as that encoding spells them
+                label if !crate::value::encoding::is_decodable(label) => {
+                    decode_octets(call, text.as_bytes())
+                }
+                // what is decoded is a text where it is UTF-8, and
+                // bytes where it is not (spec: Bytes; until 0.76.0
+                // the second answered null)
+                _ => match crate::value::encoding::decode(scheme, &text) {
+                    Some(octets) => match String::from_utf8(octets) {
+                        Ok(text) => Value::Str(text),
+                        Err(no_text) => Value::bin(no_text.into_bytes()),
+                    },
+                    None => Value::Null,
+                },
             }]
         }
         "hex" => vec![Value::Str(crate::value::encoding::hex(text.as_bytes()))],
@@ -2286,6 +2331,126 @@ fn temporal_scalars(
                     .unwrap_or(Value::Null),
             ]
         }
+        // `nfmt` / `nfmt(LOCALE)`: the number formatter (the user's
+        // ruling of 2026-12-03), a number to a text. Bare, the
+        // digits of the integer part are grouped by threes with the
+        // underscore, the group mark a number is written with in a
+        // query: 123456 is "123_456", the fraction and the sign
+        // kept. With a locale tag, the locale's group mark, decimal
+        // mark and minimum, as `--grouping` prints a number; `C` is
+        // the canonical digits. A text that reads as a number is
+        // formatted as that number, a quantity keeps its unit as
+        // written, and an exponent form stays as it is. A locale no
+        // table covers is refused, as `dfmt` refuses one.
+        "nfmt" => {
+            let tag = arg_str(call, 0, "");
+            // (group mark, decimal mark, CLDR's minimum)
+            let marks: (Option<&str>, char, usize) = if tag.is_empty() {
+                (Some("_"), '.', 1)
+            } else if crate::value::locale::is_canonical(tag) {
+                (None, '.', 1)
+            } else {
+                match crate::value::locale::for_tag(tag) {
+                    Some(l) => (l.group, l.decimal, l.min_grouping),
+                    None => {
+                        crate::value::ambient::record_refusal(format!(
+                            "nfmt: no number format for locale {tag:?} (shipped: {})",
+                            crate::value::locale::SHIPPED.join(", ")
+                        ));
+                        return vec![Value::Null];
+                    }
+                }
+            };
+            let number = match &topic {
+                Value::Int(_) | Value::Float(_) | Value::Quantity { .. } => Some(topic.clone()),
+                Value::Str(_) => topic.numeric_reading(),
+                _ => None,
+            };
+            let Some(number) = number else {
+                return vec![Value::Null];
+            };
+            let printed = number.to_string();
+            // a quantity prints its number, an underscore and its
+            // unit; one that prints otherwise (a span, 1h 30min)
+            // stays as it prints
+            let (digits, unit) = match &number {
+                Value::Quantity { .. } => match printed.split_once('_') {
+                    Some((d, u)) => (d, Some(u)),
+                    None => return vec![Value::Str(printed)],
+                },
+                _ => (printed.as_str(), None),
+            };
+            let grouped = crate::value::locale::regroup(digits, marks.0, marks.1, marks.2);
+            vec![Value::Str(match unit {
+                Some(u) => format!("{grouped}_{u}"),
+                None => grouped,
+            })]
+        }
+        // `file(PATH)`: the topic as the content of a file the tool
+        // may write (the user's ruling of 2026-12-03): the record
+        // `%(path = PATH; content = TOPIC)`. The command writes
+        // nothing: `--save` to an archive or a folder writes one
+        // file for each such record. The content is a text or bytes;
+        // a topic of another kind is refused, naming the path. PATH
+        // is read on the thread, as every expression operand.
+        "file" => {
+            let path = match call.args.first() {
+                Some(Arg::Lit(Value::Str(p))) if !p.is_empty() => p.clone(),
+                Some(Arg::Lit(Value::Str(_))) => {
+                    crate::value::ambient::record_refusal(
+                        "file: the path is empty: file(PATH) names the file".to_string(),
+                    );
+                    return vec![Value::Null];
+                }
+                Some(Arg::Lit(Value::Null)) => {
+                    crate::value::ambient::record_refusal(
+                        "file: the path is null: file(PATH) names the file".to_string(),
+                    );
+                    return vec![Value::Null];
+                }
+                Some(other) => {
+                    crate::value::ambient::record_refusal(format!(
+                        "file: the path must be text, not {}",
+                        arg_kind(other)
+                    ));
+                    return vec![Value::Null];
+                }
+                None => {
+                    crate::value::ambient::record_refusal(
+                        "file: takes the file's path: file(PATH)".to_string(),
+                    );
+                    return vec![Value::Null];
+                }
+            };
+            let content = match &topic {
+                Value::Null => return vec![Value::Null],
+                // a text or bytes (spec: File records): the value's
+                // kind says which
+                Value::Str(_) | Value::Bytes(_) => topic.clone(),
+                other => {
+                    let kind = match other {
+                        Value::Int(_) | Value::Float(_) => "a number",
+                        Value::Bool(_) => "a truth value",
+                        Value::List(_) => "a list",
+                        Value::Record(_) => "a record",
+                        Value::Table(_) => "a table",
+                        Value::Instant { .. } => "an instant",
+                        Value::Period { .. } => "a period",
+                        Value::Quantity { .. } => "a quantity",
+                        _ => "no text",
+                    };
+                    crate::value::ambient::record_refusal(format!(
+                        "file: the content of {path:?} is {kind}: a file's content is a text \
+                         or bytes"
+                    ));
+                    return vec![Value::Null];
+                }
+            };
+            vec![Value::record(vec![
+                ("path".to_string(), Value::Str(path)),
+                ("content".to_string(), content),
+            ])]
+        }
         // `strptime(fmt)` (alias `tp`) — strftime's inverse: a TEXT
         // topic parsed per the same C/POSIX specifiers with the same
         // fixed English names. A parsed %z is kept for display;
@@ -2324,7 +2489,8 @@ fn temporal_scalars(
         }
 
         // `bibref(STANDARD)` — one reference text read under a
-        // citation standard (gost, gb7714, cmos, ams) into a record
+        // citation standard (gost, gb7714, din1505, iso690, cmos, ams)
+        // into a record
         // of its fields, `:genus` and the list `:label`; a text
         // that is no reference answers null, as `strptime` does for
         // a text that is no date; an unknown standard is refused
@@ -3030,6 +3196,37 @@ fn bibref_scalar(call: &FnCall, topic: Value) -> Vec<Value> {
         },
         _ => Value::Null,
     }]
+}
+
+/// `decode(NAME)` over octets (spec: Bytes): with the name of a
+/// character encoding, the text the octets spell in it, null where
+/// they spell none; with a reversible scheme (`base64`, `hex`) or a
+/// structured format (`json`), what a text of those octets decodes
+/// to, the octets being that text's UTF-8.
+fn decode_octets(call: &FnCall, octets: &[u8]) -> Value {
+    let name = arg_str(call, 0, "");
+    if crate::value::encoding::is_decodable(name)
+        || crate::value::encoding::is_structured_format(name)
+    {
+        return match std::str::from_utf8(octets) {
+            Ok(text) => apply_scalar_inner(call, Value::Str(text.to_string()), &|_| None)
+                .pop()
+                .unwrap_or(Value::Null),
+            Err(_) => Value::Null,
+        };
+    }
+    match crate::value::encoding::encoding_for_label(name) {
+        Some(encoding) => encoding
+            .decode_without_bom_handling_and_without_replacement(octets)
+            .map(|text| Value::Str(text.into_owned()))
+            .unwrap_or(Value::Null),
+        None => {
+            crate::value::ambient::record_refusal(format!(
+                "decode: {name:?} names no encoding this build reads"
+            ));
+            Value::Null
+        }
+    }
 }
 
 /// Whether a call reads its topic: the full-argument form of a
@@ -4483,7 +4680,7 @@ fn unsound_fold(clash: &FoldClash) -> Value {
     Value::Null
 }
 
-/// Why a fold over quantities is unsound. (The reason travelled as
+/// Why a fold over quantities is unsound. (The reason was passed as
 /// the text of its message, and the refusal was chosen by how that
 /// text ended.)
 enum FoldClash {
@@ -4910,7 +5107,7 @@ fn clean(call: &FnCall, topic: Value) -> Result<Value, String> {
                 crate::value::locale::SHIPPED.join(", ")
             )
         })?,
-        None => crate::value::number::Decimal::Point,
+        None => crate::value::number::Decimal::Canonical,
     };
     // `--sci`: the scientific reading (ruling 2026-11-10)
     let sci = call
@@ -4996,8 +5193,42 @@ fn clean(call: &FnCall, topic: Value) -> Result<Value, String> {
                     && cleaned_names.iter().any(|n| {
                         d.message
                             .starts_with(&format!("column '{n}' falls to text"))
+                            || d.message
+                                .starts_with(&format!("column '{n}' stays text after clean"))
                     })
             });
+            // and a column this call left as text because its cells
+            // are numbers under a locale it did not name is told
+            // again: the warning is answered when the column is
+            let read_opts = crate::graph::tabula::ReadOptions {
+                nulls: nulls.clone(),
+                sci,
+                ..Default::default()
+            };
+            let cleaned_types = cleaned.types();
+            for j in (0..cleaned.width()).filter(|&j| chosen[j]) {
+                if cleaned_types[j] != crate::value::ColumnType::Text {
+                    continue;
+                }
+                let mut values = 0usize;
+                let cells: Vec<Option<String>> = cleaned
+                    .rows()
+                    .map(|r| match r.cells().into_iter().nth(j) {
+                        Some(Value::Str(s)) => Some(s),
+                        Some(Value::Null) | None => None,
+                        Some(_) => {
+                            values += 1;
+                            None
+                        }
+                    })
+                    .collect();
+                crate::graph::tabula::warn_left_by_clean(
+                    &cleaned.column_name(j),
+                    &cells,
+                    values,
+                    &read_opts,
+                );
+            }
             // the title rules after the cells are clean (the
             // header-units round, 2026-11-09), the scoped options
             // (`--null:col`, `--locale:col`, `--unit:col`, `--units`)
@@ -5632,7 +5863,7 @@ fn apply_scopes(
                     match normalized {
                         Some(n) if n.is_empty() => Value::Null,
                         Some(n) => {
-                            crate::value::number::read(&n, crate::value::number::Decimal::Point)
+                            crate::value::number::read(&n, crate::value::number::Decimal::Canonical)
                                 .unwrap_or(Value::Str(n))
                         }
                         None => c,
@@ -6806,6 +7037,17 @@ fn extreme(input: Vec<Value>, want: std::cmp::Ordering, scale: Scale) -> Vec<Val
 fn join(input: &[Value], sep: &str) -> String {
     input
         .iter()
+        // A bytes value has no text to join (spec: Bytes): it is
+        // left out, as `sum` leaves a text out, and the run says how
+        // many were (NOT_TEXT). Its placeholder is what a tool
+        // prints of a value, never part of a text a query holds.
+        .filter(|v| {
+            let bytes = matches!(v, Value::Bytes(_));
+            if bytes {
+                crate::value::ambient::record_no_text("join", "", true, v);
+            }
+            !bytes
+        })
         .map(|v| v.to_string())
         .collect::<Vec<_>>()
         .join(sep)
@@ -6973,6 +7215,7 @@ pub(crate) fn type_of(v: &Value) -> Value {
         Value::Int(_) => Value::Str("int".into()),
         Value::Float(_) => Value::Str("float".into()),
         Value::Str(_) => Value::Str("text".into()),
+        Value::Bytes(_) => Value::Str("bytes".into()),
         Value::Instant { .. } => Value::Str("instant".into()),
         Value::Quantity { base, .. } if base == "s" => Value::Str("duration".into()),
         Value::Period { .. } => Value::Str("period".into()),
@@ -7004,6 +7247,7 @@ pub(crate) fn kind_of(v: &Value) -> String {
         Value::Bool(_) => "a boolean".into(),
         Value::Int(_) | Value::Float(_) => "a number".into(),
         Value::Str(_) => "text".into(),
+        Value::Bytes(_) => "bytes".into(),
         Value::List(_) => "a list".into(),
         Value::Record(_) => "a record".into(),
         Value::Instant { .. } => "an instant".into(),
@@ -7524,6 +7768,21 @@ impl Clash {
 pub(crate) fn concat(mode: ConcatMode, left: Value, right: Value) -> Result<Value, String> {
     if matches!(left, Value::Null) || matches!(right, Value::Null) {
         return Ok(Value::Null);
+    }
+    // A text is assembled of texts, and a bytes value has none
+    // (spec: Bytes): a bytes value on the left of `++`, or on the
+    // right of a text, answers null under NOT_TEXT. (A list takes
+    // one as an item, as it takes any value.)
+    if mode == ConcatMode::Merge {
+        let no_text = match (&left, &right) {
+            (Value::Bytes(_), _) => Some(&left),
+            (Value::Str(_), Value::Bytes(_)) => Some(&right),
+            _ => None,
+        };
+        if let Some(bytes) = no_text {
+            crate::value::ambient::record_no_text("'++'", "", false, bytes);
+            return Ok(Value::Null);
+        }
     }
     // a glued literal on the left is the text it was written as
     // (spec: Glued literals, "where a text is asked for, by a pattern
@@ -12060,7 +12319,8 @@ mod tests {
             .filter(|s| s.numeric.is_some())
             .map(|s| s.name)
             .collect();
-        assert_eq!(numeric.len(), 13);
+        // (`nfmt` is the fourteenth, since 0.77)
+        assert_eq!(numeric.len(), 14);
         for name in numeric {
             assert!(crate::syntax::man::is_scalar_kind(name), "{name}");
         }

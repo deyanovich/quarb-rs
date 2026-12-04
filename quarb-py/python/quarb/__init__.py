@@ -14,16 +14,16 @@ Quick start::
 
     doc = quarb.loads('''{
       "books": [
-        {"title": "Emma", "price": 22.5},
+        {"title": "Anna Karenina", "price": 22.5},
         {"title": "Iliad", "price": 9.99}
       ]
     }''', "json")
 
-    doc.values('/books/*/title::')        # ['Emma', 'Iliad']
+    doc.values('/books/*/title::')        # ['Anna Karenina', 'Iliad']
     doc.values('/books/*/price::')        # [22.5, 9.99] — floats
     doc.value('/books/*/price:: @| mean') # 16.245
     doc.records('/books/* | %(t = /title::)')
-    #                                # [{'t': 'Emma'}, {'t': 'Iliad'}]
+    #                                # [{'t': 'Anna Karenina'}, {'t': 'Iliad'}]
 
 ``loads(text, format)`` / ``load(path)`` parse once into a
 :class:`Document`, queried many times; results come back *typed* —

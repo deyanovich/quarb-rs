@@ -378,6 +378,12 @@ codes! {
     /// no numeric reading under `sqrt`, a boolean under `round`): each
     /// answered null; one warning per command, counting them.
     NOT_NUMERIC,
+    /// Bytes values met where a text is taken (spec: Bytes; the
+    /// user's ruling of 2026-12-03): under a command that takes a
+    /// text, on a side of `++` and in an interpolation each answered
+    /// null, and `join` left each out; one warning per command,
+    /// counting them and naming `decode`.
+    NOT_TEXT,
     /// Warning: a unit trait on a value the query holds (`$.d<_h>`)
     /// met values that are no quantity (a bare number, text, a
     /// boolean): it only converts there (ruling 2026-11-21, the split

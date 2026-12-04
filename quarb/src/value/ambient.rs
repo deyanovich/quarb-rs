@@ -219,6 +219,9 @@ pub(crate) struct Ambient {
     /// The lone values a numeric command could not take, per
     /// command: one warning each when the run ends, counting them.
     pub(crate) untaken: Vec<Untaken>,
+    /// The bytes values met where a text is taken, per command: one
+    /// warning each when the run ends, counting them (NOT_TEXT).
+    pub(crate) no_text: Vec<NoText>,
     /// The values that are no quantity a unit trait on a held value
     /// met, per spelling: one warning each when the run ends.
     pub(crate) unconverted: Vec<Unconverted>,
@@ -528,6 +531,60 @@ impl Ambient {
                 self.tested.last_mut().expect("just pushed")
             }
         }
+    }
+}
+
+/// The bytes values one command met where it takes a text (spec:
+/// Bytes, NOT_TEXT): each answered null, or was left out of the
+/// text a reducer assembles.
+pub(crate) struct NoText {
+    /// The command as the warning names it: `upper`, `'++'`,
+    /// `'${…}'`, `join`.
+    command: String,
+    /// The remedy as written after it: the command again where the
+    /// decoded text is piped to it.
+    remedy: String,
+    /// Left out of what `join` assembles; else answered null.
+    left_out: bool,
+    count: usize,
+    /// The first of them, as it prints: `[bin 16_B]`.
+    first: String,
+}
+
+impl NoText {
+    fn warning(&self) -> Diagnostic {
+        let NoText {
+            command,
+            remedy,
+            left_out,
+            count,
+            first,
+        } = self;
+        let (takes, met) = if *left_out {
+            ("reads texts", "was left out")
+        } else {
+            ("takes a text", "answers null")
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_TEXT,
+            "pipeline",
+            if *count == 1 {
+                format!(
+                    "{command} {takes}: 1 value is bytes ({first}) and {met}; decode it first: \
+                     '{remedy}'"
+                )
+            } else {
+                let met = if *left_out {
+                    "were left out"
+                } else {
+                    "answer null"
+                };
+                format!(
+                    "{command} {takes}: {count} values are bytes (the first: {first}) and {met}; \
+                     decode them first: '{remedy}'"
+                )
+            },
+        )
     }
 }
 
@@ -1761,6 +1818,10 @@ impl Drop for AmbientGuard {
             // thread
             let untaken: Vec<Diagnostic> = done.untaken.iter().map(Untaken::warning).collect();
             done.diagnostics.extend(untaken);
+            // and one per command for the bytes it met where it
+            // takes a text
+            let no_text: Vec<Diagnostic> = done.no_text.iter().map(NoText::warning).collect();
+            done.diagnostics.extend(no_text);
             // and one per unit trait on a held value for what it
             // did not convert
             let unconverted: Vec<Diagnostic> =
@@ -2286,6 +2347,35 @@ pub(crate) fn in_cells() -> bool {
 /// A lone value the numeric command `command` could not take: the
 /// answer is null, and the run warns once for the command when it
 /// ends, counting them and showing the first.
+/// A bytes value met where `command` takes a text (spec: Bytes,
+/// NOT_TEXT): the answer is null, or the value is left out of what
+/// a reducer assembles (`left_out`), and the run warns once for the
+/// command when it ends, counting them and naming the remedy,
+/// `decode`. `piped` is the command as it stands after the decoding
+/// in the remedy (`upper`), empty where nothing is piped (`++`).
+pub(crate) fn record_no_text(command: &str, piped: &str, left_out: bool, bytes: &crate::Value) {
+    with_ambient(|a| {
+        match a
+            .no_text
+            .iter_mut()
+            .find(|n| n.command == command && n.left_out == left_out)
+        {
+            Some(n) => n.count += 1,
+            None => a.no_text.push(NoText {
+                command: command.to_string(),
+                remedy: if piped.is_empty() {
+                    "| decode(utf-8)".to_string()
+                } else {
+                    format!("| decode(utf-8) | {piped}")
+                },
+                left_out,
+                count: 1,
+                first: bytes.to_string(),
+            }),
+        }
+    });
+}
+
 pub(crate) fn record_untaken(command: &str, takes: &'static str, first: impl FnOnce() -> String) {
     record_not_taken(command, takes, false, false, first);
 }

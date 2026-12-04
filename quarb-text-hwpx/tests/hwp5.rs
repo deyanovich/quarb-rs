@@ -105,20 +105,15 @@ fn document() -> Vec<u8> {
     docinfo.extend(rec(0x19, 1, &para_shape(2, 0, 1)));
     // Section 0.
     let mut sec = Vec::new();
-    sec.extend(para(0, 1, "Volume I", &[]));
-    sec.extend(para(0, 2, "Chapter I", &[]));
-    sec.extend(para(
-        0,
-        0,
-        "Emma Woodhouse, handsome, clever, and rich.",
-        &[],
-    ));
+    sec.extend(para(0, 1, "Part One", &[]));
+    sec.extend(para(0, 2, "Chapter 1", &[]));
+    sec.extend(para(0, 0, "Happy families are all alike.", &[]));
     // A paragraph anchoring a footnote: the extended control in the
     // text, the control's records below.
-    let mut with_note = para(0, 0, "Highbury", &ctrl_char(17, b"fn  "));
+    let mut with_note = para(0, 0, "Pokrovskoe", &ctrl_char(17, b"fn  "));
     with_note.extend(rec(0x47, 1, &ctrl_header(b"fn  ", &[0u8; 16])));
     with_note.extend(rec(0x48, 2, &[1u8, 0, 0, 0, 0, 0]));
-    with_note.extend(para(2, 0, "A large and populous village.", &[]));
+    with_note.extend(para(2, 0, "Levin's estate in the country.", &[]));
     sec.extend(with_note);
     sec.extend(para(0, 3, "First", &[]));
     sec.extend(para(0, 3, "Second", &[]));
@@ -145,7 +140,7 @@ fn document() -> Vec<u8> {
     for (col, row, text, header) in [
         (0, 0, "title", true),
         (1, 0, "price", true),
-        (0, 1, "Emma", false),
+        (0, 1, "Anna Karenina", false),
         (1, 1, "25", false),
     ] {
         with_table.extend(rec(0x48, 2, &cell(col, row, header)));
@@ -202,19 +197,19 @@ fn the_binary_container_reads_into_the_same_model() {
     let bytes = document();
     assert!(quarb_text_hwpx::is_hwp5(&bytes));
     let m = quarb_text_hwpx::parse_hwp(&bytes).unwrap();
-    assert_eq!(values("/section::lemma", &m), ["Volume I"]);
-    assert_eq!(values("/section/section::lemma", &m), ["Chapter I"]);
+    assert_eq!(values("/section::lemma", &m), ["Part One"]);
+    assert_eq!(values("/section/section::lemma", &m), ["Chapter 1"]);
     assert_eq!(
         values("/section/section/paragraph::", &m),
         [
-            "Emma Woodhouse, handsome, clever, and rich.",
-            "Highbury",
+            "Happy families are all alike.",
+            "Pokrovskoe",
             "See Read it online."
         ]
     );
     assert_eq!(
         values("*//footnote<note>::", &m),
-        ["A large and populous village."]
+        ["Levin's estate in the country."]
     );
     assert_eq!(
         values("/section/section/paragraph[2]->footnote @| count", &m),
@@ -230,7 +225,10 @@ fn the_binary_container_reads_into_the_same_model() {
         values("//*<tabula>//*<cell> | ::lemma", &m),
         ["title", "price"]
     );
-    assert_eq!(values("//*<tabula>//*<cell> | ::body", &m), ["Emma", "25"]);
+    assert_eq!(
+        values("//*<tabula>//*<cell> | ::body", &m),
+        ["Anna Karenina", "25"]
+    );
     assert_eq!(
         values("//ref | %(::target; t = ::)", &m),
         ["%(target = \"https://www.gutenberg.org/ebooks/158\"; t = \"Read it\")"]

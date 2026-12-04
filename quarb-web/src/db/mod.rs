@@ -159,6 +159,12 @@ pub fn ddl(dialect: Dialect) -> Vec<String> {
             page_id {BIG} PRIMARY KEY REFERENCES pages(id),
             plain TEXT NOT NULL
         )",
+        // (a table of its own, added in 0.77: an index built before
+        // has none, and its pages answer no size)
+        "CREATE TABLE IF NOT EXISTS page_size (
+            page_id {BIG} PRIMARY KEY REFERENCES pages(id),
+            size {BIG} NOT NULL
+        )",
         "CREATE TABLE IF NOT EXISTS links (
             from_id {BIG} NOT NULL REFERENCES pages(id),
             pos {BIG} NOT NULL,
@@ -215,6 +221,8 @@ pub struct PageRecord<'a> {
     pub row: &'a LightRow,
     pub html: Option<&'a str>,
     pub plain: Option<&'a str>,
+    /// The length in bytes of the page's source as received.
+    pub size: Option<u64>,
 }
 
 /// Where an export writes: any store that can be filled.
@@ -259,6 +267,7 @@ pub fn export<S: WebStore>(store: &S, sink: &mut dyn Sink) -> Result<(), String>
                         row: &row,
                         html: html.as_deref(),
                         plain: plain.as_deref(),
+                        size: store.size(k),
                     })?;
                     if row.kind == PageKind::Page || row.kind == PageKind::Redirect {
                         pages.push(k);

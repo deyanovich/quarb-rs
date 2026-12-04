@@ -15,7 +15,7 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("b.json"),
-        r#"{"books":[{"title":"Emma","year":1815},{"title":"Iliad","year":-750}]}"#,
+        r#"{"books":[{"title":"Anna Karenina","year":1877},{"title":"Iliad","year":-750}]}"#,
     )
     .unwrap();
     std::fs::write(
@@ -149,7 +149,7 @@ fn a_recall_names_a_field_as_it_was_written() {
     assert_eq!(ok(&d, &["--defs", "k.defs", "= 5 | &k"]), "%(t = 10)");
     assert_eq!(
         ok(&d, &["--defs", "k.defs", "/books/*[1] | &r(::title)"]),
-        "%(t = \"Emma\"; n = 1)"
+        "%(t = \"Anna Karenina\"; n = 1)"
     );
 }
 
@@ -169,7 +169,7 @@ fn a_definition_has_locals_fresh_at_each_use() {
         "= 5 | .t·1($_ * 2) | $.t·1 + 1 | .t·2($_ * 2) | $.t·2 + 1"
     );
     // a macro's template: fresh per expansion, whatever is passed
-    assert_eq!(ok(&d, &with("/books/* | &m(::year)")), "1816\n-749");
+    assert_eq!(ok(&d, &with("/books/* | &m(::year)")), "1878\n-749");
     assert_eq!(
         ok(&d, &expanded("/books/* | &m(::year) | &m(::year)")),
         "/books/* | .t·1(::year) | $.t·1 + 1 | .t·2(::year) | $.t·2 + 1"
@@ -178,8 +178,8 @@ fn a_definition_has_locals_fresh_at_each_use() {
     // binder. (The plain one was renamed at the graft and its read
     // left as written: "no push '.m' before this point; the regulae
     // are .m·1".)
-    assert_eq!(ok(&d, &with("/books/* | &pm(::title)")), "1815\n-750");
-    assert_eq!(ok(&d, &with("/books/* | &y(::title)")), "1815\n-750");
+    assert_eq!(ok(&d, &with("/books/* | &pm(::title)")), "1877\n-750");
+    assert_eq!(ok(&d, &with("/books/* | &y(::title)")), "1877\n-750");
     assert_eq!(
         ok(&d, &expanded("/books/* | &pm(::title) | &pm(::title)")),
         "/books/* | .m·1 | /title | $$.m·1::year | .m·2 | /title | $$.m·2::year"
@@ -195,14 +195,14 @@ fn every_named_push_takes_it() {
         "/books/* | .f(q(.&m | /title | ((=m))::year)) | &$.f",
         "/books/* | .f(q(.=m | /title | $$.&m::year)) | &$.f",
     ] {
-        assert_eq!(ok(&d, &[q]), "1815\n-750", "{q}");
+        assert_eq!(ok(&d, &[q]), "1877\n-750", "{q}");
     }
     assert_eq!(
         ok(
             &d,
             &["/books/* | .f(q(.=m | /title | %(y = $$.&m::year; marks = %%.))) | &$.f"]
         ),
-        "%(y = 1815; marks = %())\n%(y = -750; marks = %())"
+        "%(y = 1877; marks = %())\n%(y = -750; marks = %())"
     );
     // a record push, an aggregate push, a quarq held in one, a
     // quantified push (after a command, and heading the body)
@@ -226,7 +226,7 @@ fn every_named_push_takes_it() {
     // the attaching push and its read; out of the node's record
     assert_eq!(
         ok(&d, &["/books/* | .f(q(.:&n(::year) | $$_:.&n)) | &$.f"]),
-        "1815\n-750"
+        "1877\n-750"
     );
     assert_eq!(
         ok(

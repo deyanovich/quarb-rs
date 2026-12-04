@@ -13,13 +13,13 @@ use quarb_json::JsonAdapter;
 fn shop() -> JsonAdapter {
     JsonAdapter::parse(
         r#"{"authors": [
-              {"id": 1,   "name": "Austen", "tags": ["novel", "regency"]},
+              {"id": 1,   "name": "Tolstoy", "tags": ["novel", "regency"]},
               {"id": 2,   "name": "Twain",  "tags": ["novel", "river"]},
               {"id": "3", "name": "Homer",  "tags": ["epic"]},
               {"id": 2,   "name": "Clemens","tags": []},
               {"id": 4.0, "name": "Dante",  "tags": ["poem"]}],
             "books": [
-              {"title": "Emma",        "author_id": 1,    "tag": "novel"},
+              {"title": "Anna Karenina",        "author_id": 1,    "tag": "novel"},
               {"title": "Tom Sawyer",  "author_id": 2,    "tag": "river"},
               {"title": "The Iliad",   "author_id": 3,    "tag": "epic"},
               {"title": "Anonymous",   "author_id": null, "tag": "none"},
@@ -70,7 +70,7 @@ fn the_inner_join_keeps_the_first_witness_in_document_order() {
             "/books/* <=> /authors/*[::id + 0 = $$0::author_id + 0] | %(::title; a = $$1::name)",
         ),
         [
-            r#"%(title = "Emma"; a = "Austen")"#,
+            r#"%(title = "Anna Karenina"; a = "Tolstoy")"#,
             r#"%(title = "Tom Sawyer"; a = "Twain")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
             r#"%(title = "Commedia"; a = "Dante")"#,
@@ -88,7 +88,7 @@ fn the_equality_may_stand_either_way_round_and_beside_other_conditions() {
              | %(::title; a = $$1::name)",
         ),
         [
-            r#"%(title = "Emma"; a = "Austen")"#,
+            r#"%(title = "Anna Karenina"; a = "Tolstoy")"#,
             r#"%(title = "Tom Sawyer"; a = "Clemens")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
             r#"%(title = "Commedia"; a = "Dante")"#,
@@ -104,7 +104,7 @@ fn the_outer_join_keeps_the_unmatched_with_a_null_witness() {
             "/books/* <=>? /authors/*[::id + 0 = $$0::author_id + 0] | %(::title; a = $$1::name)",
         ),
         [
-            r#"%(title = "Emma"; a = "Austen")"#,
+            r#"%(title = "Anna Karenina"; a = "Tolstoy")"#,
             r#"%(title = "Tom Sawyer"; a = "Twain")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
             r#"%(title = "Anonymous"; a = null)"#,
@@ -123,10 +123,10 @@ fn a_list_valued_property_joins_by_membership() {
             "/books/* <=> /authors/*[($$0::tag <<= ::tags || 1 = 2)] | %(::title; a = $$1::name)",
         ),
         [
-            r#"%(title = "Emma"; a = "Austen")"#,
+            r#"%(title = "Anna Karenina"; a = "Tolstoy")"#,
             r#"%(title = "Tom Sawyer"; a = "Twain")"#,
             r#"%(title = "The Iliad"; a = "Homer")"#,
-            r#"%(title = "Orphan"; a = "Austen")"#,
+            r#"%(title = "Orphan"; a = "Tolstoy")"#,
             r#"%(title = "Commedia"; a = "Dante")"#,
         ]
     );

@@ -156,6 +156,10 @@ fn text_comparisons_columns_and_arithmetic_answer_as_the_scan() {
         "/artists/*[::country = 'uk'] @| count",
         "/tracks/*[::title = 'mars']::id",
         "/tracks/*[::title != 'Mars' && ::secs > 100]::id",
+        // two text columns held equal or unequal: PostgreSQL's
+        // equality of two texts is the engine's
+        "/tracks/*[::title = ::title]::id",
+        "/artists/*[::name != ::country]::id",
         // two numeric columns, and a computed value
         "/tracks/*[::id = ::album_id]::id",
         "/tracks/*[::secs > ::id]::id",
@@ -201,11 +205,16 @@ fn text_comparisons_columns_and_arithmetic_answer_as_the_scan() {
         };
         assert_eq!(pushed, scanned, "{q}: {}", plan.sql);
     }
-    // two text columns compared, a text column computed with: the
-    // catalog does not bear the plan out, and the tool scans
+    // two text columns in an ordered comparison, a text column
+    // computed with: the catalog does not bear the plan out, and the
+    // tool scans. PostgreSQL orders two texts by the database's
+    // collation, where the engine compares the characters. (The
+    // equality of two text columns stood here too until the pair
+    // rule of 2026-11-29: PostgreSQL's equality of two texts is
+    // exact, and it is pushed above.)
     for q in [
-        "/tracks/*[::title = ::title]::id",
         "/artists/*[::name < ::country]::id",
+        "/artists/*[::name >= ::country]::id",
         "/tracks/* | ::title + 1",
     ] {
         let plan = quarb_sql::pushdown(q, Some(quarb_sql::Dialect::Postgres))
@@ -369,5 +378,91 @@ fn one_door_answers_a_plans_questions() {
         let alone = quarb_postgres::raw_query(&config, &sql, &order_of(&plan), join).unwrap();
         assert_eq!(format!("{asked:?}"), format!("{alone:?}"), "{q}: {sql}");
         assert!(!asked.1.is_empty(), "{q}");
+    }
+}
+
+/// A bytea cell is a bytes value (spec: Bytes; the user's ruling of
+/// 2026-12-03): on the adapter's own fetch and from a pushed
+/// statement alike, where it arrived as the letters of its hex form,
+/// `\\x8950…`, cast to text. The catalog says such a column does not
+/// compare as text, so a text comparison of it stays with the scan.
+/// The test makes its own table and drops it.
+#[test]
+#[ignore = "needs QUARB_PG pointing at a database the test may make a table in"]
+fn a_bytea_cell_is_a_bytes_value() {
+    let config = std::env::var("QUARB_PG").expect("QUARB_PG connection string");
+    let sql = |batch: &str| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (client, connection) = tokio_postgres::connect(&config, tokio_postgres::NoTls)
+                .await
+                .unwrap();
+            let held = tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            client.batch_execute(batch).await.unwrap();
+            drop(client);
+            let _ = held.await;
+        });
+    };
+    sql("DROP TABLE IF EXISTS quarb_covers;
+         CREATE TABLE quarb_covers (id integer PRIMARY KEY, title text, image bytea);
+         INSERT INTO quarb_covers VALUES
+           (1, 'Faust', '\\x89504e470d0a1a0a0000000dfffe0001'),
+           (2, 'Candide', '\\xffd8ff'),
+           (3, 'Émile', NULL);");
+    let ran = std::panic::catch_unwind(|| {
+        let a = PostgresAdapter::connect(&config).unwrap();
+        let on = |query: &str| -> Vec<String> {
+            match quarb::run(query, &a).unwrap() {
+                quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+                quarb::QueryResult::Nodes(_) => panic!("expected values"),
+            }
+        };
+        assert_eq!(
+            on("/quarb_covers/* | ::image"),
+            ["[bin 16_B]", "[bin 3_B]", "null"]
+        );
+        assert_eq!(
+            on("/quarb_covers/* | ::image | type"),
+            [r#""bytes""#, r#""bytes""#, r#""null""#]
+        );
+        assert_eq!(on("/quarb_covers/* | ::image | bc"), ["16", "3", "null"]);
+        assert_eq!(
+            on("/quarb_covers/1 | ::image | hex"),
+            [r#""89504e470d0a1a0a0000000dfffe0001""#]
+        );
+        assert_eq!(
+            on("/quarb_covers/*[::image = ^/quarb_covers/2::image]::title"),
+            [r#""Candide""#]
+        );
+        // bytes take no part in a test of a text
+        assert_eq!(
+            on("/quarb_covers/*[::image *= \"PNG\"]::title @| count"),
+            ["0"]
+        );
+        // a pushed statement hands the same bytes over
+        let plan = quarb_sql::pushdown(
+            "/quarb_covers/*[::id < 3]::image",
+            Some(quarb_sql::Dialect::Postgres),
+        )
+        .expect("a projection of one column pushes");
+        let (_, rows) =
+            quarb_postgres::raw_query(&config, &plan.sql, &order_of(&plan), None).unwrap();
+        let cells: Vec<String> = rows.iter().map(|r| r[0].to_quarb()).collect();
+        assert_eq!(cells, ["[bin 16_B]", "[bin 3_B]"]);
+        // and the catalog keeps a text comparison of the column with
+        // the scan: it does not compare as text
+        let catalog = quarb_postgres::column_catalog(&config, &["quarb_covers"]).unwrap();
+        let fact = |name: &str| catalog.iter().find(|c| c.0 == name).cloned().unwrap();
+        assert_eq!(fact("title"), ("title".to_string(), false, false, true));
+        assert_eq!(fact("image"), ("image".to_string(), false, false, false));
+    });
+    sql("DROP TABLE IF EXISTS quarb_covers;");
+    if let Err(e) = ran {
+        std::panic::resume_unwind(e);
     }
 }

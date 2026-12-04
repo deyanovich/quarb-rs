@@ -24,13 +24,16 @@ fn shelf(tag: &str) -> PathBuf {
     }
     let write = |name: &str, text: &str| std::fs::write(d.join(name), text).unwrap();
     write(
-        "emma.txt",
-        "Emma Woodhouse, handsome, clever, and rich.\n\nShe was the youngest.\n",
+        "karenina.txt",
+        "Happy families are all alike.\n\nEverything was in confusion in the Oblonskys' house.\n",
     );
-    write("pride.txt", "It is a truth universally acknowledged.\n");
+    write(
+        "war.txt",
+        "Well, Prince, so Genoa and Lucca are now just family estates of the Buonapartes.\n",
+    );
     write("README.md", "# The shelf\n\nTwo novels.\n");
     write("scripts/run.sh", "echo hi\n");
-    write("letters/cassandra.txt", "My dear Cassandra,\n\nYours.\n");
+    write("letters/kitty.txt", "My dear Kitty,\n\nYours.\n");
     write("letters/notes.md", "notes\n");
     write(".hidden.txt", "secret\n");
     write(".gitignore", "draft.txt\n");
@@ -80,22 +83,22 @@ fn a_plain_folder_lists_the_files_the_pattern_names() {
     // the whole folder, as before
     assert_eq!(
         names("."),
-        "README.md emma.txt empty letters cassandra.txt notes.md pride.txt scripts run.sh"
+        "README.md empty karenina.txt letters kitty.txt notes.md scripts run.sh war.txt"
     );
     // anchored at the mount's root: the root's files
-    assert_eq!(names(".?include=*.txt"), "emma.txt pride.txt");
+    assert_eq!(names(".?include=*.txt"), "karenina.txt war.txt");
     // one folder's, and every folder's
-    assert_eq!(names(".?include=letters/*.txt"), "letters cassandra.txt");
+    assert_eq!(names(".?include=letters/*.txt"), "letters kitty.txt");
     assert_eq!(
         names(".?include=**/*.txt"),
-        "emma.txt letters cassandra.txt pride.txt"
+        "karenina.txt letters kitty.txt war.txt"
     );
     // a folder named lists what is beneath it
-    assert_eq!(names(".?include=letters"), "letters cassandra.txt notes.md");
+    assert_eq!(names(".?include=letters"), "letters kitty.txt notes.md");
     // a class, and the one-character wildcard, which is the options'
     // own mark: the options open at the first `?` after the folder
-    assert_eq!(names(".?include=[a-m]*.txt"), "emma.txt");
-    assert_eq!(names(".?include=?ride.txt"), "pride.txt");
+    assert_eq!(names(".?include=[a-m]*.txt"), "karenina.txt");
+    assert_eq!(names(".?include=?ar.txt"), "war.txt");
     // it narrows what the walk lists and adds nothing: the hidden
     // file and the ignored draft come in by the flags alone
     assert_eq!(
@@ -103,7 +106,7 @@ fn a_plain_folder_lists_the_files_the_pattern_names() {
             &d,
             &["//* | :name", "--hidden", "--no-ignore", ".?include=*.txt"]
         ),
-        ".hidden.txt draft.txt emma.txt pride.txt"
+        ".hidden.txt draft.txt karenina.txt war.txt"
     );
     // with the grafted view too
     assert_eq!(
@@ -119,7 +122,7 @@ fn the_readings_list_the_same_files() {
     assert_eq!(quiet(&d, &["//paragraph @| count", "text:."]), "7");
     assert_eq!(
         quiet(&d, &["/* | :name", "text:.?include=*.txt"]),
-        "emma.txt pride.txt"
+        "karenina.txt war.txt"
     );
     assert_eq!(
         quiet(&d, &["//paragraph @| count", "text:.?include=*.txt"]),
@@ -154,7 +157,7 @@ fn the_readings_list_the_same_files() {
     // every document and the pattern stays the folder's
     assert_eq!(
         quiet(&d, &["/* | :name", "corpus:.?include=*.txt"]),
-        "emma.txt pride.txt"
+        "karenina.txt war.txt"
     );
     assert_eq!(
         quiet(&d, &["//token @| count", "corpus:.?include=letters/*.txt"]),
@@ -162,7 +165,7 @@ fn the_readings_list_the_same_files() {
     );
     assert_eq!(
         quiet(&d, &["/* | :name", "lit:.?include=*.txt"]),
-        "emma.txt pride.txt"
+        "karenina.txt war.txt"
     );
     // code: is a folder mount like the rest
     assert_eq!(
@@ -205,10 +208,10 @@ fn the_option_is_a_folder_s() {
     let d = shelf("file");
     // on a single file, plain or under a reading
     for target in [
-        "emma.txt?include=*.txt",
-        "text:emma.txt?include=*.txt",
-        "corpus:emma.txt?include=*.txt",
-        "lit:emma.txt?include=*.txt",
+        "karenina.txt?include=*.txt",
+        "text:karenina.txt?include=*.txt",
+        "corpus:karenina.txt?include=*.txt",
+        "lit:karenina.txt?include=*.txt",
     ] {
         let e = refused(&d, &["/* | :name", target]);
         assert_eq!(
@@ -261,18 +264,18 @@ fn the_plan_counts_the_files_the_mount_lists() {
         };
         (field("nodes-min="), field("bytes-max="))
     };
-    assert_eq!(plan("text:."), ("9".to_string(), "173".to_string()));
+    assert_eq!(plan("text:."), ("9".to_string(), "227".to_string()));
     assert_eq!(
         plan("text:.?include=*.txt"),
-        ("2".to_string(), "107".to_string())
+        ("2".to_string(), "165".to_string())
     );
     assert_eq!(
         plan(".?include=**/*.txt"),
-        ("4".to_string(), "134".to_string())
+        ("4".to_string(), "188".to_string())
     );
     assert_eq!(
         plan(".?include=letters/*.txt"),
-        ("2".to_string(), "27".to_string())
+        ("2".to_string(), "23".to_string())
     );
     // so a budget the whole folder exceeds admits the files named
     let e = refused(&d, &["--budget", "nodes=3", "//* @| count", "text:."]);

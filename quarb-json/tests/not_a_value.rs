@@ -17,7 +17,7 @@ const BOOKS: &str = r#"{"books": [
  {"title": "Iliad", "price": 12},
  {"title": "Odyssey", "price": 15},
  {"title": "Histories", "price": 20},
- {"title": "Emma", "price": 8}
+ {"title": "Anna Karenina", "price": 8}
 ]}"#;
 
 /// The answers and the diagnostics of a query, each as its text.
@@ -80,9 +80,9 @@ fn a_value_command_on_an_unprojected_node_warns() {
     );
     // the projection written: the answers, and nothing told
     let (values, diagnostics) = outcome("/books/*/title:: | cc");
-    assert_eq!(values, ["5", "7", "9", "4"]);
+    assert_eq!(values, ["5", "7", "9", "13"]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
-    let (values, diagnostics) = outcome("/books/*/title[(:: | cc) > 4]::");
+    let (values, diagnostics) = outcome("/books/*/title[(:: | cc) < 10]::");
     assert_eq!(values, [r#""Iliad""#, r#""Odyssey""#, r#""Histories""#]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }

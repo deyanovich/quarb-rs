@@ -10,11 +10,11 @@ use quarb::{QueryResult, Value};
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"novels": [
-            {"author": "Austen", "title": "Emma", "year": 1815},
-            {"author": "Dickens", "title": "Bleak House", "year": 1853},
-            {"author": "Austen", "title": "Persuasion", "year": 1817},
-            {"author": "Dickens", "title": "Hard Times", "year": 1854},
-            {"author": "Austen", "title": "Mansfield Park", "year": 1814}
+            {"author": "Tolstoy", "title": "Anna Karenina", "year": 1877},
+            {"author": "Mann", "title": "Buddenbrooks", "year": 1901},
+            {"author": "Tolstoy", "title": "Resurrection", "year": 1899},
+            {"author": "Mann", "title": "The Magic Mountain", "year": 1924},
+            {"author": "Tolstoy", "title": "War and Peace", "year": 1869}
         ]}"#,
     )
     .unwrap()
@@ -109,22 +109,22 @@ fn a_reducer_s_by_after_the_aggregation_pipe_is_refused() {
 fn the_two_spellings_group() {
     assert_eq!(
         values("/novels/* @| # | count(--by=:author)"),
-        [r#"#(@(author; count); %("Austen"; 3); %("Dickens"; 2))"#]
+        [r#"#(@(author; count); %("Tolstoy"; 3); %("Mann"; 2))"#]
     );
     assert_eq!(
         values("/novels/* | .author(::author) @|{.author} count | %($.author; n = $_)"),
         [
-            r#"%(author = "Austen"; n = 3)"#,
-            r#"%(author = "Dickens"; n = 2)"#
+            r#"%(author = "Tolstoy"; n = 3)"#,
+            r#"%(author = "Mann"; n = 2)"#
         ]
     );
     assert_eq!(
         values("/novels/* | .author(::author) @|{.author} sum(--of=::year)"),
-        ["5446", "3707"]
+        ["5645", "3825"]
     );
     // the reduction over the threads, without the option, as ever
     assert_eq!(values("/novels/* @| count"), ["5"]);
-    assert_eq!(values("/novels/* @| sum(--of=::year)"), ["9153"]);
+    assert_eq!(values("/novels/* @| sum(--of=::year)"), ["9470"]);
 }
 
 /// `reverse` on a record: its fields in reverse order, keys kept.

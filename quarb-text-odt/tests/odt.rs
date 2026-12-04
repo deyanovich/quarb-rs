@@ -251,16 +251,16 @@ fn marks_refs_and_an_endnote() {
 #[test]
 fn head_from_meta() {
     let meta = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-meta {NS}><office:meta><dc:title>Pride and Prejudice</dc:title><meta:initial-creator>Jane Austen</meta:initial-creator><dc:description>A novel.</dc:description><dc:subject>Novels</dc:subject><meta:keyword>regency</meta:keyword><meta:keyword>manners</meta:keyword><dc:language>en-GB</dc:language></office:meta></office:document-meta>"#
+        r#"<?xml version="1.0" encoding="UTF-8"?><office:document-meta {NS}><office:meta><dc:title>War and Peace</dc:title><meta:initial-creator>Leo Tolstoy</meta:initial-creator><dc:description>A novel.</dc:description><dc:subject>Novels</dc:subject><meta:keyword>regency</meta:keyword><meta:keyword>manners</meta:keyword><dc:language>en-GB</dc:language></office:meta></office:document-meta>"#
     );
     let m = parse(&package(
-        &content("<text:p>It is a truth universally acknowledged.</text:p>"),
+        &content("<text:p>Well, Prince, so Genoa and Lucca are now just family estates of the Buonapartes.</text:p>"),
         &styles(""),
         Some(&meta),
     ))
     .unwrap();
-    assert_eq!(values(&m, "^::title"), ["Pride and Prejudice"]);
-    assert_eq!(values(&m, "^::author"), ["Jane Austen"]);
+    assert_eq!(values(&m, "^::title"), ["War and Peace"]);
+    assert_eq!(values(&m, "^::author"), ["Leo Tolstoy"]);
     assert_eq!(values(&m, "^::description"), ["A novel."]);
     assert_eq!(values(&m, "^::tags"), ["regency, manners"]);
     // the record is verbatim (ruling 2026-11-14): every entry of
@@ -269,7 +269,7 @@ fn head_from_meta() {
     assert_eq!(
         values(&m, "::head"),
         [concat!(
-            r#"%("dc:title" = "Pride and Prejudice"; "meta:initial-creator" = "Jane Austen"; "#,
+            r#"%("dc:title" = "War and Peace"; "meta:initial-creator" = "Leo Tolstoy"; "#,
             r#""dc:description" = "A novel."; "dc:subject" = "Novels"; "#,
             r#""meta:keyword" = @("regency"; "manners"); "dc:language" = "en-GB")"#
         )]

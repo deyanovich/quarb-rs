@@ -1730,7 +1730,23 @@ fn aggregating_command<H: Host>(
         // `@| zscore([sample][, key])` — each thread's topic becomes
         // its standard score over the context, or over its
         // partition. Row-aligned like `shift`.
-        "zscore" => zscore_command(call, caps, host, trace, outer, peers),
+        "zscore" => {
+            // a thread standing on a node with nothing projected has
+            // no value to score and answers null: the run says so, as
+            // it does under `sum` and `cc` (NOT_A_VALUE; `/* @|
+            // zscore` answered null on every thread with no word,
+            // lang's replay of 2026-12-04)
+            for c in caps.iter().filter(|c| unprojected(c, host)) {
+                crate::value::ambient::record_unprojected(
+                    &call.name,
+                    "@|",
+                    crate::value::ambient::Unread::Null,
+                    || crate::syntax::unparse::fn_call_text(call),
+                    || node_path(c, host),
+                );
+            }
+            zscore_command(call, caps, host, trace, outer, peers)
+        }
         // `@| outline[(level; text; --style="1.")]` — each thread's
         // topic becomes its line of the outline, numbered under
         // `--style`. Row-aligned like `shift`.
@@ -6352,11 +6368,20 @@ pub(crate) fn agg_command<H: Host>(
     // and encode what they print. Reaching the executor means
     // it stood somewhere else, or the host does not encode.
     if call.name == "encoding" {
-        record_refusal(
-            "the encoding command stands last: '… @| csv @| encoding(windows-1251)'; \
-                 the tool that prints the output applies it"
-                .into(),
-        );
+        // (the example carries the label that was written: it named
+        // windows-1251 whatever the query asked for)
+        let label = call
+            .args
+            .iter()
+            .find_map(|a| match a {
+                Arg::Lit(l) => Some(l.to_string().replace('"', "")),
+                _ => None,
+            })
+            .unwrap_or_else(|| "LABEL".to_string());
+        record_refusal(format!(
+            "the encoding command stands last: '… @| csv @| encoding({label})'; \
+             the tool that prints the output applies it"
+        ));
         return Vec::new();
     }
     if call.name == "copy" {
@@ -6499,7 +6524,7 @@ pub(crate) fn agg_command<H: Host>(
         // rest"). One thread answered its bare value, one thread
         // holding a list that list, one holding a record a refusal,
         // and no thread no thread, so the shape followed the count:
-        // they are `@(v)`, `@(@(5; 6))`, `@(%(t = "Emma"))` and `@()`.
+        // they are `@(v)`, `@(@(5; 6))`, `@(%(t = "Anna Karenina"))` and `@()`.
         // KEPT: a null topic stays null, and one thread holding a
         // table, a record of columns or a library value is opened
         // into its rows as threads, the one spelling that makes row

@@ -153,7 +153,7 @@ def test_kernel_previous_line(kernel, tmp_path_factory):
     takes its execution count as its label."""
     tmp = tmp_path_factory.mktemp("kprev")
     (tmp / "books.json").write_text(
-        '{"books": [{"title": "Emma"}, {"title": "Iliad"}]}'
+        '{"books": [{"title": "Anna Karenina"}, {"title": "Iliad"}]}'
     )
     run_cell(kernel, f"mount {tmp / 'books.json'}")
 
@@ -166,7 +166,7 @@ def test_kernel_previous_line(kernel, tmp_path_factory):
         return status, text, count, errors
 
     status, text, titles_at, _ = plain("/books/*::title")
-    assert status == "ok" and "Emma" in text and "Iliad" in text
+    assert status == "ok" and "Anna Karenina" in text and "Iliad" in text
     # the line before this one, with a tail
     status, text, _, _ = plain("&_ @| count")
     assert status == "ok" and text.strip() == "2", text
@@ -177,7 +177,7 @@ def test_kernel_previous_line(kernel, tmp_path_factory):
     assert status == "ok" and text.strip() == "2", text
     # three labelled cells back: the titles; and by its number
     status, text, _, _ = plain("&-3 | upper")
-    assert status == "ok" and "EMMA" in text, text
+    assert status == "ok" and "ANNA KARENINA" in text, text
     status, text, _, _ = plain(f"&{titles_at} | upper")
     assert status == "ok" and "ILIAD" in text, text
     # the rounded twin

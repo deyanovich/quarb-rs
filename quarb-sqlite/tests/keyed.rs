@@ -21,10 +21,10 @@ const SCHEMA: &str = r#"
     CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT,
         boss INTEGER REFERENCES staff(id));
     CREATE TABLE notes (n TEXT, about INTEGER);
-    INSERT INTO authors VALUES (1,'Austen','A'), (2,'Twain','T'), (3,'Homer','H'), (4,'Dante','D');
+    INSERT INTO authors VALUES (1,'Tolstoy','A'), (2,'Twain','T'), (3,'Homer','H'), (4,'Dante','D');
     INSERT INTO books VALUES
-        (1,'Emma',1,2,'A'), (2,'Tom Sawyer',2,NULL,'T'), (3,'The Iliad',3,1,'H'),
-        (4,'Persuasion',1,1,'A'), (5,'Huckleberry Finn',2,3,'T'), (6,'Anonymous',NULL,NULL,NULL),
+        (1,'Anna Karenina',1,2,'A'), (2,'Tom Sawyer',2,NULL,'T'), (3,'The Iliad',3,1,'H'),
+        (4,'Resurrection',1,1,'A'), (5,'Huckleberry Finn',2,3,'T'), (6,'Anonymous',NULL,NULL,NULL),
         (7,'Orphan',99,NULL,'Z');
     INSERT INTO staff VALUES (1,'ada',NULL), (2,'bo',1), (3,'cy',1), (4,'di',2), (5,'ed',2), (6,'flo',4);
     INSERT INTO notes VALUES ('x', 1), ('y', 2);
@@ -181,11 +181,11 @@ fn a_column_with_no_key_resolves_only_under_a_label() {
     let path = file_db("label");
     let l = SqliteAdapter::open(&path).unwrap();
     // notes.about declares no key: the label names the table
-    assert_eq!(show(&l, "/notes/1::about-->authors::name"), ["Austen"]);
+    assert_eq!(show(&l, "/notes/1::about-->authors::name"), ["Tolstoy"]);
     let err = quarb::run("/notes/1::about-->::name", &l).unwrap_err();
     assert!(err.to_string().contains("needs a reference label"), "{err}");
     // a declared key needs none, and a missing property is simply empty
-    assert_eq!(show(&l, "/books/1::author_id-->::name"), ["Austen"]);
+    assert_eq!(show(&l, "/books/1::author_id-->::name"), ["Tolstoy"]);
     assert!(show(&l, "/books/1::nosuch-->").is_empty());
     let _ = std::fs::remove_file(path);
 }

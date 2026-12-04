@@ -581,8 +581,8 @@ fn the_depth_is_an_option() {
 #[test]
 fn alike_subtrees_are_the_first_and_a_count() {
     let d = quarb_json::JsonAdapter::parse(
-        r#"{"books":[{"title":"Emma","pages":474,"tags":["a","b"]},
-                     {"title":"Persuasion","pages":249,"tags":["a"]},
+        r#"{"books":[{"title":"Anna Karenina","pages":474,"tags":["a","b"]},
+                     {"title":"Resurrection","pages":249,"tags":["a"]},
                      {"title":"Ivanhoe","pages":552,"tags":["b","c","a"]},
                      {"title":"Kim","pages":400,"tags":["z","y","x"]}],
             "env":{"dev":{"host":"a"},"prod":{"host":"b"}},
@@ -616,8 +616,8 @@ fn alike_subtrees_are_the_first_and_a_count() {
     );
     assert_eq!(
         text("/books @| tree(-r -d=1)"),
-        "/\n└── books\n    ├── 1 %(title = \"Emma\"; pages = 474)\n    \
-         ├── 2 %(title = \"Persuasion\"; pages = 249)\n    \
+        "/\n└── books\n    ├── 1 %(title = \"Anna Karenina\"; pages = 474)\n    \
+         ├── 2 %(title = \"Resurrection\"; pages = 249)\n    \
          ├── 3 %(title = \"Ivanhoe\"; pages = 552)\n    └── 4 %(title = \"Kim\"; pages = 400)"
     );
     // names are never a run: two fields that draw alike are two

@@ -616,7 +616,7 @@ impl<A: AstAdapter> Host for A {
                             from,
                             trace,
                             outer,
-                            // The thread's witness travels with the step, so
+                            // The thread's witness is passed with the step, so
                             // step predicates on the way read `$*k` per
                             // thread (the results carry it on, below).
                             &c.ext.bindings,
@@ -932,7 +932,7 @@ pub struct Traced {
 /// the source's modification time (both the adapters' work), else
 /// the moment of reading, the invocation instant. Under a
 /// reproducible run ([`RunOptions::reproducible`]) the last two
-/// rungs are held back: only what the data itself recorded travels.
+/// rungs are held back: only what the data itself recorded is reported.
 pub fn resolved_provenance<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> ProvenanceList {
     let mut list = adapter.provenance_list(node);
     if list.entries.is_empty() {

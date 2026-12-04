@@ -19,7 +19,7 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("b.json"),
-        r#"{"books":[{"title":"Emma","pages":500,"tags":["a","c"]},
+        r#"{"books":[{"title":"Anna Karenina","pages":500,"tags":["a","c"]},
                     {"title":"Iliad","pages":200,"tags":["c"]},
                     {"title":"Odyssey","pages":300,"tags":["a"]}]}"#,
     )
@@ -148,14 +148,17 @@ fn a_path_that_reaches_one_node_is_no_lone_value() {
     // two tags, one and one: each count right, and no word
     assert_eq!(
         quiet(&d, "/books/* | %(::title; n = count(/tags/*))"),
-        "%(title = \"Emma\"; n = 2) %(title = \"Iliad\"; n = 1) %(title = \"Odyssey\"; n = 1)"
+        "%(title = \"Anna Karenina\"; n = 2) %(title = \"Iliad\"; n = 1) %(title = \"Odyssey\"; n = 1)"
     );
     // projected, under another reducer, and in a predicate
     assert_eq!(
         quiet(&d, "/books/* | %(::title; t = join(/tags/*::; \"+\"))"),
-        "%(title = \"Emma\"; t = \"a+c\") %(title = \"Iliad\"; t = \"c\") %(title = \"Odyssey\"; t = \"a\")"
+        "%(title = \"Anna Karenina\"; t = \"a+c\") %(title = \"Iliad\"; t = \"c\") %(title = \"Odyssey\"; t = \"a\")"
     );
-    assert_eq!(quiet(&d, "/books/*[count(/tags/*) > 1]::title"), "Emma");
+    assert_eq!(
+        quiet(&d, "/books/*[count(/tags/*) > 1]::title"),
+        "Anna Karenina"
+    );
     assert_eq!(quiet(&d, "/books/* | .n(count(/tags/*)) | $.n"), "2 1 1");
     // a property of the thread's own node, one value: told as ever
     let (out, err) = warned(&d, "/books/* | %(n = count(::title))");
@@ -182,7 +185,7 @@ fn a_lone_value_read_from_a_regula_is_pointed_at_its_push() {
     );
     assert_eq!(
         out,
-        "%(title = \"Emma\"; last = \"c\") %(title = \"Iliad\"; last = \"c\") %(title = \"Odyssey\"; last = \"a\")"
+        "%(title = \"Anna Karenina\"; last = \"c\") %(title = \"Iliad\"; last = \"c\") %(title = \"Odyssey\"; last = \"a\")"
     );
     assert_eq!(
         err,
@@ -203,7 +206,7 @@ fn a_lone_value_read_from_a_regula_is_pointed_at_its_push() {
             &d,
             "/books/* | .c(/tags/*:: @| @) | %(::title; last = ($.c | last))"
         ),
-        "%(title = \"Emma\"; last = \"c\") %(title = \"Iliad\"; last = \"c\") %(title = \"Odyssey\"; last = \"a\")"
+        "%(title = \"Anna Karenina\"; last = \"c\") %(title = \"Iliad\"; last = \"c\") %(title = \"Odyssey\"; last = \"a\")"
     );
 }
 
@@ -228,7 +231,7 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
             &d,
             r#"/books/* | ::title @| %(n = count; names = join($_; "+"))"#
         ),
-        r#"%(n = 3; names = "Emma+Iliad+Odyssey")"#
+        r#"%(n = 3; names = "Anna Karenina+Iliad+Odyssey")"#
     );
     // a first operand that is a path or a list is the input it was
     // written as

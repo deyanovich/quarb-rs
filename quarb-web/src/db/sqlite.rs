@@ -308,6 +308,19 @@ impl WebStore for SqliteStore {
             .flatten()
     }
 
+    /// (an index built before 0.77 has no such table: none)
+    fn size(&self, key: PageKey) -> Option<u64> {
+        let conn = self.conn.borrow();
+        let mut st = conn
+            .prepare_cached("SELECT size FROM page_size WHERE page_id = ?1")
+            .ok()?;
+        st.query_row([key.0 as i64], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|n| u64::try_from(n).ok())
+    }
+
     fn page_by_url(&self, url: &str) -> Option<PageKey> {
         let u = url.split('#').next().unwrap_or(url);
         let conn = self.conn.borrow();
@@ -671,6 +684,14 @@ impl Sink for Writer<'_> {
                 .execute(
                     "INSERT INTO page_text (page_id, plain) VALUES (?1, ?2)",
                     rusqlite::params![r.key.0 as i64, t],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        if let Some(n) = rec.size {
+            self.conn
+                .execute(
+                    "INSERT INTO page_size (page_id, size) VALUES (?1, ?2)",
+                    rusqlite::params![r.key.0 as i64, n as i64],
                 )
                 .map_err(|e| e.to_string())?;
         }

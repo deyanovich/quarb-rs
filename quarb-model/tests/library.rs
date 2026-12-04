@@ -11,10 +11,10 @@ fn library(refs: &str) -> ModelAdapter<JsonAdapter> {
         r#"{"books": [
               {"id": "sawyer", "title": "Tom Sawyer",       "author": "twain"},
               {"id": "finn",   "title": "Huckleberry Finn", "author": "twain"},
-              {"id": "emma",   "title": "Emma",             "author": "austen"}],
+              {"id": "karenina",   "title": "Anna Karenina",             "author": "tolstoy"}],
             "authors": [
               {"id": "twain",  "name": "Mark Twain"},
-              {"id": "austen", "name": "Jane Austen"}]}"#,
+              {"id": "tolstoy", "name": "Leo Tolstoy"}]}"#,
     )
     .unwrap();
     let model = parse_model(&format!(
@@ -45,11 +45,11 @@ fn a_ref_may_name_its_source_by_role() {
         // parenthesized expression
         assert_eq!(
             values(a, "//book | ::author-->::name"),
-            ["Mark Twain", "Mark Twain", "Jane Austen"]
+            ["Mark Twain", "Mark Twain", "Leo Tolstoy"]
         );
         assert_eq!(
             values(a, "//book | (::author-->::name)"),
-            ["Mark Twain", "Mark Twain", "Jane Austen"]
+            ["Mark Twain", "Mark Twain", "Leo Tolstoy"]
         );
         assert_eq!(
             values(a, r#"//author[::id = "twain"]<-book::title"#),
@@ -73,7 +73,7 @@ fn the_reverse_value_form_meets_each_source_once() {
     assert_eq!(
         values(
             &a,
-            r#"//author[::id = "austen"] | (<--(::author) @| count)"#
+            r#"//author[::id = "tolstoy"] | (<--(::author) @| count)"#
         ),
         ["1"]
     );

@@ -197,8 +197,8 @@ fn books(tag: &str) -> PathBuf {
     let d = dir(tag);
     std::fs::write(
         d.join("lib.json"),
-        r#"{"books": [{"title": "Emma", "pages": 474, "tags": ["a", "b"]},
-                      {"title": "Persuasion", "pages": 249, "tags": ["a"]},
+        r#"{"books": [{"title": "Anna Karenina", "pages": 474, "tags": ["a", "b"]},
+                      {"title": "Resurrection", "pages": 249, "tags": ["a"]},
                       {"title": "Ivanhoe", "pages": 552, "tags": ["b", "c", "a"]}]}"#,
     )
     .unwrap();
@@ -295,8 +295,8 @@ fn a_json_path_comparison_promises_no_prefilter() {
     .unwrap();
     drop(db);
     let note = "info TYPE_NOT_PUSHED (query): a JSON-path comparison pushes whole only as \
-                fixed-path string equality (Quarb coerces numeric-looking values; no extractor \
-                matches that); scanning";
+                fixed-path string equality (a comparison with a number reads the other side \
+                as a number, and no extractor does that); scanning";
     let (out, said, ran) = qua(
         &d,
         &[
@@ -372,22 +372,28 @@ fn a_refusal_names_what_to_write() {
         answer(
             r#"/books/* | .big(::pages > 300) | .t(::title) @|{.big} %($.big; who = (#.:t | join(", ")))"#
         ),
-        r#"%(big = true; who = "Emma, Ivanhoe") %(big = false; who = "Persuasion")"#
+        r#"%(big = true; who = "Anna Karenina, Ivanhoe") %(big = false; who = "Resurrection")"#
     );
     // B3: the input written as the first operand, a read of the node
     assert!(lib("/books/* | substr(::title; 1..3)").contains(
         "'substr' takes 1 operand at most, 2 given: after a pipe its input is the pipe's, \
              so the read stands before the pipe, '::title | substr(1..3)'"
     ));
-    assert_eq!(answer("/books/* | ::title | substr(1..3)"), "Emm Per Iva");
+    assert_eq!(answer("/books/* | ::title | substr(1..3)"), "Ann Res Iva");
     // B4: a record's field in a push body
     assert!(
-        refused(&d, &[r#"= %(label = "Emma") | .book(:label) | $.book"#])
-            .contains("a field of the record in hand is read from the topic, '$_:label'")
+        refused(
+            &d,
+            &[r#"= %(label = "Anna Karenina") | .book(:label) | $.book"#]
+        )
+        .contains("a field of the record in hand is read from the topic, '$_:label'")
     );
     assert_eq!(
-        quiet(&d, &[r#"= %(label = "Emma") | .book($_:label) | $.book"#]),
-        "Emma"
+        quiet(
+            &d,
+            &[r#"= %(label = "Anna Karenina") | .book($_:label) | $.book"#]
+        ),
+        "Anna Karenina"
     );
     // B5: a correlation inside parentheses
     assert!(
@@ -582,12 +588,12 @@ fn a_node_reaches_a_text_program_as_its_text() {
         .split_whitespace()
         .map(str::to_string)
         .collect();
-    assert_eq!(counted, ["3", "24"]);
+    assert_eq!(counted, ["3", "35"]);
     // after the plain pipe too, once a thread (the user's ruling of
     // 2026-11-28: "plain pipe and aggregation pipe should agree"; a
     // bare node fed nothing there, and the counts were 0 0 0)
-    assert_eq!(wc("/books/*/title | u:wc(-c)"), "5 11 8");
-    assert_eq!(wc("/books/*/title | :: | u:wc(-c)"), "5 11 8");
+    assert_eq!(wc("/books/*/title | u:wc(-c)"), "14 13 8");
+    assert_eq!(wc("/books/*/title | :: | u:wc(-c)"), "14 13 8");
     // a node whose own text is empty hands the empty text
     assert_eq!(wc("/books/* | u:wc(-c)"), "0 0 0");
     // and on the stream it is still a line, the last one too: one
@@ -616,7 +622,7 @@ fn a_macros_recall_of_the_callers_regula_reads_it() {
                 "lib.json",
             ],
         ),
-        r#"%(title = "Emma"; r = 0.0) %(title = "Persuasion"; r = 0.0) %(title = "Ivanhoe"; r = 1.81)"#
+        r#"%(title = "Anna Karenina"; r = 0.0) %(title = "Resurrection"; r = 0.0) %(title = "Ivanhoe"; r = 1.81)"#
     );
     let own = "macro &m($x): q(.t(1) | $.t + $.n + $x); = 5 | .n | &m(0)";
     assert_eq!(quiet(&d, &[own]), "6");

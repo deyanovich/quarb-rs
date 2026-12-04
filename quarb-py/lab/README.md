@@ -38,5 +38,5 @@ cp -r quarb/labextension/* ../labextension/data/share/jupyter/labextensions/quar
 The old `static/` goes first: the bundle's file names carry a hash,
 and a stale one would ship beside the new.
 
-Then rebuild the wheel (`maturin build`) — the extension rides
-along as data under `share/jupyter/labextensions/`.
+Then rebuild the wheel (`maturin build`) — the extension is
+packed as data under `share/jupyter/labextensions/`.

@@ -37,6 +37,8 @@
 //! stream). Gzip'd tars (`.tar.gz`, `.tgz`) decompress
 //! transparently. Read-only, like everything.
 
+pub mod pack;
+
 use quarb::source::SourceDecoding;
 use quarb::{AstAdapter, NodeId, Value};
 use std::cell::RefCell;
@@ -720,6 +722,11 @@ pub struct ArchiveAdapter {
     /// themselves (by their names): what a nested archive opens
     /// from. A zip reads a member's bytes on demand and keeps none.
     raw: HashMap<usize, Vec<u8>>,
+    /// The members that are no text under the mount's rule (an
+    /// image, a font, a binary), each as the bytes value its `::`
+    /// answers (spec: Bytes). The loaders that read every member at
+    /// the open fill it there; a zip fills it as members are read.
+    bins: RefCell<HashMap<usize, std::sync::Arc<[u8]>>>,
 }
 
 impl ArchiveAdapter {
@@ -837,6 +844,7 @@ impl ArchiveAdapter {
         }
         let mut b = TreeBuilder::new();
         let mut contents = Vec::new();
+        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
         let mut records = Vec::new();
         for (k, part) in parts.into_iter().enumerate() {
             let name = part.member_name(k);
@@ -855,6 +863,8 @@ impl ArchiveAdapter {
                     records.push(Some((d.encoding, d.replaced)));
                 }
                 Err(_) => {
+                    // no text under the rule: the member's bytes
+                    bins.insert(idx, std::sync::Arc::from(&part.body[..]));
                     contents.push(None);
                     records.push(None);
                 }
@@ -870,6 +880,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(records),
             raw: HashMap::new(),
+            bins: RefCell::new(bins),
         })
     }
 
@@ -893,6 +904,7 @@ impl ArchiveAdapter {
             .map_err(|e| ArchiveError::Chm(e.to_string()))?;
         let mut b = TreeBuilder::new();
         let mut contents = Vec::new();
+        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
         let mut records = Vec::new();
         for entry in entries {
             let name = entry.path.trim_start_matches('/').to_string();
@@ -922,6 +934,8 @@ impl ArchiveAdapter {
                     records.push(Some((d.encoding, d.replaced)));
                 }
                 Err(_) => {
+                    // no text under the rule: the member's bytes
+                    bins.insert(idx, std::sync::Arc::from(&buf[..]));
                     contents.push(None);
                     records.push(None);
                 }
@@ -937,6 +951,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(records),
             raw: HashMap::new(),
+            bins: RefCell::new(bins),
         })
     }
 
@@ -951,6 +966,7 @@ impl ArchiveAdapter {
         let mut total: u64 = 0;
         let mut b = TreeBuilder::new();
         let mut contents = Vec::new();
+        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
         let mut records = Vec::new();
         loop {
             let Some(at_file) = archive
@@ -987,6 +1003,8 @@ impl ArchiveAdapter {
                     records.push(Some((d.encoding, d.replaced)));
                 }
                 Err(_) => {
+                    // no text under the rule: the member's bytes
+                    bins.insert(idx, std::sync::Arc::from(&buf[..]));
                     contents.push(None);
                     records.push(None);
                 }
@@ -1002,6 +1020,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(records),
             raw: HashMap::new(),
+            bins: RefCell::new(bins),
         })
     }
 
@@ -1032,6 +1051,7 @@ impl ArchiveAdapter {
             .map_err(|e| ArchiveError::SevenZ(e.to_string()))?;
         let mut b = TreeBuilder::new();
         let mut contents = Vec::new();
+        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
         let mut records = Vec::new();
         let mut total: u64 = 0;
         let mut too_large: Option<String> = None;
@@ -1057,6 +1077,8 @@ impl ArchiveAdapter {
                         records.push(Some((d.encoding, d.replaced)));
                     }
                     Err(_) => {
+                        // no text under the rule: the member's bytes
+                        bins.insert(idx, std::sync::Arc::from(&buf[..]));
                         contents.push(None);
                         records.push(None);
                     }
@@ -1077,6 +1099,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(records),
             raw: HashMap::new(),
+            bins: RefCell::new(bins),
         })
     }
 
@@ -1094,6 +1117,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(vec![None; n]),
             raw: HashMap::new(),
+            bins: RefCell::default(),
         })
     }
 
@@ -1121,6 +1145,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(vec![None; n]),
             raw: HashMap::new(),
+            bins: RefCell::default(),
         })
     }
 
@@ -1245,6 +1270,7 @@ impl ArchiveAdapter {
         let mut ar = tar::Archive::new(reader);
         let mut b = TreeBuilder::new();
         let mut contents = Vec::new();
+        let mut bins: HashMap<usize, std::sync::Arc<[u8]>> = HashMap::new();
         let mut records = Vec::new();
         let mut raw = HashMap::new();
         let mut total: u64 = 0;
@@ -1283,6 +1309,8 @@ impl ArchiveAdapter {
                     records.push(Some((d.encoding, d.replaced)));
                 }
                 Err(_) => {
+                    // no text under the rule: the member's bytes
+                    bins.insert(idx, std::sync::Arc::from(&buf[..]));
                     contents.push(None);
                     records.push(None);
                 }
@@ -1298,6 +1326,7 @@ impl ArchiveAdapter {
             decoding,
             records: RefCell::new(records),
             raw,
+            bins: RefCell::new(bins),
         })
     }
 
@@ -1319,6 +1348,16 @@ impl ArchiveAdapter {
     /// Every file entry as `(path, text)`, in archive order —
     /// the form a store over the archive builds from.
     pub fn files(&self) -> Vec<(String, String)> {
+        self.sized_files()
+            .into_iter()
+            .map(|(path, text, _)| (path, text))
+            .collect()
+    }
+
+    /// [`files`](Self::files) with each entry's length in bytes as
+    /// the archive records it (`:::size`): the member as stored,
+    /// before any decoding of its text.
+    pub fn sized_files(&self) -> Vec<(String, String, Option<u64>)> {
         let mut out = Vec::new();
         for (i, n) in self.nodes.iter().enumerate() {
             let Some(entry) = n.entry else { continue };
@@ -1328,6 +1367,7 @@ impl ArchiveAdapter {
                         .trim_start_matches('/')
                         .to_string(),
                     text,
+                    n.size.and_then(|s| u64::try_from(s).ok()),
                 ));
             }
         }
@@ -1879,7 +1919,22 @@ impl AstAdapter for ArchiveAdapter {
     /// A file entry's content, text.
     fn default_value(&self, node: NodeId) -> Option<Value> {
         let entry = self.nodes[node.0 as usize].entry?;
-        self.content(entry).map(Value::Str)
+        if let Some(text) = self.content(entry) {
+            return Some(Value::Str(text));
+        }
+        // A member that is no text under the mount's rule answers
+        // its bytes (spec: Bytes; until 0.76.0 it answered nothing).
+        if let Some(octets) = self.bins.borrow().get(&entry) {
+            return Some(Value::Bytes(octets.clone()));
+        }
+        let buf = match &self.source {
+            Source::Zip(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
+            Source::ZipBytes(zip) => self.read_member(&mut zip.borrow_mut(), entry)?,
+            Source::Tar => return None,
+        };
+        let octets: std::sync::Arc<[u8]> = std::sync::Arc::from(buf);
+        self.bins.borrow_mut().insert(entry, octets.clone());
+        Some(Value::Bytes(octets))
     }
 
     /// The `:::` keys this adapter answers (`:meta` lists the ones

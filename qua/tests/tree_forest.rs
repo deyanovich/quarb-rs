@@ -16,7 +16,7 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("books.json"),
-        r#"{"books": [{"title": "The Iliad"}, {"title": "Emma"}]}"#,
+        r#"{"books": [{"title": "The Iliad"}, {"title": "Anna Karenina"}]}"#,
     )
     .unwrap();
     std::fs::write(

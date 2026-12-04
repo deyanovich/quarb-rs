@@ -4,7 +4,7 @@ use quarb_session::{LocalExecutor, MemStore, Session};
 
 fn session() -> Session {
     let doc = Doc::parse(
-        r#"{"books": [{"title": "Emma", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
+        r#"{"books": [{"title": "Anna Karenina", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
         "json",
     )
     .unwrap();

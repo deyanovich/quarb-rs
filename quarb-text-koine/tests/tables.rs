@@ -33,13 +33,13 @@ Year
 =+@
 @+-
 @+:
-Emma
+Anna Karenina
 :+@
 @+:
-Austen
+Tolstoy
 :+@
 @+:
-1815
+1877
 :+@
 -+@
 @+-
@@ -72,7 +72,7 @@ fn rows_are_records_and_cells_fields_named_by_their_column() {
     assert_eq!(values(&m, "//*<row> @| count"), ["3"]);
     assert_eq!(
         values(&m, "//*<row>[::taxis = 1]/*/*::"),
-        ["Title: Emma", "Author: Austen", "Year: 1815"]
+        ["Title: Anna Karenina", "Author: Tolstoy", "Year: 1877"]
     );
     // A cell spanning two columns leaves the next column empty: the
     // year still stands in its own column.
@@ -88,7 +88,7 @@ fn rows_are_records_and_cells_fields_named_by_their_column() {
     assert_eq!(
         values(&m, "//*<cell>[::lemma = \"Title\"]::"),
         [
-            "Title: Emma",
+            "Title: Anna Karenina",
             "Title: The Iliad and the Odyssey",
             "Title: Pages"
         ]

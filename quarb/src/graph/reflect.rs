@@ -2375,6 +2375,7 @@ fn type_name(v: &Value) -> &'static str {
         Value::Int(_) => "int",
         Value::Float(_) => "float",
         Value::Str(_) => "text",
+        Value::Bytes(_) => "bytes",
         Value::List(_) => "list",
         Value::Record(_) => "record",
         // Temporal and quantital values never appear as source

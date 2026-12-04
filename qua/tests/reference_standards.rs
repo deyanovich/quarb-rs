@@ -1,0 +1,167 @@
+//! Two more reference standards, `din1505` and `iso690` (the user's
+//! word of 2026-12-03: "yes, add iso690 and din1505 for 0.77"),
+//! built from the Readings' section "Reference Lists Written to a
+//! Standard" at its draft 19: the command, the mount option, and
+//! what each refuses.
+//!
+//! DIN 1505-2 puts a colon after the responsible party and a spaced
+//! colon between place and publisher. ISO 690 ends each element in
+//! a full stop. Neither is guessed from the text: each tag reads its
+//! one grammar, and a text of the other is null.
+
+use std::path::{Path, PathBuf};
+
+const FAUST: &str = "Goethe, Johann Wolfgang von: Faust. Tübingen : Cotta, 1808";
+const CANDIDE: &str = "VOLTAIRE. Candide, ou l'Optimisme. Genève : Cramer, 1759.";
+
+fn fixture(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("quarb-refstd-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // a German list by DIN 1505-2
+    std::fs::write(
+        dir.join("quellen.md"),
+        format!(
+            "# Quellen\n\nDer Rahmen ist Goethe [1, S. 12]; die Reise ist Dante [2].\n\n\
+             ## Literatur\n\n\
+             1. {FAUST}\n\
+             2. Alighieri, Dante: La divina commedia. Rom : Fulgoni, 1791\n"
+        ),
+    )
+    .unwrap();
+    // a French list by ISO 690
+    std::fs::write(
+        dir.join("sources.md"),
+        format!(
+            "# Sources\n\nLe cadre est Voltaire [1, p. 12] ; le voyage est Dante [2].\n\n\
+             ## Références\n\n\
+             1. {CANDIDE}\n\
+             2. ALIGHIERI, Dante. La divina commedia. Rome : Fulgoni, 1791.\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+/// `qua` over the given operands: success, standard output with its
+/// lines joined, standard error.
+fn qua(dir: &Path, operands: &[&str]) -> (bool, String, String) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(dir)
+        .args(operands)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .replace('\n', " "),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    )
+}
+
+fn ok(dir: &Path, operands: &[&str]) -> String {
+    let (ok, out, err) = qua(dir, operands);
+    assert!(ok, "{operands:?}: {err}");
+    assert_eq!(err, "", "{operands:?}");
+    out
+}
+
+/// The Readings' own two examples, each under its standard.
+#[test]
+fn the_command_reads_each_standard() {
+    let d = fixture("command");
+    let fields = "%(:author; :title; :address; :publisher; :year; :genus)";
+    assert_eq!(
+        ok(&d, &[&format!("= '{FAUST}' | bibref(din1505) | {fields}")]),
+        r#"%(author = "Goethe, Johann Wolfgang von"; title = "Faust"; address = "Tübingen"; publisher = "Cotta"; year = "1808"; genus = "book")"#
+    );
+    assert_eq!(
+        ok(
+            &d,
+            &[&format!(r#"= "{CANDIDE}" | bibref(iso690) | {fields}"#)]
+        ),
+        r#"%(author = "VOLTAIRE"; title = "Candide, ou l'Optimisme"; address = "Genève"; publisher = "Cramer"; year = "1759"; genus = "book")"#
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// None is guessed from the text: an entry of the one grammar is
+/// null under the other, and a tag the build does not carry is
+/// refused, naming the six it does.
+#[test]
+fn no_standard_is_guessed() {
+    let d = fixture("guess");
+    assert_eq!(ok(&d, &[&format!("= '{FAUST}' | bibref(iso690)")]), "null");
+    assert_eq!(
+        ok(&d, &[&format!(r#"= "{CANDIDE}" | bibref(din1505)"#)]),
+        "null"
+    );
+    let (ok_, out, err) = qua(&d, &["= 'x' | bibref(apa)"]);
+    assert!(!ok_ && out.is_empty(), "{out}");
+    assert_eq!(
+        err,
+        "error REFUSED (query): refused: bibref: unknown standard \"apa\" — \
+         this build reads gost, gb7714, din1505, iso690, cmos, ams"
+    );
+    let (ok_, _, err) = qua(&d, &["//bib @| count", "text:quellen.md?references=apa"]);
+    assert!(!ok_);
+    assert_eq!(
+        err,
+        "Error: references=apa — references= takes gost, gb7714, din1505, iso690, cmos, ams"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The mount option lowers a list of either standard to `bib` nodes
+/// and resolves the prose's bracketed citations against it, the
+/// pinpoint after the comma in the list's own language (`S. 12`,
+/// `p. 12`). A list of the other standard lowers nothing.
+#[test]
+fn the_option_lowers_a_list_of_each_standard() {
+    let d = fixture("lowering");
+    let din = "text:quellen.md?references=din1505";
+    assert_eq!(
+        ok(&d, &["//bib | %(::onym; ::author; ::title; ::year)", din]),
+        r#"%(onym = "1"; author = "Goethe, Johann Wolfgang von"; title = "Faust"; year = "1808") %(onym = "2"; author = "Alighieri, Dante"; title = "La divina commedia"; year = "1791")"#
+    );
+    assert_eq!(ok(&d, &["//bib:::genus", din]), "book book");
+    assert_eq!(
+        ok(&d, &["//cit | %(::target; ::locator)", din]),
+        r#"%(target = "1"; locator = "S. 12") %(target = "2"; locator = null)"#
+    );
+    assert_eq!(
+        ok(&d, &["//cit->cit::title", din]),
+        "Faust La divina commedia"
+    );
+    // the two linters of the Readings
+    assert_eq!(ok(&d, &["//bib[!<-cit] @| count", din]), "0");
+    assert_eq!(ok(&d, &["//cit[!:::resolved] @| count", din]), "0");
+
+    let iso = "text:sources.md?references=iso690";
+    assert_eq!(
+        ok(
+            &d,
+            &[
+                "//bib | %(::onym; ::auctor; ::locus; ::officina; ::annus)",
+                iso
+            ]
+        ),
+        r#"%(onym = "1"; auctor = "VOLTAIRE"; locus = "Genève"; officina = "Cramer"; annus = "1759") %(onym = "2"; auctor = "ALIGHIERI, Dante"; locus = "Rome"; officina = "Fulgoni"; annus = "1791")"#
+    );
+    assert_eq!(
+        ok(&d, &["//cit | %(::target; ::locator)", iso]),
+        r#"%(target = "1"; locator = "p. 12") %(target = "2"; locator = null)"#
+    );
+    // the French list under the German grammar: no entry
+    assert_eq!(
+        ok(
+            &d,
+            &["//bib @| count", "text:sources.md?references=din1505"]
+        ),
+        "0"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

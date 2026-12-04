@@ -970,6 +970,7 @@ impl<'a> Lower<'a> {
                     target: target.clone(),
                     text: Some(text.clone()).filter(|t| !t.is_empty()),
                     internal: *internal,
+                    at: None,
                 }),
                 Apparatus::Anchor(onym) => self.out.push(Block::Anchor { onym: onym.clone() }),
             }

@@ -65,9 +65,10 @@ pub use invocation::Invocation;
     version,
     about,
     after_help = "The manual: `man` as the first argument lists the commands, `man NAME` prints a \
-                  command's page, `man '<=>'` a glyph's (a pipe, a sigil, an operator), `man syntax \
-                  [KIND]` lists the glyphs; `--ru` for Russian. The build: `version` as the only \
-                  argument says what this program is and has."
+                  command's page, `man '<=>'` a glyph's (a pipe, a sigil, an operator), by its \
+                  marks or by its name (`man star unit`), `man syntax [KIND]` lists the glyphs; \
+                  `--ru` for Russian. The build: `version` as the only argument says what this \
+                  program is and has."
 )]
 struct Cli {
     /// Quarb query, e.g. '//*.rs', '/users/*/name::', or '//a::href'.
@@ -2634,9 +2635,9 @@ fn resident_serve_loop<A: AstAdapter>(
                 let diag_lines = DIAG_SINK
                     .with(|s| s.borrow_mut().take())
                     .unwrap_or_default();
-                // A refusal travels as the line the one-off run
+                // A refusal is sent as the line the one-off run
                 // prints for it, the code, the site and the door to
-                // its remedy (the bare message travelled, and the
+                // its remedy (the bare message was sent, and the
                 // client printed `Error: parse error: …`).
                 let (status, body) = match result {
                     Ok(()) => (0u8, output),
@@ -3759,6 +3760,35 @@ fn column_types_hold(
                 }
             }
             None => {
+                // Two text columns compared where the database would
+                // compare them under their collation are told as
+                // that. (They were told as "would follow the column's
+                // type where the scan follows the value", which is
+                // said of a number read from a text column.)
+                let collated = match &read {
+                    Ok(catalog) => types.collated_texts(catalog),
+                    Err(_) => Vec::new(),
+                };
+                for (a, b) in &collated {
+                    note_info(
+                        quarb::diagnostic::TYPE_NOT_PUSHED,
+                        site,
+                        format!(
+                            "a comparison of {a} with {b}, two text columns: the database \
+                             compares them by their collation, which has its own order and \
+                             may fold case and accents, the engine by the texts as they are \
+                             written; scanning"
+                        ),
+                    );
+                }
+                let unmet: Vec<String> = unmet
+                    .iter()
+                    .filter(|c| !collated.iter().any(|(a, b)| a == *c || b == *c))
+                    .cloned()
+                    .collect();
+                if unmet.is_empty() {
+                    return false;
+                }
                 // named by what the query holds: a column no
                 // computation and no reducer assumed was compared
                 let among = |list: &[String]| unmet.iter().any(|c| list.contains(c));
@@ -5671,7 +5701,7 @@ impl OutputCtx {
         if shown.is_empty() {
             return;
         }
-        // Under the resident server the lines travel to the client
+        // Under the resident server the lines are sent to the client
         // with the answer, plain (the client's stderr decides its
         // own colour); otherwise they go to stderr here, the
         // severity word painted when colour is on.
@@ -5812,8 +5842,15 @@ fn run_wrapped<A: AstAdapter>(
             QueryResult::Nodes(ns) => ns.into_iter().map(|n| Value::Str(render(n))).collect(),
         };
         let n = values.len();
-        save_result(&path, &table, values)?;
-        eprintln!("saved {n} row(s) to {}", path.display());
+        // files are stamped with the run's instant, and with the
+        // epoch under a reproducible run
+        let stamp = if oc.reproducible {
+            0
+        } else {
+            u64::try_from(oc.now.0).unwrap_or(0)
+        };
+        let what = save_result(&path, &table, values, stamp)?;
+        eprintln!("saved {n} {what} to {}", path.display());
         return Ok(());
     }
     // Buffered: one flush at the end, not a syscall per line.
@@ -6090,12 +6127,97 @@ fn config_output(key: &str) -> Option<toml::Value> {
     doc.get("output")?.get(key).cloned()
 }
 
+/// Whether `--save`'s name asks for files: an archive by its
+/// extension (`.tar.gz`, `.tgz`, `.tar`, `.zip`), or a folder by the
+/// `/` it ends in.
+fn names_files(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name.ends_with('/')
+        || name.ends_with(std::path::MAIN_SEPARATOR)
+        || [".tar.gz", ".tgz", ".tar", ".zip"]
+            .iter()
+            .any(|ext| lower.ends_with(ext))
+}
+
+/// Write a result's files (the user's ruling of 2026-12-03): one
+/// file for each record with the fields `path` and `content`, into
+/// the archive the name asks for by its extension, or under the
+/// folder a name ending in `/` names. The records are checked
+/// before anything is written, and neither the archive nor the
+/// folder may exist. Until 0.76.0 `--save site.tar.gz` wrote a
+/// SQLite database under that name.
+#[cfg(feature = "adapters")]
+fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::Result<()> {
+    use quarb_archive::pack::{Packing, files, pack};
+    use std::io::Write as _;
+    let files = files(values).map_err(|why| anyhow::anyhow!("--save {name}: {why}"))?;
+    let Some(packing) = Packing::of_name(name) else {
+        // a folder: made here, so nothing in it is another's
+        if path.exists() {
+            anyhow::bail!("{} already exists (refusing to overwrite)", path.display());
+        }
+        std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+        for f in &files {
+            let at = path.join(&f.path);
+            if let Some(parent) = at.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&at)
+                .and_then(|mut file| file.write_all(&f.bytes))
+                .with_context(|| format!("writing {}", at.display()))?;
+        }
+        return Ok(());
+    };
+    let bytes =
+        pack(&files, packing, stamp).map_err(|why| anyhow::anyhow!("--save {name}: {why}"))?;
+    let mut file = match std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("{} already exists (refusing to overwrite)", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("creating {}", path.display())),
+    };
+    file.write_all(&bytes)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+/// The calculator profile links no archive writer.
+#[cfg(not(feature = "adapters"))]
+fn save_files(_: &Path, name: &str, _: &[Value], _: u64) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "--save {name}: an archive or a folder of files is written by qua; this build writes \
+         .json and SQLite"
+    )
+}
+
 /// Materialize a result: `.json` writes a JSON array (records as
-/// objects — the shape the JSON adapter reads back); anything else
-/// writes a SQLite table (each record a row, its fields the columns,
-/// scalars a `value` column). Refuses to overwrite: an existing .json file,
-/// or an existing table in a .db.
-fn save_result(path: &Path, table: &str, values: Vec<Value>) -> anyhow::Result<()> {
+/// objects — the shape the JSON adapter reads back); an archive's
+/// name or a folder's writes the result's files ([`save_files`]);
+/// anything else writes a SQLite table (each record a row, its
+/// fields the columns, scalars a `value` column). Refuses to
+/// overwrite: an existing .json file, archive or folder, or an
+/// existing table in a .db. Answers what it saved, "row(s)" or
+/// "file(s)", for the tool's line.
+fn save_result(
+    path: &Path,
+    table: &str,
+    values: Vec<Value>,
+    stamp: u64,
+) -> anyhow::Result<&'static str> {
+    let name = path.as_os_str().to_string_lossy();
+    if names_files(&name) {
+        save_files(path, &name, &values, stamp)?;
+        return Ok("file(s)");
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -6128,7 +6250,7 @@ fn save_result(path: &Path, table: &str, values: Vec<Value>) -> anyhow::Result<(
             )
             .as_bytes(),
         )?;
-        return Ok(());
+        return Ok("row(s)");
     }
     // SQLite: the records' fields are the columns (first-appearance union),
     // scalars a single `value` column.
@@ -6203,7 +6325,7 @@ fn save_result(path: &Path, table: &str, values: Vec<Value>) -> anyhow::Result<(
         }
     }
     tx.commit()?;
-    Ok(())
+    Ok("row(s)")
 }
 
 fn sqlite_value(v: &Value) -> rusqlite::types::Value {
@@ -6212,6 +6334,8 @@ fn sqlite_value(v: &Value) -> rusqlite::types::Value {
         Value::Bool(b) => rusqlite::types::Value::Integer(*b as i64),
         Value::Int(n) => rusqlite::types::Value::Integer(*n),
         Value::Float(f) => rusqlite::types::Value::Real(*f),
+        // bytes are a blob (spec: Bytes), read back as bytes
+        Value::Bytes(b) => rusqlite::types::Value::Blob(b.to_vec()),
         other => rusqlite::types::Value::Text(other.to_string()),
     }
 }
@@ -6258,7 +6382,7 @@ fn emit_kaiv(
         origin_nodes(&r.prov, &mut nodes);
     }
     // Declare each distinct source once under a short id — the
-    // point of the declaration is that the URI travels once, up
+    // point of the declaration is that the URI is written once, up
     // top. A source the builder refuses maps to the fallback.
     let mut source_ids: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

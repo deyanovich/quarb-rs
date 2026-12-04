@@ -15,12 +15,12 @@ fn fixture(tag: &str) -> PathBuf {
     db.execute_batch(
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, born INTEGER);
          INSERT INTO authors VALUES
-           (1, 'Homer', -800), (2, 'Austen', 1775), (3, 'Twain', 1835), (4, 'Dante', 1265);
+           (1, 'Homer', -800), (2, 'Tolstoy', 1828), (3, 'Twain', 1835), (4, 'Dante', 1265);
          CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER,
            author_id INTEGER REFERENCES authors(id));
          INSERT INTO books VALUES
-           (1, 'Iliad', 300, 1), (2, 'Emma', 320, 2), (3, 'Tom Sawyer', 240, 3),
-           (4, 'Persuasion', 250, 2);",
+           (1, 'Iliad', 300, 1), (2, 'Anna Karenina', 320, 2), (3, 'Tom Sawyer', 240, 3),
+           (4, 'Resurrection', 250, 2);",
     )
     .unwrap();
     dir
@@ -667,8 +667,8 @@ fn the_duckdb_door_pushes_a_numeric_key_and_tells_a_text_one() {
             "CREATE TABLE books (id INTEGER PRIMARY KEY, title VARCHAR, pages INTEGER,
                price DOUBLE);
              INSERT INTO books VALUES
-               (1, 'Iliad', 300, 9.5), (2, 'Emma', 320, 7.25), (3, 'Tom Sawyer', 240, NULL),
-               (4, 'Persuasion', 250, 7.25), (5, 'Odyssey', NULL, 8.0);",
+               (1, 'Iliad', 300, 9.5), (2, 'Anna Karenina', 320, 7.25), (3, 'Tom Sawyer', 240, NULL),
+               (4, 'Resurrection', 250, 7.25), (5, 'Odyssey', NULL, 8.0);",
         )
         .unwrap();
     }
@@ -785,7 +785,7 @@ fn the_whole_row_as_a_record_is_pushed_and_leaves_null_cells_out() {
     let db = rusqlite::Connection::open(dir.join("lib.db")).unwrap();
     db.execute_batch(
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, born INTEGER);
-         INSERT INTO authors VALUES (1, 'Homer', NULL), (2, 'Austen', 1775), (3, 'Twain', 1835);
+         INSERT INTO authors VALUES (1, 'Homer', NULL), (2, 'Tolstoy', 1828), (3, 'Twain', 1835);
          CREATE TABLE loose (t TEXT, n INTEGER);
          INSERT INTO loose VALUES ('a', 1), (NULL, 2), (NULL, NULL), ('', 4);",
     )
@@ -795,7 +795,7 @@ fn the_whole_row_as_a_record_is_pushed_and_leaves_null_cells_out() {
     assert!(ok, "{err}");
     assert_eq!(
         out,
-        "%(id = 1; name = \"Homer\")\n%(id = 2; name = \"Austen\"; born = 1775)\n\
+        "%(id = 1; name = \"Homer\")\n%(id = 2; name = \"Tolstoy\"; born = 1828)\n\
          %(id = 3; name = \"Twain\"; born = 1835)"
     );
     assert_eq!(
@@ -901,8 +901,8 @@ fn the_duckdb_door_sends_leading_conditions_ahead() {
         db.execute_batch(
             "CREATE TABLE books (id INTEGER PRIMARY KEY, title VARCHAR, pages INTEGER);
              INSERT INTO books VALUES
-               (1, 'Iliad', 300), (2, 'Emma', 320), (3, 'Tom Sawyer', 240),
-               (4, 'Persuasion', 250), (5, 'Odyssey', NULL), (6, NULL, 700),
+               (1, 'Iliad', 300), (2, 'Anna Karenina', 320), (3, 'Tom Sawyer', 240),
+               (4, 'Resurrection', 250), (5, 'Odyssey', NULL), (6, NULL, 700),
                (7, 'tom thumb', 90), (8, 'Tom Jones', 900);",
         )
         .unwrap();

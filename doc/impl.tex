@@ -180,7 +180,23 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   paragraphs, blockquotes (attribution as \texttt{::hypograph}),
   lists, and verbatim blocks (\texttt{:::lang}) complete the
   vocabulary; tables denormalize into nested lists carrying the
-  \texttt{<table>} trait. Bare \texttt{::} is the flattened prose
+  \texttt{<table>} trait. The Markdown and HTML writers
+  (\texttt{| markdown}, \texttt{| html}) write such a list back
+  as a table, a pipe table and a \texttt{table} element, with the
+  columns \texttt{| \#} reads of it; plain text and litogramma
+  keep the list. The lowering lays a table out by its spans
+  (\texttt{lower\_table}): a cell is named by the column it
+  stands in, and the table's node keeps the grid, which it
+  answers under a metadata key no query can write
+  (\texttt{quarb::adapter::TABLE\_GRID}: the header, the rows
+  with a spanning cell repeated, a table of labeled rows turned)
+  for \texttt{| \#} and the two writers; metadata and no trait
+  method, since every wrapper hands a node's metadata on. A
+  \texttt{ref} keeps its place in its block where the reader
+  says it (\texttt{Block::Ref.at}; HTML, Markdown, EPUB),
+  answers it as \texttt{:::at}, and the writers put the link
+  there (\texttt{koine::link\_places}). Bare \texttt{::} is the
+  flattened prose
   of the subtree. The apparatus is first class (litogramma's
   model): a note is one node, its body, a \texttt{footnote} or an
   \texttt{endnote} wearing \texttt{<note>}, and a non-tree node
@@ -1020,7 +1036,27 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   result — \texttt{.db}/\texttt{.sqlite} as a table
   (\texttt{--as} names it), \texttt{.json} as a JSON array —
   both first-class inputs for later queries (the reference syntax
-  is the existing file/mount mechanism); \texttt{--daiv} emits
+  is the existing file/mount mechanism). A name ending in
+  \texttt{.tar.gz}, \texttt{.tgz}, \texttt{.tar} or
+  \texttt{.zip}, or in a slash for a folder, writes the result's
+  files: one for each record with the fields \texttt{path} and
+  \texttt{content}, which \texttt{| file(PATH)} makes. The
+  records are checked and packed by
+  \texttt{quarb\_archive::pack} (\texttt{files},
+  \texttt{pack}), the one piece of code under \texttt{qua} and
+  the browser build; nothing is written where a record is no
+  file, a path leaves the archive, or the name exists.
+  A content is a text or a bytes value
+  (\texttt{Value::Bytes}, an \texttt{Arc} of octets, two words
+  in the nine a value takes): the kind a blob cell of SQLite, a
+  file of a folder and a member of an archive answer where they
+  are no text. It prints as \texttt{[bin 16\_B]}, is base64 in
+  JSON and kaiv, a \texttt{BLOB} in a saved table and
+  \texttt{bytes} in Python; \texttt{bc}, \texttt{sha256}, the
+  encodings, \texttt{decode} and \texttt{file} take it, and
+  every other scalar command refuses it by kind where it runs
+  (\texttt{apply\_scalar\_inner}).
+  \texttt{--daiv} emits
   canonical kaiv (typed leaves with per-value provenance; needs the
   sibling \texttt{kaiv-rs} checkout). \\
 \bottomrule
@@ -1231,12 +1267,13 @@ hold this), so the rungs trade only latency and transfer:
     the rows of one table. \texttt{Pushdown::record} tells the
     printer that a one-column row is a record of one field. Column
     types are part of it too: Quarb compares and computes by
-    value (numeric-looking text meets a number as a number, two
-    texts that read as numbers compare as numbers, a number and
-    other text never meet, a text that reads as no number computes
-    to null), SQL by the column's type, and every engine coerces a
-    mixed comparison by rules of its own. A numeric-looking
-    \emph{text} literal therefore never pushes; for the rest the
+    value (a comparison with a number on one side reads the other
+    side as a number, two texts compare as texts, a number and a
+    text that reads as no number never meet, a text that reads as
+    no number computes to null), SQL by the column's type, and
+    every engine coerces a mixed comparison by rules of its own. A
+    \emph{text} literal that reads as a number therefore never
+    pushes; for the rest the
     plan records what it assumes (\texttt{ColumnTypes}): the columns
     it compares with a number, compares with each other or computes
     with are numeric (\texttt{[::a = ::b]}, a join's key equality
@@ -1354,9 +1391,10 @@ hold this), so the rungs trade only latency and transfer:
     disjunction is narrowed only when both sides are, a negation
     never. Full JSON string-equality
     pushdown carries the dialect's validity guard
-    (\texttt{json\_valid} and kin) and refuses
-    numeric-looking literals (Quarb's \texttt{value\_eq}
-    coerces those numerically; no extractor matches that).
+    (\texttt{json\_valid} and kin) and refuses a text literal
+    that reads as a number (beside a JSON number Quarb's
+    \texttt{value\_eq} reads it as a number, and no extractor
+    does).
     A plan that tests a JSON key as a property
     (\texttt{[/col::key = "x"]}, \texttt{[/col::key]}) names
     the key (\texttt{ColumnTypes::json\_keys}), and the door is
@@ -1842,7 +1880,7 @@ root-anchored sequence of steps, each an axis followed by a name:
     — wide crosstabs, groupwise transforms; and the correlation
     keeps its \emph{witness}, so \texttt{\$\$k} in pipeline commands
     projects the joined side into output (\texttt{SELECT a.x, b.y});
-    the witness travels into every path a command's operand or pipe
+    the witness is carried into every path a command's operand or pipe
     step navigates, so a nested step predicate
     (\texttt{(\^{}/c/*[::b\_id = \$\$1::id])}) reads the same
     thread's binding rather than re-searching the trace
@@ -3428,7 +3466,7 @@ Three observations that the filesystem work has already forced:
   adapter's.} The invocation instant \texttt{now()} denotes, the
   shell gate, the quantifier and frontier bound overrides, reproducible
   provenance, the reference targets, the output collation and the
-  sentence bonds travel in a \texttt{quarb::Run}; a tool parses a
+  sentence bonds are held in a \texttt{quarb::Run}; a tool parses a
   \texttt{Query} once (data-aware macros expand under the same
   \texttt{Run}) and runs it as often as it likes, each run
   answering an \texttt{Outcome} (the result, the closing table
@@ -3782,7 +3820,8 @@ nothing about encodings.
 \noindent
   \texttt{bibref(STANDARD)} (\texttt{quarb::bibref}) reads one
   reference text under a citation standard — \texttt{gost},
-  \texttt{gb7714}, \texttt{cmos}, \texttt{ams}, an open tag set
+  \texttt{gb7714}, \texttt{din1505}, \texttt{iso690},
+  \texttt{cmos}, \texttt{ams}, an open tag set
   the command refuses outside of, naming it — into a record of
   the fields the grammar places without doubt (English names:
   \texttt{author}, \texttt{title}, \texttt{year},

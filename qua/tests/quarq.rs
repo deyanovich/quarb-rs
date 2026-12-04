@@ -14,7 +14,7 @@ fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
             {"name":"Iliad","pages":683},
-            {"name":"Emma","pages":474}]}"#,
+            {"name":"Anna Karenina","pages":474}]}"#,
     )
     .unwrap()
 }
@@ -89,7 +89,7 @@ fn a_projector_is_the_simplest_quarq_and_keeps_its_type_word() {
         rows("/rows/* | .f(q(%(::name; ::pages))) | $_:$.f"),
         [
             "%(name = \"Iliad\"; pages = 683)",
-            "%(name = \"Emma\"; pages = 474)"
+            "%(name = \"Anna Karenina\"; pages = 474)"
         ]
     );
 }
@@ -134,24 +134,24 @@ fn a_quarq_is_late_bound_where_it_is_applied() {
 fn keyed_aggregates_take_a_quarq_in_place_or_spliced() {
     assert_eq!(
         rows("/rows/* @| sort_by(q(::pages)) | ::name"),
-        ["Emma", "Iliad"]
+        ["Anna Karenina", "Iliad"]
     );
     assert_eq!(
         rows("/rows/* @| sort_by(q(::pages); --desc) | ::name"),
-        ["Iliad", "Emma"]
+        ["Iliad", "Anna Karenina"]
     );
     assert_eq!(
         rows("/rows/* | .k(q(::pages)) @| sort_by(&$.k) | ::name"),
-        ["Emma", "Iliad"]
+        ["Anna Karenina", "Iliad"]
     );
     assert_eq!(
         rows("/rows/* | .k(q(::pages | * -1)) @| sort_by(&$.k) | ::name"),
-        ["Iliad", "Emma"]
+        ["Iliad", "Anna Karenina"]
     );
     // a bare register ranks by a constant: the order stands
     assert_eq!(
         rows("/rows/* | .k(q(::pages)) @| sort_by($.k) | ::name"),
-        ["Iliad", "Emma"]
+        ["Iliad", "Anna Karenina"]
     );
 }
 

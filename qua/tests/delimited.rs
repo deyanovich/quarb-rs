@@ -73,7 +73,19 @@ fn one_list_three_ways_one_total() {
     let dir = fixture("total");
     let sum = "/* | ::price @| sum";
     assert_eq!(ok(&dir, &[sum, "prices.csv"]), "1256.75");
-    assert_eq!(ok(&dir, &[sum, "prices.tsv"]), "1256.75");
+    // the tab-separated list groups its thousands (`1,234.5`): the
+    // convention is the source's to declare (the user's ruling of
+    // 2026-12-03). Undeclared, the grouped price is no number and
+    // is left out of the sum, which says so; until 0.76.0 it was
+    // read by default.
+    assert_eq!(ok(&dir, &[sum, "prices.tsv?decimal=point"]), "1256.75");
+    let (out, err, _) = qua(&dir, &[sum, "prices.tsv"]);
+    assert_eq!(out, "22.25");
+    assert_eq!(
+        err,
+        "warning NOT_NUMERIC (pipeline): sum reads numbers and quantities: 1 value is of \
+         another kind (text \"1,234.5\") and was left out"
+    );
     assert_eq!(
         ok(
             &dir,
@@ -106,7 +118,12 @@ fn one_list_three_ways_one_total() {
         ),
         "comma"
     );
-    assert_eq!(ok(&dir, &["^:::decimal", "prices.csv"]), "point");
+    assert_eq!(
+        ok(&dir, &["^:::decimal", "prices.tsv?decimal=point"]),
+        "point"
+    );
+    // none declared: the canonical form
+    assert_eq!(ok(&dir, &["^:::decimal", "prices.csv"]), "canonical");
 }
 
 #[test]
@@ -115,8 +132,9 @@ fn the_wrong_delimiter_is_refused_and_the_wrong_decimal_is_null() {
     let (_, err, ok) = qua(&dir, &["/* @| count", "prices-semicolon.csv"]);
     assert!(!ok);
     assert!(err.contains("?delimiter=semicolon"), "{err}");
-    // under the default convention `12,50` has no reading: omitted,
-    // not counted wrong; `1,234.5` groups
+    // with no convention declared `12,50` has no reading: omitted,
+    // not counted wrong; and `1,234.5` has none either, the comma
+    // grouping only under a declared `point`
     // (a sum over no readings prints nothing, as the Quarb form of
     // null)
     assert_eq!(
@@ -127,8 +145,14 @@ fn the_wrong_delimiter_is_refused_and_the_wrong_decimal_is_null() {
         "null"
     );
     assert_eq!(ok_(&dir, &["/row[2]::price", "prices.tsv"]), "1,234.5");
+    assert_eq!(ok_(&dir, &["/row[2] | ::price + 0", "prices.tsv"]), "null");
+    // declared, the cell arrives in the canonical form
     assert_eq!(
-        ok_(&dir, &["/row[2] | ::price + 0", "prices.tsv"]),
+        ok_(&dir, &["/row[2]::price", "prices.tsv?decimal=point"]),
+        "1234.5"
+    );
+    assert_eq!(
+        ok_(&dir, &["/row[2] | ::price + 0", "prices.tsv?decimal=point"]),
         "1234.5"
     );
     // unknown labels refuse at open
@@ -198,7 +222,11 @@ fn number_by_locale_and_csv_out() {
     assert_eq!(ok(&dir, &["= \"1'234.56\" | number(de-CH)"]), "1234.56");
     assert_eq!(ok(&dir, &["= \"1,234.56\" | number(en-US)"]), "1234.56");
     assert_eq!(ok(&dir, &["= \"12,50\" | number(en-US)"]), "null");
-    assert_eq!(ok(&dir, &["= \"1,234\" | number"]), "1234");
+    // no locale named: the canonical form, the underscore its one
+    // group separator
+    assert_eq!(ok(&dir, &["= \"1,234\" | number"]), "null");
+    assert_eq!(ok(&dir, &["= \"1_234\" | number"]), "1234");
+    assert_eq!(ok(&dir, &["= \"1,234\" | number(en)"]), "1234");
     // out: the delimiter as the quoted first argument, numbers canonical
     assert_eq!(
         ok(

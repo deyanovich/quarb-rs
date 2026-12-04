@@ -11,8 +11,8 @@ fn model(text: &str) -> ModelAdapter<SqliteAdapter> {
     conn.execute_batch(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author TEXT);
          CREATE TABLE authors (id TEXT PRIMARY KEY, name TEXT);
-         INSERT INTO authors VALUES ('homer','Homer'),('austen','Jane Austen');
-         INSERT INTO books VALUES (1,'The Iliad','homer'),(2,'The Odyssey','homer'),(3,'Emma','austen');",
+         INSERT INTO authors VALUES ('homer','Homer'),('tolstoy','Leo Tolstoy');
+         INSERT INTO books VALUES (1,'The Iliad','homer'),(2,'The Odyssey','homer'),(3,'Anna Karenina','tolstoy');",
     )
     .unwrap();
     let base = SqliteAdapter::load(&conn).unwrap();
@@ -57,7 +57,7 @@ fn a_roles_node_answers_the_sources_identity() {
 fn collapse_sees_one_node_for_a_role_and_its_source() {
     let a = model(MODEL);
     // three books, two by homer: the step lands on homer's role node
-    // twice and austen's once — collapse keeps two
+    // twice and tolstoy's once — collapse keeps two
     assert_eq!(
         values(&a, "/books/* | ->author @| collapse @| count"),
         ["2"]

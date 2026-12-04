@@ -1596,6 +1596,52 @@ fn compared_and_computed_columns_are_assumed_numeric() {
             .unmet(&[fact("a", false, false), fact("b", false, true)]),
         ["a", "b"]
     );
+    // Where the database compares two text columns under their
+    // collation, the two are held to numbers: MySQL and SQL Server
+    // under every operator (case and accents folded by default),
+    // PostgreSQL under the ordered ones (the database's order of
+    // texts; its equality is exact). On MySQL 8.4 the plain plan
+    // found `faust` equal to `FAUST`, and the scan did not.
+    let on = |q: &str, d| quarb_sql::pushdown(q, Some(d)).expect(q);
+    let text = [fact("a", false, true), fact("b", false, true)];
+    let numbers = [fact("a", true, true), fact("b", true, true)];
+    for (dialect, q) in [
+        (quarb_sql::Dialect::MySql, "/t/*[::a = ::b]::id"),
+        (quarb_sql::Dialect::MySql, "/t/*[::a != ::b]::id"),
+        (quarb_sql::Dialect::MySql, "/t/*[::a < ::b]::id"),
+        (quarb_sql::Dialect::Mssql, "/t/*[::a = ::b]::id"),
+        (quarb_sql::Dialect::Postgres, "/t/*[::a < ::b]::id"),
+        (quarb_sql::Dialect::Postgres, "/t/*[::a >= ::b]::id"),
+    ] {
+        let p = on(q, dialect);
+        assert!(p.column_types.pairs.is_empty(), "{dialect:?} {q}");
+        assert!(p.column_types.numeric.is_empty(), "{dialect:?} {q}");
+        assert_eq!(p.column_types.collated, [pair("a", "b")], "{dialect:?} {q}");
+        assert!(p.column_types.columns_compared, "{dialect:?} {q}");
+        assert_eq!(p.column_types.asked(), ["a", "b"], "{dialect:?} {q}");
+        assert_eq!(p.column_types.unmet(&text), ["a", "b"], "{dialect:?} {q}");
+        assert!(p.column_types.unmet(&numbers).is_empty(), "{dialect:?} {q}");
+        // two texts are told as the collation's; a text beside a
+        // number is not
+        assert_eq!(p.column_types.collated_texts(&text), [pair("a", "b")]);
+        assert!(p.column_types.collated_texts(&numbers).is_empty());
+        let mixed = [fact("a", false, true), fact("b", true, true)];
+        assert_eq!(p.column_types.unmet(&mixed), ["a", "b"], "{dialect:?} {q}");
+        assert!(p.column_types.collated_texts(&mixed).is_empty());
+    }
+    // a join by a text key is such a pair
+    let p = on(
+        "/t/* <=>* /u/*[::code = $$0::a] | %(t = ::id; u = $$1::id)",
+        quarb_sql::Dialect::MySql,
+    );
+    assert!(p.column_types.pairs.is_empty());
+    assert_eq!(p.column_types.collated, [pair("code", "a")]);
+    // PostgreSQL's equality of two texts is the engine's
+    for q in ["/t/*[::a = ::b]::id", "/t/*[::a != ::b]::id"] {
+        let p = on(q, quarb_sql::Dialect::Postgres);
+        assert_eq!(p.column_types.pairs, [pair("a", "b")], "{q}");
+        assert!(p.column_types.unmet(&text).is_empty(), "{q}");
+    }
     // a column against a literal is not: a typed engine holds it
     let p = plan("/t/*[::a > 3]::id");
     assert_eq!(p.column_types.numeric, ["a"]);

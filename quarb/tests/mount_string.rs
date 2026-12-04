@@ -236,8 +236,8 @@ fn the_options_open_at_the_first_question_mark() {
     // a `?` in an option's value is the value's: the folder's
     // wildcard needs no rule of its own
     assert_eq!(
-        target_and_options("docs?include=?ride.txt"),
-        ("docs", Some("include=?ride.txt"))
+        target_and_options("docs?include=?ar.txt"),
+        ("docs", Some("include=?ar.txt"))
     );
     assert_eq!(target_and_options("shelf.json?"), ("shelf.json", Some("")));
 }

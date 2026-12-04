@@ -29,7 +29,7 @@ const FLAT: &str = r#"{"books": [
  {"title": "Iliad", "author": "Homer", "price": 12, "year": -750},
  {"title": "Odyssey", "author": "Homer", "price": 15, "year": -725},
  {"title": "Histories", "author": "Herodotus", "price": 20, "year": -430},
- {"title": "Emma", "author": "Austen", "price": 8, "year": 1815}
+ {"title": "Anna Karenina", "author": "Tolstoy", "price": 8, "year": 1877}
 ]}"#;
 
 /// The same four with a list property.
@@ -37,7 +37,7 @@ const TAGGED: &str = r#"{"books": [
  {"title": "Iliad", "tags": ["epic", "war", "greek"]},
  {"title": "Odyssey", "tags": ["epic", "sea"]},
  {"title": "Histories", "tags": ["history"]},
- {"title": "Emma", "tags": ["novel", "comedy"]}
+ {"title": "Anna Karenina", "tags": ["novel", "comedy"]}
 ]}"#;
 
 fn rows_of(doc: &str, q: &str) -> Vec<String> {
@@ -87,7 +87,9 @@ fn a_command_takes_the_bracket_after_a_plain_pipe() {
     );
     assert_eq!(
         rows("/books/* @| # | transpose[1]"),
-        [r#"%(column = "title"; "1" = "Iliad"; "2" = "Odyssey"; "3" = "Histories"; "4" = "Emma")"#]
+        [
+            r#"%(column = "title"; "1" = "Iliad"; "2" = "Odyssey"; "3" = "Histories"; "4" = "Anna Karenina")"#
+        ]
     );
     assert_eq!(rows("/books/1 | %[2]"), [r#""Homer""#]);
     assert_eq!(rows(r#"/books/1 | %[["title"]]"#), [r#""Iliad""#]);
@@ -127,15 +129,15 @@ fn a_command_that_spreads_answers_the_list_of_what_it_spread() {
     // string and refused, "a string is not indexed")
     assert_eq!(
         rows(r#"/books/*::title | split("i")[1]"#),
-        [r#""Il""#, r#""Odyssey""#, r#""H""#, r#""Emma""#]
+        [r#""Il""#, r#""Odyssey""#, r#""H""#, r#""Anna Karen""#]
     );
     assert_eq!(
         rows(r#"/books/*::title | split("i")[-1]"#),
-        [r#""ad""#, r#""Odyssey""#, r#""es""#, r#""Emma""#]
+        [r#""ad""#, r#""Odyssey""#, r#""es""#, r#""na""#]
     );
     assert_eq!(
         rows(r#"/books/*::title | split("i")[2]"#),
-        [r#""ad""#, "null", r#""stor""#, "null"]
+        [r#""ad""#, "null", r#""stor""#, "\"na\""]
     );
     assert_eq!(rows(r#"= "a b c" | words[2..]"#), [r#"@("b"; "c")"#]);
     assert_eq!(rows(r#"= "abc" | words[1]"#), [r#""abc""#]);
@@ -147,7 +149,7 @@ fn a_command_that_spreads_answers_the_list_of_what_it_spread() {
     );
     assert_eq!(
         rows(r#"/books/*::title @| @ $| split("i")[1]"#),
-        [r#"@("Il"; "Odyssey"; "H"; "Emma")"#]
+        [r#"@("Il"; "Odyssey"; "H"; "Anna Karen")"#]
     );
     assert_eq!(
         expanded(r#"/books/*::title | split("i")[1]"#),
@@ -189,7 +191,7 @@ fn a_reduction_takes_the_bracket_after_the_aggregation_pipe() {
     ));
     assert_eq!(
         rows("/books/* @| sort_by(::price) @| [..2] | ::title"),
-        [r#""Emma""#, r#""Iliad""#]
+        [r#""Anna Karenina""#, r#""Iliad""#]
     );
 }
 
@@ -468,7 +470,7 @@ fn the_short_comparison_compares_the_subject_of_the_bracket() {
     assert_eq!(rows("/books/*::price | [>= 15 || = 8]"), ["15", "20", "8"]);
     assert_eq!(rows("/books/*::price | [<= 12][>= 12]"), ["12"]);
     assert_eq!(
-        rows(r#"/books/*::title | [cc > 4 && != "Odyssey"]"#),
+        rows(r#"/books/*::title | [cc < 10 && != "Odyssey"]"#),
         [r#""Iliad""#, r#""Histories""#]
     );
     // on a value: each item
@@ -530,12 +532,12 @@ fn the_negated_containments_are_one_operator_each() {
     assert_eq!(rows("= !(null <<= @(1; 2; 3))"), ["true"]);
     // in a predicate, in a chain, as a short comparison
     assert_eq!(
-        rows(r#"/books/*[::author !<<= @("Homer"; "Austen")]::title"#),
+        rows(r#"/books/*[::author !<<= @("Homer"; "Tolstoy")]::title"#),
         [r#""Histories""#]
     );
     assert_eq!(
         rows("/books/*[::price !<<= 10..16]::title"),
-        [r#""Histories""#, r#""Emma""#]
+        [r#""Histories""#, r#""Anna Karenina""#]
     );
     assert_eq!(rows("= 1 < 2 !<<= @(5; 6)"), ["true"]);
     assert_eq!(rows("/books/*::price | [!<<= 10..16]"), ["20", "8"]);
@@ -551,7 +553,7 @@ fn the_negated_containments_are_one_operator_each() {
     // the negated sibling tests are untouched: no book has a
     // preceding sibling named x; only the last has no following one
     assert_eq!(rows("/books/*[!<<x] @| count"), ["4"]);
-    assert_eq!(rows("/books/*[!>>*]::title"), [r#""Emma""#]);
+    assert_eq!(rows("/books/*[!>>*]::title"), [r#""Anna Karenina""#]);
 }
 
 /// The answers and the diagnostics of a query over the flat books.
@@ -727,12 +729,12 @@ fn the_iteration_pipe_never_drops_a_thread() {
 /// list answers.
 #[test]
 fn brackets_on_a_null_answer_null() {
-    // the Iliad with two tags, the Histories with no `tags`, Emma
+    // the Iliad with two tags, the Histories with no `tags`, Anna Karenina
     // with an empty list
     const GAPS: &str = r#"{"books": [
  {"title": "Iliad", "tags": ["epic", "verse"]},
  {"title": "Histories"},
- {"title": "Emma", "tags": []}]}"#;
+ {"title": "Anna Karenina", "tags": []}]}"#;
     let gaps = |q: &str| rows_of(GAPS, q);
     // an ordinal: the item, null for the book with no list, null
     // past the end of the empty one
@@ -741,7 +743,7 @@ fn brackets_on_a_null_answer_null() {
         [
             r#"%(title = "Iliad"; first = "epic")"#,
             r#"%(title = "Histories"; first = null)"#,
-            r#"%(title = "Emma"; first = null)"#
+            r#"%(title = "Anna Karenina"; first = null)"#
         ]
     );
     // a condition: the items that hold, null, the empty list
@@ -750,7 +752,7 @@ fn brackets_on_a_null_answer_null() {
         [
             r#"%(title = "Iliad"; long = @("epic"))"#,
             r#"%(title = "Histories"; long = null)"#,
-            r#"%(title = "Emma"; long = @())"#
+            r#"%(title = "Anna Karenina"; long = @())"#
         ]
     );
     // every other bracket form: a slice, a list of ordinals, an
@@ -783,7 +785,7 @@ fn brackets_on_a_null_answer_null() {
         [
             r#"%(title = "Iliad"; first = "epic")"#,
             r#"%(title = "Histories"; first = null)"#,
-            r#"%(title = "Emma"; first = null)"#
+            r#"%(title = "Anna Karenina"; first = null)"#
         ]
     );
     assert_eq!(

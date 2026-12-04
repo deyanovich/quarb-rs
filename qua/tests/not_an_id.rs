@@ -18,8 +18,8 @@ fn shelf(tag: &str) -> (PathBuf, String) {
     let file = dir.join("shelf.json");
     std::fs::write(
         &file,
-        r#"{"books": [{"title": "Emma", "lent": true},
-                      {"title": "Persuasion", "lent": false},
+        r#"{"books": [{"title": "Anna Karenina", "lent": true},
+                      {"title": "Resurrection", "lent": false},
                       {"title": "Ivanhoe", "lent": false}]}"#,
     )
     .unwrap();
@@ -66,7 +66,7 @@ fn a_doubled_group_around_a_negation_is_told() {
     let (_dir, f) = shelf("negation");
     // the books not lent, in one group: two of them
     let (rows, lines) = told("/books/*[(!::lent)]::title", &f);
-    assert_eq!(rows, ["Persuasion", "Ivanhoe"]);
+    assert_eq!(rows, ["Resurrection", "Ivanhoe"]);
     assert_eq!(lines, [""; 0]);
     // in two it is the anchor, and answers none
     let (rows, lines) = told("/books/*[((!::lent))]::title", &f);
@@ -86,8 +86,8 @@ fn a_doubled_group_around_a_negation_is_told() {
     assert_eq!(
         rows,
         [
-            "%(title = \"Emma\"; where = \"out\")",
-            "%(title = \"Persuasion\"; where = \"out\")",
+            "%(title = \"Anna Karenina\"; where = \"out\")",
+            "%(title = \"Resurrection\"; where = \"out\")",
             "%(title = \"Ivanhoe\"; where = \"out\")",
         ]
     );
@@ -173,10 +173,10 @@ fn every_kind_that_is_never_an_id_is_counted() {
     // list. (The anchor stood on no node for it, and NOT_AN_ID
     // pointed at the cast.)
     for (query, answer) in [
-        ("((!\"5\"))::title", vec!["Persuasion"]),
-        ("((! %(id = \"5\")))::title", vec!["Persuasion"]),
-        ("((!@(\"2\"; 8)))::title", vec!["Emma", "Ivanhoe"]),
-        ("((!(\"5\" | number)))::title", vec!["Persuasion"]),
+        ("((!\"5\"))::title", vec!["Resurrection"]),
+        ("((! %(id = \"5\")))::title", vec!["Resurrection"]),
+        ("((!@(\"2\"; 8)))::title", vec!["Anna Karenina", "Ivanhoe"]),
+        ("((!(\"5\" | number)))::title", vec!["Resurrection"]),
         // one no node carries, and a negative one, are silent as the
         // integers they write are
         ("((!\"999\"))::title", vec![]),
@@ -188,7 +188,7 @@ fn every_kind_that_is_never_an_id_is_counted() {
     }
     // a list is read item by item: the ids stand, the other is told
     let (rows, lines) = told("((!@(2; true; 8)))::title", &f);
-    assert_eq!(rows, ["Emma", "Ivanhoe"]);
+    assert_eq!(rows, ["Anna Karenina", "Ivanhoe"]);
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(
         lines[0].contains("1 value it read is of a kind that is never an id (a boolean true)"),
@@ -201,10 +201,10 @@ fn an_id_no_node_carries_and_a_null_stay_quiet() {
     let (_dir, f) = shelf("quiet");
     for (query, answer) in [
         // an id, a list of them, a coordinate record, a node held
-        ("((!2))::title", vec!["Emma"]),
-        ("((!@(2; 8)))::title", vec!["Emma", "Ivanhoe"]),
-        ("((! %(id = 5)))::title", vec!["Persuasion"]),
-        ("/books/*[1] | .b | ((!$.b))::title", vec!["Emma"]),
+        ("((!2))::title", vec!["Anna Karenina"]),
+        ("((!@(2; 8)))::title", vec!["Anna Karenina", "Ivanhoe"]),
+        ("((! %(id = 5)))::title", vec!["Resurrection"]),
+        ("/books/*[1] | .b | ((!$.b))::title", vec!["Anna Karenina"]),
         // a stale coordinate, a negative one, a null, a record whose
         // `id` is null, an empty list: no node, and nothing to tell
         ("((!999))::title", vec![]),

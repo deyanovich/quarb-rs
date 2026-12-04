@@ -15,7 +15,7 @@ fn rec(fields: &[(&str, Value)]) -> Value {
 fn the_grid_has_a_header_a_row_per_record_and_typed_cells() {
     let rows = vec![
         rec(&[
-            ("title", Value::Str("Emma".into())),
+            ("title", Value::Str("Anna Karenina".into())),
             ("price", Value::Int(25)),
         ]),
         rec(&[
@@ -26,7 +26,7 @@ fn the_grid_has_a_header_a_row_per_record_and_typed_cells() {
     let html = table_html_plain(&rows, None);
     assert!(html.starts_with("<table class=\"quarb-table\">\n<thead>\n<tr><th>title</th><th class=\"num\">price</th></tr>"), "{html}");
     assert!(
-        html.contains("<tr><td>Emma</td><td class=\"num\">25</td></tr>"),
+        html.contains("<tr><td>Anna Karenina</td><td class=\"num\">25</td></tr>"),
         "{html}"
     );
     assert!(

@@ -17,8 +17,15 @@ fn fixture() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-stream-json-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let titles = ["Iliad", "Odyssey", "Aeneid", "Emma", "Persuasion", "Hamlet"];
-    let authors = ["Homer", "Virgil", "Austen", "Shakespeare", "Herodotus"];
+    let titles = [
+        "Iliad",
+        "Odyssey",
+        "Aeneid",
+        "Anna Karenina",
+        "Resurrection",
+        "Hamlet",
+    ];
+    let authors = ["Homer", "Virgil", "Tolstoy", "Shakespeare", "Herodotus"];
     let mut books = Vec::new();
     for i in 0..6000u32 {
         let mut b = format!(

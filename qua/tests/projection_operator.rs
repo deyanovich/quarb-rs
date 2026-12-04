@@ -8,7 +8,7 @@ fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
             {"name":"Iliad","pages":683},
-            {"name":"Emma","pages":474}]}"#,
+            {"name":"Anna Karenina","pages":474}]}"#,
     )
     .unwrap()
 }
@@ -66,7 +66,7 @@ fn the_shape_after_the_colon_reads_on_the_value() {
         run("/rows/*:#(:index; ::name)").unwrap(),
         [
             "#(@(index; name);\n  %(1; \"Iliad\"))",
-            "#(@(index; name);\n  %(2; \"Emma\"))"
+            "#(@(index; name);\n  %(2; \"Anna Karenina\"))"
         ]
     );
     // (a JSON array names its items by ordinal, from one: the
@@ -123,11 +123,11 @@ fn a_register_or_an_expression_supplies_the_structure() {
     );
     assert_eq!(
         one("= q(@(:index; ::name)) | .cols | /rows/*:$.cols @| #"),
-        "#(@(1; \"Iliad\");\n  @(2; \"Emma\"))"
+        "#(@(1; \"Iliad\");\n  @(2; \"Anna Karenina\"))"
     );
     assert_eq!(
         one("= q(%(::name; ::pages)) | .cols | /rows/*:$.cols @| #"),
-        "#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Emma\"; 474))"
+        "#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Anna Karenina\"; 474))"
     );
     // a null read later in a pipeline stays null (the survival is
     // the head's alone)
@@ -306,7 +306,7 @@ fn a_node_as_a_record_item_is_its_property_projections() {
     // several nodes: one record of lists, aligned by node
     assert_eq!(
         one("= %(^/rows/*)"),
-        "%(name = @(\"Iliad\"; \"Emma\"); pages = @(683; 474))"
+        "%(name = @(\"Iliad\"; \"Anna Karenina\"); pages = @(683; 474))"
     );
     // no node: no field
     assert_eq!(one("= %(^/none/*)"), "%()");
@@ -343,7 +343,7 @@ fn a_node_as_a_record_item_is_its_property_projections() {
 /// node, the value `%(/x)` gives over the same nodes.
 #[test]
 fn the_record_of_a_list_of_nodes_is_their_column_view() {
-    let columns = "%(name = @(\"Iliad\"; \"Emma\"); pages = @(683; 474))";
+    let columns = "%(name = @(\"Iliad\"; \"Anna Karenina\"); pages = @(683; 474))";
     assert_eq!(one("/rows/* @| (@@_) | %"), columns);
     assert_eq!(one("/rows/* @| (@@_) | %"), one("= %(^/rows/*)"));
     assert_eq!(one("/rows/* @| (@@_) | %"), one("/rows/* | % @| %"));

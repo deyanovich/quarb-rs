@@ -9,7 +9,7 @@ fn books() -> quarb_json::JsonAdapter {
         r#"{"row":[
             {"title":"The Iliad","year":-750,"shelf":"A1","genre":"epic"},
             {"title":"Hamlet","year":1603,"shelf":"B2","genre":"tragedy"},
-            {"title":"Emma","year":1815,"shelf":"B2","genre":"novel"},
+            {"title":"Anna Karenina","year":1877,"shelf":"B2","genre":"novel"},
             {"title":"The Adventures of Tom Sawyer","year":1876,"shelf":"C3","genre":"novel"},
             {"title":"Adventures of Huckleberry Finn","year":1884,"shelf":"C3","genre":"novel"}]}"#,
     )
@@ -47,28 +47,22 @@ fn a_data_aware_macro_fills_an_expansion_from_the_data() {
              /row/* | &later-than-median!(::year) | ::title";
     assert_eq!(
         quarb::expand_with(q, &Defs::default(), &doc, &run).unwrap(),
-        "/row/* @| [::year > 1815] | ::title"
+        "/row/* @| [::year > 1876] | ::title"
     );
     assert_eq!(
         values(q, &doc, &run),
-        [
-            "The Adventures of Tom Sawyer",
-            "Adventures of Huckleberry Finn"
-        ]
+        ["Anna Karenina", "Adventures of Huckleberry Finn"]
     );
     // the same macro mid-walk refines the step before it
     let q = "macro &later-than-median!($col): q([$col > ${/data/row/* | $col @| median}]); \
              /row/*&later-than-median!(::year)::title";
     assert_eq!(
         quarb::expand_with(q, &Defs::default(), &doc, &run).unwrap(),
-        "/row/*[::year > 1815]::title"
+        "/row/*[::year > 1876]::title"
     );
     assert_eq!(
         values(q, &doc, &run),
-        [
-            "The Adventures of Tom Sawyer",
-            "Adventures of Huckleberry Finn"
-        ]
+        ["Anna Karenina", "Adventures of Huckleberry Finn"]
     );
 }
 
@@ -134,7 +128,7 @@ fn a_fresh_name_hides_from_the_named_view_and_the_positions() {
         &run,
     );
     assert!(
-        rows[0].starts_with("%(title = \"Emma\"; share = 0."),
+        rows[0].starts_with("%(title = \"Anna Karenina\"; share = 0."),
         "{}",
         rows[0]
     );

@@ -9,10 +9,10 @@ use quarb_model::{ModelAdapter, parse_model};
 const DATA: &str = r#"{"books": [
       {"title": "Tom Sawyer",       "author": "twain"},
       {"title": "Huckleberry Finn", "author": "twain"},
-      {"title": "Emma",             "author": "austen"}],
+      {"title": "Anna Karenina",             "author": "tolstoy"}],
     "authors": {
       "twain":  {"name": "Mark Twain"},
-      "austen": {"name": "Jane Austen"}}}"#;
+      "tolstoy": {"name": "Leo Tolstoy"}}}"#;
 
 fn shelf(statements: &str) -> ModelAdapter<JsonAdapter> {
     let base = JsonAdapter::parse(DATA).unwrap();
@@ -43,7 +43,7 @@ fn the_bare_target_names_a_root_level_container_of_the_source() {
     // The path form says the same thing.
     let b = shelf("ref /books/*::author --> /authors/*;");
     b.check().unwrap();
-    assert_eq!(values(&b, "/books/3::author-->::name"), ["Jane Austen"]);
+    assert_eq!(values(&b, "/books/3::author-->::name"), ["Leo Tolstoy"]);
 }
 
 /// A derived container named as a child the root holds already is
@@ -93,7 +93,7 @@ fn any_property_is_searched_where_a_ref_is_declared_into_the_container() {
     assert!(
         values(
             &a,
-            "/authors/twain<--(/books/*[::title = \"Emma\"]::*)::title"
+            "/authors/twain<--(/books/*[::title = \"Anna Karenina\"]::*)::title"
         )
         .is_empty()
     );

@@ -186,7 +186,7 @@ impl MountAdapter {
     /// Panics past [`MAX_MOUNTS`]; a host that takes its mounts from
     /// the command line uses [`MountAdapter::try_new`].
     pub fn new(mounts: Vec<Mount>) -> Self {
-        Self::try_new(mounts).expect("at most 254 mounts (mount index rides the id's high byte)")
+        Self::try_new(mounts).expect("at most 254 mounts (the mount index is the id's high byte)")
     }
 
     /// The adapter over `mounts`, or a refusal when there are more

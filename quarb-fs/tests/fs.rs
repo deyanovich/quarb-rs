@@ -374,10 +374,10 @@ fn a_directory_link_is_transparent_to_a_child_step() {
 ///      ├ .hidden.txt
 ///      ├ README.md
 ///      ├ draft.txt
-///      ├ emma.txt
-///      ├ pride.txt
+///      ├ karenina.txt
+///      ├ war.txt
 ///      ├ empty
-///      ├ letters ├ cassandra.txt
+///      ├ letters ├ kitty.txt
 ///      │         └ notes.md
 ///      └ scripts └ run.sh
 /// ```
@@ -388,11 +388,11 @@ fn shelf() -> TempDir {
     fs::write(p.join(".hidden.txt"), "").unwrap();
     fs::write(p.join("README.md"), "").unwrap();
     fs::write(p.join("draft.txt"), "").unwrap();
-    fs::write(p.join("emma.txt"), "").unwrap();
-    fs::write(p.join("pride.txt"), "").unwrap();
+    fs::write(p.join("karenina.txt"), "").unwrap();
+    fs::write(p.join("war.txt"), "").unwrap();
     fs::create_dir(p.join("empty")).unwrap();
     fs::create_dir(p.join("letters")).unwrap();
-    fs::write(p.join("letters/cassandra.txt"), "").unwrap();
+    fs::write(p.join("letters/kitty.txt"), "").unwrap();
     fs::write(p.join("letters/notes.md"), "").unwrap();
     fs::create_dir(p.join("scripts")).unwrap();
     fs::write(p.join("scripts/run.sh"), "").unwrap();
@@ -428,27 +428,27 @@ fn an_include_pattern_names_the_files_listed() {
     let dir = shelf();
     let plain = FsOptions::default();
     // anchored at the mount's root: the root's files alone
-    assert_eq!(listed(&dir, plain, "*.txt"), ["emma.txt", "pride.txt"]);
+    assert_eq!(listed(&dir, plain, "*.txt"), ["karenina.txt", "war.txt"]);
     // one folder's files, the folder listed with them
     assert_eq!(
         listed(&dir, plain, "letters/*.txt"),
-        ["letters", "letters/cassandra.txt"]
+        ["letters", "letters/kitty.txt"]
     );
     // every folder's
     assert_eq!(
         listed(&dir, plain, "**/*.txt"),
-        ["emma.txt", "letters", "letters/cassandra.txt", "pride.txt"]
+        ["karenina.txt", "letters", "letters/kitty.txt", "war.txt"]
     );
     // a folder named lists what is beneath it
     assert_eq!(
         listed(&dir, plain, "letters"),
-        ["letters", "letters/cassandra.txt", "letters/notes.md"]
+        ["letters", "letters/kitty.txt", "letters/notes.md"]
     );
     // the one-character wildcard and a class
-    assert_eq!(listed(&dir, plain, "?ride.txt"), ["pride.txt"]);
-    assert_eq!(listed(&dir, plain, "[a-m]*.txt"), ["emma.txt"]);
+    assert_eq!(listed(&dir, plain, "?ar.txt"), ["war.txt"]);
+    assert_eq!(listed(&dir, plain, "[a-m]*.txt"), ["karenina.txt"]);
     // a leading slash is the anchor written out
-    assert_eq!(listed(&dir, plain, "/*.txt"), ["emma.txt", "pride.txt"]);
+    assert_eq!(listed(&dir, plain, "/*.txt"), ["karenina.txt", "war.txt"]);
     // a folder left with nothing is dropped from the list, `empty`
     // and `scripts` under every pattern above; without a pattern
     // both are listed
@@ -463,7 +463,7 @@ fn an_include_pattern_adds_nothing_to_the_walk() {
     // the pattern names them
     assert_eq!(
         listed(&dir, FsOptions::default(), "*.txt"),
-        ["emma.txt", "pride.txt"]
+        ["karenina.txt", "war.txt"]
     );
     // and come in where the walk lets them in
     let all = FsOptions {
@@ -472,7 +472,7 @@ fn an_include_pattern_adds_nothing_to_the_walk() {
     };
     assert_eq!(
         listed(&dir, all, "*.txt"),
-        [".hidden.txt", "draft.txt", "emma.txt", "pride.txt"]
+        [".hidden.txt", "draft.txt", "karenina.txt", "war.txt"]
     );
 }
 
@@ -519,7 +519,7 @@ fn a_listing_under_a_folder_keeps_the_mount_s_anchor() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect()
     };
-    assert_eq!(under("letters/*.txt"), ["cassandra.txt"]);
+    assert_eq!(under("letters/*.txt"), ["kitty.txt"]);
     assert_eq!(under("**/*.md"), ["notes.md"]);
     // the root's files are not this folder's
     assert!(under("*.txt").is_empty());

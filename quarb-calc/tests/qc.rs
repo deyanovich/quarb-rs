@@ -48,7 +48,7 @@ fn the_head_is_accepted_and_not_required() {
         (true, "@(1; 2; 3)\n".to_string())
     );
     assert_eq!(
-        qc(&["#(@(title; year); %(\"Hamlet\"; 1603); %(\"Emma\"; \"1815\")) | type"]),
+        qc(&["#(@(title; year); %(\"Hamlet\"; 1603); %(\"Anna Karenina\"; \"1877\")) | type"]),
         (true, "@(\"text\"; \"int\")\n".to_string())
     );
 }

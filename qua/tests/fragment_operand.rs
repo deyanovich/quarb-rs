@@ -16,13 +16,13 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::write(
         dir.join("books.json"),
         r#"{"books": [{"title": "The Iliad", "info": {"price": 12}},
-                      {"title": "Emma", "info": {"price": 9}}]}"#,
+                      {"title": "Anna Karenina", "info": {"price": 9}}]}"#,
     )
     .unwrap();
     std::fs::write(
         dir.join("cards.html"),
         "<html><body>\
-         <div class=\"card\"><h3>Emma</h3><span class=\"price\">9</span>\
+         <div class=\"card\"><h3>Anna Karenina</h3><span class=\"price\">9</span>\
          <span class=\"old\">12</span></div>\
          <div class=\"card\"><h3>Iliad</h3><span class=\"price\">12</span></div>\
          <div class=\"ad\"><span class=\"price\">1</span></div>\
@@ -63,7 +63,7 @@ fn a_path_fragment_goes_on_as_a_path() {
     // a projection after it is the path's
     assert_eq!(
         books("def &inf: /info; /books/* | %(::title; p = &inf::price)"),
-        "%(title = \"The Iliad\"; p = 12) %(title = \"Emma\"; p = 9)"
+        "%(title = \"The Iliad\"; p = 12) %(title = \"Anna Karenina\"; p = 9)"
     );
     // what `--expand` prints answers the same
     let (expanded, _, _) = qua(
@@ -77,7 +77,7 @@ fn a_path_fragment_goes_on_as_a_path() {
     assert_eq!(expanded, "/books/* | %(::title; p = /info::price)");
     assert_eq!(
         books(&expanded),
-        "%(title = \"The Iliad\"; p = 12) %(title = \"Emma\"; p = 9)"
+        "%(title = \"The Iliad\"; p = 12) %(title = \"Anna Karenina\"; p = 9)"
     );
     // in a step's predicate, where it answered nothing
     assert_eq!(
@@ -112,7 +112,7 @@ fn a_path_fragment_goes_on_as_a_path() {
     // query
     assert_eq!(
         books("def &inf: /info; /books/*[&inf]::title"),
-        "The Iliad Emma"
+        "The Iliad Anna Karenina"
     );
     assert_eq!(
         books("def &inf: /info::price; /books/* | %(p = &inf)"),
@@ -136,11 +136,11 @@ fn an_operands_path_takes_a_predicate_fragment() {
             "def &cls($c): [:::classes = $c]; \
              //div&cls(\"card\") | %(t = /h3::; price = /span&cls(\"price\")::)"
         ),
-        "%(t = \"Emma\"; price = \"9\") %(t = \"Iliad\"; price = \"12\")"
+        "%(t = \"Anna Karenina\"; price = \"9\") %(t = \"Iliad\"; price = \"12\")"
     );
     assert_eq!(
         cards("def &cls($c): [:::classes = $c]; //div&cls(\"card\")[/span&cls(\"old\")] | /h3::"),
-        "Emma"
+        "Anna Karenina"
     );
 }
 

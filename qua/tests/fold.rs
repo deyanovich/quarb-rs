@@ -12,7 +12,7 @@ fn doc() -> quarb_json::JsonAdapter {
         r#"{"books":[
             {"title":"Iliad","genre":"epic","year":-750,"tags":["war","gods"]},
             {"title":"Odyssey","genre":"epic","year":-725,"tags":["sea"]},
-            {"title":"Emma","genre":"novel","year":1815,"tags":["love","wit","money"]},
+            {"title":"Anna Karenina","genre":"novel","year":1877,"tags":["love","wit","money"]},
             {"title":"Hamlet","genre":"tragedy","tags":[]}]}"#,
     )
     .unwrap()
@@ -58,7 +58,7 @@ fn a_fold_by_a_named_regula_runs_the_aggregator_per_group() {
     // order and selection commands keep threads, per group
     assert_eq!(
         rows("/books/* | .g(::genre) @|{.g} sort_by(::year; -d) @|{.g} first(1) | ::title"),
-        vec!["Odyssey", "Emma", "Hamlet"]
+        vec!["Odyssey", "Anna Karenina", "Hamlet"]
     );
     // the global fold is unchanged
     assert_eq!(rows("/books/* | .g(::genre) @| count"), vec!["4"]);
@@ -71,7 +71,7 @@ fn a_fold_by_a_mark_stands_on_the_node() {
         vec![
             "%(title = \"Iliad\"; tags = 2)",
             "%(title = \"Odyssey\"; tags = 1)",
-            "%(title = \"Emma\"; tags = 3)"
+            "%(title = \"Anna Karenina\"; tags = 3)"
         ]
     );
 }
@@ -92,7 +92,7 @@ fn a_fold_by_position_and_the_null_group() {
         vec![
             "%(d = -750; n = 1)",
             "%(d = -725; n = 1)",
-            "%(d = 1815; n = 1)",
+            "%(d = 1877; n = 1)",
             "%(d = null; n = 1)"
         ]
     );
@@ -184,7 +184,11 @@ fn a_fold_by_several_regulae_partitions_by_the_tuple() {
     // the members as one list per tuple; no space needed after `;`
     assert_eq!(
         rows("/books/* | .g(::genre) | .old(::year < 1800) @|{.g;.old} (@@_::title)"),
-        ["@(\"Iliad\"; \"Odyssey\")", "@(\"Emma\")", "@(\"Hamlet\")"]
+        [
+            "@(\"Iliad\"; \"Odyssey\")",
+            "@(\"Anna Karenina\")",
+            "@(\"Hamlet\")"
+        ]
     );
     // a mark among the references: the answer stands on its node
     assert_eq!(

@@ -17,7 +17,7 @@ fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
             {"name":"Iliad","pages":683},
-            {"name":"Emma","pages":474},
+            {"name":"Anna Karenina","pages":474},
             {"name":"Hamlet","pages":342},
             {"name":"Odyssey","pages":541}]}"#,
     )
@@ -43,15 +43,15 @@ fn a_list_of_ordinals_at_a_step_answers_in_the_order_written() {
     assert_eq!(names("/rows/*[3; 1] | ::name"), ["Hamlet", "Iliad"]);
     assert_eq!(
         names("/rows/*[1; 2..3; -1] | ::name"),
-        ["Iliad", "Emma", "Hamlet", "Odyssey"]
+        ["Iliad", "Anna Karenina", "Hamlet", "Odyssey"]
     );
     // a node named twice arrives twice at one node, and the step's
     // own merge makes the two arrivals one thread (the same day:
     // "at a step the two arrivals merge by the step's own rule")
-    assert_eq!(names("/rows/*[2; 2] | ::name"), ["Emma"]);
+    assert_eq!(names("/rows/*[2; 2] | ::name"), ["Anna Karenina"]);
     assert_eq!(names("/rows/*[2; 2] @| count"), ["1"]);
     // an ordinal that names nothing answers nothing
-    assert_eq!(names("/rows/*[9; 2] | ::name"), ["Emma"]);
+    assert_eq!(names("/rows/*[9; 2] | ::name"), ["Anna Karenina"]);
     // a list after the step's filtering, as `[n]` is
     assert_eq!(
         names("/rows/*[::pages > 400][1; -1] | ::name"),
@@ -71,12 +71,12 @@ fn a_list_of_ordinals_at_a_step_answers_in_the_order_written() {
 fn brackets_that_look_at_no_node_are_positional_at_run_time() {
     assert_eq!(names("/rows/*[@(1; 3)] | ::name"), ["Iliad", "Hamlet"]);
     assert_eq!(names("/rows/*[@(3; 1)] | ::name"), ["Hamlet", "Iliad"]);
-    assert_eq!(names("/rows/*[1 + 1] | ::name"), ["Emma"]);
+    assert_eq!(names("/rows/*[1 + 1] | ::name"), ["Anna Karenina"]);
     assert_eq!(
         names("= @(1; 3) | .pos | /rows/*[$.pos] | ::name"),
         ["Iliad", "Hamlet"]
     );
-    assert_eq!(names("= 2 | .n | /rows/*[$.n] | ::name"), ["Emma"]);
+    assert_eq!(names("= 2 | .n | /rows/*[$.n] | ::name"), ["Anna Karenina"]);
     // an expression that reads the node stays a condition
     assert_eq!(names("/rows/*[::pages] | ::name").len(), 4);
 }
@@ -138,18 +138,18 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
         names(&format!("{t} | $_[@(1; 1)]")),
         ["#(@(name; pages);\n  %(\"Iliad\"; 683);\n  %(\"Iliad\"; 683))"]
     );
-    assert_eq!(names(&format!("{t} | $_[2; 1]")), ["Emma"]);
+    assert_eq!(names(&format!("{t} | $_[2; 1]")), ["Anna Karenina"]);
     assert_eq!(names(&format!("{t} | $_[@(1; 3); 2]")), ["@(683; 342)"]);
     assert_eq!(names(&format!("{t} | $_[@(3; 1); 2]")), ["@(342; 683)"]);
     assert_eq!(
         names(&format!("{t} | $_[2; @(1; 2)]")),
-        ["%(name = \"Emma\"; pages = 474)"]
+        ["%(name = \"Anna Karenina\"; pages = 474)"]
     );
     // its columns in the order written; a column named twice is
     // refused: a table has one column of a name, a record one field
     assert_eq!(
         names(&format!("{t} | $_[2; @(2; 1)]")),
-        ["%(pages = 474; name = \"Emma\")"]
+        ["%(pages = 474; name = \"Anna Karenina\")"]
     );
     let e = run(&format!("{t} | $_[2; @(2; 2)]"))
         .unwrap_err()
@@ -160,7 +160,7 @@ fn the_same_brackets_on_the_pipes_and_on_values() {
     );
     assert_eq!(
         names(&format!("{t} | $_[..2; 2..1]")),
-        ["#(@(pages; name);\n  %(683; \"Iliad\");\n  %(474; \"Emma\"))"]
+        ["#(@(pages; name);\n  %(683; \"Iliad\");\n  %(474; \"Anna Karenina\"))"]
     );
     assert_eq!(
         names(&format!("{t} | $_[..2; @(2)]")),

@@ -54,7 +54,7 @@ impl DaemonExecutor {
             flags.push("--model".to_string());
             flags.push(f.display().to_string());
         }
-        // (The shell gate travels as the `sh=shell:` mount among the
+        // (The shell gate is passed as the `sh=shell:` mount among the
         // raw inputs.)
         if hidden {
             flags.push("--hidden".to_string());

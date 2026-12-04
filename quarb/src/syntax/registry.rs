@@ -546,6 +546,9 @@ pub const SPECS: &[FnSpec] = &[
     whole(scalar("exchange")),
     scalar("scale"),
     scalar("dfmt"),
+    numeric(scalar("nfmt"), Takes::NumberOrQuantity),
+    // a file's content is its topic whole: a list is no content
+    whole(scalar("file")),
     scalar("unit"),
     scalar("magnitude"),
     whole(scalar("dimension")),

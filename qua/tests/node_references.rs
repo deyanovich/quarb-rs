@@ -18,14 +18,14 @@ fn dir(tag: &str) -> PathBuf {
         dir.join("shelf.csv"),
         "title,author,pages\n\
          Iliad,Homer,704\n\
-         Emma,Austen,474\n\
+         Anna Karenina,Tolstoy,474\n\
          Histories,Herodotus,716\n\
          Odyssey,Homer,541\n",
     )
     .unwrap();
     std::fs::write(
         dir.join("refs.xml"),
-        "<shelf><book>Iliad</book><book>Emma</book><note>n</note></shelf>",
+        "<shelf><book>Iliad</book><book>Anna Karenina</book><note>n</note></shelf>",
     )
     .unwrap();
     let twelve: Vec<String> = (1..=12).map(|n| format!(r#"{{"n": {n}}}"#)).collect();
@@ -36,7 +36,7 @@ fn dir(tag: &str) -> PathBuf {
     .unwrap();
     std::fs::write(
         dir.join("books.json"),
-        r#"{"books": [{"title": "Iliad"}, {"title": "Emma"}, {"title": "Histories"}]}"#,
+        r#"{"books": [{"title": "Iliad"}, {"title": "Anna Karenina"}, {"title": "Histories"}]}"#,
     )
     .unwrap();
     dir
@@ -204,12 +204,12 @@ fn nodes_and_references_order_in_document_order() {
         (
             "/row | %(r = $$_; ::title) @| reverse @| sort_by(:r) | :title",
             "shelf.csv",
-            "Iliad Emma Histories Odyssey",
+            "Iliad Anna Karenina Histories Odyssey",
         ),
         (
             "/shelf/* @| reverse @| sort | ::",
             "refs.xml",
-            "Iliad Emma n",
+            "Iliad Anna Karenina n",
         ),
     ] {
         assert_eq!(quiet(&d, query, source), answer, "{query}");

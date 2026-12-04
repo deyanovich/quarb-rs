@@ -46,6 +46,8 @@ enum Decode {
     Int,
     Float,
     Text,
+    /// A blob or a binary string: bytes as they are (spec: Bytes).
+    Bytes,
 }
 
 /// The decode kind for an `information_schema` `data_type`; `None`
@@ -55,6 +57,11 @@ fn native_decode(data_type: &str) -> Option<Decode> {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => Some(Decode::Int),
         "float" | "double" => Some(Decode::Float),
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" => Some(Decode::Text),
+        // (cast to CHAR a blob arrived as whatever text its bytes
+        // made, or as nothing)
+        "tinyblob" | "blob" | "mediumblob" | "longblob" | "binary" | "varbinary" => {
+            Some(Decode::Bytes)
+        }
         _ => None,
     }
 }
@@ -76,6 +83,11 @@ fn cell(row: &MySqlRow, i: usize, decode: Decode) -> Value {
             .ok()
             .flatten()
             .map_or(Value::Null, Value::Str),
+        Decode::Bytes => row
+            .try_get::<Option<Vec<u8>>, _>(i)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, Value::bin),
     }
 }
 
@@ -116,6 +128,16 @@ fn raw_cell(row: &MySqlRow, i: usize) -> Result<Value, sqlx::Error> {
             && let Ok(n) = text.parse::<i64>()
         {
             return Ok(Value::Int(n));
+        }
+    }
+    // a blob or a binary string of a pushed statement: bytes
+    {
+        use sqlx::{Column as _, TypeInfo as _};
+        let name = row.column(i).type_info().name();
+        if name.ends_with("BLOB") || name == "BINARY" || name == "VARBINARY" {
+            return Ok(row
+                .try_get::<Option<Vec<u8>>, _>(i)?
+                .map_or(Value::Null, Value::bin));
         }
     }
     Ok(row
@@ -236,22 +258,29 @@ impl MysqlAdapter {
 async fn introspect(
     conn: &mut MySqlConnection,
 ) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>), sqlx::Error> {
+    // Every name of the catalog is cast to CHAR. MySQL 8 hands the
+    // names of `information_schema` over as binary strings, and the
+    // driver decodes no text from one: against MySQL 8.4 the adapter
+    // stopped here, at the first row of the first query, with a
+    // panic for a message. (It was written against MariaDB, whose
+    // catalog answers text.)
     let names: Vec<String> = sqlx::query(
-        "SELECT table_name FROM information_schema.tables \
+        "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
          WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE' \
          ORDER BY table_name",
     )
     .fetch_all(&mut *conn)
     .await?
     .iter()
-    .map(|r| r.get::<String, _>(0))
-    .collect();
+    .map(|r| r.try_get::<String, _>(0))
+    .collect::<Result<_, _>>()?;
 
     let mut specs = Vec::new();
     let mut all_decodes = Vec::new();
     for name in names {
         let cols = sqlx::query(
-            "SELECT column_name, data_type, column_type FROM information_schema.columns \
+            "SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR), \
+                    CAST(column_type AS CHAR) FROM information_schema.columns \
              WHERE table_schema = DATABASE() AND table_name = ? \
              ORDER BY ordinal_position",
         )
@@ -278,7 +307,7 @@ async fn introspect(
             .collect();
         // The primary key (single-column keys name the rows).
         let pk_rows = sqlx::query(
-            "SELECT column_name FROM information_schema.key_column_usage \
+            "SELECT CAST(column_name AS CHAR) FROM information_schema.key_column_usage \
              WHERE table_schema = DATABASE() AND table_name = ? \
                AND constraint_name = 'PRIMARY' \
              ORDER BY ordinal_position",
@@ -298,7 +327,8 @@ async fn introspect(
         // no reference (`quarb_relational::one_column_keys`, said
         // here in the query: the key's rows counted by its name).
         let fk_rows = sqlx::query(
-            "SELECT k.column_name, k.referenced_table_name, k.referenced_column_name \
+            "SELECT CAST(k.column_name AS CHAR), CAST(k.referenced_table_name AS CHAR), \
+                    CAST(k.referenced_column_name AS CHAR) \
              FROM information_schema.key_column_usage k \
              WHERE k.table_schema = DATABASE() AND k.table_name = ? \
                AND k.referenced_table_name IS NOT NULL \
@@ -348,7 +378,8 @@ async fn fetch_rows(
         .iter()
         .zip(decodes)
         .map(|(c, d)| match d {
-            Decode::Int | Decode::Float => quarb_relational::quote_backtick(c),
+            // (a blob is selected as it is: its bytes)
+            Decode::Int | Decode::Float | Decode::Bytes => quarb_relational::quote_backtick(c),
             // Text covers both native character columns and every
             // cast column; casting a native text column is a no-op.
             Decode::Text => {
@@ -412,7 +443,8 @@ async fn column_catalog_on(
     let mut catalog = Vec::new();
     for table in tables {
         let cols = sqlx::query(
-            "SELECT column_name, data_type FROM information_schema.columns \
+            "SELECT CAST(column_name AS CHAR), CAST(data_type AS CHAR) \
+                 FROM information_schema.columns \
                  WHERE table_schema = DATABASE() AND table_name = ? \
                  ORDER BY ordinal_position",
         )
@@ -436,8 +468,16 @@ async fn column_catalog_on(
             let json = data_type.eq_ignore_ascii_case("json");
             // text compares exactly: the plan writes a text
             // comparison over the bytes of both sides itself,
-            // whatever the column's collation
-            catalog.push((name, numeric, json, true));
+            // whatever the column's collation. A blob or a binary
+            // string holds bytes, which to the engine have no text
+            // (spec: Bytes), where MySQL matches a text literal
+            // against them: no text comparison of such a column is
+            // the scan's.
+            let bytes = matches!(
+                data_type.to_ascii_lowercase().as_str(),
+                "tinyblob" | "blob" | "mediumblob" | "longblob" | "binary" | "varbinary"
+            );
+            catalog.push((name, numeric, json, !bytes));
         }
     }
     Ok(catalog)

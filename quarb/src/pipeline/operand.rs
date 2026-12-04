@@ -1902,6 +1902,20 @@ fn eval_operand_in<H: Host>(
         }
         Operand::Interp(segs) => {
             let mut out = String::new();
+            // A value is spelled into the text as it prints, but for
+            // a bytes value, which has no text (spec: Bytes): the
+            // interpolation then answers null under NOT_TEXT. Its
+            // placeholder is what a tool prints of a value, never
+            // part of a text a query holds.
+            let no_text = std::cell::Cell::new(false);
+            let spell = |out: &mut String, v: &Value| {
+                if matches!(v, Value::Bytes(_)) {
+                    crate::value::ambient::record_no_text("'${…}'", "", false, v);
+                    no_text.set(true);
+                } else {
+                    out.push_str(&v.to_string());
+                }
+            };
             for seg in segs {
                 match seg {
                     InterpSeg::Text(t) => out.push_str(t),
@@ -1919,7 +1933,7 @@ fn eval_operand_in<H: Host>(
                             return vec![Value::Null];
                         }
                         let v = vs.into_iter().next().unwrap_or(Value::Null);
-                        out.push_str(&v.to_string());
+                        spell(&mut out, &v);
                     }
                     // Ruling #34: the strict expansion refuses instead of
                     // splicing nothing (the ruling-#24 refusal cell,
@@ -1935,7 +1949,7 @@ fn eval_operand_in<H: Host>(
                                 ),
                             });
                         } else {
-                            out.push_str(&v.to_string());
+                            spell(&mut out, &v);
                         }
                     }
                     // Ruling #34: `:-` is `default(expr, fallback)`,
@@ -1951,9 +1965,12 @@ fn eval_operand_in<H: Host>(
                         } else {
                             v
                         };
-                        out.push_str(&v.to_string());
+                        spell(&mut out, &v);
                     }
                 }
+            }
+            if no_text.get() {
+                return vec![Value::Null];
             }
             vec![Value::Str(out)]
         }

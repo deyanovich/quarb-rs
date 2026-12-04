@@ -771,7 +771,6 @@ fn verbatim_lang(el: ElementRef) -> Option<String> {
 /// `quarb-text`'s.
 fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
     let mut lemma = None;
-    let mut headers: Option<Vec<String>> = None;
     let mut rows: Vec<Vec<Cell>> = Vec::new();
     // The notes met in a cell (a callout, an inline body: a cell's
     // links and ids are not read), by the cell's row among the rows
@@ -808,12 +807,35 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
         }
     }
 
+    // A cell's spans, clamped as the HTML standard clamps them.
+    let span = |cell: ElementRef, name: &str, max: u32| -> u16 {
+        cell.value()
+            .attr(name)
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(1, |n| n.clamp(1, max) as u16)
+    };
+    // The header rows, laid out by their spans as the table lays its
+    // rows out: the last of them names the columns (a two-row header
+    // whose first row spans, `Traffic` over `2022` and `2023`, names
+    // them by the second). `covered[j]` is the rows a span from a
+    // row above still fills in column `j`, with its text.
+    let mut header_grid: Vec<Vec<String>> = Vec::new();
+    let mut covered: Vec<(u16, String)> = Vec::new();
+    fn take_covered(line: &mut Vec<String>, covered: &mut [(u16, String)]) {
+        while line.len() < covered.len() && covered[line.len()].0 > 0 {
+            let j = line.len();
+            covered[j].0 -= 1;
+            line.push(covered[j].1.clone());
+        }
+    }
+
     let mut first = true;
     for (tr, in_head) in table_rows {
-        // (is_th, text) per cell, in order, and each cell's notes,
-        // their places moved to the text as folded.
+        // (is_th, text, colspan, rowspan) per cell, in order, and
+        // each cell's notes, their places moved to the text as
+        // folded.
         let mut noted: Vec<Vec<Note>> = Vec::new();
-        let cells: Vec<(bool, String)> = tr
+        let cells: Vec<(bool, String, u16, u16)> = tr
             .children()
             .filter_map(ElementRef::wrap)
             .filter_map(|cell| {
@@ -823,9 +845,14 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
                     _ => return None,
                 };
                 let mut notes = Vec::new();
-                let read = text_and_notes_raw(cell, &mut notes);
+                let read = cell_text_and_notes(cell, &mut notes);
                 noted.push(cell_notes(notes, &read));
-                Some((th, quarb_text::normalize_ws(&read)))
+                Some((
+                    th,
+                    quarb_text::normalize_ws(&read),
+                    span(cell, "colspan", 1000),
+                    span(cell, "rowspan", 65534),
+                ))
             })
             .collect();
         if cells.is_empty() {
@@ -841,7 +868,7 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
                 met.push((row, place, notes));
             }
         };
-        let all_th = cells.iter().all(|(th, _)| *th);
+        let all_th = cells.iter().all(|(th, ..)| *th);
         // A leading lone th is the table's title.
         if first && all_th && cells.len() == 1 {
             let notes = noted.pop().unwrap_or_default();
@@ -849,29 +876,52 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
                 lemma = Some(cells[0].1.clone());
                 file(&mut met, 0, 0, notes);
             } else {
-                rows.push(vec![Cell {
-                    label: None,
-                    text: cells[0].1.clone(),
-                }]);
+                rows.push(vec![Cell::new(None, cells[0].1.clone())]);
                 file(&mut met, rows.len(), 1, notes);
             }
             first = false;
             continue;
         }
         first = false;
-        // A th row of two or more cells before any data row is the
-        // header row.
-        if (all_th && cells.len() > 1 || in_head) && headers.is_none() && rows.is_empty() {
-            headers = Some(cells.into_iter().map(|(_, t)| t).collect());
+        // The th rows of two or more cells, and the rows of a thead,
+        // before any data row are the header rows.
+        if (all_th && cells.len() > 1 || in_head) && rows.is_empty() {
+            let mut line: Vec<String> = Vec::new();
+            for (_, text, across, down) in &cells {
+                take_covered(&mut line, &mut covered);
+                for _ in 0..*across {
+                    let j = line.len();
+                    line.push(text.clone());
+                    if covered.len() <= j {
+                        covered.resize(j + 1, (0, String::new()));
+                    }
+                    covered[j] = (down - 1, text.clone());
+                }
+            }
+            take_covered(&mut line, &mut covered);
+            header_grid.push(line);
             for notes in noted {
                 file(&mut met, 0, 0, notes);
             }
             continue;
         }
-        // A row-label row: th first, td values follow — the label
-        // becomes the first value's lemma (a lone label with no
-        // value stands as bare text).
-        if cells.len() > 1 && cells[0].0 && cells[1..].iter().all(|(th, _)| !th) {
+        // A row-label row of a table with no header row: th first, td
+        // values follow, and each value is named by the label (an
+        // infobox's `Date: 2 November 1932`). Every cell of the row
+        // carries the label, an empty one too, which keeps its place
+        // among the label's values. A label whose cells are all
+        // empty stands as bare text, a head cell. In a table that has a header
+        // row the th is a cell of its own, the row's header, under
+        // the first column: it was taken for the label there too,
+        // and the cells after it for the columns one to their left.
+        // (An empty header cell is no label: its row is handed over
+        // as it is written, a plain row.)
+        if header_grid.is_empty()
+            && cells.len() > 1
+            && cells[0].0
+            && !cells[0].1.is_empty()
+            && cells[1..].iter().all(|(th, ..)| !th)
+        {
             let label = &cells[0].1;
             let mut out = Vec::new();
             let mut noted = noted.into_iter();
@@ -879,24 +929,27 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
             // stands as its text, the table's where it is its lemma)
             let of_the_label = noted.next().unwrap_or_default();
             let mut label_is_text = false;
-            for (i, (_, t)) in cells[1..].iter().enumerate() {
-                if i == 0 && !label.is_empty() && !t.is_empty() {
-                    out.push(Cell {
-                        label: Some(label.clone()),
-                        text: t.clone(),
-                    });
-                } else if i == 0 && !label.is_empty() {
-                    label_is_text = true;
-                    out.push(Cell {
-                        label: None,
-                        text: label.clone(),
-                    });
-                } else {
-                    out.push(Cell {
-                        label: None,
-                        text: t.clone(),
-                    });
-                }
+            // A label whose cells are all empty: the label, a head
+            // cell, and its cells after it, as the row is written.
+            // (The label stood in the first cell's place, and a
+            // table of such rows lost a column.) Whatever marks its
+            // empty cells hold are the label's cell's.
+            let alone = !label.is_empty() && cells[1..].iter().all(|(_, t, ..)| t.is_empty());
+            if alone {
+                label_is_text = true;
+                out.push(Cell {
+                    head: true,
+                    ..Cell::new(None, label.clone())
+                });
+            }
+            for (_, t, across, down) in cells[1..].iter() {
+                out.push(Cell {
+                    label: (!alone).then(|| label.clone()),
+                    text: t.clone(),
+                    colspan: *across,
+                    rowspan: *down,
+                    head: false,
+                });
             }
             rows.push(out);
             if label_is_text {
@@ -905,16 +958,19 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
                 file(&mut met, 0, 0, of_the_label);
             }
             for (i, notes) in noted.enumerate() {
-                file(&mut met, rows.len(), i + 1, notes);
+                file(&mut met, rows.len(), if alone { 1 } else { i + 1 }, notes);
             }
             continue;
         }
         rows.push(
             cells
                 .into_iter()
-                .map(|(_, t)| Cell {
+                .map(|(th, t, across, down)| Cell {
                     label: None,
                     text: t,
+                    colspan: across,
+                    rowspan: down,
+                    head: th,
                 })
                 .collect(),
         );
@@ -922,6 +978,7 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
             file(&mut met, rows.len(), i + 1, notes);
         }
     }
+    let headers = header_grid.pop();
 
     // the table's own first, then each cell's in reading order
     met.sort_by_key(|(row, _, _)| *row != 0);
@@ -970,9 +1027,55 @@ fn text_of_raw(el: ElementRef) -> String {
 /// text; an inline note body contributes (onym, its text) and is
 /// excluded from the flow it interrupts.
 fn text_and_notes_raw(el: ElementRef, notes: &mut Vec<Note>) -> String {
+    text_and_notes_in(el, notes, false)
+}
+
+/// The text of a table cell with its notes: [`text_and_notes_raw`],
+/// and the break between two blocks of the cell, and a line break, a
+/// space (the Readings, "the blocks of one cell, two paragraphs, are
+/// one text with a space between them"; `<p>sailor</p><p>narrator
+/// </p>` read "sailornarrator").
+fn cell_text_and_notes(el: ElementRef, notes: &mut Vec<Note>) -> String {
+    text_and_notes_in(el, notes, true)
+}
+
+/// The elements whose edges break a cell's text.
+const CELL_BLOCKS: &[&str] = &[
+    "p",
+    "div",
+    "li",
+    "ul",
+    "ol",
+    "dl",
+    "dt",
+    "dd",
+    "blockquote",
+    "pre",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "section",
+    "article",
+    "figure",
+    "figcaption",
+    "address",
+    "hr",
+    "table",
+    "tr",
+];
+
+fn text_and_notes_in(el: ElementRef, notes: &mut Vec<Note>, breaks: bool) -> String {
     let mut out = String::new();
-    let mut stack: Vec<NodeRef<DomNode>> = el.children().rev().collect();
-    while let Some(node) = stack.pop() {
+    // (`None` marks the end of a block element: its closing edge)
+    let mut stack: Vec<Option<NodeRef<DomNode>>> = el.children().rev().map(Some).collect();
+    while let Some(next) = stack.pop() {
+        let Some(node) = next else {
+            out.push(' ');
+            continue;
+        };
         if let Some(child) = ElementRef::wrap(node) {
             match note_kind(child) {
                 Some(NoteKind::Ref(onym)) => {
@@ -1002,10 +1105,23 @@ fn text_and_notes_raw(el: ElementRef, notes: &mut Vec<Note>) -> String {
                 && let Some(href) = child.value().attr("href")
                 && !href.trim().is_empty()
             {
-                notes.push(Note::Link(href.trim().to_string(), text_of_raw(child)));
+                notes.push(Note::Link(
+                    href.trim().to_string(),
+                    text_of_raw(child),
+                    out.len() as u32,
+                ));
+            }
+            let name = child.value().name();
+            if breaks && name == "br" {
+                out.push(' ');
+                continue;
+            }
+            if breaks && CELL_BLOCKS.contains(&name) {
+                out.push(' ');
+                stack.push(None);
             }
             for c in child.children().rev() {
-                stack.push(c);
+                stack.push(Some(c));
             }
         } else if let DomNode::Text(text) = node.value() {
             out.push_str(text);
@@ -1022,7 +1138,8 @@ fn text_and_notes_raw(el: ElementRef, notes: &mut Vec<Note>) -> String {
 enum Note {
     Ref(String, u32),
     Body(String, NoteFamily, String, u32),
-    Link(String, String),
+    /// (href, text, the length of the flow text read before it)
+    Link(String, String, u32),
     Point(String),
 }
 
@@ -1054,12 +1171,14 @@ fn emit_notes(notes: Vec<Note>, placed: bool, out: &mut Vec<Block>, aside_seq: &
                 margin: false,
                 at: placed.then_some(at),
             }),
-            Note::Link(target, text) => {
+            Note::Link(target, text, at) => {
                 let internal = target.starts_with('#');
                 out.push(Block::Ref {
                     target,
                     text: Some(quarb_text::normalize_ws(&text)).filter(|t| !t.is_empty()),
                     internal,
+                    // its place, where the block has text of its own
+                    at: placed.then_some(at),
                 });
             }
             Note::Point(onym) => out.push(Block::Anchor { onym }),

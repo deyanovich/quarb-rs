@@ -8,8 +8,8 @@ use quarb::{QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
-        r#"[{"title":"Emma","year":1815,"genre":"novel"},
-            {"title":"Persuasion","year":1817,"genre":"novel"},
+        r#"[{"title":"Anna Karenina","year":1877,"genre":"novel"},
+            {"title":"Resurrection","year":1899,"genre":"novel"},
             {"title":"Iliad","year":-750,"genre":"epic"}]"#,
     )
     .unwrap()
@@ -55,7 +55,7 @@ fn the_list_view_of_a_value_is_a_list() {
         // a value that is no list is the list of that one value
         ("= 5 | @", "@(5)"),
         ("= 5_km | @", "@(5_km)"),
-        ("/*[1]::title | @", r#"@("Emma")"#),
+        ("/*[1]::title | @", r#"@("Anna Karenina")"#),
         // `rows` is its name
         ("= @(5) | rows", "@(5)"),
         (r#"= "x" | rows"#, r#"@("x")"#),
@@ -101,18 +101,18 @@ fn the_rows_of_a_structure_are_a_list_of_one_row_too() {
 
 #[test]
 fn the_gather_of_one_thread_is_a_list() {
-    assert_eq!(values("/*[1]::title @| @"), [r#"@("Emma")"#]);
-    assert_eq!(values("/*[1]::title @| rows"), [r#"@("Emma")"#]);
+    assert_eq!(values("/*[1]::title @| @"), [r#"@("Anna Karenina")"#]);
+    assert_eq!(values("/*[1]::title @| rows"), [r#"@("Anna Karenina")"#]);
     assert_eq!(values("/*[1]::title @| @ | type"), ["list"]);
     assert_eq!(
         values("/*::title @| @"),
-        [r#"@("Emma"; "Persuasion"; "Iliad")"#]
+        [r#"@("Anna Karenina"; "Resurrection"; "Iliad")"#]
     );
     // in a record, a partition of one member as of two
     assert_eq!(
         values("/* | .g(::genre) @|{.g} %($.g; l = (/year:: @| @))"),
         [
-            r#"%(g = "novel"; l = @(1815; 1817))"#,
+            r#"%(g = "novel"; l = @(1877; 1899))"#,
             r#"%(g = "epic"; l = @(-750))"#
         ]
     );
@@ -131,7 +131,7 @@ fn the_gather_is_one_item_per_thread() {
     // one thread holding a record, as three hold theirs
     assert_eq!(
         values("/*[1] | %(t = ::title) @| @"),
-        [r#"@(%(t = "Emma"))"#]
+        [r#"@(%(t = "Anna Karenina"))"#]
     );
     assert_eq!(values("/* | %(t = ::title) @| @ | count"), ["3"]);
     assert_eq!(values("= %() @| @"), ["@(%())"]);
@@ -154,7 +154,10 @@ fn the_gather_is_one_item_per_thread() {
 #[test]
 fn the_gather_of_a_lone_list_in_parentheses_is_told() {
     let (out, told) = outcome("/* @| %(l = (::title @| @))");
-    assert_eq!(out, [r#"%(l = @(@("Emma"; "Persuasion"; "Iliad")))"#]);
+    assert_eq!(
+        out,
+        [r#"%(l = @(@("Anna Karenina"; "Resurrection"; "Iliad")))"#]
+    );
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
         told[0].starts_with("warning LONE_LIST")
@@ -163,7 +166,10 @@ fn the_gather_of_a_lone_list_in_parentheses_is_told() {
         "{told:?}"
     );
     let (out, told) = outcome("/* @| %(l = (::title | @))");
-    assert_eq!(out, [r#"%(l = @("Emma"; "Persuasion"; "Iliad"))"#]);
+    assert_eq!(
+        out,
+        [r#"%(l = @("Anna Karenina"; "Resurrection"; "Iliad"))"#]
+    );
     assert!(told.is_empty(), "{told:?}");
 }
 

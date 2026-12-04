@@ -1,6 +1,6 @@
 {
   "name": "quarb-lab",
-  "version": "0.3.8",
+  "version": "0.3.9",
   "description": "JupyterLab syntax highlighting for the Quarb query language",
   "keywords": [
     "jupyter",
@@ -40,7 +40,7 @@
     "extension": true,
     "outputDir": "quarb/labextension",
     "_build": {
-      "load": "static/remoteEntry.8635ccd131da3bbc8430.js",
+      "load": "static/remoteEntry.4177287d2ecf7806fd89.js",
       "extension": "./extension"
     }
   }

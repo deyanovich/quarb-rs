@@ -21,6 +21,8 @@ pub struct MemoryStore {
     catalog: Catalog,
     rows: Vec<LightRow>,
     html: HashMap<PageKey, String>,
+    /// page → the length of its source in bytes
+    sizes: HashMap<PageKey, u64>,
     /// container → parent (None = top) → children in rank order
     children: HashMap<(Container, Option<PageKey>), Vec<PageKey>>,
     out_links: HashMap<PageKey, Vec<LinkRow>>,
@@ -666,6 +668,8 @@ fn infer_base(files: &[PageFile]) -> Option<String> {
 struct Built {
     row: LightRow,
     html: Option<String>,
+    /// The length of the page's source in bytes.
+    size: Option<u64>,
     /// A redirect stub's declared target, resolved once every page
     /// is known (draft 164).
     redirect: Option<String>,
@@ -675,7 +679,20 @@ impl MemoryStore {
     /// Build the store from a site's pages. Paths are site-relative
     /// (`guides/jq.html`); only `.html`/`.htm` files become pages,
     /// every path prefix a directory.
-    pub fn build(mut site: SiteInput, files: Vec<PageFile>) -> MemoryStore {
+    pub fn build(site: SiteInput, files: Vec<PageFile>) -> MemoryStore {
+        Self::build_sized(site, files, &HashMap::new())
+    }
+
+    /// [`build`](Self::build) with the length in bytes of each
+    /// file as it was received, by the file's path as handed here:
+    /// what a page answers as `:::size`. A file decoded from another
+    /// encoding, or an archive's member, is not as long as its text.
+    /// A page with no entry answers the length of its text.
+    pub fn build_sized(
+        mut site: SiteInput,
+        files: Vec<PageFile>,
+        sizes: &HashMap<String, u64>,
+    ) -> MemoryStore {
         // No base given: read it off a page's canonical URL — the
         // origin plus whatever precedes the page's own path.
         if site.base_url.is_empty() {
@@ -689,8 +706,9 @@ impl MemoryStore {
         // 1. Rows: a directory for every path prefix, a page for
         // every html file. Prefixes sort before what they contain,
         // so creating rows in path order sees every parent first.
-        let mut pages: BTreeMap<String, String> = BTreeMap::new();
+        let mut pages: BTreeMap<String, (String, u64)> = BTreeMap::new();
         for f in files {
+            let size = sizes.get(&f.path).copied().unwrap_or(f.html.len() as u64);
             let path = f
                 .path
                 .trim_start_matches("./")
@@ -706,7 +724,7 @@ impl MemoryStore {
                 || lower.ends_with(".htm")
                 || (extensionless && f.html.trim_start().starts_with('<'))
             {
-                pages.insert(path, f.html);
+                pages.insert(path, (f.html, size));
             }
         }
         let mut dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -747,7 +765,7 @@ impl MemoryStore {
             };
         let mut by_path: BTreeMap<String, usize> = BTreeMap::new();
         let mut built: Vec<Built> = Vec::new();
-        let mut entries: Vec<(String, Option<String>)> =
+        let mut entries: Vec<(String, Option<(String, u64)>)> =
             dirs.into_iter().map(|d| (d, None)).collect();
         entries.extend(pages.into_iter().map(|(p, h)| (p, Some(h))));
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -759,10 +777,11 @@ impl MemoryStore {
             let k = PageKey(next_key);
             next_key += 1;
             let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-            let Some(html) = html else {
+            let Some((html, size)) = html else {
                 built.push(Built {
                     row: blank(k, parent, PageKind::Dir, name, path.clone()),
                     html: None,
+                    size: None,
                     redirect: None,
                 });
                 by_path.insert(path, built.len() - 1);
@@ -809,6 +828,7 @@ impl MemoryStore {
             built.push(Built {
                 row,
                 html: Some(html),
+                size: Some(size),
                 redirect,
             });
             by_path.insert(path, built.len() - 1);
@@ -1034,9 +1054,13 @@ impl MemoryStore {
         }
         let mut out_links: HashMap<PageKey, Vec<LinkRow>> = HashMap::new();
         let mut html: HashMap<PageKey, String> = HashMap::new();
+        let mut sizes: HashMap<PageKey, u64> = HashMap::new();
         for b in built.iter_mut() {
             let Some(h) = b.html.take() else { continue };
             let k = b.row.key;
+            if let Some(n) = b.size {
+                sizes.insert(k, n);
+            }
             let page_url = b.row.url.as_deref().and_then(|u| url::Url::parse(u).ok());
             let mut seen: HashMap<(String, PageKey, Option<String>), ()> = HashMap::new();
             let mut seen_red: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1297,6 +1321,7 @@ impl MemoryStore {
             catalog,
             rows,
             html,
+            sizes,
             children,
             out_links,
             in_links,
@@ -1386,6 +1411,9 @@ impl WebStore for MemoryStore {
     }
     fn html(&self, key: PageKey) -> Option<String> {
         self.html.get(&key).cloned()
+    }
+    fn size(&self, key: PageKey) -> Option<u64> {
+        self.sizes.get(&key).copied()
     }
     /// Rows of `kind` below `parent`, by rank: the container's rows
     /// are in rank order already, and a subtree is a contiguous

@@ -302,3 +302,102 @@ fn an_integer_sum_is_run() {
         .expect("the mean is pushed");
     assert!(quarb_mysql::raw_query(&config, &mean.sql, &none, None).is_err());
 }
+
+/// A blob or a binary string is a bytes value (spec: Bytes; the
+/// user's ruling of 2026-12-03): on the adapter's own fetch and from
+/// a pushed statement alike. It was cast to CHAR with every type the
+/// adapter does not read natively, and arrived as whatever text its
+/// bytes made. The catalog says such a column does not compare as
+/// text, so a text comparison of it stays with the scan. The test
+/// makes its own table and drops it.
+#[test]
+#[ignore = "needs QUARB_MYSQL pointing at a database the test may make a table in"]
+fn a_blob_cell_is_a_bytes_value() {
+    let config = std::env::var("QUARB_MYSQL").expect("QUARB_MYSQL connection URL");
+    let sql = |statements: &[&str]| {
+        use sqlx::ConnectOptions as _;
+        use std::str::FromStr as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut conn = sqlx::mysql::MySqlConnectOptions::from_str(&config)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            for s in statements {
+                sqlx::query(s).execute(&mut conn).await.unwrap();
+            }
+        });
+    };
+    sql(&[
+        "DROP TABLE IF EXISTS quarb_covers",
+        "CREATE TABLE quarb_covers (id INT PRIMARY KEY, title VARCHAR(40), \
+         image BLOB, seal VARBINARY(8), thumb TINYBLOB)",
+        "INSERT INTO quarb_covers VALUES \
+         (1, 'Faust', x'89504e470d0a1a0a0000000dfffe0001', x'cafe', x'00'), \
+         (2, 'Candide', x'ffd8ff', x'00ff', NULL), \
+         (3, 'Emile', NULL, NULL, NULL)",
+    ]);
+    let ran = std::panic::catch_unwind(|| {
+        let a = MysqlAdapter::connect(&config).unwrap();
+        let on = |query: &str| -> Vec<String> {
+            match quarb::run(query, &a).unwrap() {
+                quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_quarb()).collect(),
+                quarb::QueryResult::Nodes(_) => panic!("expected values"),
+            }
+        };
+        assert_eq!(
+            on("/quarb_covers/* | ::image"),
+            ["[bin 16_B]", "[bin 3_B]", "null"]
+        );
+        assert_eq!(
+            on("/quarb_covers/* | ::image | type"),
+            [r#""bytes""#, r#""bytes""#, r#""null""#]
+        );
+        assert_eq!(on("/quarb_covers/* | ::image | bc"), ["16", "3", "null"]);
+        assert_eq!(
+            on("/quarb_covers/1 | ::image | hex"),
+            [r#""89504e470d0a1a0a0000000dfffe0001""#]
+        );
+        // a binary string and the smallest blob, the same
+        assert_eq!(
+            on("/quarb_covers/* | ::seal"),
+            ["[bin 2_B]", "[bin 2_B]", "null"]
+        );
+        assert_eq!(on("/quarb_covers/1 | ::seal | hex"), [r#""cafe""#]);
+        assert_eq!(on("/quarb_covers/1 | ::thumb"), ["[bin 1_B]"]);
+        assert_eq!(
+            on("/quarb_covers/*[::image = ^/quarb_covers/2::image]::title"),
+            [r#""Candide""#]
+        );
+        // bytes take no part in a test of a text
+        assert_eq!(
+            on("/quarb_covers/*[::image *= \"PNG\"]::title @| count"),
+            ["0"]
+        );
+        // a pushed statement hands the same bytes over
+        let plan = quarb_sql::pushdown(
+            "/quarb_covers/*[::id < 3]::image",
+            Some(quarb_sql::Dialect::MySql),
+        )
+        .expect("a projection of one column pushes");
+        let (_, rows) = quarb_mysql::raw_query(&config, &plan.sql, &order_of(&plan), None).unwrap();
+        let cells: Vec<String> = rows.iter().map(|r| r[0].to_quarb()).collect();
+        assert_eq!(cells, ["[bin 16_B]", "[bin 3_B]"]);
+        // and the catalog keeps a text comparison of the column with
+        // the scan: it does not compare as text
+        let catalog = quarb_mysql::column_catalog(&config, &["quarb_covers"]).unwrap();
+        let fact = |name: &str| catalog.iter().find(|c| c.0 == name).cloned().unwrap();
+        assert_eq!(fact("title"), ("title".to_string(), false, false, true));
+        assert_eq!(fact("image"), ("image".to_string(), false, false, false));
+        assert_eq!(fact("seal"), ("seal".to_string(), false, false, false));
+        assert_eq!(fact("thumb"), ("thumb".to_string(), false, false, false));
+    });
+    sql(&["DROP TABLE IF EXISTS quarb_covers"]);
+    if let Err(e) = ran {
+        std::panic::resume_unwind(e);
+    }
+}

@@ -12,7 +12,7 @@ fn scratch() -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("books.json"),
-        r#"{"books": [{"title": "Emma", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
+        r#"{"books": [{"title": "Anna Karenina", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
     )
     .unwrap();
     dir
@@ -58,14 +58,17 @@ fn a_budget_refuses_a_line_before_it_runs() {
     let dir = scratch();
     let (out, err, _) = quai(&dir, &["--budget", "nodes=1"], "/books/*/title::\n");
     assert!(err.contains("the budget allows 1"), "{err}");
-    assert!(!out.contains("Emma"), "{out}");
+    assert!(!out.contains("Anna Karenina"), "{out}");
     let (out, err, ok) = quai(
         &dir,
         &["--budget", "nodes=100,strict"],
         "/books/*/title::\n",
     );
     assert!(ok, "{err}");
-    assert!(out.contains("Emma") && out.contains("Iliad"), "{out}");
+    assert!(
+        out.contains("Anna Karenina") && out.contains("Iliad"),
+        "{out}"
+    );
     let (_, err, ok) = quai(&dir, &["--budget", "rows"], "/books/*/title::\n");
     assert!(!ok && err.contains("--budget takes nodes=N"), "{err}");
 }

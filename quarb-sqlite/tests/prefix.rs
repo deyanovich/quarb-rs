@@ -9,7 +9,7 @@ use rusqlite::Connection;
 
 const SCHEMA: &str = r#"
     CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER);
-    INSERT INTO books VALUES (1,'Iliad',300),(2,'Emma',400),(3,'Odyssey',350),(4,'Persuasion',250);
+    INSERT INTO books VALUES (1,'Iliad',300),(2,'Anna Karenina',400),(3,'Odyssey',350),(4,'Resurrection',250);
     CREATE TABLE notes (n TEXT, about INTEGER);
     INSERT INTO notes VALUES ('x',1),('y',2),('z',3);
 "#;
@@ -39,17 +39,20 @@ fn nodes(a: &SqliteAdapter, q: &str) -> Vec<NodeId> {
 #[test]
 fn a_prefix_step_reads_k_rows_and_the_whole_read_finds_them() {
     let a = SqliteAdapter::open(&file_db("prefix")).unwrap();
-    assert_eq!(values(&a, "/books/* @| [..2] | ::title"), ["Iliad", "Emma"]);
+    assert_eq!(
+        values(&a, "/books/* @| [..2] | ::title"),
+        ["Iliad", "Anna Karenina"]
+    );
     assert_eq!(values(&a, "/books:::n-loaded"), ["2"]);
     assert_eq!(values(&a, "/books:::loaded"), ["false"]);
     // a longer prefix reads again, a shorter one answers from the cache
     assert_eq!(
         values(&a, "/books/* @| [..3] | ::title"),
-        ["Iliad", "Emma", "Odyssey"]
+        ["Iliad", "Anna Karenina", "Odyssey"]
     );
     assert_eq!(values(&a, "/books:::n-loaded"), ["3"]);
     assert_eq!(values(&a, "/books/* @| first(1) | ::title"), ["Iliad"]);
-    assert_eq!(values(&a, "/books/* @| [2] | ::title"), ["Emma"]);
+    assert_eq!(values(&a, "/books/* @| [2] | ::title"), ["Anna Karenina"]);
     assert_eq!(values(&a, "/books:::n-loaded"), ["3"]);
     // the whole read finds the prefix's rows again: the same nodes
     let first = nodes(&a, "/books/* @| [..2]");
@@ -80,10 +83,10 @@ fn a_count_on_a_table_not_read_is_the_servers() {
 #[test]
 fn a_prefix_after_a_keyed_step_keeps_the_row() {
     let a = SqliteAdapter::open(&file_db("keyed")).unwrap();
-    let emma = nodes(&a, "/books/2");
+    let karenina = nodes(&a, "/books/2");
     assert_eq!(values(&a, "/books:::n-loaded"), ["1"]);
     let first = nodes(&a, "/books/* @| [..3]");
     assert_eq!(first.len(), 3);
-    assert_eq!(first[1], emma[0]);
+    assert_eq!(first[1], karenina[0]);
     assert_eq!(values(&a, "/books:::n-loaded"), ["3"]);
 }

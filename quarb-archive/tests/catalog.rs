@@ -13,8 +13,8 @@ fn scratch(name: &str) -> PathBuf {
 fn books() -> Vec<(&'static str, &'static [u8])> {
     vec![
         (
-            "shelf/emma.txt",
-            b"Emma Woodhouse, handsome, clever, and rich".as_slice(),
+            "shelf/karenina.txt",
+            b"Happy families are all alike".as_slice(),
         ),
         (
             "shelf/iliad.txt",
@@ -141,9 +141,9 @@ fn a_path_into_the_archive_narrows_the_catalog() {
     ar.into_inner().unwrap().finish().unwrap();
     let c = quarb_archive::catalog_at(&path, &["shelf"], quarb::Cap::NONE).unwrap();
     assert_eq!(c.entries, (3, 3));
-    let c = quarb_archive::catalog_at(&path, &["shelf", "emma.txt"], quarb::Cap::NONE).unwrap();
+    let c = quarb_archive::catalog_at(&path, &["shelf", "karenina.txt"], quarb::Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, u64::MAX));
-    assert_eq!(c.bytes, Some((42, 42)));
+    assert_eq!(c.bytes, Some((28, 28)));
     assert_eq!(c.confidence, Confidence::Bound);
     assert_eq!(
         quarb_archive::catalog_at(&path, &["prose"], quarb::Cap::NONE),

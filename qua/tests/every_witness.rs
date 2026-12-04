@@ -270,12 +270,12 @@ fn the_mark_is_kept_in_the_text_and_in_the_reflection() {
 fn the_null_literal_in_a_join_condition_is_the_presence_test() {
     let doc = quarb_json::JsonAdapter::parse(
         r#"{"authors": [{"id": 1, "name": "Homer"},
-                        {"id": 2, "name": "Austen", "born": 1775},
+                        {"id": 2, "name": "Tolstoy", "born": 1828},
                         {"id": 3, "name": "Twain", "born": 1835}],
             "books":   [{"title": "Iliad", "author": 1},
                         {"title": "Odyssey", "author": 1},
-                        {"title": "Emma", "author": 2},
-                        {"title": "Persuasion", "author": 2},
+                        {"title": "Anna Karenina", "author": 2},
+                        {"title": "Resurrection", "author": 2},
                         {"title": "Tom Sawyer", "author": 3},
                         {"title": "Fragments"}]}"#,
     )
@@ -296,7 +296,7 @@ fn the_null_literal_in_a_join_condition_is_the_presence_test() {
     // the driver has the value
     assert_eq!(
         values(&join("$$0::born != null")),
-        ["\"Emma\"", "\"Persuasion\"", "\"Tom Sawyer\""]
+        ["\"Anna Karenina\"", "\"Resurrection\"", "\"Tom Sawyer\""]
     );
     // the driver has none
     assert_eq!(

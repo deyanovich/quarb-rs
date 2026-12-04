@@ -71,7 +71,7 @@ fn the_synopsis_is_checked_before_the_run() {
         "{e}"
     );
     let e = refuse("/rows/* | ::mean | sp:describe");
-    assert!(e.contains("rides the aggregation pipe"), "{e}");
+    assert!(e.contains("stands after the aggregation pipe"), "{e}");
     // A name the declared commands lack is looked for in scipy
     // itself; where scipy has none either, the refusal names the
     // package and its nearest names.

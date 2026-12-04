@@ -11,9 +11,9 @@ fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"rows":[
             {"name":"Iliad","pages":683,"year":-750},
-            {"name":"Emma","pages":474,"year":1815},
+            {"name":"Anna Karenina","pages":474,"year":1877},
             {"name":"Hamlet","pages":342,"year":1603},
-            {"name":"Emma","pages":474,"year":1815}]}"#,
+            {"name":"Anna Karenina","pages":474,"year":1877}]}"#,
     )
     .unwrap()
 }
@@ -37,7 +37,7 @@ const TABLE: &str = "/rows/*[1..3] | %(::name; ::pages; ::year) @| #";
 const DUPES: &str = "/rows/* | %(::name; ::pages; ::year) @| #";
 
 const ILIAD: &str = "%(\"Iliad\"; 683; -750)";
-const EMMA: &str = "%(\"Emma\"; 474; 1815)";
+const KARENINA: &str = "%(\"Anna Karenina\"; 474; 1877)";
 const HAMLET: &str = "%(\"Hamlet\"; 342; 1603)";
 
 fn table(rows: &[&str]) -> String {
@@ -46,23 +46,23 @@ fn table(rows: &[&str]) -> String {
 
 #[test]
 fn a_keyed_aggregate_ranks_the_rows_of_one_table() {
-    assert_eq!(one(TABLE), table(&[ILIAD, EMMA, HAMLET]));
+    assert_eq!(one(TABLE), table(&[ILIAD, KARENINA, HAMLET]));
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(:pages)")),
-        table(&[HAMLET, EMMA, ILIAD])
+        table(&[HAMLET, KARENINA, ILIAD])
     );
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(:pages; --desc)")),
-        table(&[ILIAD, EMMA, HAMLET])
+        table(&[ILIAD, KARENINA, HAMLET])
     );
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(:name; -d)")),
-        table(&[ILIAD, HAMLET, EMMA])
+        table(&[ILIAD, HAMLET, KARENINA])
     );
     // `--desc` flips the whole key list, a unary minus one key
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(:name; - :pages; --desc)")),
-        table(&[ILIAD, HAMLET, EMMA])
+        table(&[ILIAD, HAMLET, KARENINA])
     );
     // the chain of stable sorts, least significant first, is the
     // same ranking
@@ -70,27 +70,30 @@ fn a_keyed_aggregate_ranks_the_rows_of_one_table() {
         one(&format!(
             "{TABLE} @| sort_by(:pages; --desc) @| sort_by(:name)"
         )),
-        table(&[EMMA, HAMLET, ILIAD])
+        table(&[KARENINA, HAMLET, ILIAD])
     );
     assert_eq!(
         one(&format!("{TABLE} @| top(2; :pages)")),
-        table(&[ILIAD, EMMA])
+        table(&[ILIAD, KARENINA])
     );
     assert_eq!(
         one(&format!("{TABLE} @| bottom(1; :year)")),
         table(&[ILIAD])
     );
-    assert_eq!(one(&format!("{TABLE} @| max_by(:year)")), table(&[EMMA]));
+    assert_eq!(
+        one(&format!("{TABLE} @| max_by(:year)")),
+        table(&[KARENINA])
+    );
     assert_eq!(
         one(&format!("{DUPES} @| unique_by(:name)")),
-        table(&[ILIAD, EMMA, HAMLET])
+        table(&[ILIAD, KARENINA, HAMLET])
     );
     // the result is a table: the row predicate composes after it
     assert_eq!(
         one(&format!(
             "{TABLE} @| sort_by(:pages; --desc) | $_[:year > 0]"
         )),
-        table(&[EMMA, HAMLET])
+        table(&[KARENINA, HAMLET])
     );
 }
 
@@ -98,11 +101,11 @@ fn a_keyed_aggregate_ranks_the_rows_of_one_table() {
 fn the_ordering_reductions_read_the_rows() {
     assert_eq!(
         one(&format!("{TABLE} | reverse")),
-        table(&[HAMLET, EMMA, ILIAD])
+        table(&[HAMLET, KARENINA, ILIAD])
     );
     assert_eq!(
         one(&format!("{TABLE} @| reverse")),
-        table(&[HAMLET, EMMA, ILIAD])
+        table(&[HAMLET, KARENINA, ILIAD])
     );
     assert_eq!(
         one(&format!("{TABLE} | first")),
@@ -112,14 +115,17 @@ fn the_ordering_reductions_read_the_rows() {
         one(&format!("{TABLE} | last")),
         "%(name = \"Hamlet\"; pages = 342; year = 1603)"
     );
-    assert_eq!(one(&format!("{TABLE} | first(2)")), table(&[ILIAD, EMMA]));
+    assert_eq!(
+        one(&format!("{TABLE} | first(2)")),
+        table(&[ILIAD, KARENINA])
+    );
     assert_eq!(
         one(&format!("{TABLE} | last(1..2)")),
-        table(&[EMMA, HAMLET])
+        table(&[KARENINA, HAMLET])
     );
     assert_eq!(
         one(&format!("{DUPES} | unique")),
-        table(&[ILIAD, EMMA, HAMLET])
+        table(&[ILIAD, KARENINA, HAMLET])
     );
     // a keyless sort has no column: refused with the pointer
     for q in [format!("{TABLE} | sort"), format!("{TABLE} @| sort")] {
@@ -143,11 +149,11 @@ fn desc_on_values_and_the_option_checks() {
     );
     assert_eq!(
         run("/rows/*[1..3] | ::name @| sort(--atergo --desc)").unwrap(),
-        vec!["Hamlet", "Iliad", "Emma"]
+        vec!["Hamlet", "Iliad", "Anna Karenina"]
     );
     assert_eq!(
         run("/rows/*[1..3] @| sort_by(::pages; --desc) | ::name").unwrap(),
-        vec!["Iliad", "Emma", "Hamlet"]
+        vec!["Iliad", "Anna Karenina", "Hamlet"]
     );
     assert_eq!(
         one("/rows/*[1..3] | ::pages @| @ | sort(--desc)"),
@@ -167,25 +173,25 @@ fn the_glued_minus_descends_on_one_key_of_any_type() {
     // negated number (arithmetic, the spaced minus)
     assert_eq!(
         run("/rows/*[1..3] @| sort_by(-::name) | ::name").unwrap(),
-        vec!["Iliad", "Hamlet", "Emma"]
+        vec!["Iliad", "Hamlet", "Anna Karenina"]
     );
     assert_eq!(
         run("/rows/*[1..3] @| sort_by(-::pages) | ::name").unwrap(),
-        vec!["Iliad", "Emma", "Hamlet"]
+        vec!["Iliad", "Anna Karenina", "Hamlet"]
     );
     assert_eq!(
         run("/rows/*[1..3] @| sort_by(- ::pages) | ::name").unwrap(),
-        vec!["Iliad", "Emma", "Hamlet"]
+        vec!["Iliad", "Anna Karenina", "Hamlet"]
     );
     // under --desc a minus-marked key ascends
     assert_eq!(
         run("/rows/*[1..3] @| sort_by(-::name; --desc) | ::name").unwrap(),
-        vec!["Emma", "Hamlet", "Iliad"]
+        vec!["Anna Karenina", "Hamlet", "Iliad"]
     );
     // mixed directions on text keys: descending name, ascending year
     assert_eq!(
         run("/rows/* @| sort_by(-::name; ::year) | ::year").unwrap(),
-        vec!["-750", "1603", "1815", "1815"]
+        vec!["-750", "1603", "1877", "1877"]
     );
     // the chain of stable sorts is the same ranking
     assert_eq!(
@@ -195,7 +201,7 @@ fn the_glued_minus_descends_on_one_key_of_any_type() {
     // top/bottom take the marker too; elsewhere `-::n` is the negation
     assert_eq!(
         run("/rows/*[1..3] @| top(2; -::pages) | ::name").unwrap(),
-        vec!["Hamlet", "Emma"]
+        vec!["Hamlet", "Anna Karenina"]
     );
     assert_eq!(
         run("/rows/*[1] | %(n = -::pages)").unwrap(),
@@ -212,25 +218,25 @@ fn the_rounded_minus_in_keyed_parentheses_is_the_descending_core_field() {
     // written pointy, `<-col`; elsewhere `-:` stays the arrow
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(-:pages)")),
-        table(&[ILIAD, EMMA, HAMLET])
+        table(&[ILIAD, KARENINA, HAMLET])
     );
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(-:name; :pages)")),
-        table(&[ILIAD, HAMLET, EMMA])
+        table(&[ILIAD, HAMLET, KARENINA])
     );
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(-:name; --desc)")),
-        table(&[EMMA, HAMLET, ILIAD])
+        table(&[KARENINA, HAMLET, ILIAD])
     );
     assert_eq!(
         one(&format!("{TABLE} @| top(2; -:pages)")),
-        table(&[HAMLET, EMMA])
+        table(&[HAMLET, KARENINA])
     );
     // `<-author` is the crosslink key (none here: every key null,
     // the order kept); `/rows/*-:author` the rounded step
     assert_eq!(
         one(&format!("{TABLE} @| sort_by(<-author)")),
-        table(&[ILIAD, EMMA, HAMLET])
+        table(&[ILIAD, KARENINA, HAMLET])
     );
     assert!(run("/rows/*-:author | ::name").unwrap().is_empty());
 }

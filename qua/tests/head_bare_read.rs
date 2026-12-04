@@ -20,9 +20,9 @@ fn shelf(tag: &str) -> PathBuf {
     std::fs::write(
         dir.join("books.json"),
         r#"{"store":"Corner","books":[
-            {"title":"Emma","pages":474,"stock":3},
+            {"title":"Anna Karenina","pages":474,"stock":3},
             {"title":"Ivanhoe","pages":552,"stock":1},
-            {"title":"Persuasion","pages":249,"stock":2}]}"#,
+            {"title":"Resurrection","pages":249,"stock":2}]}"#,
     )
     .unwrap();
     dir
@@ -169,7 +169,7 @@ fn a_definition_behind_the_sign_is_judged_where_it_is_defined() {
     std::fs::write(d.join("q.model"), "def &cols: = q(%(::a; ::b));\n").unwrap();
     assert_eq!(
         ok(&d, &["--model", "q.model", "/books/*::title", "books.json"]),
-        "Emma\nIvanhoe\nPersuasion"
+        "Anna Karenina\nIvanhoe\nResurrection"
     );
     assert_eq!(ok(&d, &["def &one: = 1 + 2; = &one"]), "3");
 }

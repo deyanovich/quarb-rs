@@ -29,7 +29,7 @@ fn the_estimator_is_asked_with_the_equalities_and_remembered() {
         Box::new(|_, _| {
             Ok(vec![RowSpec {
                 rowid: Some(1),
-                values: vec![Value::Int(1), Value::Str("Emma".into())],
+                values: vec![Value::Int(1), Value::Str("Kitty".into())],
             }])
         }),
     )
@@ -57,8 +57,8 @@ fn the_estimator_is_asked_with_the_equalities_and_remembered() {
     // The same plan again: remembered, not asked again.
     model.estimate(&["orders"], &whole).unwrap();
     assert_eq!(calls.get(), 1);
-    // An equality travels as the driver's WHERE text.
-    let v = Value::Str("Emma".into());
+    // An equality is passed as the driver's WHERE text.
+    let v = Value::Str("Kitty".into());
     let filtered = StepPlan {
         traits: Vec::new(),
         cap: Default::default(),
@@ -70,7 +70,7 @@ fn the_estimator_is_asked_with_the_equalities_and_remembered() {
     assert_eq!(calls.get(), 2);
     assert_eq!(
         seen.borrow().as_slice(),
-        [None, Some("\"customer\" = 'Emma'".to_string())]
+        [None, Some("\"customer\" = 'Kitty'".to_string())]
     );
     // Not under a table: not the estimator's. A named step is a row
     // by key: at most one, the estimator asked for the keyed read.

@@ -267,33 +267,33 @@ fn a_dereferenced_projection_gives_the_brackets_their_ordinal() {
         &file,
         r#"{"quiz": [
  {"q": "capital of Greece", "options": ["Rome", "Athens", "Sparta"], "answer": 2, "pair": [1, 3], "label": "x", "keep": "Athens", "limit": 15},
- {"q": "author of Emma", "options": ["Austen", "Dante"], "answer": 1, "pair": [2, 1], "label": "y", "keep": "Dante", "limit": 30}]}"#,
+ {"q": "author of Anna Karenina", "options": ["Tolstoy", "Dante"], "answer": 1, "pair": [2, 1], "label": "y", "keep": "Dante", "limit": 30}]}"#,
     )
     .unwrap();
     let f = file.to_str().unwrap();
     for (q, answer) in [
-        ("/quiz/*::options[&::answer]", "Athens\nAusten\n"),
-        ("/quiz/* | ::options[&::answer]", "Athens\nAusten\n"),
+        ("/quiz/*::options[&::answer]", "Athens\nTolstoy\n"),
+        ("/quiz/* | ::options[&::answer]", "Athens\nTolstoy\n"),
         ("/quiz/* | ::options[&::answer + 1]", "Sparta\nDante\n"),
         ("/quiz/* | ::options[-&::answer]", "Athens\nDante\n"),
         (
             "/quiz/* | ::options[..(&::answer)]",
-            "@(\"Rome\"; \"Athens\")\n@(\"Austen\")\n",
+            "@(\"Rome\"; \"Athens\")\n@(\"Tolstoy\")\n",
         ),
         // a list of numbers is an ordinal list, in its order
         (
             "/quiz/* | ::options[&::pair]",
-            "@(\"Rome\"; \"Sparta\")\n@(\"Dante\"; \"Austen\")\n",
+            "@(\"Rome\"; \"Sparta\")\n@(\"Dante\"; \"Tolstoy\")\n",
         ),
         (
             "/quiz/* | %(::q; pick = ::options[&::answer])",
-            "%(q = \"capital of Greece\"; pick = \"Athens\")\n%(q = \"author of Emma\"; pick = \"Austen\")\n",
+            "%(q = \"capital of Greece\"; pick = \"Athens\")\n%(q = \"author of Anna Karenina\"; pick = \"Tolstoy\")\n",
         ),
         // the bare projection is a flag asked of each item: the items
         // are texts and read nothing, the brackets hold for the list
         (
             "/quiz/* | ::options[::answer]",
-            "@(\"Rome\"; \"Athens\"; \"Sparta\")\n@(\"Austen\"; \"Dante\")\n",
+            "@(\"Rome\"; \"Athens\"; \"Sparta\")\n@(\"Tolstoy\"; \"Dante\")\n",
         ),
         // in a condition the projection is written bare and reads the
         // thread's node: each item is judged against it
@@ -303,11 +303,11 @@ fn a_dereferenced_projection_gives_the_brackets_their_ordinal() {
         ),
         (
             "/quiz/* | ::options[$_ != ::keep]",
-            "@(\"Rome\"; \"Sparta\")\n@(\"Austen\")\n",
+            "@(\"Rome\"; \"Sparta\")\n@(\"Tolstoy\")\n",
         ),
         (
             "/quiz/* | ::options[$ord <= ::answer]",
-            "@(\"Rome\"; \"Athens\")\n@(\"Austen\")\n",
+            "@(\"Rome\"; \"Athens\")\n@(\"Tolstoy\")\n",
         ),
         // and each row of a table, the node's property beside the
         // row's cell

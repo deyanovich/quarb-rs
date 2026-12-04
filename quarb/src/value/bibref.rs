@@ -6,8 +6,9 @@
 //! grammar places without doubt and leaves the rest absent, and a
 //! text that does not parse as a reference at all is `None` (the
 //! function's null), as `strptime` answers for a text that is no
-//! date. Four standards, each an open tag the implementation
-//! carries (an unknown tag is refused naming them):
+//! date. Six standards, each an open tag the implementation
+//! carries (an unknown tag is refused naming them, and none is
+//! guessed from the text):
 //!
 //! - `gost` — GOST R 7.0.100-2018: areas separated by ` . – `,
 //!   the heading `Author. Title : subtitle / responsibility`, the
@@ -20,6 +21,20 @@
 //!   [R] [S] [P] [EB] …, `/OL` the carrier), `刊名, 年, 卷(期):
 //!   页.`, `(更新日期)[引用日期]. URL`; full-width and ASCII
 //!   punctuation alike.
+//! - `din1505` — DIN 1505-2: a colon after the responsible party
+//!   (several parted by ` ; `, an editor marked `(Hrsg.)`), `Ort :
+//!   Verlag, Jahr` (the full stops of an abbreviated place and of a
+//!   publisher's initials end no sentence: `Frankfurt a. M. : S.
+//!   Fischer`), the series in parentheses after the year, the
+//!   ISBN after a dash, `In:` before the host of an article
+//!   (`Zeitschrift 45 (1998), Nr. 3, S. 12–20`) or a contribution.
+//! - `iso690` — ISO 690, in the words of its English, German and
+//!   French editions: each element ends in a full stop (the
+//!   responsible party, the title with its medium in brackets, the
+//!   place and publisher with the year, the series, the ISBN),
+//!   `In` / `In:` / `Dans` before a host, `vol.` `Bd.` `no.` `Nr.`
+//!   `n°` `pp.` `S.` `p.`, the date seen in brackets and the
+//!   address after `Available from:` and its counterparts.
 //! - `cmos` — Chicago (bibliography entries): `Surname, Given.
 //!   Title. City: Publisher, Year.`, an article `"Title." Journal
 //!   vol, no. N (Year): pages.`, a DOI or URL at the end.
@@ -33,7 +48,7 @@
 use std::collections::HashMap;
 
 /// The standards the implementation carries, by tag.
-pub const STANDARDS: &[&str] = &["gost", "gb7714", "cmos", "ams"];
+pub const STANDARDS: &[&str] = &["gost", "gb7714", "din1505", "iso690", "cmos", "ams"];
 
 /// A reference as read: its list label when the text was
 /// numbered, its genus, and the fields the grammar placed, under
@@ -118,6 +133,8 @@ pub fn parse(standard: &str, text: &str) -> Result<Option<Reference>, String> {
     let mut r = match standard {
         "gost" => gost(body),
         "gb7714" => gb7714(body),
+        "din1505" => din1505(body),
+        "iso690" => iso690(body),
         "cmos" => cmos(body),
         "ams" => ams(body),
         other => {
@@ -1200,6 +1217,710 @@ fn ams(body: &str) -> Option<Reference> {
 }
 
 // ---------------------------------------------------------------
+// DIN 1505-2 and ISO 690
+// ---------------------------------------------------------------
+
+/// One responsible party as a list writes it: an inverted name
+/// (`Goethe, Johann Wolfgang von`), a name in one word (`VOLTAIRE`,
+/// `Homer`), or a body whose words are capitalised but for the
+/// particles between them (`Deutsches Institut für Normung`). A
+/// run of prose before a colon or a full stop is none of these.
+fn party_like(s: &str) -> bool {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > 80 || s.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if !s.chars().next().is_some_and(char::is_uppercase) {
+        return false;
+    }
+    const PARTICLES: &[&str] = &[
+        "von", "van", "de", "der", "den", "des", "du", "la", "le", "für", "und", "zu", "zur", "of",
+        "the", "and", "et", "y", "e", "di", "da",
+    ];
+    let words: Vec<&str> = s
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let capitalised = |w: &&str| {
+        w.chars().next().is_some_and(char::is_uppercase)
+            || PARTICLES.contains(&w.to_lowercase().as_str())
+    };
+    if s.contains(", ") {
+        // Surname, given names: every word a name or a particle.
+        return words.len() <= 8 && words.iter().all(capitalised);
+    }
+    words.len() <= 5 && words.iter().all(capitalised)
+}
+
+/// The responsible parties of a heading, several separated by a
+/// spaced semicolon, an editor marked `(Hrsg.)` after the name: the
+/// names joined by `; `, the mark off, and whether one was marked.
+fn parties(heading: &str) -> Option<(String, bool)> {
+    let mut names = Vec::new();
+    let mut editor = false;
+    for part in heading.split(" ; ") {
+        let mut name = part.trim();
+        for mark in ["(Hrsg.)", "(Hg.)", "(ed.)", "(eds.)", "(dir.)"] {
+            if let Some(n) = name.strip_suffix(mark) {
+                name = n.trim();
+                editor = true;
+            }
+        }
+        if !party_like(name) {
+            return None;
+        }
+        names.push(name.to_string());
+    }
+    Some((names.join("; "), editor))
+}
+
+/// The colon after the responsible party of a DIN 1505-2 entry: the
+/// first colon that stands against the word before it and has a
+/// space after it. A colon with a space on both sides is another
+/// one: it parts a subtitle from its title, and the place from the
+/// publisher.
+fn din_heading(body: &str) -> Option<(String, bool, &str)> {
+    let mut prev = ' ';
+    for (i, c) in body.char_indices() {
+        if c == ':' && prev != ' ' && body[i + 1..].starts_with(' ') {
+            let (names, editor) = parties(&body[..i])?;
+            return Some((names, editor, body[i + 1..].trim()));
+        }
+        prev = c;
+    }
+    None
+}
+
+/// A publisher's name after the initials it opens with (`S.
+/// Fischer`, `C. H. Beck`, `J.G. Cotta`): an initial's full stop
+/// ends no sentence.
+fn after_initials(s: &str) -> &str {
+    let mut rest = s;
+    loop {
+        let mut cs = rest.chars();
+        let (Some(a), Some('.')) = (cs.next(), cs.next()) else {
+            return rest;
+        };
+        let tail = &rest[a.len_utf8() + 1..];
+        if !a.is_uppercase() || tail.is_empty() {
+            return rest;
+        }
+        rest = tail.strip_prefix(' ').unwrap_or(tail);
+    }
+}
+
+/// The full stop that ends the sentence before the place, in the
+/// text before the imprint's colon: the last one that a space
+/// follows and that is no part of the place. Inside a place a full
+/// stop stands after a word of one small letter (`Frankfurt a. M.`,
+/// `Neustadt a. d. Aisch`, `Freiburg i. Br.`), before one (`Berlin
+/// [u. a.]`), between two initials (`Washington, D. C.`) and after
+/// `St` (`St. Gallen`). Where every full stop reads as the place's,
+/// the last one ends the sentence: an entry has a title.
+fn place_start(s: &str) -> Option<usize> {
+    let one = |w: &str, small: bool| {
+        let mut cs = w.chars();
+        matches!(
+            (cs.next(), cs.next()),
+            (Some(c), None) if (small && c.is_lowercase()) || (!small && c.is_uppercase())
+        )
+    };
+    let last = s.rfind(". ")?;
+    let mut end = s.len();
+    while let Some(j) = s[..end].rfind(". ") {
+        let before = s[..j]
+            .rsplit(|c: char| c.is_whitespace() || matches!(c, '[' | '('))
+            .next()
+            .unwrap_or("");
+        let after = s[j + 2..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches([']', ')']);
+        let abbreviated = after.strip_suffix('.');
+        let inside = one(before, true)
+            || abbreviated.is_some_and(|w| one(w, true))
+            || (one(before, false) && abbreviated.is_some_and(|w| one(w, false)))
+            || before == "St";
+        if !inside {
+            return Some(j);
+        }
+        end = j;
+    }
+    Some(last)
+}
+
+/// `Place : Publisher, Year` at the end of `s`: the last spaced
+/// colon that a publisher, a comma and a year follow, the place the
+/// words between it and the sentence before. Answers the text
+/// before the imprint, the three parts, and what follows the year.
+fn spaced_imprint(s: &str) -> Option<(&str, &str, &str, String, &str)> {
+    let mut at = s.len();
+    while let Some(i) = s[..at].rfind(" : ") {
+        at = i;
+        let after = &s[i + 3..];
+        let Some(year) = first_year(after) else {
+            continue;
+        };
+        let y = after.find(&year)?;
+        let publisher = after[..y].trim().trim_end_matches(',').trim();
+        if publisher.is_empty()
+            || after_initials(publisher).contains(". ")
+            || !after[..y].contains(',')
+        {
+            continue;
+        }
+        let (before, place) = match place_start(&s[..i]) {
+            Some(j) => (&s[..j], s[j + 2..i].trim()),
+            None => ("", s[..i].trim()),
+        };
+        if place.is_empty()
+            || place.split_whitespace().count() > 5
+            || !place.chars().next().is_some_and(char::is_uppercase)
+        {
+            continue;
+        }
+        return Some((before, place, publisher, year, &after[y + 4..]));
+    }
+    None
+}
+
+/// The pages after `S.`, `pp.` or `p.`.
+fn pages_after(s: &str, words: &[&str]) -> Option<String> {
+    for w in words {
+        let mut from = 0;
+        while let Some(i) = s[from..].find(w) {
+            let at = from + i;
+            from = at + w.len();
+            // the word stands alone: not the end of another word
+            if s[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let run: String = s[at + w.len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '–' || *c == '-')
+                .collect();
+            if let Some(p) = pages_range(&run) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// The number after `Nr.`, `no.`, `vol.`, `Bd.` or `n°`.
+fn number_after(s: &str, words: &[&str]) -> Option<String> {
+    for w in words {
+        let mut from = 0;
+        while let Some(i) = s[from..].find(w) {
+            let at = from + i;
+            from = at + w.len();
+            if s[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+            {
+                continue;
+            }
+            let run: String = s[at + w.len()..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '/' || *c == '–' || *c == '-')
+                .collect();
+            if run.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                return Some(run);
+            }
+        }
+    }
+    None
+}
+
+/// The ISBN after its word, and the text before the dash (or the
+/// full stop) that introduces it.
+fn split_isbn(s: &str) -> (&str, Option<String>) {
+    let Some(i) = s.find("ISBN") else {
+        return (s, None);
+    };
+    let number: String = s[i + 4..]
+        .trim_start_matches([' ', ':'])
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || matches!(c, '-' | '–' | 'X' | 'x' | ' '))
+        .collect();
+    let number = number.trim().replace('–', "-");
+    let before = s[..i].trim_end().trim_end_matches(['–', '-']).trim_end();
+    (before, (!number.is_empty()).then_some(number))
+}
+
+/// The words that mark a thesis, under both standards.
+const THESIS_WORDS: &[&str] = &[
+    "diss",
+    "dissertation",
+    "habil.-schr",
+    "thesis",
+    "thèse",
+    "mémoire",
+];
+
+fn names_thesis(s: &str) -> bool {
+    s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '['))
+        .map(|w| w.trim_end_matches(['.', ']']).to_lowercase())
+        .any(|w| THESIS_WORDS.contains(&w.as_str()))
+}
+
+/// The edition is the element that ends in one of these words.
+const EDITION_ENDS: &[&str] = &["ed", "edition", "Aufl", "Auflage", "éd", "édition"];
+
+fn is_edition(element: &str) -> bool {
+    let e = element.trim().trim_end_matches('.');
+    EDITION_ENDS.iter().any(|w| {
+        e.strip_suffix(w)
+            .is_some_and(|head| !head.chars().next_back().is_some_and(char::is_alphanumeric))
+    })
+}
+
+/// A title with its edition after it (`Faust. 2. Aufl`): the two
+/// apart. The edition opens at a number where it has one (`2.
+/// Aufl`, `3., überarb. Aufl`), else it is the last sentence.
+fn split_edition(s: &str) -> (&str, Option<&str>) {
+    if !is_edition(s) {
+        return (s, None);
+    }
+    let mut cut = None;
+    for (i, _) in s.match_indices(". ") {
+        let tail = &s[i + 2..];
+        if tail.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            cut = Some(i);
+            break;
+        }
+    }
+    let cut = cut.or_else(|| s.rfind(". "));
+    match cut {
+        Some(i) => (&s[..i], Some(s[i + 2..].trim())),
+        None => (s, None),
+    }
+}
+
+/// The address after the word `URL`, and the text before it (and
+/// before the dash that introduces it).
+fn split_url_word(s: &str) -> (&str, Option<String>) {
+    let mut from = 0;
+    while let Some(i) = s[from..].find("URL") {
+        let at = from + i;
+        from = at + 3;
+        let alone = !s[..at]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let after = s[at + 3..].trim_start_matches(':');
+        if !alone || !after.starts_with(' ') {
+            continue;
+        }
+        let address: String = after
+            .trim_start()
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .collect();
+        let address = address.trim_end_matches(['.', ',', ';']).to_string();
+        if address.is_empty() {
+            continue;
+        }
+        let before = s[..at].trim_end().trim_end_matches(['–', '-']).trim_end();
+        return (before, Some(address));
+    }
+    (s, None)
+}
+
+fn din1505(body: &str) -> Option<Reference> {
+    // Acceptance: the colon after the responsible party, and a year.
+    let (names, editor, rest) = din_heading(body)?;
+    year_in(rest)?;
+    let mut r = Reference::default();
+    r.set("author", names);
+    if let Some(d) = find_doi(rest) {
+        r.set("doi", d);
+    }
+    // The address online follows the word URL. No date of access
+    // is read.
+    let (rest, url) = split_url_word(rest);
+    if let Some(u) = url {
+        r.set("url", u);
+    }
+    let (rest, isbn) = split_isbn(rest);
+    if let Some(n) = isbn {
+        r.set("isbn", n);
+    }
+    let rest = rest.trim().trim_end_matches('.').trim();
+    // `Title. In: host`
+    let host = rest
+        .find(". In: ")
+        .map(|i| (&rest[..i], &rest[i + 6..]))
+        .or_else(|| rest.strip_prefix("In: ").map(|h| ("", h)));
+    if let Some((title, host)) = host {
+        r.set("title", title);
+        // A journal: its volume, then the year in parentheses.
+        let journal = host.find('(').and_then(|open| {
+            let close = host[open..].find(')')? + open;
+            let year = host[open + 1..close].trim();
+            let (name, volume) = host[..open].trim().rsplit_once(' ')?;
+            (year.len() == 4
+                && year_in(year).is_some()
+                && volume.chars().all(|c| c.is_ascii_digit())
+                && !name.is_empty())
+            .then(|| (name, volume, year, &host[close + 1..]))
+        });
+        if let Some((name, volume, year, tail)) = journal {
+            r.genus = Some("article");
+            r.set("journal", name);
+            r.set("volume", volume);
+            r.set("year", year);
+            if let Some(n) = number_after(tail, &["Nr."]) {
+                r.set("number", n);
+            }
+            if let Some(p) = pages_after(tail, &["S."]) {
+                r.set("pages", p);
+            }
+        } else {
+            // A book: of the host only the title after its editor
+            // is kept, as the book's title, and its imprint.
+            r.genus = Some("incollection");
+            let host = match din_heading(host) {
+                Some((_, _, after)) => after,
+                None => host,
+            };
+            match spaced_imprint(host) {
+                Some((book, place, publisher, year, tail)) => {
+                    let (book, edition) = split_edition(book);
+                    r.set("booktitle", book);
+                    if let Some(e) = edition {
+                        r.set("edition", e);
+                    }
+                    r.set("address", place);
+                    r.set("publisher", publisher);
+                    r.set("year", year);
+                    if let Some(p) = pages_after(tail, &["S."]) {
+                        r.set("pages", p);
+                    }
+                }
+                None => {
+                    r.set("booktitle", host.split(". ").next().unwrap_or(host));
+                    if let Some(y) = year_in(host) {
+                        r.set("year", y);
+                    }
+                    if let Some(p) = pages_after(host, &["S."]) {
+                        r.set("pages", p);
+                    }
+                }
+            }
+        }
+        return Some(r);
+    }
+    let thesis = names_thesis(rest);
+    // An editor named in the heading is the entry's author and its
+    // genus the collection.
+    r.genus = Some(if thesis {
+        "thesis"
+    } else if editor {
+        "collection"
+    } else {
+        "book"
+    });
+    match spaced_imprint(rest) {
+        Some((title, place, publisher, year, tail)) => {
+            let (title, edition) = split_edition(title);
+            r.set("title", title);
+            if let Some(e) = edition {
+                r.set("edition", e);
+            }
+            r.set("address", place);
+            r.set("publisher", publisher);
+            r.set("year", year);
+            // The series, in parentheses after the year.
+            if let Some(series) = tail
+                .trim_start()
+                .strip_prefix('(')
+                .and_then(|t| t.split_once(')'))
+                .map(|(s, _)| s)
+            {
+                r.set("series", series);
+            }
+        }
+        None => {
+            // A thesis: of its line, the place before the
+            // institution is the address.
+            let (before, line) = match rest.rfind(". ") {
+                Some(i) => (&rest[..i], &rest[i + 2..]),
+                None => (rest, ""),
+            };
+            if thesis && names_thesis(line) {
+                let (title, edition) = split_edition(before);
+                r.set("title", title);
+                if let Some(e) = edition {
+                    r.set("edition", e);
+                }
+                if let Some((place, _)) = line.split_once(',')
+                    && place.chars().next().is_some_and(char::is_uppercase)
+                    && !place.chars().any(|c| c.is_ascii_digit())
+                    && !names_thesis(place)
+                {
+                    r.set("address", place);
+                }
+            } else {
+                r.set("title", rest.split(". ").next().unwrap_or(rest));
+            }
+            if let Some(y) = year_in(rest) {
+                r.set("year", y);
+            }
+        }
+    }
+    r.get("title")?;
+    Some(r)
+}
+
+/// The elements of an ISO 690 entry: each ends in a full stop.
+/// Brackets and parentheses hold theirs, an initial and the
+/// abbreviations of the three editions do not end an element, and
+/// neither does the full stop inside an address.
+fn iso_elements(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        cur.push(c);
+        if c == '.' && depth <= 0 && chars.get(i + 1) == Some(&' ') {
+            let word: String = cur
+                .trim_end_matches('.')
+                .rsplit(|c: char| c.is_whitespace() || c == '(')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let abbr = word.chars().count() == 1
+                || matches!(
+                    word.to_lowercase().as_str(),
+                    "vol" | "bd" | "no" | "nr" | "pp" | "eds" | "hrsg" | "dir" | "al"
+                );
+            if !abbr {
+                out.push(cur.trim().trim_end_matches('.').trim().to_string());
+                cur.clear();
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let tail = cur.trim().trim_end_matches('.').trim().to_string();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    // An edition's abbreviation ended an element inside it (`3.,
+    // überarb. Aufl`): the two are one element.
+    let mut merged: Vec<String> = Vec::new();
+    for element in out {
+        match merged.last_mut() {
+            Some(prev)
+                if is_edition(&element)
+                    && !is_edition(prev)
+                    && !prev.contains(':')
+                    && prev.chars().next().is_some_and(|c| c.is_ascii_digit()) =>
+            {
+                prev.push_str(". ");
+                prev.push_str(&element);
+            }
+            _ => merged.push(element),
+        }
+    }
+    merged
+}
+
+/// The words of ISO 690's three editions before a number, before
+/// pages, before the date a resource was seen and before its
+/// address.
+const ISO_VOLUME: &[&str] = &["vol.", "Bd."];
+const ISO_NUMBER: &[&str] = &["no.", "Nr.", "n°"];
+const ISO_PAGES: &[&str] = &["pp.", "S.", "p."];
+const ISO_SEEN: &[&str] = &["viewed ", "Zugriff am: ", "Zugriff am ", "consulté le "];
+const ISO_AVAILABLE: &[&str] = &[
+    "Available from:",
+    "Verfügbar unter:",
+    "Disponible à l'adresse :",
+    "Disponible à l'adresse:",
+    // the apostrophe as French pages print it (U+2019)
+    "Disponible à l\u{2019}adresse :",
+    "Disponible à l\u{2019}adresse:",
+];
+
+fn iso690(body: &str) -> Option<Reference> {
+    // Acceptance: the full stop after the responsible party, and a
+    // year.
+    year_in(body)?;
+    let mut r = Reference::default();
+    // The address after the availability words, and the date seen
+    // in its brackets, wherever they stand. The date is no year.
+    let mut text = body.to_string();
+    for words in ISO_AVAILABLE {
+        if let Some(i) = text.find(words) {
+            let address = text[i + words.len()..].trim();
+            let end = address.find(char::is_whitespace).unwrap_or(address.len());
+            r.set("url", address[..end].trim_end_matches(['.', ',', ';']));
+            text.truncate(i);
+            break;
+        }
+    }
+    'seen: for words in ISO_SEEN {
+        let mut from = 0;
+        while let Some(i) = text[from..].find('[') {
+            let open = from + i;
+            from = open + 1;
+            let Some(close) = text[open..].find(']').map(|c| c + open) else {
+                break;
+            };
+            if let Some(date) = text[open + 1..close].strip_prefix(words) {
+                r.set("urldate", date);
+                text.replace_range(open..=close, "");
+                break 'seen;
+            }
+        }
+    }
+    let elements = iso_elements(text.trim());
+    let (names, _editor) = parties(elements.first()?)?;
+    if elements.len() < 2 {
+        return None;
+    }
+    r.set("author", names);
+    // The title, the medium in brackets after it.
+    let title = elements[1].trim();
+    match title.strip_suffix(']').and_then(|t| t.rsplit_once('[')) {
+        Some((t, medium)) if !t.trim().is_empty() => {
+            r.set("title", t);
+            r.set("medium", medium);
+        }
+        _ => r.set("title", title),
+    }
+    r.get("title")?;
+    r.genus = Some("book");
+    // The elements no rule has claimed yet: a host's party and
+    // title, a serial's title, the series.
+    let mut open: Vec<&str> = Vec::new();
+    // Where the host after In begins among them.
+    let mut host: Option<usize> = None;
+    let mut imprint = false;
+    let mut article = false;
+    for element in elements.iter().skip(2) {
+        let element = element.as_str();
+        let in_host = ["In: ", "In ", "Dans : ", "Dans: ", "Dans "]
+            .iter()
+            .find_map(|w| element.strip_prefix(w));
+        if host.is_none()
+            && let Some(first) = in_host
+        {
+            host = Some(open.len());
+            open.push(first.trim());
+            continue;
+        }
+        if let Some(rest) = element.strip_prefix("ISBN") {
+            r.set("isbn", rest.trim_start_matches([' ', ':']).trim());
+            continue;
+        }
+        if element.starts_with("ISSN") {
+            continue;
+        }
+        if is_edition(element) {
+            r.set("edition", element);
+            continue;
+        }
+        // The place and the publisher with the year, the colon with
+        // or without a space before it.
+        let parted = element
+            .split_once(" : ")
+            .or_else(|| element.split_once(": "));
+        if !imprint
+            && let Some((place, publisher_year)) = parted
+            && let Some(year) = first_year(publisher_year)
+            && let Some(y) = publisher_year.find(&year)
+            && publisher_year[..y].contains(',')
+        {
+            imprint = true;
+            r.set("address", place);
+            r.set(
+                "publisher",
+                publisher_year[..y].trim().trim_end_matches(','),
+            );
+            r.set("year", year);
+            if let Some(p) = pages_after(&publisher_year[y..], ISO_PAGES) {
+                r.set("pages", p);
+            }
+            continue;
+        }
+        // The numbering of a serial: a date with a volume, an issue
+        // or pages. The element before it is the serial's title,
+        // with In before it or without.
+        let volume = number_after(element, ISO_VOLUME);
+        let number = number_after(element, ISO_NUMBER);
+        let pages = pages_after(element, ISO_PAGES);
+        if !imprint
+            && !article
+            && let Some(year) = first_year(element)
+            && (volume.is_some() || number.is_some() || pages.is_some())
+            && let Some(serial) = open.pop()
+        {
+            article = true;
+            r.genus = Some("article");
+            r.set("journal", serial);
+            r.set("year", year);
+            if let Some(v) = volume {
+                r.set("volume", v);
+            }
+            if let Some(n) = number {
+                r.set("number", n);
+            }
+            if let Some(p) = pages {
+                r.set("pages", p);
+            }
+            continue;
+        }
+        // The series: an element after the imprint.
+        if imprint && r.get("series").is_none() {
+            r.set("series", element);
+            continue;
+        }
+        open.push(element);
+    }
+    if !article {
+        if let Some(at) = host {
+            // A host after In marks a contribution. Its own
+            // responsible party stands before its title.
+            let title = match &open[at..] {
+                [party, title, ..] if parties(party).is_some() => Some(*title),
+                [title, ..] => Some(*title),
+                [] => None,
+            };
+            if let Some(title) = title {
+                r.genus = Some("incollection");
+                r.set("booktitle", title);
+            }
+        } else if elements.iter().skip(1).any(|e| names_thesis(e)) {
+            r.genus = Some("thesis");
+        }
+    }
+    if r.get("year").is_none() {
+        r.set("year", year_in(&text)?);
+    }
+    Some(r)
+}
+
+// ---------------------------------------------------------------
 // citations in prose
 // ---------------------------------------------------------------
 
@@ -1515,17 +2236,43 @@ mod tests {
         assert_eq!(r.get("address"), Some("Rome"));
         assert_eq!(r.get("publisher"), Some("Fulgoni"));
         assert_eq!(r.get("year"), Some("1791"));
-        let r = parse("cmos", "Austen, Jane. \"On the Reading of Novels.\" The Quarterly Review 12, no. 3 (1816): 45–67. https://doi.org/10.1000/qr.1816.")
+        // The user's pick of 2026-12-03 for the reference lists'
+        // third entry: a book, with its subtitle after a comma.
+        let r = parse(
+            "cmos",
+            "Rousseau, Jean-Jacques. Émile, ou De l'éducation. La Haye: Jean Néaulme, 1762.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("book"));
+        assert_eq!(r.get("author"), Some("Rousseau, Jean-Jacques"));
+        assert_eq!(r.get("title"), Some("Émile, ou De l'éducation"));
+        assert_eq!(r.get("address"), Some("La Haye"));
+        assert_eq!(r.get("publisher"), Some("Jean Néaulme"));
+        assert_eq!(r.get("year"), Some("1762"));
+        // An article with its volume, number and pages: the one
+        // real article of the composed paper on the novel.
+        let r = parse("cmos", "Conrad, Joseph. \"The Heart of Darkness.\" Blackwood's Edinburgh Magazine 165, no. 1000 (1899): 193–220.")
             .unwrap()
             .unwrap();
         assert_eq!(r.genus, Some("article"));
-        assert_eq!(r.get("title"), Some("On the Reading of Novels"));
-        assert_eq!(r.get("journal"), Some("The Quarterly Review"));
-        assert_eq!(r.get("volume"), Some("12"));
-        assert_eq!(r.get("number"), Some("3"));
-        assert_eq!(r.get("year"), Some("1816"));
-        assert_eq!(r.get("pages"), Some("45–67"));
-        assert_eq!(r.get("doi"), Some("10.1000/qr.1816"));
+        assert_eq!(r.get("author"), Some("Conrad, Joseph"));
+        assert_eq!(r.get("title"), Some("The Heart of Darkness"));
+        assert_eq!(r.get("journal"), Some("Blackwood's Edinburgh Magazine"));
+        assert_eq!(r.get("volume"), Some("165"));
+        assert_eq!(r.get("number"), Some("1000"));
+        assert_eq!(r.get("year"), Some("1899"));
+        assert_eq!(r.get("pages"), Some("193–220"));
+        assert_eq!(r.get("doi"), None);
+        // The address of a DOI after an article. No entry of the
+        // published lists carries one, so this is the invented piece
+        // of the din1505 and iso690 tests below.
+        let r = parse("cmos", "Müller, Hans. \"Herodotus and His Sources.\" Journal of Ancient History 79, no. 3 (2019): 45–52. https://doi.org/10.1000/jah.2019.3.45.")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.genus, Some("article"));
+        assert_eq!(r.get("pages"), Some("45–52"));
+        assert_eq!(r.get("doi"), Some("10.1000/jah.2019.3.45"));
         let r = parse("cmos", "Johnson, Samuel. \"The Life of Milton.\" In The Lives of the Most Eminent English Poets, 101–159. London: Bathurst, 1781.").unwrap().unwrap();
         assert_eq!(r.genus, Some("incollection"));
         assert_eq!(
@@ -1576,10 +2323,408 @@ mod tests {
         );
     }
 
+    /// DIN 1505-2 (Readings draft 19): the colon after the
+    /// responsible party and a year make an entry.
+    #[test]
+    fn din1505_book_article_and_contribution() {
+        // the Readings' own example
+        let r = parse(
+            "din1505",
+            "Goethe, Johann Wolfgang von: Faust. Tübingen : Cotta, 1808",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("book"));
+        assert_eq!(r.get("author"), Some("Goethe, Johann Wolfgang von"));
+        assert_eq!(r.get("title"), Some("Faust"));
+        assert_eq!(r.get("address"), Some("Tübingen"));
+        assert_eq!(r.get("publisher"), Some("Cotta"));
+        assert_eq!(r.get("year"), Some("1808"));
+        // a number, two parties parted by a spaced semicolon, an
+        // editor's mark, a subtitle, the series and the ISBN
+        let r = parse(
+            "din1505",
+            "[7] Müller, Hans ; Schmidt, Anna (Hrsg.): Herodot und seine Quellen : eine Einführung. Berlin : Beispielverlag, 2019 (Studien zur alten Geschichte). – ISBN 978-3-16-148410-0",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.label.as_deref(), Some("7"));
+        // an editor named in the heading: the author, of a collection
+        assert_eq!(r.genus, Some("collection"));
+        assert_eq!(r.get("author"), Some("Müller, Hans; Schmidt, Anna"));
+        assert_eq!(
+            r.get("title"),
+            Some("Herodot und seine Quellen : eine Einführung")
+        );
+        assert_eq!(r.get("address"), Some("Berlin"));
+        assert_eq!(r.get("publisher"), Some("Beispielverlag"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("series"), Some("Studien zur alten Geschichte"));
+        assert_eq!(r.get("isbn"), Some("978-3-16-148410-0"));
+        // an article: the volume, the year in parentheses, the
+        // number after Nr., the pages after S.
+        let r = parse(
+            "din1505",
+            "Müller, Hans: Herodot und seine Quellen. In: Zeitschrift für alte Geschichte 79 (2019), Nr. 3, S. 45-52",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("article"));
+        assert_eq!(r.get("title"), Some("Herodot und seine Quellen"));
+        assert_eq!(r.get("journal"), Some("Zeitschrift für alte Geschichte"));
+        assert_eq!(r.get("volume"), Some("79"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("number"), Some("3"));
+        assert_eq!(r.get("pages"), Some("45–52"));
+        // a contribution: the host is a book with its own heading
+        let r = parse(
+            "din1505",
+            "Schmidt, Anna: Die Perserkriege. In: Müller, Hans (Hrsg.): Herodot und seine Quellen. Berlin : Beispielverlag, 2019, S. 101–159",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("incollection"));
+        assert_eq!(r.get("author"), Some("Schmidt, Anna"));
+        assert_eq!(r.get("title"), Some("Die Perserkriege"));
+        assert_eq!(r.get("booktitle"), Some("Herodot und seine Quellen"));
+        assert_eq!(r.get("address"), Some("Berlin"));
+        assert_eq!(r.get("publisher"), Some("Beispielverlag"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("pages"), Some("101–159"));
+        // Diss. marks the thesis, and of its line the place before
+        // the institution is the address
+        let r = parse(
+            "din1505",
+            "Schmidt, Anna: Herodots Quellen. Hamburg, Univ., Diss., 2019",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("thesis"));
+        assert_eq!(r.get("title"), Some("Herodots Quellen"));
+        assert_eq!(r.get("address"), Some("Hamburg"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("publisher"), None);
+        // the edition is the element that ends in Aufl.
+        for (text, edition) in [
+            (
+                "Müller, Hans: Herodot und seine Quellen. 2. Aufl. Berlin : Beispielverlag, 2019",
+                "2. Aufl",
+            ),
+            (
+                "Müller, Hans: Herodot und seine Quellen. 3., überarb. Aufl. Berlin : Beispielverlag, 2019",
+                "3., überarb. Aufl",
+            ),
+        ] {
+            let r = parse("din1505", text).unwrap().unwrap();
+            assert_eq!(r.get("title"), Some("Herodot und seine Quellen"), "{text}");
+            assert_eq!(r.get("edition"), Some(edition), "{text}");
+            assert_eq!(r.get("address"), Some("Berlin"), "{text}");
+        }
+        // a full stop inside the imprint ends no sentence: a
+        // publisher's initials, and a place as German lists
+        // abbreviate it (lang's probes of 2026-12-04: `S. Fischer`
+        // lost both fields, `Frankfurt a. M.` gave the title a
+        // piece of the place)
+        for (text, title, place, publisher) in [
+            (
+                "Mann, Thomas: Der Zauberberg. Berlin : S. Fischer, 1924",
+                "Der Zauberberg",
+                "Berlin",
+                "S. Fischer",
+            ),
+            (
+                "Goethe, Johann Wolfgang von: Faust. Tübingen : J. G. Cotta, 1808",
+                "Faust",
+                "Tübingen",
+                "J. G. Cotta",
+            ),
+            (
+                "Goethe, Johann Wolfgang von: Faust. Tübingen : J.G. Cotta, 1808",
+                "Faust",
+                "Tübingen",
+                "J.G. Cotta",
+            ),
+            (
+                "Mann, Thomas ; Mann, Heinrich: Briefwechsel. Frankfurt am Main : S. Fischer, 1968",
+                "Briefwechsel",
+                "Frankfurt am Main",
+                "S. Fischer",
+            ),
+            (
+                "Mann, Thomas: Buddenbrooks. Frankfurt a. M. : Fischer, 1960",
+                "Buddenbrooks",
+                "Frankfurt a. M.",
+                "Fischer",
+            ),
+            (
+                "Mann, Thomas: Buddenbrooks. 2. Aufl. Frankfurt a. M. : S. Fischer, 1960",
+                "Buddenbrooks",
+                "Frankfurt a. M.",
+                "S. Fischer",
+            ),
+            (
+                "Alighieri, Dante: Die göttliche Komödie. Freiburg i. Br. : Herder, 1921",
+                "Die göttliche Komödie",
+                "Freiburg i. Br.",
+                "Herder",
+            ),
+            (
+                "Goethe, Johann Wolfgang von: Faust. Halle a. d. S. : M. Niemeyer, 1887",
+                "Faust",
+                "Halle a. d. S.",
+                "M. Niemeyer",
+            ),
+            (
+                "Goethe, Johann Wolfgang von: Faust. Neustadt a. d. Aisch : Schmidt, 1887",
+                "Faust",
+                "Neustadt a. d. Aisch",
+                "Schmidt",
+            ),
+            (
+                "Goethe, Johann Wolfgang von: Faust. Stuttgart [u. a.] : Reclam, 1986",
+                "Faust",
+                "Stuttgart [u. a.]",
+                "Reclam",
+            ),
+            (
+                "Tolstoi, Lew: Anna Karenina. St. Petersburg : A. F. Marx, 1903",
+                "Anna Karenina",
+                "St. Petersburg",
+                "A. F. Marx",
+            ),
+            // a title's own last letter is no initial of the place
+            (
+                "Goethe, Johann Wolfgang von: Faust. Der Tragödie Teil I. Tübingen : Cotta, 1808",
+                "Faust. Der Tragödie Teil I",
+                "Tübingen",
+                "Cotta",
+            ),
+        ] {
+            let r = parse("din1505", text).unwrap().unwrap();
+            assert_eq!(r.get("title"), Some(title), "{text}");
+            assert_eq!(r.get("address"), Some(place), "{text}");
+            assert_eq!(r.get("publisher"), Some(publisher), "{text}");
+            assert_eq!(r.genus, Some("book"), "{text}");
+        }
+        // the host of a contribution has the same imprint
+        let r = parse(
+            "din1505",
+            "Mann, Thomas: Tonio Kröger. In: Mann, Thomas: Frühe Erzählungen. Frankfurt a. M. : S. Fischer, 1981, S. 271–341",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.get("booktitle"), Some("Frühe Erzählungen"));
+        assert_eq!(r.get("address"), Some("Frankfurt a. M."));
+        assert_eq!(r.get("publisher"), Some("S. Fischer"));
+        assert_eq!(r.get("pages"), Some("271–341"));
+        // a subtitle's colon is no imprint's: no place is made of
+        // the title, with a sentence after the colon as before
+        for text in [
+            "Goethe, Johann Wolfgang von: Faust : eine Tragödie. Tübingen, 1808",
+            "Goethe, Johann Wolfgang von: Faust : der Tragödie Teil I. Tübingen, 1808",
+        ] {
+            let r = parse("din1505", text).unwrap().unwrap();
+            assert_eq!(r.get("address"), None, "{text}");
+            assert_eq!(r.get("publisher"), None, "{text}");
+            assert_eq!(r.get("year"), Some("1808"), "{text}");
+        }
+        // the address online follows the word URL, and no date of
+        // access is read
+        let r = parse(
+            "din1505",
+            "Müller, Hans: Herodot und seine Quellen. Berlin : Beispielverlag, 2019. – URL https://example.org/herodot. – Aktualisierungsdatum: 12.05.2020",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.get("url"), Some("https://example.org/herodot"));
+        assert_eq!(r.get("urldate"), None);
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("publisher"), Some("Beispielverlag"));
+        // no colon after a responsible party, no year, or prose
+        // before the colon: null
+        for text in [
+            "VOLTAIRE. Candide, ou l'Optimisme. Genève : Cramer, 1759.",
+            "Goethe, Johann Wolfgang von: Faust. Tübingen : Cotta",
+            "Wie man sieht: das Jahr 1808 brachte den ersten Teil.",
+        ] {
+            assert!(parse("din1505", text).unwrap().is_none(), "{text}");
+        }
+    }
+
+    /// ISO 690 (Readings draft 19): the full stop after the
+    /// responsible party and a year make an entry, in the words of
+    /// the English, the German and the French edition.
+    #[test]
+    fn iso690_book_online_article_and_contribution() {
+        // the Readings' own example
+        let r = parse(
+            "iso690",
+            "VOLTAIRE. Candide, ou l'Optimisme. Genève : Cramer, 1759.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("book"));
+        assert_eq!(r.get("author"), Some("VOLTAIRE"));
+        assert_eq!(r.get("title"), Some("Candide, ou l'Optimisme"));
+        assert_eq!(r.get("address"), Some("Genève"));
+        assert_eq!(r.get("publisher"), Some("Cramer"));
+        assert_eq!(r.get("year"), Some("1759"));
+        // a number, the colon without a space, the series, the ISBN
+        let r = parse(
+            "iso690",
+            "3. MÜLLER, Hans. Herodotus and his sources. Berlin: Beispielverlag, 2019. Studies in ancient history. ISBN 978-3-16-148410-0.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.label.as_deref(), Some("3"));
+        assert_eq!(r.get("author"), Some("MÜLLER, Hans"));
+        assert_eq!(r.get("title"), Some("Herodotus and his sources"));
+        assert_eq!(r.get("address"), Some("Berlin"));
+        assert_eq!(r.get("publisher"), Some("Beispielverlag"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("series"), Some("Studies in ancient history"));
+        assert_eq!(r.get("isbn"), Some("978-3-16-148410-0"));
+        // online, in each edition's words: the medium after the
+        // title, the date seen (never the year), the address
+        for (text, medium, seen, url) in [
+            (
+                "MÜLLER, Hans. Herodotus and his sources [online]. Berlin: Beispielverlag, 2019 [viewed 12 May 2020]. Available from: https://example.org/herodotus",
+                "online",
+                "12 May 2020",
+                "https://example.org/herodotus",
+            ),
+            (
+                "MÜLLER, Hans. Herodot und seine Quellen [online]. Berlin: Beispielverlag, 2019 [Zugriff am: 12.05.2020]. Verfügbar unter: https://example.org/herodot",
+                "online",
+                "12.05.2020",
+                "https://example.org/herodot",
+            ),
+            (
+                "MÜLLER, Hans. Hérodote et ses sources [en ligne]. Paris : Éditions Exemple, 2019 [consulté le 12 mai 2020]. Disponible à l'adresse : https://example.org/herodote",
+                "en ligne",
+                "12 mai 2020",
+                "https://example.org/herodote",
+            ),
+            // the apostrophe as French pages print it (lang's probe
+            // of 2026-12-04: no address, and the words a series)
+            (
+                "MÜLLER, Hans. Hérodote et ses sources [en ligne]. Paris : Éditions Exemple, 2019 [consulté le 12 mai 2020]. Disponible à l\u{2019}adresse : https://example.org/herodote",
+                "en ligne",
+                "12 mai 2020",
+                "https://example.org/herodote",
+            ),
+        ] {
+            let r = parse("iso690", text).unwrap().unwrap();
+            assert_eq!(r.get("medium"), Some(medium), "{text}");
+            assert_eq!(r.get("urldate"), Some(seen), "{text}");
+            assert_eq!(r.get("url"), Some(url), "{text}");
+            assert_eq!(r.get("series"), None, "{text}");
+            assert_eq!(r.get("year"), Some("2019"), "{text}");
+            assert_eq!(r.get("author"), Some("MÜLLER, Hans"), "{text}");
+        }
+        // an article after In, its numbering in each edition's words
+        for (text, journal) in [
+            (
+                "MÜLLER, Hans. Herodotus and his sources. In: Journal of Ancient History. 2019, vol. 79, no. 3, pp. 45-52.",
+                "Journal of Ancient History",
+            ),
+            (
+                "MÜLLER, Hans. Herodot und seine Quellen. In: Zeitschrift für alte Geschichte. 2019, Bd. 79, Nr. 3, S. 45-52.",
+                "Zeitschrift für alte Geschichte",
+            ),
+            (
+                "MÜLLER, Hans. Hérodote et ses sources. Dans : Revue d'histoire ancienne. 2019, vol. 79, n° 3, p. 45-52.",
+                "Revue d'histoire ancienne",
+            ),
+        ] {
+            let r = parse("iso690", text).unwrap().unwrap();
+            assert_eq!(r.genus, Some("article"), "{text}");
+            assert_eq!(r.get("journal"), Some(journal), "{text}");
+            assert_eq!(r.get("year"), Some("2019"), "{text}");
+            assert_eq!(r.get("volume"), Some("79"), "{text}");
+            assert_eq!(r.get("number"), Some("3"), "{text}");
+            assert_eq!(r.get("pages"), Some("45–52"), "{text}");
+        }
+        // an article stands without In too: the serial is known by
+        // the numbering after it, also where that is pages alone
+        for text in [
+            "MÜLLER, Hans. Herodotus and his sources. Journal of Ancient History. 2019, vol. 79, no. 3, pp. 45-52.",
+            "MÜLLER, Hans. Herodotus and his sources. Journal of Ancient History. 2019, pp. 45-52.",
+        ] {
+            let r = parse("iso690", text).unwrap().unwrap();
+            assert_eq!(r.genus, Some("article"), "{text}");
+            assert_eq!(r.get("title"), Some("Herodotus and his sources"), "{text}");
+            assert_eq!(
+                r.get("journal"),
+                Some("Journal of Ancient History"),
+                "{text}"
+            );
+            assert_eq!(r.get("year"), Some("2019"), "{text}");
+            assert_eq!(r.get("pages"), Some("45–52"), "{text}");
+        }
+        // the edition is the element that ends in ed., Aufl., éd.
+        for (text, edition) in [
+            (
+                "MÜLLER, Hans. Herodotus and his sources. 2nd ed. Berlin: Beispielverlag, 2019.",
+                "2nd ed",
+            ),
+            (
+                "MÜLLER, Hans. Herodot und seine Quellen. 3., überarb. Aufl. Berlin: Beispielverlag, 2019.",
+                "3., überarb. Aufl",
+            ),
+            (
+                "MÜLLER, Hans. Hérodote et ses sources. 2e éd. Paris : Éditions Exemple, 2019.",
+                "2e éd",
+            ),
+        ] {
+            let r = parse("iso690", text).unwrap().unwrap();
+            assert_eq!(r.genus, Some("book"), "{text}");
+            assert_eq!(r.get("edition"), Some(edition), "{text}");
+            assert_eq!(r.get("year"), Some("2019"), "{text}");
+            assert!(r.get("publisher").is_some(), "{text}");
+        }
+        // the edition's word for a thesis marks it
+        let r = parse(
+            "iso690",
+            "SCHMIDT, Anna. Les sources d'Hérodote. Thèse. Paris : Université Exemple, 2019.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("thesis"));
+        assert_eq!(r.get("year"), Some("2019"));
+        // a contribution: the host's own party, then its title
+        let r = parse(
+            "iso690",
+            "SCHMIDT, Anna. The Persian wars. In: MÜLLER, Hans (ed.). Herodotus and his sources. Berlin: Beispielverlag, 2019, pp. 101-159.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("incollection"));
+        assert_eq!(r.get("author"), Some("SCHMIDT, Anna"));
+        assert_eq!(r.get("title"), Some("The Persian wars"));
+        assert_eq!(r.get("booktitle"), Some("Herodotus and his sources"));
+        assert_eq!(r.get("address"), Some("Berlin"));
+        assert_eq!(r.get("publisher"), Some("Beispielverlag"));
+        assert_eq!(r.get("year"), Some("2019"));
+        assert_eq!(r.get("pages"), Some("101–159"));
+        // no full stop after a responsible party, prose, or a year
+        // that is only the date seen: null
+        for text in [
+            "Goethe, Johann Wolfgang von: Faust. Tübingen : Cotta, 1808",
+            "It was the year 1759. Candide appeared in Geneva.",
+            "MÜLLER, Hans. Herodotus and his sources [online] [viewed 12 May 2020]. Available from: https://example.org/herodotus",
+        ] {
+            assert!(parse("iso690", text).unwrap().is_none(), "{text}");
+        }
+    }
+
     #[test]
     fn unknown_standard_and_citations() {
         let e = parse("apa", "x").unwrap_err();
-        assert!(e.contains("gost, gb7714, cmos, ams"), "{e}");
+        assert!(
+            e.contains("gost, gb7714, din1505, iso690, cmos, ams"),
+            "{e}"
+        );
         let c = citations(
             "As shown [12] and [3, 7] and [12–14, с. 45]; see (Иванов, 2019) and (Smith et al. 2019, 45) and (王, 2015).",
         );

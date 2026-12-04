@@ -16,7 +16,7 @@ fn books() -> quarb_json::JsonAdapter {
         r#"{"books":[
             {"title":"Iliad","genre":"epic","year":-750},
             {"title":"Odyssey","genre":"epic","year":-725},
-            {"title":"Emma","genre":"novel","year":1815},
+            {"title":"Anna Karenina","genre":"novel","year":1877},
             {"title":"Hamlet","genre":"tragedy","year":1603}]}"#,
     )
     .unwrap()
@@ -43,7 +43,7 @@ fn refused(q: &str) -> String {
     }
 }
 
-const ALL: &str = "#(@(title; year); %(\"Iliad\"; -750); %(\"Odyssey\"; -725); %(\"Emma\"; 1815); \
+const ALL: &str = "#(@(title; year); %(\"Iliad\"; -750); %(\"Odyssey\"; -725); %(\"Anna Karenina\"; 1877); \
                    %(\"Hamlet\"; 1603))";
 
 /// One row came back as its bare record, so the shape followed the
@@ -130,7 +130,7 @@ fn the_items_of_a_table_built_from_a_context_are_its_columns() {
         rows("/books/* | .g(::genre) @|{.g} #(genre = $.g; ::title; ::year)"),
         [
             r#"#(@(genre; title; year); %("epic"; "Iliad"; -750); %("epic"; "Odyssey"; -725))"#,
-            r#"#(@(genre; title; year); %("novel"; "Emma"; 1815))"#,
+            r#"#(@(genre; title; year); %("novel"; "Anna Karenina"; 1877))"#,
             r#"#(@(genre; title; year); %("tragedy"; "Hamlet"; 1603))"#
         ]
     );
@@ -138,13 +138,13 @@ fn the_items_of_a_table_built_from_a_context_are_its_columns() {
     assert_eq!(
         rows("/books/* | .g(::genre) @|{.g} #(genre = $.g; ::title) @| #"),
         [
-            r#"#(@(genre; title); %("epic"; "Iliad"); %("epic"; "Odyssey"); %("novel"; "Emma"); %("tragedy"; "Hamlet"))"#
+            r#"#(@(genre; title); %("epic"; "Iliad"); %("epic"; "Odyssey"); %("novel"; "Anna Karenina"); %("tragedy"; "Hamlet"))"#
         ]
     );
     // no list among the items: one row, of reductions
     assert_eq!(
         rows("/books/* @| #(n = count; s = sum(--of=::year))"),
-        ["#(@(n; s); %(4; 1943))"]
+        ["#(@(n; s); %(4; 2005))"]
     );
     // no member: the header and no row
     assert_eq!(

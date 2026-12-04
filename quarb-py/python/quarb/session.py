@@ -107,7 +107,7 @@ class QuarbResult:
     def _repr_html_(self):
         # A result closing in ``@| pretty`` or in a drawing
         # (``@| tree``, ``@| histogram``) has a rich form; the
-        # stylesheet travels with it, so a saved notebook keeps the
+        # stylesheet is sent with it, so a saved notebook keeps the
         # grid and the drawing dressed. The diagnostics follow the
         # answer: a warning in yellow, the infos (and debug notes)
         # behind a small button that expands them.

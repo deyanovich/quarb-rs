@@ -112,7 +112,7 @@ impl PostgresStore {
     pub fn drop_all(config: &str) -> Result<(), String> {
         let (rt, client) = Self::connect(config)?;
         rt.block_on(client.batch_execute(
-            "DROP TABLE IF EXISTS page_terms, links, page_text, page_html, pages, sites CASCADE",
+            "DROP TABLE IF EXISTS page_terms, links, page_size, page_text, page_html, pages, sites CASCADE",
         ))
         .map_err(|e| e.to_string())
     }
@@ -317,6 +317,18 @@ impl WebStore for PostgresStore {
             ))
             .ok()?
             .map(|r| r.get(0))
+    }
+
+    /// (an index built before 0.77 has no such table: none)
+    fn size(&self, key: PageKey) -> Option<u64> {
+        let client = self.client.borrow();
+        self.rt
+            .block_on(client.query_opt(
+                "SELECT size FROM page_size WHERE page_id = $1",
+                &[&(key.0 as i64)],
+            ))
+            .ok()?
+            .and_then(|r| u64::try_from(r.get::<_, i64>(0)).ok())
     }
 
     fn page_by_url(&self, url: &str) -> Option<PageKey> {
@@ -631,13 +643,14 @@ fn copy_num<T: ToString>(v: Option<T>) -> String {
 struct CopyWriter<'a> {
     rt: &'a Runtime,
     client: &'a mut Client,
-    bufs: [String; 5],
+    bufs: [String; 6],
 }
 
-const TABLES: [(&str, &str); 5] = [
+const TABLES: [(&str, &str); 6] = [
     ("pages", ROW_COLS),
     ("page_html", "page_id, html"),
     ("page_text", "page_id, plain"),
+    ("page_size", "page_id, size"),
     (
         "links",
         "from_id, pos, to_id, to_url, anchor, section, kind, via_template, role, props, fragment",
@@ -731,10 +744,13 @@ impl Sink for CopyWriter<'_> {
         if let Some(t) = rec.plain {
             self.bufs[2].push_str(&format!("{}\t{}\n", r.key.0, copy_field(t)));
         }
+        if let Some(n) = rec.size {
+            self.bufs[3].push_str(&format!("{}\t{n}\n", r.key.0));
+        }
         self.maybe_flush()
     }
     fn link(&mut self, from: PageKey, pos: u32, l: &LinkRow) -> Result<(), String> {
-        self.bufs[3].push_str(&format!(
+        self.bufs[4].push_str(&format!(
             "{}\t{pos}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             from.0,
             copy_num(l.to.map(|p| p.0)),
@@ -750,7 +766,7 @@ impl Sink for CopyWriter<'_> {
         self.maybe_flush()
     }
     fn term(&mut self, page: PageKey, term: PageKey, pos: u32) -> Result<(), String> {
-        self.bufs[4].push_str(&format!("{}\t{}\t{pos}\n", page.0, term.0));
+        self.bufs[5].push_str(&format!("{}\t{}\t{pos}\n", page.0, term.0));
         self.maybe_flush()
     }
     fn finish(&mut self) -> Result<(), String> {

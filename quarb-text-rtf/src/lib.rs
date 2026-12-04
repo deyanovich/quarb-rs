@@ -707,6 +707,7 @@ impl Lower {
                             self.row.push(Cell {
                                 text: quarb_text::normalize_ws(&text),
                                 label: None,
+                                ..Default::default()
                             });
                         }
                         "row" => {
@@ -921,6 +922,7 @@ impl Lower {
                     target: target.clone(),
                     text: Some(text.clone()).filter(|t| !t.is_empty()),
                     internal: *internal,
+                    at: None,
                 }),
                 Apparatus::Point(onym) => self.out.push(Block::Anchor { onym: onym.clone() }),
                 Apparatus::Span(kind, lo, hi) => {

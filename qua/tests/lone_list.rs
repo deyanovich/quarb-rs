@@ -12,8 +12,8 @@ use quarb::{QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
-        r#"[{"title":"Emma","year":1815,"genre":"novel"},
-            {"title":"Persuasion","year":1817,"genre":"novel"},
+        r#"[{"title":"Anna Karenina","year":1877,"genre":"novel"},
+            {"title":"Resurrection","year":1899,"genre":"novel"},
             {"title":"Iliad","year":-750,"genre":"epic"}]"#,
     )
     .unwrap()
@@ -111,14 +111,14 @@ fn a_fold_is_told_once_with_the_times() {
     assert_eq!(
         values,
         [
-            r#"%(g = "novel"; t = @("Emma"; "Persuasion"))"#,
+            r#"%(g = "novel"; t = @("Anna Karenina"; "Resurrection"))"#,
             r#"%(g = "epic"; t = @("Iliad"))"#
         ]
     );
     assert_eq!(told.len(), 1, "{told:?}");
     assert!(
         told[0].contains(
-            r#"was handed one thread holding a list 2 times (the first: @("Emma"; "Persuasion"))"#
+            r#"was handed one thread holding a list 2 times (the first: @("Anna Karenina"; "Resurrection"))"#
         ),
         "{told:?}"
     );
@@ -127,7 +127,7 @@ fn a_fold_is_told_once_with_the_times() {
     assert_eq!(
         values,
         [
-            r#"%(g = "novel"; t = "Emma")"#,
+            r#"%(g = "novel"; t = "Anna Karenina")"#,
             r#"%(g = "epic"; t = "Iliad")"#
         ]
     );

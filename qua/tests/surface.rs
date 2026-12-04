@@ -442,7 +442,7 @@ fn a_document_is_judged_by_the_run() {
     std::fs::write(
         d.join("books.json"),
         r#"{"books": [
-  {"title": "Emma", "author": {"name": "Austen"}, "year": 1815, "tags": ["novel"]},
+  {"title": "Anna Karenina", "author": {"name": "Tolstoy"}, "year": 1877, "tags": ["novel"]},
   {"title": "Iliad", "author": {"name": "Homer"}, "year": null},
   {"title": "Inferno", "author": {"name": "Dante"}, "pages": 400}]}"#,
     )
@@ -458,7 +458,10 @@ fn a_document_is_judged_by_the_run() {
         ]
     );
     // in a condition, and as a flag: the same verdict
-    let (out, warned) = run(&d, &[r#"/books/*[::titel = "Emma"]::year"#, "books.json"]);
+    let (out, warned) = run(
+        &d,
+        &[r#"/books/*[::titel = "Anna Karenina"]::year"#, "books.json"],
+    );
     assert_eq!(out, "");
     assert_eq!(warned.len(), 1, "{warned:?}");
     assert!(warned[0].contains("none of the 3 nodes read has the property 'titel'"));
@@ -530,7 +533,7 @@ fn a_document_is_judged_by_the_run() {
     );
     std::fs::write(
         d.join("note.md"),
-        "# Emma\n\nEmma Woodhouse, handsome, clever, and rich.\n",
+        "# Anna Karenina\n\nHappy families are all alike.\n",
     )
     .unwrap();
     let (_, warned) = run(&d, &["//paragraph | ::nosuch", "text:note.md"]);
@@ -564,7 +567,7 @@ fn a_count_tells_of_the_name_it_did_not_read() {
     std::fs::write(
         d.join("books.json"),
         r#"{"books": [
-  {"title": "Emma", "author": {"name": "Austen"}, "year": 1815, "tags": ["novel"]},
+  {"title": "Anna Karenina", "author": {"name": "Tolstoy"}, "year": 1877, "tags": ["novel"]},
   {"title": "Iliad", "author": {"name": "Homer"}, "year": null},
   {"title": "Inferno", "author": {"name": "Dante"}, "pages": 400}]}"#,
     )
@@ -705,7 +708,7 @@ fn the_text_levels_vocabulary_is_never_told_of() {
     let d = fixture("text-vocabulary");
     std::fs::write(
         d.join("note.md"),
-        "# Emma\n\nEmma Woodhouse, handsome, clever, and rich.\n",
+        "# Anna Karenina\n\nHappy families are all alike.\n",
     )
     .unwrap();
     for q in [
@@ -736,14 +739,14 @@ fn the_text_levels_vocabulary_is_never_told_of() {
     // one that gives no address or no identifier is data
     std::fs::write(
         d.join("refs.md"),
-        "# Sources\n\nThe frame is Austen [1]; the war is Homer [2].\n\n## References\n\n\
-         1. Austen, Jane. Emma. London: John Murray, 1815.\n\
+        "# Sources\n\nThe frame is Tolstoy [1]; the war is Homer [2].\n\n## References\n\n\
+         1. Tolstoy, Leo. War and Peace. Moscow: T. Ris, 1869.\n\
          2. Homer. The Iliad. Translated by Samuel Butler. London: Longmans, 1898.\n",
     )
     .unwrap();
     let target = "text:refs.md?references=cmos";
     let (out, warned) = run(&d, &["//bib::year", target]);
-    assert_eq!(out, "1815\n1898");
+    assert_eq!(out, "1869\n1898");
     assert!(warned.is_empty(), "{warned:?}");
     for q in [
         "//bib | ::url",

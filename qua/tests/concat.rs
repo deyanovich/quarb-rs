@@ -10,7 +10,7 @@ fn doc() -> quarb_json::JsonAdapter {
             {"book":"a","x":1,"y":2},
             {"book":"b","x":3,"y":4},
             {"book":"c","x":5,"y":6}],
-          "names":[{"first":"Jane","last":"Austen"}],
+          "names":[{"first":"Leo","last":"Tolstoy"}],
           "m":[[1,2,3],[4,5,6]]}"#,
     )
     .unwrap()
@@ -76,7 +76,7 @@ fn a_text_takes_the_right_sides_text() {
     assert_eq!(one("= \"a\" ++ @(1; 2)"), "a@(1; 2)");
     assert_eq!(one("= \"a\" ++ %(k = 1)"), "a%(k = 1)");
     assert_eq!(one("= \"a\" ++ \"b\" ++ \"c\""), "abc");
-    assert_eq!(one("/names/* | ::first ++ \" \" ++ ::last"), "Jane Austen");
+    assert_eq!(one("/names/* | ::first ++ \" \" ++ ::last"), "Leo Tolstoy");
     // non-commutative: the left side drives
     assert_eq!(one("= @(1; 2) ++ \"a\""), "@(1; 2; \"a\")");
 }
@@ -140,12 +140,14 @@ fn a_table_takes_rows_and_retypes() {
 fn a_row_on_the_right_follows_the_literal_rules() {
     // positional by the header, named by name, mixed
     assert_eq!(
-        one(r#"= #(@(title; year); %("Hamlet"; 1603)) ++ %("Emma"; 1815) | :year"#),
-        "@(1603; 1815)"
+        one(r#"= #(@(title; year); %("Hamlet"; 1603)) ++ %("Anna Karenina"; 1877) | :year"#),
+        "@(1603; 1877)"
     );
     assert_eq!(
-        one(r#"= #(@(title; year); %("Hamlet"; 1603)) ++ %("Emma"; year = 1815) | :title"#),
-        r#"@("Hamlet"; "Emma")"#
+        one(
+            r#"= #(@(title; year); %("Hamlet"; 1603)) ++ %("Anna Karenina"; year = 1877) | :title"#
+        ),
+        r#"@("Hamlet"; "Anna Karenina")"#
     );
     // a short row is null-padded, a long row refused
     assert_eq!(one(r#"= #(@(a; b); %(1; 2)) ++ %(3) | :b"#), "@(2; null)");
@@ -370,11 +372,11 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     // a record on the left
     assert_eq!(
         one("/rows/*[1] | %(n = 1) ++ %(^/names/*[1])"),
-        r#"%(n = 1; first = "Jane"; last = "Austen")"#
+        r#"%(n = 1; first = "Leo"; last = "Tolstoy")"#
     );
     assert_eq!(
         one("/rows/*[1] .R | ^/names/*[1] | % | ++? %($$.R)"),
-        r#"%(first = "Jane"; last = "Austen"; book = "a"; x = 1; y = 2)"#
+        r#"%(first = "Leo"; last = "Tolstoy"; book = "a"; x = 1; y = 2)"#
     );
     // a name met twice: each operator's own rule
     assert!(
@@ -392,7 +394,7 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     // beside other items of the row, where it stands
     assert_eq!(
         one("/rows/*[1] | %(n = 1) ++ %(^/names/*[1]; m = 2)"),
-        r#"%(n = 1; first = "Jane"; last = "Austen"; m = 2)"#
+        r#"%(n = 1; first = "Leo"; last = "Tolstoy"; m = 2)"#
     );
     assert!(
         refuse(r#"= %(a = 1) ++ %(^/names/*[1]; first = "x")"#)
@@ -407,13 +409,13 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     // a list on the left takes the record as one element
     assert_eq!(
         one("= @(1) ++ %(^/names/*[1])"),
-        r#"@(1; %(first = "Jane"; last = "Austen"))"#
+        r#"@(1; %(first = "Leo"; last = "Tolstoy"))"#
     );
     // a table on the left takes a named row, the header growing by
     // the names it lacks
     assert_eq!(
         one(r#"= #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]) | @"#),
-        r#"@%(@(first; n; last); %("x"; 1; null); %("Jane"; null; "Austen"))"#
+        r#"@%(@(first; n; last); %("x"; 1; null); %("Leo"; null; "Tolstoy"))"#
     );
     // the positional row is what it was: its keys are the header's
     assert_eq!(
@@ -439,6 +441,6 @@ fn a_node_in_the_row_after_a_concatenation_is_its_record() {
     // a named item beside it is what it was
     assert_eq!(
         one(r#"= #(@(first; n); %("x"; 1)) ++ %(^/names/*[1]; n = 2) | @"#),
-        r#"@%(@(first; n; last); %("x"; 1; null); %("Jane"; 2; "Austen"))"#
+        r#"@%(@(first; n; last); %("x"; 1; null); %("Leo"; 2; "Tolstoy"))"#
     );
 }

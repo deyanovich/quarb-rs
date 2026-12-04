@@ -259,8 +259,16 @@ pub struct ColumnTypes {
     /// engine reads the text as the number it stands beside. (Both
     /// columns were filed as numeric, the old engine's reading of
     /// two texts by what they write: a join by a text key stayed
-    /// with the scan.)
+    /// with the scan.) Where the dialect compares two text columns
+    /// under their collation the pair is [`collated`](Self::collated)
+    /// instead.
     pub pairs: Vec<(String, String)>,
+    /// Two plain columns compared where the database compares two
+    /// text columns under their collation: MySQL and SQL Server
+    /// under every operator (case and accents folded by default),
+    /// PostgreSQL under the ordered ones (the database's order of
+    /// texts). Such a pair is the scan's only as two numbers.
+    pub collated: Vec<(String, String)>,
     /// Columns the plan extracts a JSON path from on the strength
     /// of the column's declaration alone (the step carried no
     /// `<json>`): the pushed `json_extract` is the scan's only where
@@ -345,7 +353,12 @@ impl ColumnTypes {
     /// column is). What a door's slower question is asked about.
     pub fn asked(&self) -> Vec<String> {
         let mut out = self.numeric.clone();
-        for c in self.pairs.iter().flat_map(|(a, b)| [a, b]) {
+        for c in self
+            .pairs
+            .iter()
+            .chain(&self.collated)
+            .flat_map(|(a, b)| [a, b])
+        {
             if !out.contains(c) {
                 out.push(c.clone());
             }
@@ -357,6 +370,7 @@ impl ColumnTypes {
         self.numeric.is_empty()
             && self.text.is_empty()
             && self.pairs.is_empty()
+            && self.collated.is_empty()
             && self.json.is_empty()
             && self.unread.is_empty()
     }
@@ -372,6 +386,26 @@ impl ColumnTypes {
                     .iter()
                     .any(|(name, ..)| name.eq_ignore_ascii_case(c))
             })
+            .cloned()
+            .collect()
+    }
+
+    /// The pairs among [`collated`](Self::collated) that the catalog
+    /// lists as two text columns: what the database would compare
+    /// under their collation, where the engine compares the two
+    /// texts as they are written. (A text beside a number is not
+    /// among them: there the engine reads the text as a number.)
+    pub fn collated_texts(&self, catalog: &[ColumnFact]) -> Vec<(String, String)> {
+        let text = |column: &str| {
+            let mut found = catalog
+                .iter()
+                .filter(|(name, ..)| name.eq_ignore_ascii_case(column))
+                .peekable();
+            found.peek().is_some() && found.all(|entry| !entry.1)
+        };
+        self.collated
+            .iter()
+            .filter(|(a, b)| text(a) && text(b))
             .cloned()
             .collect()
     }
@@ -412,6 +446,17 @@ impl ColumnTypes {
             let agree = (met(a, numeric, true) && met(b, numeric, true))
                 || (met(a, exact_text, true) && met(b, exact_text, true));
             if !agree {
+                for c in [a, b] {
+                    if !out.contains(c) {
+                        out.push(c.clone());
+                    }
+                }
+            }
+        }
+        // two columns compared where two texts would be compared
+        // under their collation: both numeric
+        for (a, b) in &self.collated {
+            if !(met(a, numeric, true) && met(b, numeric, true)) {
                 for c in [a, b] {
                     if !out.contains(c) {
                         out.push(c.clone());
@@ -1379,9 +1424,9 @@ impl Exporter {
     /// only, per dialect. Every form here is proven to keep every
     /// row the graft would match (extras are fine; the engine
     /// re-checks). The proofs lean on three graft facts: absent
-    /// paths match no comparison; `value_eq`/`value_cmp` coerce
-    /// numeric-looking strings numerically; and Str-to-Str
-    /// ordering is bytewise.
+    /// paths match no comparison; `value_eq`/`value_cmp` read a
+    /// text beside a number as a number; and Str-to-Str ordering
+    /// is bytewise.
     fn prefilter_expr(&mut self, e: NodeId) -> Option<String> {
         // (the JSON forms are a dialect's; a conjunction, a
         // disjunction and a regex's literals need none)
@@ -2303,12 +2348,14 @@ impl Exporter {
                             && let Some((col, path)) = self.json_path(kids[pi])
                         {
                             self.note_json_column(kids[pi], &col);
-                            // Quarb's value_eq compares numeric-looking
-                            // strings numerically — '150' matches the
-                            // JSON number 150, and the string "150.0".
-                            // No engine's text extractor coerces that
-                            // way, so the pushed compare would drop
-                            // rows the graft keeps. Refuse; the
+                            // A comparison with a number on one side
+                            // reads the other side as a number: '150'
+                            // matches the JSON numbers 150 and 150.0
+                            // (and the JSON string "150", two texts;
+                            // the string "150.0" is another text). No
+                            // engine's text extractor reads a literal
+                            // that way, so the pushed compare would
+                            // drop rows the graft keeps. Refuse; the
                             // prefilter ladder handles it as a
                             // superset.
                             let raw = self
@@ -2318,10 +2365,9 @@ impl Exporter {
                             if raw.trim().parse::<f64>().is_ok() {
                                 return Err(mismatch(
                                     Refusal::Type,
-                                    "a numeric-looking text literal against a \
-                                     JSON path compares numerically in Quarb \
-                                     (value coercion); no SQL extractor \
-                                     matches that"
+                                    "a text literal that reads as a number is \
+                                     compared with a JSON number as a number in \
+                                     Quarb, and no SQL extractor does that"
                                         .into(),
                                 ));
                             }
@@ -2376,10 +2422,9 @@ impl Exporter {
                             if raw.trim().parse::<f64>().is_ok() {
                                 return Err(mismatch(
                                     Refusal::Type,
-                                    "a numeric-looking text literal against a \
-                                     JSON path compares numerically in Quarb \
-                                     (value coercion); no SQL extractor \
-                                     matches that"
+                                    "a text literal that reads as a number is \
+                                     compared with a JSON number as a number in \
+                                     Quarb, and no SQL extractor does that"
                                         .into(),
                                 ));
                             }
@@ -2430,9 +2475,9 @@ impl Exporter {
                 // Any other JSON-path comparison: name the real
                 // reason, not the generic flat-rows refusal — only
                 // fixed-path string equality is provably identical
-                // (Quarb coerces numeric-looking values; no
-                // engine's extractor matches that). The partial
-                // prefilter ladder covers these shapes.
+                // (a comparison with a number reads the other side
+                // as a number, and no engine's extractor does). The
+                // partial prefilter ladder covers these shapes.
                 if self.dialect.is_some() {
                     for side in [kids[0], kids[1]] {
                         if self.json_path(side).is_some()
@@ -2447,9 +2492,9 @@ impl Exporter {
                                 // prefilter" of a shape that sends
                                 // none; the review of 2026-11-26, A30)
                                 "a JSON-path comparison pushes whole only as \
-                                 fixed-path string equality (Quarb coerces \
-                                 numeric-looking values; no extractor matches \
-                                 that)"
+                                 fixed-path string equality (a comparison with \
+                                 a number reads the other side as a number, and \
+                                 no extractor does that)"
                                     .into(),
                             ));
                         }
@@ -2485,7 +2530,36 @@ impl Exporter {
                         // 2026-11-29: two texts compare as texts in
                         // the engine too); anything computed is a
                         // number or nothing
+                        // Where the database compares two text
+                        // columns under their collation, a pair is
+                        // the scan's only as two numbers: MySQL and
+                        // SQL Server fold case and accents by
+                        // default under every operator, and
+                        // PostgreSQL orders two texts by the
+                        // database's collation (its equality is
+                        // exact). The engine compares the
+                        // characters. (Every pair was held to "both
+                        // numeric, or both text compared exactly",
+                        // and MySQL's catalog calls a text column
+                        // exact for the comparison with a literal,
+                        // which the plan writes over the bytes: so
+                        // `[::a = ::b]` and a join by a text key
+                        // were pushed plain. On MySQL 8.4 `faust`
+                        // equalled `FAUST` and `eleve` equalled
+                        // `élève` under the plan, and neither under
+                        // the scan. In 0.76.0.)
+                        let by_collation = match self.dialect {
+                            Some(Dialect::MySql) | Some(Dialect::Mssql) => true,
+                            Some(Dialect::Postgres) => !matches!(op.as_str(), "=" | "!="),
+                            _ => false,
+                        };
                         match (self.column_operand(kids[0]), self.column_operand(kids[1])) {
+                            (Some(a), Some(b)) if by_collation => {
+                                let held = &mut self.column_types.collated;
+                                if self.strict && !held.iter().any(|p| p.0 == a && p.1 == b) {
+                                    held.push((a, b));
+                                }
+                            }
                             (Some(a), Some(b)) => {
                                 if !self.column_types.pairs.iter().any(|p| p.0 == a && p.1 == b) {
                                     self.column_types.pairs.push((a, b));
@@ -2534,9 +2608,9 @@ impl Exporter {
                             ("text", true) => {
                                 return Err(mismatch(
                                     Refusal::Type,
-                                    "a numeric-looking text literal compares \
-                                     numerically in Quarb (value coercion); SQL \
-                                     compares it as text"
+                                    "a text literal that reads as a number is \
+                                     compared with a number as a number in Quarb, \
+                                     and as text in SQL"
                                         .into(),
                                 ));
                             }
@@ -4928,8 +5002,8 @@ mod null_and_literal_tests {
 
     #[test]
     fn json_pushdown_refuses_numeric_looking_literal() {
-        // value_eq coerces numeric-looking strings ('150' matches
-        // the JSON number 150 and the string "150.0"); no engine's
+        // value_eq reads a text beside a number as a number ('150'
+        // matches the JSON numbers 150 and 150.0); no engine's
         // extractor does, so the push would drop rows.
         let q = "/orders/*[/data/total:: = '150']::id";
         assert!(pushdown(q, Some(Dialect::Sqlite)).is_none());

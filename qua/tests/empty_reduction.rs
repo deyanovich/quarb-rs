@@ -17,7 +17,7 @@ fn fixture(tag: &str) -> PathBuf {
     // the Odyssey carries no tag "c"
     std::fs::write(
         dir.join("b.json"),
-        r#"{"books":[{"title":"Emma","pages":500,"tags":["a","c"]},
+        r#"{"books":[{"title":"Anna Karenina","pages":500,"tags":["a","c"]},
                     {"title":"Iliad","pages":200,"tags":["c"]},
                     {"title":"Odyssey","pages":300,"tags":["a"]}]}"#,
     )
@@ -59,7 +59,7 @@ fn a_reduction_of_no_thread_keeps_the_bodys_capsa() {
             &d,
             r#"/books/* | .n(::pages) | %(::title; r = (/tags/*[:: = "c"] @| count | $_ * 100 div $.n | round(2)))"#
         ),
-        r#"%(title = "Emma"; r = 0.2) %(title = "Iliad"; r = 0.5) %(title = "Odyssey"; r = 0.0)"#
+        r#"%(title = "Anna Karenina"; r = 0.2) %(title = "Iliad"; r = 0.5) %(title = "Odyssey"; r = 0.0)"#
     );
     // in a subcontext's body
     assert_eq!(

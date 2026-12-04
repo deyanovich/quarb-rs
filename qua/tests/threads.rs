@@ -11,7 +11,7 @@ use quarb::{QueryResult, Value};
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
         r#"{"books":[
-            {"title":"Pride and Prejudice","year":1813,"tags":["love","wit"]},
+            {"title":"War and Peace","year":1869,"tags":["love","wit"]},
             {"title":"Hamlet","year":1603,"tags":["ghost"]},
             {"title":"Tom Sawyer","year":1876,"tags":[]}]}"#,
     )
@@ -43,9 +43,9 @@ fn every_step_is_a_level_and_a_fold_a_paragraph() {
 root  (/; ∅)
 └─ /books/*
    ├─ (…/1; ∅)
-   │  └─ ::year  (…; 1813)
-   │     └─ [$_ > 1800]  (…; 1813)
-   │        └─ .y  (…; 1813)
+   │  └─ ::year  (…; 1869)
+   │     └─ [$_ > 1800]  (…; 1869)
+   │        └─ .y  (…; 1869)
    ├─ (…/2; ∅)
    │  └─ ::year  (…; 1603)
    └─ (…/3; ∅)
@@ -53,7 +53,7 @@ root  (/; ∅)
          └─ [$_ > 1800]  (…; 1876)
             └─ .y  (…; 1876)
 @|{.y} count
-├─ .y = 1813  (∅; 1)
+├─ .y = 1869  (∅; 1)
 └─ .y = 1876  (∅; 1)"
     );
 }
@@ -92,14 +92,14 @@ fn a_reduction_is_a_paragraph_with_one_answer() {
 root  (/; ∅)
 └─ /books/*
    ├─ (…/1; ∅)
-   │  └─ ::year  (…; 1813)
+   │  └─ ::year  (…; 1869)
    ├─ (…/2; ∅)
    │  └─ ::year  (…; 1603)
    └─ (…/3; ∅)
       └─ ::year  (…; 1876)
 @| sum
-└─ (∅; 5292)
-   └─ .s  (∅; 5292)"
+└─ (∅; 5348)
+   └─ .s  (∅; 5348)"
     );
 }
 
@@ -141,7 +141,7 @@ root  (/; ∅)
 └─ /books/1
    └─ (…; ∅)
       └─ .t(::title)  (…; ∅)
-         └─ ::year  (…; 1813)  [.t = \"Pride and Prejudice\"]"
+         └─ ::year  (…; 1869)  [.t = \"War and Peace\"]"
     );
 }
 
@@ -159,7 +159,7 @@ fn a_projection_glued_to_the_heads_path_is_a_level() {
 root  (/; ∅)
 └─ /books/*[::year > 1700]
    ├─ (…/1; ∅)
-   │  └─ ::title  (…; Pride and Prejudice)
+   │  └─ ::title  (…; War and Peace)
    └─ (…/3; ∅)
       └─ ::title  (…; Tom Sawyer)"
     );
@@ -172,12 +172,12 @@ root  (/; ∅)
 root  (/; ∅)
 └─ /books/*
    ├─ (…/1; ∅)
-   │  └─ ::year  (…; 1813)
+   │  └─ ::year  (…; 1869)
    ├─ (…/2; ∅)
    │  └─ ::year  (…; 1603)
    └─ (…/3; ∅)
       └─ ::year  (…; 1876)
 @| sum
-└─ (∅; 5292)"
+└─ (∅; 5348)"
     );
 }

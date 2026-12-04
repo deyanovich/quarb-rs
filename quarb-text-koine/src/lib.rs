@@ -1828,6 +1828,7 @@ impl Lower {
                 row.push(Cell {
                     label: (!label.is_empty()).then_some(label),
                     text,
+                    ..Default::default()
                 });
                 if vspan > 1 {
                     reserved.push((col, vspan - 1));
@@ -2553,6 +2554,7 @@ impl Lower {
                     target,
                     text: None,
                     internal,
+                    at: None,
                 }),
                 Pending::Point(onym) => self.out.push(Block::Anchor { onym }),
                 Pending::Cite(target, locator) => self.out.push(Block::Cite { target, locator }),

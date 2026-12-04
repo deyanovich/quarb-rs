@@ -18,6 +18,14 @@
 //! sweep pays for the pages it touches and later queries are
 //! fast.
 //!
+//! [`archive`] and [`Site::archive`] are the materialization a page
+//! can offer (spec: Delegation, "an archive of files"): they run a
+//! query and answer the bytes of a zip or a tar holding one file for
+//! each result that is a file record, `%(path; content)`, packed by
+//! the code `qua --save NAME.zip` packs with. The envelope of a run
+//! says how many of its results are such records (`files`), so a
+//! page knows when to offer the download.
+//!
 //! The shell command stays gated: the run never opens it, so
 //! `sh()` / backticks fail with the engine's normal gate error.
 //! The invocation instant for `now()` is supplied by the caller
@@ -195,17 +203,32 @@ fn go<A: AstAdapter>(
             let columns = (!closing.columns.is_empty()).then_some(closing.columns.as_slice());
             let text = quarb::tabulate_with(&rows, columns, false, b',');
             let html = quarb::table_html_plain(&rows, columns);
-            return Ok((vec![text], Some(html), out.diagnostics, copy));
+            return Ok((vec![text], Some(html), out.diagnostics, copy, None));
         }
     }
     let out = quarb::Query::parse_with(query, &quarb::Defs::default(), adapter, &run)
         .and_then(|q| q.run(adapter, &run))
         .map_err(|e| e.diagnostic())?;
+    let mut files = None;
     let lines = match out.result {
-        QueryResult::Nodes(nodes) => nodes.into_iter().map(render).collect(),
-        QueryResult::Values(values) => values.into_iter().map(|v| v.display_form()).collect(),
+        QueryResult::Nodes(nodes) => {
+            let lines: Vec<String> = nodes.into_iter().map(render).collect();
+            // a node is no file record: the packer says so of the
+            // first, by its locator
+            if KEEP.get() {
+                KEPT.set(Some(lines.iter().cloned().map(Value::Str).collect()));
+            }
+            lines
+        }
+        QueryResult::Values(values) => {
+            files = file_records(&values);
+            if KEEP.get() {
+                KEPT.set(Some(values.clone()));
+            }
+            values.into_iter().map(|v| v.display_form()).collect()
+        }
     };
-    Ok((lines, None, out.diagnostics, copy))
+    Ok((lines, None, out.diagnostics, copy, files))
 }
 
 /// A source that would not open: an error at the mount, with no
@@ -220,12 +243,79 @@ fn mount_error(message: String) -> quarb::Diagnostic {
 /// The lines, the HTML grid when there is one, the diagnostics, and
 /// — under `| copy` — the rendering's name: the host puts the lines
 /// on the clipboard instead of showing them (spec: The clipboard).
+/// And the number of the results when every one of them is a file
+/// record, a record with the fields `path` and `content`: what
+/// [`archive`] would pack.
 type Ran = (
     Vec<String>,
     Option<String>,
     Vec<quarb::Diagnostic>,
     Option<&'static str>,
+    Option<usize>,
 );
+
+thread_local! {
+    /// Set while [`packed`] runs a query: the run keeps the values of
+    /// its result here, for the packer. (The format's dispatch is
+    /// `run`'s, and it answers the envelope's text.)
+    static KEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT: std::cell::RefCell<Option<Vec<Value>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// How many results there are, when every one is a file record.
+fn file_records(values: &[Value]) -> Option<usize> {
+    let is_file = |v: &Value| match v {
+        Value::Record(r) => r.get("path").is_some() && r.get("content").is_some(),
+        _ => false,
+    };
+    (!values.is_empty() && values.iter().all(is_file)).then_some(values.len())
+}
+
+/// Run `ask`, which runs one query through [`go`], and pack the
+/// files its results name into the archive `name` asks for by its
+/// ending (`.zip`, `.tar`, `.tar.gz`, `.tgz`), stamped `now_millis`.
+/// The error is the line to show: the query's own refusal, or the
+/// packer's (a result that is no file record, a path that leaves
+/// the archive, a path twice).
+fn packed(ask: impl FnOnce() -> String, name: &str, now_millis: f64) -> Result<Vec<u8>, String> {
+    use quarb_archive::pack::{Packing, files, pack};
+    let packing = Packing::of_name(name)
+        .ok_or_else(|| format!("{name}: an archive's name ends in .zip, .tar, .tar.gz or .tgz"))?;
+    KEEP.set(true);
+    KEPT.set(None);
+    let envelope = ask();
+    KEEP.set(false);
+    let Some(values) = KEPT.take() else {
+        // the run answered no result: its own error
+        let error = serde_json::from_str::<serde_json::Value>(&envelope)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "the query answered no result".to_string());
+        return Err(error);
+    };
+    let files = files(&values)?;
+    pack(
+        &files,
+        packing,
+        (now_millis / 1000.0).floor().max(0.0) as u64,
+    )
+}
+
+/// The files a query's results name, as one archive's bytes: the
+/// query run as [`run`] runs it, and one file written for each
+/// result that is a file record (`| file(PATH)` makes one). `name`
+/// says which archive by its ending.
+#[wasm_bindgen]
+pub fn archive(
+    format: &str,
+    input: &str,
+    query: &str,
+    name: &str,
+    now_millis: f64,
+) -> Result<Vec<u8>, JsError> {
+    packed(|| run(format, input, query, now_millis), name, now_millis)
+        .map_err(|why| JsError::new(&why))
+}
 
 /// The page of the codes. A one-shot host has no session to take
 /// `man CODE`, so a line's tail leads here: each code has its place
@@ -257,11 +347,13 @@ fn outcome_json(outcome: Result<Ran, quarb::Diagnostic>) -> String {
         })
     };
     match outcome {
-        Ok((lines, html, diagnostics, copy)) => serde_json::json!({
+        Ok((lines, html, diagnostics, copy, files)) => serde_json::json!({
             "ok": true,
             "lines": lines,
             "html": html,
             "copy": copy,
+            // every result a file record: what `archive` would pack
+            "files": files,
             "diagnostics": diagnostics.iter().map(diag).collect::<Vec<_>>(),
         })
         .to_string(),
@@ -379,6 +471,13 @@ impl Site {
         outcome_json(outcome)
     }
 
+    /// The files a query over the site names, as one archive's
+    /// bytes ([`archive`]): `//page | markdown | file(::path)` and
+    /// `site.zip` is the site as Markdown files.
+    pub fn archive(&self, query: &str, name: &str, now_millis: f64) -> Result<Vec<u8>, JsError> {
+        packed(|| self.query(query, now_millis), name, now_millis).map_err(|why| JsError::new(&why))
+    }
+
     /// The pages as locators, for a quick listing without a query.
     pub fn entries(&self) -> String {
         serde_json::json!(self.pages().into_iter().map(|(l, _)| l).collect::<Vec<_>>()).to_string()
@@ -429,7 +528,7 @@ mod tests {
     #[test]
     fn a_tail_leads_to_the_page_of_the_codes() {
         let run = |d: quarb::Diagnostic| -> serde_json::Value {
-            serde_json::from_str(&outcome_json(Ok((vec![], None, vec![d], None)))).unwrap()
+            serde_json::from_str(&outcome_json(Ok((vec![], None, vec![d], None, None)))).unwrap()
         };
         let v = run(quarb::Diagnostic::info(
             quarb::diagnostic::SORT_NOT_PUSHED,
@@ -461,5 +560,106 @@ mod tests {
         .unwrap();
         assert_eq!(v["ok"], false);
         assert_eq!(v["diagnostics"][0]["code"], "ERROR");
+    }
+
+    const POEM: &str = "# The poem\n\nThree canticles.\n\n## The frame\n\nLast words.\n";
+    const SECTIONS: &str = "//section | markdown | file((::lemma | slug('-')) ++ '.md')";
+
+    /// The names and contents of a tar's members.
+    fn members(tar: &[u8]) -> Vec<(String, String)> {
+        use std::io::Read as _;
+        let mut ar = tar::Archive::new(tar);
+        ar.entries()
+            .unwrap()
+            .map(|e| {
+                let mut e = e.unwrap();
+                let name = e.path().unwrap().to_string_lossy().into_owned();
+                let mut text = String::new();
+                e.read_to_string(&mut text).unwrap();
+                (name, text)
+            })
+            .collect()
+    }
+
+    /// The envelope counts the results when every one is a file
+    /// record, which is when a page offers the archive.
+    #[test]
+    fn the_envelope_counts_file_records() {
+        let of = |query: &str| -> serde_json::Value {
+            serde_json::from_str(&run("text-markdown", POEM, query, 0.0)).unwrap()
+        };
+        assert_eq!(of(SECTIONS)["files"], 2);
+        assert!(of("//section::lemma")["files"].is_null());
+        assert!(of("//section")["files"].is_null());
+        assert!(of("//section[5] | :: | file('x')")["files"].is_null());
+    }
+
+    /// A query's file records packed as `qua --save` packs them.
+    #[test]
+    fn a_querys_files_pack_into_an_archive() {
+        let tar = packed(
+            || run("text-markdown", POEM, SECTIONS, 0.0),
+            "site.tar",
+            1_764_747_000_000.0,
+        )
+        .unwrap();
+        assert_eq!(
+            members(&tar),
+            [
+                (
+                    "the-poem.md".to_string(),
+                    "# The poem\n\nThree canticles.\n\n## The frame\n\nLast words.".to_string()
+                ),
+                (
+                    "the-frame.md".to_string(),
+                    "## The frame\n\nLast words.".to_string()
+                ),
+            ]
+        );
+        // a zip and a gzipped tar by the name's ending
+        let zip = packed(
+            || run("text-markdown", POEM, SECTIONS, 0.0),
+            "site.zip",
+            0.0,
+        )
+        .unwrap();
+        assert!(zip.starts_with(b"PK"));
+        let gz = packed(
+            || run("text-markdown", POEM, SECTIONS, 0.0),
+            "site.tgz",
+            0.0,
+        )
+        .unwrap();
+        assert!(gz.starts_with(&[0x1f, 0x8b]));
+    }
+
+    /// What cannot be packed is said in the line a page shows: the
+    /// packer's refusal, the query's own error, a name that asks for
+    /// no archive.
+    #[test]
+    fn what_is_no_archive_is_said() {
+        let said = |query: &str, name: &str| {
+            packed(|| run("text-markdown", POEM, query, 0.0), name, 0.0).unwrap_err()
+        };
+        assert_eq!(
+            said("//section::lemma", "x.zip"),
+            "result 1 is a text: a file is a record with the fields 'path' and 'content' \
+             ('| file(PATH)' makes one)"
+        );
+        assert_eq!(
+            said("//section | :: | file('same.md')", "x.zip"),
+            "results 1 and 2 name the same file \"same.md\""
+        );
+        assert_eq!(
+            said(SECTIONS, "x.db"),
+            "x.db: an archive's name ends in .zip, .tar, .tar.gz or .tgz"
+        );
+        assert!(
+            said("//section | nosuch", "x.zip").contains("'nosuch' is not a command"),
+            "{}",
+            said("//section | nosuch", "x.zip")
+        );
+        // the run after a packed one keeps nothing
+        assert!(!KEEP.get());
     }
 }

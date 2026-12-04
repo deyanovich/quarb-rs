@@ -30,7 +30,7 @@ cell, except a cell is a path into your data.
 - `def &x: … ;` adds a named fragment; `:history`, `:reset`, `:help`,
   `:quit` are the commands.
 
-The engine rides in on the [`quarb`][quarb] dependency, so `quai`
+The engine comes with the [`quarb`][quarb] dependency, so `quai`
 reaches every local source `quarb` does — JSON, YAML, TOML, CSV, XML,
 HTML, Markdown, SQLite, kaiv, the filesystem, git, archives, XLSX, and
 source code — and several at once mount under one root for

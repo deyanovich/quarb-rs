@@ -30,10 +30,10 @@ fn library(statements: &str) -> ModelAdapter<NoBack<JsonAdapter>> {
         r#"{"books": {
               "sawyer": {"title": "Tom Sawyer",       "author": "twain"},
               "finn":   {"title": "Huckleberry Finn", "author": "twain"},
-              "emma":   {"title": "Emma",             "author": "austen"}},
+              "karenina":   {"title": "Anna Karenina",             "author": "tolstoy"}},
             "authors": {
               "twain":  {"id": "twain",  "name": "Mark Twain"},
-              "austen": {"id": "austen", "name": "Jane Austen"},
+              "tolstoy": {"id": "tolstoy", "name": "Leo Tolstoy"},
               "homer":  {"id": "homer",  "name": "Homer"}}}"#,
     )
     .unwrap();
@@ -71,7 +71,10 @@ fn the_model_walks_back_what_it_declares() {
     // empty answer is the true one
     assert_eq!(values(&a, "/authors/homer<-books"), [] as [&str; 0]);
     // forward is the base's and the model's as before
-    assert_eq!(values(&a, "/books/emma->authors::name"), ["Jane Austen"]);
+    assert_eq!(
+        values(&a, "/books/karenina->authors::name"),
+        ["Leo Tolstoy"]
+    );
 }
 
 #[test]
@@ -114,7 +117,7 @@ fn the_edges_table_reads_the_sets_forward_links() {
     assert_eq!(
         into,
         [
-            "source,target\n/books/sawyer,/authors/twain\n/books/finn,/authors/twain\n/books/emma,/authors/austen"
+            "source,target\n/books/sawyer,/authors/twain\n/books/finn,/authors/twain\n/books/karenina,/authors/tolstoy"
         ]
     );
     // either way and both ways, the same three edges
@@ -140,7 +143,10 @@ fn a_declaration_with_no_row_yet_still_answers() {
     assert_eq!(values(&a, "/authors/twain<-staged"), [] as [&str; 0]);
     // a relation walks back under the role of the scope it leaves
     let a = library("rel /authors/* -> /books/* [::author = $$0::id];");
-    assert_eq!(values(&a, "/books/emma<-authors::name"), ["Jane Austen"]);
+    assert_eq!(
+        values(&a, "/books/karenina<-authors::name"),
+        ["Leo Tolstoy"]
+    );
 }
 
 #[test]

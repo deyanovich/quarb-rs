@@ -14,7 +14,7 @@ fn scratch() -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("books.json"),
-        r#"{"books": [{"title": "Emma", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
+        r#"{"books": [{"title": "Anna Karenina", "price": 25}, {"title": "Iliad", "price": 18}]}"#,
     )
     .unwrap();
     dir
@@ -51,7 +51,7 @@ fn a_session_goes_on_after_a_frozen_replay() {
     let (out, err, ok) = quai(&dir, &[], "/books/*/title::\n&1=\n&1!\n:quit\n");
     assert!(ok, "{err}");
     assert!(!err.contains("panicked"), "{err}");
-    assert_eq!(out.matches("Emma").count(), 3, "{out}");
+    assert_eq!(out.matches("Anna Karenina").count(), 3, "{out}");
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn the_runner_reads_the_history_suffixes() {
     assert!(ok, "{out}\n{err}");
     assert!(out.contains("&2  &1="), "{out}");
     assert!(out.contains("&3  &1!"), "{out}");
-    assert_eq!(out.matches("    Emma").count(), 3, "{out}");
+    assert_eq!(out.matches("    Anna Karenina").count(), 3, "{out}");
     assert!(!out.contains("error:"), "{out}");
 }
 
@@ -159,7 +159,10 @@ fn the_runner_survives_a_headed_reference_to_an_empty_line() {
     assert!(!err.contains("panicked"), "{err}");
     assert!(out.contains("&9= has no captured result"), "{out}");
     // the cell after it ran
-    assert!(out.contains("Emma") && out.contains("Iliad"), "{out}");
+    assert!(
+        out.contains("Anna Karenina") && out.contains("Iliad"),
+        "{out}"
+    );
     // and the run reports the failed cell by its exit
     assert!(!ok);
 }
@@ -189,9 +192,9 @@ fn the_previous_line_forms_resolve_to_a_label() {
     // &1 the titles, &2 the count, the typo no label, &3 = &2 again
     assert!(out.contains("Iliad\n2\n2\n"), "{out}");
     // &4 = `&-3 | upper`, three back from the fifth line: &1
-    assert!(out.contains("EMMA\nILIAD\n"), "{out}");
+    assert!(out.contains("ANNA KARENINA\nILIAD\n"), "{out}");
     // &5 = `&_=`, the frozen &4
-    assert_eq!(out.matches("EMMA").count(), 2, "{out}");
+    assert_eq!(out.matches("ANNA KARENINA").count(), 2, "{out}");
     // a text is not touched
     assert!(out.contains("&_ is text here"), "{out}");
     // the history carries the labels the forms resolved to
@@ -217,7 +220,7 @@ fn a_previous_line_form_before_the_first_line_is_refused() {
     assert!(err.contains("'&-0' names this line itself"), "{err}");
     // `&_x` stays what it was: no fragment name after the sigil
     assert!(err.contains("expected a fragment name after '&'"), "{err}");
-    assert_eq!(out.matches("Emma").count(), 1, "{out}");
+    assert_eq!(out.matches("Anna Karenina").count(), 1, "{out}");
 }
 
 /// A `.quai` file names its cell: "the previous cell" would break
@@ -340,7 +343,10 @@ fn the_stored_result_is_the_equals_suffix_and_the_hash_is_refused() {
         out.contains("&2  &1#\n    error: '&1#' is retired: the stored result of line 1 is '&1='"),
         "{out}"
     );
-    assert!(out.contains("&3  &1=\n    Emma\n    Iliad"), "{out}");
+    assert!(
+        out.contains("&3  &1=\n    Anna Karenina\n    Iliad"),
+        "{out}"
+    );
 }
 
 /// The rounded spellings keep the suffix inside the parentheses (the
@@ -382,7 +388,10 @@ fn the_rounded_twins_keep_the_suffix_inside() {
     .unwrap();
     let (out, err, ok) = quai(&dir, &["--run", "cells.quai"], "");
     assert!(ok, "{out}\n{err}");
-    assert!(out.contains("&2  (=1=)\n    Emma\n    Iliad"), "{out}");
+    assert!(
+        out.contains("&2  (=1=)\n    Anna Karenina\n    Iliad"),
+        "{out}"
+    );
     assert!(out.contains("&3  (=1!) @| count\n    2"), "{out}");
 }
 

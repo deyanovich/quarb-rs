@@ -49,6 +49,11 @@ pub(crate) fn regex_test(a: &Value, b: &Value, want: bool) -> bool {
     if matches!(a, Value::Null) || matches!(b, Value::Null) {
         return !want;
     }
+    // A bytes value has no text for a regex to read (spec: Bytes):
+    // it takes no part, as a null takes none.
+    if matches!(a, Value::Bytes(_)) || matches!(b, Value::Bytes(_)) {
+        return !want;
+    }
     match compiled_regex(&b.to_string()) {
         Some(re) => re.is_match(&a.to_string()) == want,
         None => false,

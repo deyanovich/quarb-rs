@@ -264,6 +264,8 @@ fn the_output_boundary() {
     );
     assert!(!ok);
     assert!(err.contains("stands last"), "{err}");
+    // the example names the label that was written
+    assert!(err.contains("@| encoding(koi8-r)'"), "{err}");
     // an unknown label is refused before anything runs
     let (_, err, ok) = qua(&dir, &["//песнь | :: @| encoding(nonesuch)", "iliada.xml"]);
     assert!(!ok);

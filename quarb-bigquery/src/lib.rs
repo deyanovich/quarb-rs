@@ -650,9 +650,9 @@ mod tests {
             estimate_sql(
                 "shop",
                 &spec,
-                &[(1, Value::Str("Emma".into())), (2, Value::Int(9))]
+                &[(1, Value::Str("Kitty".into())), (2, Value::Int(9))]
             ),
-            "SELECT `id`, `customer`, `total` FROM `shop`.`orders` WHERE `customer` = 'Emma' AND `total` = 9"
+            "SELECT `id`, `customer`, `total` FROM `shop`.`orders` WHERE `customer` = 'Kitty' AND `total` = 9"
         );
         let resp: serde_json::Value = serde_json::from_str(
             r#"{"kind":"bigquery#queryResponse","totalBytesProcessed":"1048576","jobComplete":true}"#,

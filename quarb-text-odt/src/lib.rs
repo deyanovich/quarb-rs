@@ -764,6 +764,7 @@ impl<'a> Lower<'a> {
                     target: target.clone(),
                     text: Some(text.clone()).filter(|t| !t.is_empty()),
                     internal: *internal,
+                    at: None,
                 }),
                 Apparatus::Point(onym) => self.out.push(Block::Anchor { onym: onym.clone() }),
                 Apparatus::Span(kind, lo, hi) => {
@@ -1126,6 +1127,7 @@ fn read_table(
                         cells.push(Cell {
                             text: String::new(),
                             label: None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -1160,6 +1162,7 @@ fn read_table(
                                 cells.push(Cell {
                                     text: quarb_text::normalize_ws(&text),
                                     label: None,
+                                    ..Default::default()
                                 });
                             }
                         }

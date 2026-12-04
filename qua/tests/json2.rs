@@ -29,19 +29,19 @@ fn json2_is_the_property_reading() {
     let json = dir.join("conf.json");
     std::fs::write(
         &json,
-        r#"{"server": {"port": 8080, "tags": ["a", "b"]}, "users": [{"name": "Emma"}]}"#,
+        r#"{"server": {"port": 8080, "tags": ["a", "b"]}, "users": [{"name": "Kitty"}]}"#,
     )
     .unwrap();
     let yaml = dir.join("conf.yaml");
     std::fs::write(
         &yaml,
-        "server:\n  port: 8080\n  tags: [a, b]\nusers:\n  - name: Emma\n",
+        "server:\n  port: 8080\n  tags: [a, b]\nusers:\n  - name: Kitty\n",
     )
     .unwrap();
     let toml = dir.join("conf.toml");
     std::fs::write(
         &toml,
-        "[server]\nport = 8080\ntags = [\"a\", \"b\"]\n[[users]]\nname = \"Emma\"\n",
+        "[server]\nport = 8080\ntags = [\"a\", \"b\"]\n[[users]]\nname = \"Kitty\"\n",
     )
     .unwrap();
     // each notation under its own prefix
@@ -75,7 +75,7 @@ fn json2_is_the_property_reading() {
         );
         assert_eq!(
             qua(&["/users/*::name", &j2(f)]).trim(),
-            "Emma",
+            "Kitty",
             "{}",
             f.display()
         );

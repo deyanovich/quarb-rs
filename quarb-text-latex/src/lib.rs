@@ -1055,6 +1055,7 @@ impl<'a> Lower<'a> {
                     target,
                     text,
                     internal,
+                    at: None,
                 });
             }
             Inline::Point(onym) => self.out.push(Block::Anchor { onym }),

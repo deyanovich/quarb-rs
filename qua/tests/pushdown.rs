@@ -13,12 +13,12 @@ fn fixture(tag: &str) -> PathBuf {
     db.execute_batch(
         "CREATE TABLE authors (id INTEGER PRIMARY KEY, name TEXT, code TEXT, born INTEGER);
          INSERT INTO authors VALUES
-           (1, 'Homer', '150', -800), (2, 'Austen', '150.0', 1775),
+           (1, 'Homer', '150', -800), (2, 'Tolstoy', '150.0', 1828),
            (3, 'Twain', ' 150', 1835), (4, 'Dante', '151', 1265),
            (5, 'Herodotus', 'abc', 0);
          CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages);
          INSERT INTO books VALUES
-           (1, 'Iliad', 300), (2, 'Emma', '300'), (3, 'Tom Sawyer', 300.0),
+           (1, 'Iliad', 300), (2, 'Anna Karenina', '300'), (3, 'Tom Sawyer', 300.0),
            (4, 'La divina commedia', 3000);",
     )
     .unwrap();
@@ -46,7 +46,7 @@ fn qua(dir: &Path, query: &str) -> (String, String) {
 fn a_typed_column_pushes() {
     let dir = fixture("typed");
     let (out, err) = qua(&dir, "/authors/*[::born > 1700]::name");
-    assert_eq!(out, "Austen\nTwain");
+    assert_eq!(out, "Tolstoy\nTwain");
     assert!(
         err.contains("pushdown: SELECT name FROM authors WHERE born > 1700"),
         "{err}"
@@ -66,7 +66,7 @@ fn a_comparison_the_types_would_change_scans() {
     // numeric-looking cell as its number; SQLite's `code = 150`
     // would keep '150' alone
     let (out, err) = qua(&dir, "/authors/*[::code = 150]::name");
-    assert_eq!(out, "Homer\nAusten\nTwain");
+    assert_eq!(out, "Homer\nTolstoy\nTwain");
     assert!(
         err.contains("info TYPE_NOT_PUSHED (query): the comparison on code would"),
         "{err}"
@@ -87,8 +87,8 @@ fn a_comparison_the_types_would_change_scans() {
     assert_eq!(out, "Homer");
     assert!(
         err.contains(
-            "info TYPE_NOT_PUSHED (query): a numeric-looking text literal compares \
-             numerically in Quarb (value coercion); SQL compares it as text; scanning"
+            "info TYPE_NOT_PUSHED (query): a text literal that reads as a number is \
+             compared with a number as a number in Quarb, and as text in SQL; scanning"
         ),
         "{err}"
     );
@@ -109,7 +109,7 @@ fn a_comparison_the_types_would_change_scans() {
     );
     // text against a numeric column; the unmet column alone is named
     let (out, err) = qua(&dir, "/authors/*[::born > 1700 && ::code = 150]::name");
-    assert_eq!(out, "Austen\nTwain");
+    assert_eq!(out, "Tolstoy\nTwain");
     assert!(err.contains("the comparison on code would"), "{err}");
     let (out, err) = qua(&dir, "/authors/*[::born = 'abc'] @| count");
     assert_eq!(out, "0");
@@ -406,7 +406,7 @@ fn a_read_after_a_null_value_is_null_in_the_statement_too() {
     db.execute_batch(
         "CREATE TABLE items (id INTEGER PRIMARY KEY, grp TEXT, qty INTEGER, name TEXT);
          INSERT INTO items VALUES
-           (1, 'a', 10, 'Iliad'), (2, 'b', NULL, 'Odyssey'), (3, NULL, 5, 'Emma'),
+           (1, 'a', 10, 'Iliad'), (2, 'b', NULL, 'Odyssey'), (3, NULL, 5, 'Anna Karenina'),
            (4, 'a', 7, 'Hamlet');",
     )
     .unwrap();
@@ -431,7 +431,7 @@ fn a_read_after_a_null_value_is_null_in_the_statement_too() {
         (
             "/items/* | ::qty | ::name",
             "SELECT CASE WHEN qty IS NULL THEN NULL ELSE name END FROM items",
-            "Iliad\nnull\nEmma\nHamlet",
+            "Iliad\nnull\nAnna Karenina\nHamlet",
         ),
         (
             "/items/*::grp | ::qty | ::name",

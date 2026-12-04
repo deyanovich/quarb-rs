@@ -958,6 +958,7 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
             "key",
             "redirect",
             "category",
+            "size",
         ]
     }
 
@@ -992,6 +993,14 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                     "rank" => Some(Value::Int(r.tree_rank as i64)),
                     "kind" => Some(Value::Str(r.kind.name().to_string())),
                     "key" => Some(Value::Int(r.key.0 as i64)),
+                    // the length of the page's source as the reading
+                    // received it, a quantity in bytes as a file's
+                    // is (the user's ruling of 2026-12-03)
+                    "size" => self
+                        .store
+                        .size(k)
+                        .and_then(|n| i64::try_from(n).ok())
+                        .map(Value::bytes),
                     _ if r.kind == PageKind::Page => {
                         let g = self.graft(k)?;
                         g.metadata(g.root(), key)
@@ -1344,16 +1353,22 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
     /// A page's subtree is its document (the text reading's sections
     /// and paragraphs): no page, dir, redirect, tag, category or
     /// resource stands below a page, a redirect, a resource or any
-    /// node of a document, so a deep walk for one of those need not
-    /// descend there. A cost hint; the answer is the same.
+    /// node of a document, so a deep walk for a node of one of those
+    /// NAMES need not descend there. A cost hint; the answer is the
+    /// same.
+    ///
+    /// A bare trait is no such sign. A document's nodes wear traits
+    /// of their own, and the words are not the web level's alone: a
+    /// table's rows wear `row`, a milestone wears its unit (`page`).
+    /// Until 0.76.0 a walk for `<row>`, `<page>`, `<site>` or
+    /// `<orphan>` stopped at every page, and `//<row>` over a site
+    /// counted 0 with its tables' rows in plain sight of a child
+    /// step. Only a trait of the web level's own spelling still
+    /// prunes: `tag:NAME` and `category:NAME`.
     fn may_hold_below(&self, id: NodeId, name: Option<&str>, traits: &[&str]) -> bool {
-        let row_level = |t: &str| {
-            kind_named(t).is_some()
-                || matches!(t, "site" | "orphan" | "row")
-                || t.starts_with("tag:")
-                || t.starts_with("category:")
-        };
-        let seeks_rows = name.is_some_and(row_level) || traits.iter().any(|t| row_level(t));
+        let row_name = |n: &str| kind_named(n).is_some() || matches!(n, "site" | "sites");
+        let row_trait = |t: &str| t.starts_with("tag:") || t.starts_with("category:");
+        let seeks_rows = name.is_some_and(row_name) || traits.iter().any(|t| row_trait(t));
         if !seeks_rows {
             return true;
         }

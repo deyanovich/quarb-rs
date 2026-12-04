@@ -6,7 +6,7 @@
 //! it; [`glue`] holds the call plumbing those libraries share.
 //!
 //! null ↔ None; booleans, integers, floats and strings to their
-//! Python selves; a list ↔ `list`; a record ↔ `dict` (insertion
+//! Python selves; bytes ↔ `bytes`; a list ↔ `list`; a record ↔ `dict` (insertion
 //! order kept); an instant ↔ a tz-aware `datetime`; a duration ↔
 //! `timedelta`; a quantity ↔ [`Quantity`]; a period crosses as its
 //! ISO text. Coming back, a tuple is a list too, a named tuple (and
@@ -106,6 +106,8 @@ pub fn value_to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
         Value::Int(i) => i.into_py_any(py)?,
         Value::Float(f) => f.into_py_any(py)?,
         Value::Str(s) => s.into_py_any(py)?,
+        // bytes are Python's `bytes`
+        Value::Bytes(b) => pyo3::types::PyBytes::new(py, b).into_any().unbind(),
         // a projection coerces to text as its bare key
         Value::Projection { key, .. } => key.clone().into_py_any(py)?,
         // a quarq is its source text
@@ -257,6 +259,13 @@ pub fn py_to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     }
     if obj.cast::<PyFloat>().is_ok() {
         return Ok(Value::Float(obj.extract::<f64>()?));
+    }
+    // `bytes` and `bytearray` are a bytes value (spec: Bytes)
+    if let Ok(b) = obj.cast::<pyo3::types::PyBytes>() {
+        return Ok(Value::bin(b.as_bytes().to_vec()));
+    }
+    if let Ok(b) = obj.cast::<pyo3::types::PyByteArray>() {
+        return Ok(Value::bin(b.to_vec()));
     }
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(Value::Str(s.to_string_lossy().into_owned()));

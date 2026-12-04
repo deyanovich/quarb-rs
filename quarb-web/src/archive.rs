@@ -51,17 +51,24 @@ fn from_archive(
     archive: &quarb_archive::ArchiveAdapter,
     base_url: &str,
 ) -> WebAdapter<MemoryStore> {
+    let mut sizes = std::collections::HashMap::new();
     let files = archive
-        .files()
+        .sized_files()
         .into_iter()
-        .map(|(path, html)| PageFile { path, html })
+        .map(|(path, html, size)| {
+            if let Some(n) = size {
+                sizes.insert(path.clone(), n);
+            }
+            PageFile { path, html }
+        })
         .collect();
-    let store = MemoryStore::build(
+    let store = MemoryStore::build_sized(
         SiteInput {
             base_url: base_url.to_string(),
             snapshot: None,
         },
         files,
+        &sizes,
     );
     WebAdapter::new(store)
 }

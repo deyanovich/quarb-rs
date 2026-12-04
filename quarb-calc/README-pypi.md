@@ -7,7 +7,7 @@ compile:
 pip install quarb-calc
 qc 3 + 5
 qc '@(1; 2) +| 3'
-qc '#(@(title; year); %("Hamlet"; 1603); %("Emma"; 1815)) | types'
+qc '#(@(title; year); %("Hamlet"; 1603); %("Anna Karenina"; 1877)) | types'
 ```
 
 `qc` is [`qua`](https://pypi.org/project/quarb-full/) with every

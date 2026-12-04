@@ -125,8 +125,9 @@ fn table_denormalizes() {
 }
 
 /// The round trip: render the model to Markdown, re-parse it, and
-/// the text-level reading is unchanged (the one deliberate loss is
-/// the `<table>` trait — a rendered table IS a nested list).
+/// the text-level reading is unchanged. The table is a table again:
+/// it is written as a pipe table (until 0.76.0 as the nested list
+/// it had become, and the `<tabula>` trait was lost on the way).
 #[test]
 fn markdown_round_trips() {
     use quarb::AstAdapter as _;
@@ -138,6 +139,9 @@ fn markdown_round_trips() {
         "//paragraph::",
         "//ordered-item::taxis",
         "//unordered-item::",
+        "//*<tabula> @| count",
+        "//*<tabula>/*<row> @| count",
+        "//*<cell>::lemma",
         "::",
     ] {
         let a = quarb::run(q, &m).unwrap();

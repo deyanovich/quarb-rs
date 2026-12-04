@@ -13,7 +13,7 @@ fn fixture(tag: &str) -> PathBuf {
     std::fs::write(
         dir.join("books.json"),
         r#"{"books": [{"title": "The Histories", "year": -430, "shelf": "A"}, {"title": "Dracula", "year": 1897, "shelf": "A"},
-                     {"title": "Emma", "year": 1815, "shelf": "B"}]}"#,
+                     {"title": "Anna Karenina", "year": 1877, "shelf": "B"}]}"#,
     )
     .unwrap();
     let db = rusqlite::Connection::open(dir.join("net.db")).unwrap();
@@ -219,7 +219,7 @@ fn a_forking_interpolation_is_refused() {
             &d,
             &["= \"${/books/*::title @| join(', ')}\"", "books.json"]
         ),
-        "The Histories, Dracula, Emma"
+        "The Histories, Dracula, Anna Karenina"
     );
     assert_eq!(
         ok(&d, &["/books/* | \"${::title}!\" @| count", "books.json"]),
@@ -314,11 +314,11 @@ fn a_capture_binds_across_the_steps_later_predicates() {
         ok(
             &d,
             &[
-                r#"/books/*[::title == (/^(\w)/)][$1 = "E"] | ::title"#,
+                r#"/books/*[::title == (/^(\w)/)][$1 = "A"] | ::title"#,
                 "books.json"
             ]
         ),
-        "Emma"
+        "Anna Karenina"
     );
     assert_eq!(
         ok(
@@ -334,7 +334,7 @@ fn a_capture_binds_across_the_steps_later_predicates() {
         ok(
             &d,
             &[
-                r#"/books/*[::title == (/^(\w)/)][1][$1 = "E"] | ::title"#,
+                r#"/books/*[::title == (/^(\w)/)][1][$1 = "A"] | ::title"#,
                 "books.json"
             ]
         ),
@@ -347,11 +347,11 @@ fn a_unions_branch_without_a_projector_answers_its_nodes() {
     let d = fixture("union");
     assert_eq!(
         ok(&d, &["/books/1 || /books/*::title", "books.json"]),
-        "/books/1\nThe Histories\nDracula\nEmma"
+        "/books/1\nThe Histories\nDracula\nAnna Karenina"
     );
     assert_eq!(
         ok(&d, &["/books/*::title || /books/1", "books.json"]),
-        "The Histories\nDracula\nEmma\n/books/1"
+        "The Histories\nDracula\nAnna Karenina\n/books/1"
     );
 }
 

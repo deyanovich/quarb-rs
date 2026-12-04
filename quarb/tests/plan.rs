@@ -205,7 +205,7 @@ fn an_unopened_source_is_priced_from_its_catalog() {
         quarb::Latency::Local,
         quarb::Confidence::Exact,
     ));
-    let plan = quarb::Query::parse("/book[::title = \"Emma\"]", &a)
+    let plan = quarb::Query::parse("/book[::title = \"Anna Karenina\"]", &a)
         .unwrap()
         .plan(&a);
     let e = plan.branches[0].steps[0].estimate.clone().unwrap();

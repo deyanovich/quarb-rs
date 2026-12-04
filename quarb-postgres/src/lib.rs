@@ -66,6 +66,9 @@ fn native_type(data_type: &str) -> bool {
             | "text"
             | "character varying"
             | "character"
+            // bytes as they are (spec: Bytes): cast to text a bytea
+            // arrived as the letters of its hex form, `\x8950…`
+            | "bytea"
     )
 }
 
@@ -88,6 +91,11 @@ fn cell(row: &Row, i: usize) -> Result<Value, tokio_postgres::Error> {
         Type::FLOAT8 => row
             .get::<_, Option<f64>>(i)
             .map_or(Value::Null, Value::Float),
+        // a bytea holds bytes (spec: Bytes), on the adapter's own
+        // fetch and from a pushed statement alike
+        Type::BYTEA => row
+            .try_get::<_, Option<Vec<u8>>>(i)?
+            .map_or(Value::Null, Value::bin),
         // Non-native types are `::text`-cast on the adapter's own fetch
         // path, so this arm sees a real `text` column there. A full
         // pushdown (`raw_query`) can hand us a raw numeric/date/
@@ -440,8 +448,12 @@ async fn column_catalog_on(
             // without it ('Mars    ' = 'Mars'); a `citext`
             // compares without its case. Neither compares as the
             // engine reads it.
+            // A bytea holds bytes, which to the engine have no
+            // text (spec: Bytes): PostgreSQL reads a text literal
+            // beside one as bytes and matches them, so no text
+            // comparison of such a column is the scan's.
             let udt: String = r.get(2);
-            let exact = data_type != "character" && udt != "citext";
+            let exact = data_type != "character" && udt != "citext" && data_type != "bytea";
             catalog.push((name, numeric, json, exact));
         }
     }

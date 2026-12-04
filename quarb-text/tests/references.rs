@@ -23,7 +23,7 @@ fn p(text: &str) -> Block {
 fn a_numbered_list_lowers_to_bib_nodes_and_cits_resolve() {
     let blocks = vec![
         Block::Heading { level: 1, lemma: "On the fall".into() },
-        p("Alighieri's account (Alighieri 1791, 45) remains the frame; the Loeb Herodotus [2] and the Quarterly piece (Austen 1816) add the rest. See also [1, 2]."),
+        p("Alighieri's account (Alighieri 1791, 45) remains the frame; the Loeb Herodotus [2] and Conrad's tale (Conrad 1899) add the rest. See also [1, 2]."),
         Block::Heading { level: 2, lemma: "References".into() },
         Block::Open { kind: Container::OrderedList { start: 1 }, lemma: None },
         Block::Open { kind: Container::Item, lemma: None },
@@ -33,7 +33,7 @@ fn a_numbered_list_lowers_to_bib_nodes_and_cits_resolve() {
         Block::Text { text: "Herodotus. The Histories. Translated by A. D. Godley. Cambridge, MA: Harvard University Press, 1920.".into() },
         Block::Close { hypograph: None },
         Block::Open { kind: Container::Item, lemma: None },
-        Block::Text { text: "Austen, Jane. \"On the Reading of Novels.\" The Quarterly Review 12, no. 3 (1816): 45–67.".into() },
+        Block::Text { text: "Conrad, Joseph. \"The Heart of Darkness.\" Blackwood's Edinburgh Magazine 165, no. 1000 (1899): 193–220.".into() },
         Block::Close { hypograph: None },
         Block::Close { hypograph: None },
         p("This closing line is prose, not a reference."),
@@ -45,17 +45,17 @@ fn a_numbered_list_lowers_to_bib_nodes_and_cits_resolve() {
     assert_eq!(values(&m, "//bib::onym"), ["1", "2", "3"]);
     assert_eq!(
         values(&m, "//bib::author"),
-        ["Alighieri, Dante", "Herodotus", "Austen, Jane"]
+        ["Alighieri, Dante", "Herodotus", "Conrad, Joseph"]
     );
     assert_eq!(
         values(&m, "//bib::auctor"),
-        ["Alighieri, Dante", "Herodotus", "Austen, Jane"]
+        ["Alighieri, Dante", "Herodotus", "Conrad, Joseph"]
     );
-    assert_eq!(values(&m, "//bib::year"), ["1791", "1920", "1816"]);
+    assert_eq!(values(&m, "//bib::year"), ["1791", "1920", "1899"]);
     assert_eq!(values(&m, "//bib:::genus"), ["book", "book", "article"]);
     assert_eq!(
         values(&m, "//bib<article>::journal"),
-        ["The Quarterly Review"]
+        ["Blackwood's Edinburgh Magazine"]
     );
     assert_eq!(values(&m, "//cit::target"), ["1", "2", "3", "1", "2"]);
     assert_eq!(values(&m, "//cit[1]::locator"), ["45"]);

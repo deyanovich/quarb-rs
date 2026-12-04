@@ -413,7 +413,7 @@ pub fn literal_options(call: &FnCall) -> Vec<(String, Option<String>)> {
 /// table"): a scalar as its text, a record, a list or a table as its
 /// JSON on one line, a table as the rows `| json` prints for it.
 /// (A table was handed in Quarb's own notation, `#(@(title; pages);
-/// %("Emma"; 474); …)`, and so was a record or a list given as an
+/// %("Anna Karenina"; 474); …)`, and so was a record or a list given as an
 /// operand.)
 pub fn line_of(v: &Value) -> String {
     match v {

@@ -187,7 +187,7 @@ fn a_latent_mount_estimates_from_its_catalog_without_opening() {
         })),
     })
     .unwrap();
-    let plan = quarb::Query::parse("/shelf/*[::title = \"Emma\"] | ::title", &m)
+    let plan = quarb::Query::parse("/shelf/*[::title = \"Anna Karenina\"] | ::title", &m)
         .unwrap()
         .plan(&m);
     let e = plan.branches[0].steps[1].estimate.clone().unwrap();

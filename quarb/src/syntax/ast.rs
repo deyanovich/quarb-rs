@@ -537,7 +537,7 @@ impl WalkFact {
 /// quoted key stays text where a bare one reads as the literal it
 /// spells, `%(1 = …)`, `%(2013-01-01 = …)`).
 ///
-/// The two travel as one value from the parser to the row's reader.
+/// The parser passes both to the row's reader in a single value.
 /// (The quoting was a NUL written at the head of the name, which
 /// every reader had to remember to take off.)
 #[derive(Debug, Clone, PartialEq, Eq)]

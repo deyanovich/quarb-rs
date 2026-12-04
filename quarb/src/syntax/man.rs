@@ -428,13 +428,48 @@ impl Glyph {
             /// command's brackets, `⟨cmd⟩[⟨i⟩]`. A part between two
             /// marks is an expression and takes any text, as the
             /// condition of `@| [⟨cond⟩]` does.
+            ///
+            /// A part the index names `cmd` is a command's word
+            /// (`sort`, `graph:kcore`), and a `v` that opens the
+            /// glyph is a value, which a bare step is not: `/*[::id
+            /// = 1]` and `/a[1]` were the pages of a command's and
+            /// a value's brackets, `⟨cmd⟩[⟨i⟩]` and `⟨v⟩[⟨i⟩]`,
+            /// where the parser reads a step and its predicate.
             Var {
                 digits: bool,
                 number: bool,
                 edge: bool,
+                word: Word,
             },
             /// An open body (`␣`): anything, nothing included.
             Body,
+        }
+        #[derive(Clone, Copy, PartialEq)]
+        enum Word {
+            Any,
+            Command,
+            Value,
+        }
+        impl Word {
+            fn takes(self, text: &str) -> bool {
+                match self {
+                    Word::Any => true,
+                    Word::Command => {
+                        text.starts_with(char::is_alphabetic)
+                            && text
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':'))
+                    }
+                    // a step and nothing read off it: a navigation
+                    // operator opens it and no projection follows
+                    Word::Value => {
+                        !(["/", "\\", "->", "<-", "--", "^//", "=>"]
+                            .iter()
+                            .any(|nav| text.starts_with(nav))
+                            && !text.contains(':'))
+                    }
+                }
+            }
         }
         let mut parts: Vec<Part> = Vec::new();
         let mut name: Option<String> = None;
@@ -444,10 +479,16 @@ impl Glyph {
                 ('⟩', Some(n)) => {
                     let digits = matches!(n.as_str(), "N" | "n" | "k" | "m");
                     let number = !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+                    let word = match n.as_str() {
+                        "cmd" => Word::Command,
+                        "v" if parts.is_empty() => Word::Value,
+                        _ => Word::Any,
+                    };
                     parts.push(Part::Var {
                         digits,
                         number,
                         edge: false,
+                        word,
                     });
                     name = None;
                 }
@@ -485,6 +526,7 @@ impl Glyph {
                         digits,
                         number,
                         edge,
+                        word,
                     },
                     rest,
                 )) => {
@@ -498,6 +540,7 @@ impl Glyph {
                         && ends.any(|at| {
                             !(*edge && text[..at].contains(|c: char| c.is_whitespace() || c == '|'))
                                 && (!*digits || text[..at].chars().all(|c| c.is_ascii_digit()))
+                                && word.takes(&text[..at])
                                 && fits(rest, &text[at..])
                         })
                 }
@@ -652,6 +695,40 @@ pub fn glyphs_of(word: &str) -> Vec<Glyph> {
         return rows;
     }
     Vec::new()
+}
+
+/// The rows a name answers, where the word is no command, no glyph
+/// and no code: the rows of a page of the Language Reference whose
+/// name is written with spaces (`weighted quantifier` for the page
+/// `weighted-quantifier`, which `man weighted-quantifier` answers),
+/// or else the rows that carry the name as their own in either
+/// language (`star unit`, `звёздочная единица`). Capitals and the
+/// width of the spaces do not count. A term the specification
+/// defines is found by its words (the user's words of 2026-12-04:
+/// "we need to make sure official terms provide searchability").
+pub fn glyphs_named(name: &str) -> Vec<Glyph> {
+    let fold = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let asked = fold(name);
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let all = glyphs();
+    let page: Vec<Glyph> = all
+        .iter()
+        .filter(|g| g.entry != "model" && g.entry.replace('-', " ") == asked)
+        .cloned()
+        .collect();
+    if !page.is_empty() {
+        return page;
+    }
+    all.into_iter()
+        .filter(|g| fold(&g.name_en) == asked || fold(&g.name_ru) == asked)
+        .collect()
 }
 
 /// The Language Reference's address of an entry. The reference is
@@ -817,6 +894,9 @@ pub fn kinds() -> Vec<String> {
 /// sigil, an operator, a bracket) is the page of every row that
 /// writes it, as the index writes it (`<=>`, `::`), by its own marks
 /// (`..`, `[]`), or with its variable parts filled in (`$.total`).
+/// A word that is none of these is tried as a name, in one word or
+/// in several: of a page of the reference (`weighted quantifier`)
+/// or of a row of the index (`star unit`), see [`glyphs_named`].
 /// A pipe is both: its page, then the commands that stand after it.
 /// `syntax` lists the glyphs as the bare `man` lists the commands,
 /// and `syntax KIND` those of one kind (`syntax operator`, `syntax
@@ -913,13 +993,21 @@ pub fn man(args: &[&str]) -> Result<String, String> {
                 (Some(e), false) => Ok(format!("{}\n\n{}", page(name, &e, ru), pages(&rows))),
                 (Some(e), true) => Ok(page(name, &e, ru)),
                 (None, false) => Ok(pages(&rows)),
+                // a name of the syntax index, or of a page of the
+                // reference written with spaces
+                (None, true) if !glyphs_named(name).is_empty() => Ok(pages(&glyphs_named(name))),
                 (None, true) => Err(unknown(name, ru)),
             }
         }
+        // a name of several words needs no quotes: `man star unit`
+        words if !glyphs_named(&words.join(" ")).is_empty() => {
+            Ok(pages(&glyphs_named(&words.join(" "))))
+        }
         _ => Err(
             "man takes one name, one glyph, a diagnostic code, or the word syntax or \
-             diagnostics: man upper, man '@|', man '<=>', man syntax, man syntax operator, \
-             man SORT_NOT_PUSHED, man diagnostics, man diagnostics planner, man --ru upper"
+             diagnostics: man upper, man '@|', man '<=>', man star unit, man syntax, \
+             man syntax operator, man SORT_NOT_PUSHED, man diagnostics, \
+             man diagnostics planner, man --ru upper"
                 .into(),
         ),
     }
@@ -986,6 +1074,18 @@ pub fn line(line: &str) -> Option<Result<String, String>> {
     let rest = t.strip_prefix(":man").or_else(|| t.strip_prefix("man"))?;
     if !(rest.is_empty() || rest.starts_with(char::is_whitespace)) {
         return None;
+    }
+    // quotes around all that follows hold one name or one written
+    // form, as a shell's do: `man "star unit"`, `man '@| [cond]'`
+    let whole = rest.trim();
+    let quoted = ['\'', '"'].iter().find_map(|q| {
+        whole
+            .strip_prefix(*q)
+            .and_then(|w| w.strip_suffix(*q))
+            .filter(|w| !w.trim().is_empty() && !w.contains(*q))
+    });
+    if let Some(one) = quoted.filter(|w| w.contains(char::is_whitespace)) {
+        return Some(man(&[one.trim()]));
     }
     let words: Vec<&str> = rest
         .split_whitespace()
@@ -1063,13 +1163,68 @@ fn unknown(name: &str, ru: bool) -> String {
             glyph_list(&part_of, ru)
         );
     }
-    if near.is_empty() {
+    // a name the word opens a word of, in the language of the word:
+    // of a page of the reference (`weighted` of `weighted
+    // quantifier`), then of a row of the index (`budget` of `budget
+    // quantifier`). Inside a word it is no part (`end` of
+    // `descendant`).
+    let asked = name.to_lowercase();
+    let opens_a_word = |n: &str| {
+        let n = n.to_lowercase();
+        n.match_indices(&asked).any(|(at, _)| {
+            !n[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+        })
+    };
+    let mut named: Vec<String> = Vec::new();
+    if !symbolic && asked.chars().count() >= 3 {
+        let live: Vec<Glyph> = glyphs()
+            .into_iter()
+            .filter(|g| g.kind != "retired")
+            .collect();
+        let names: Vec<String> = if name.is_ascii() {
+            live.iter()
+                .filter(|g| g.entry != "model")
+                .map(|g| g.entry.replace('-', " "))
+                .chain(live.iter().map(|g| g.name_en.clone()))
+                .collect()
+        } else {
+            live.iter().map(|g| g.name_ru.clone()).collect()
+        };
+        for n in names {
+            if opens_a_word(&n) && !named.contains(&n) {
+                named.push(n);
+            }
+        }
+    }
+    // a name can hold a comma (`and, as a word`): each in its marks
+    let more = named.len().saturating_sub(5);
+    let mut named = named
+        .iter()
+        .take(5)
+        .map(|n| format!("`{n}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more > 0 {
+        named.push_str(&format!(" and {more} more"));
+    }
+    if !named.is_empty() {
+        named = format!("; the names it is part of: {named}");
+    }
+    if near.is_empty() && named.is_empty() {
         format!(
             "no command '{name}', and no glyph (`man` alone lists the commands, `man syntax` \
              the glyphs)"
         )
+    } else if near.is_empty() {
+        format!("no command '{name}', and no glyph{named}")
     } else {
-        format!("no command '{name}'; the nearest: {}", near.join(", "))
+        format!(
+            "no command '{name}'; the nearest: {}{named}",
+            near.join(", ")
+        )
     }
 }
 
@@ -1531,6 +1686,69 @@ mod tests {
     }
 
     #[test]
+    /// A term is found by its words (the user's words of 2026-12-04:
+    /// "we need to make sure official terms provide searchability").
+    /// The name of a page of the reference written with spaces
+    /// answers as the page's address does, a row's own name answers
+    /// its row in either language, and several words need no quotes.
+    /// It is the last door: it is tried where the word was refused.
+    fn a_name_is_found_by_its_words() {
+        let page = man(&["weighted-quantifier"]).unwrap();
+        assert_eq!(
+            page.matches("reference https://quarb.org/reference/weighted-quantifier.html")
+                .count(),
+            4,
+            "{page}"
+        );
+        for words in [
+            &["weighted quantifier"][..],
+            &["weighted", "quantifier"],
+            &["Weighted  Quantifier"],
+        ] {
+            assert_eq!(man(words).unwrap(), page, "{words:?}");
+        }
+        let row = man(&["qunit"]).unwrap();
+        assert!(row.starts_with("{*_⟨km⟩} — star unit\n"), "{row}");
+        assert_eq!(man(&["star unit"]).unwrap(), row);
+        assert_eq!(man(&["star", "unit"]).unwrap(), row);
+        let ru = man(&["--ru", "звёздочная", "единица"]).unwrap();
+        assert_eq!(ru, man(&["--ru", "qunit"]).unwrap());
+        assert!(ru.starts_with("{*_⟨km⟩} — звёздочная единица\n"), "{ru}");
+        // a line of a session, with quotes around the name or without
+        for l in [
+            "man star unit",
+            ":man star unit",
+            "man \"star unit\"",
+            "man 'star unit'",
+        ] {
+            assert_eq!(line(l).unwrap().unwrap(), row, "{l}");
+        }
+        // quotes around all that follows hold one written form too,
+        // as a shell's do
+        assert_eq!(
+            line("man '@| [cond]'").unwrap().unwrap(),
+            man(&["@| [cond]"]).unwrap()
+        );
+        // one quoted glyph is still itself
+        assert_eq!(line("man '<=>'").unwrap(), man(&["<=>"]));
+        // a word that is part of a name is told the names
+        assert_eq!(
+            man(&["budget"]).unwrap_err(),
+            "no command 'budget', and no glyph; the names it is part of: `budget quantifier`"
+        );
+        assert_eq!(
+            man(&["weighted"]).unwrap_err(),
+            "no command 'weighted', and no glyph; the names it is part of: `weighted quantifier`"
+        );
+        // two commands are no name
+        assert!(
+            man(&["sort", "top"])
+                .unwrap_err()
+                .starts_with("man takes one name")
+        );
+    }
+
+    #[test]
     /// A typed form is answered by the row of the parser's reading,
     /// or by none (the review of 2026-11-23). A glyph's first or
     /// last variable part is one word, so an expression is not the
@@ -1541,6 +1759,42 @@ mod tests {
     /// edge facts retired for the walk's own words.
     fn a_typed_form_is_the_row_of_the_parsers_reading() {
         let first = |w: &str| man(&[w]).map(|p| p.lines().next().unwrap_or("").to_string());
+        // a step with its brackets is no command's and no value's
+        // brackets (found 2026-12-04: `man '/*[::id = 1]'` printed
+        // "command indexing" and "value indexing")
+        let rows = |w: &str| -> Vec<String> {
+            man(&[w])
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.contains(" — "))
+                .map(str::to_string)
+                .collect()
+        };
+        for step in [
+            "/*[::id = 1]",
+            "/a[1]",
+            "->stage[::km > 3]",
+            "\\\\section[2]",
+        ] {
+            let e = first(step).unwrap_err();
+            assert!(e.contains("and no glyph"), "{step}: {e}");
+        }
+        // a word may be a command or a value held under the word
+        assert_eq!(
+            rows("sort[1]"),
+            ["⟨cmd⟩[⟨i⟩] — command indexing", "⟨v⟩[⟨i⟩] — value indexing"]
+        );
+        assert_eq!(
+            rows("graph:kcore[1]"),
+            ["⟨cmd⟩[⟨i⟩] — command indexing", "⟨v⟩[⟨i⟩] — value indexing"]
+        );
+        // a read is a value and no command, with a path before it or not
+        assert_eq!(rows("//a::tags[1]"), ["⟨v⟩[⟨i⟩] — value indexing"]);
+        assert_eq!(
+            rows("$.xs[2]"),
+            ["$.⟨name⟩ — named reg", "⟨v⟩[⟨i⟩] — value indexing"]
+        );
+        assert_eq!(rows("::tags[1]"), ["::⟨name⟩[⟨i⟩] — projection indexing"]);
         let e = first("$THREAD + 1").unwrap_err();
         assert!(e.contains("and no glyph"), "{e}");
         for (w, row) in [

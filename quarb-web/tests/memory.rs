@@ -836,3 +836,62 @@ fn redlinks_are_content_links_and_a_page_is_no_backlink_of_its_own() {
         ["index.html"]
     );
 }
+
+/// A page answers the length of its source as `:::size`, a quantity
+/// in bytes as a file's is (the user's ruling of 2026-12-03): the
+/// length handed over with the file where its source is not its
+/// text (a file decoded from another encoding, an archive's member),
+/// and the length of its text otherwise. A directory has none. The
+/// name is `:::size` alone: a page's properties are its own data,
+/// an open surface, so no `::size` reads it (ruling #29).
+#[test]
+fn a_page_answers_the_size_of_its_source() {
+    let files = vec![
+        PageFile {
+            path: "index.html".into(),
+            html: page("Commedia", "", "<p>Nel mezzo del cammin di nostra vita</p>"),
+        },
+        PageFile {
+            path: "canti/inferno.html".into(),
+            html: page("Inferno", "", "<p>ché la diritta via era smarrita</p>"),
+        },
+    ];
+    let own = files[0].html.len();
+    let mut sizes = std::collections::HashMap::new();
+    sizes.insert("canti/inferno.html".to_string(), 215u64);
+    let a = WebAdapter::new(MemoryStore::build_sized(
+        SiteInput {
+            base_url: "https://example.org/".into(),
+            snapshot: None,
+        },
+        files,
+        &sizes,
+    ));
+    assert_eq!(
+        strs(&a, r#"//page[::path = "index.html"] | :::size"#),
+        [format!("{own}_B")]
+    );
+    assert_eq!(
+        strs(&a, r#"//page[::path = "canti/inferno.html"] | :::size"#),
+        ["215_B"]
+    );
+    assert_eq!(
+        strs(&a, "//page | :::size | type"),
+        ["quantity", "quantity"]
+    );
+    assert_eq!(strs(&a, "//page[:::size = 215_B]::title"), ["Inferno"]);
+    assert_eq!(
+        strs(&a, "//page | :::size @| sum"),
+        [format!("{}_B", own + 215)]
+    );
+    assert_eq!(
+        strs(
+            &a,
+            r#"//page[::path = "canti/inferno.html"] | ::size | type"#
+        ),
+        ["null"]
+    );
+    // (a null prints empty here)
+    assert_eq!(strs(&a, "//dir | :::size"), [""]);
+    assert_eq!(strs(&a, "//dir | :::size | type"), ["null"]);
+}

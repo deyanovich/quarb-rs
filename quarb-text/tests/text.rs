@@ -286,6 +286,7 @@ fn row_labels_become_cell_lemmas() {
         rows: vec![vec![quarb_text::Cell {
             label: Some("Location".into()),
             text: "Campion".into(),
+            ..Default::default()
         }]],
     }]);
     assert_eq!(values(&m, "//*<cell>::lemma"), vec!["Location"]);
@@ -379,10 +380,12 @@ fn atrep_emits_litogramma_forms() {
                 quarb_text::Cell {
                     label: Some("Date".into()),
                     text: "2 November 1932".into(),
+                    ..Default::default()
                 },
                 quarb_text::Cell {
                     label: Some("Outcome".into()),
                     text: "Minimal impact".into(),
+                    ..Default::default()
                 },
             ]],
         },
@@ -471,6 +474,7 @@ fn grammata_and_the_friendly_aliases() {
             rows: vec![vec![quarb_text::Cell {
                 label: Some("Outcome".into()),
                 text: "Emu victory".into(),
+                ..Default::default()
             }]],
         },
         Block::Open {
@@ -723,20 +727,24 @@ fn a_callouts_place_follows_the_text_as_it_is_folded() {
                     Cell {
                         label: None,
                         text: "Илиада".into(),
+                        ..Default::default()
                     },
                     Cell {
                         label: None,
                         text: "15693".into(),
+                        ..Default::default()
                     },
                 ],
                 vec![
                     Cell {
                         label: None,
                         text: "Одиссея".into(),
+                        ..Default::default()
                     },
                     Cell {
                         label: None,
                         text: "12  109".into(),
+                        ..Default::default()
                     },
                 ],
             ],
@@ -1167,6 +1175,7 @@ fn a_note_nothing_connects_to_the_text_is_dropped() {
                 target: "here".into(),
                 text: Some("the last note".into()),
                 internal: true,
+                at: None,
             },
             // cited from the text, and citing another
             open("cited"),

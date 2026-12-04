@@ -443,38 +443,38 @@ fn core_properties_declare_the_identity() {
     let core = "<?xml version=\"1.0\"?>\
         <cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" \
         xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\">\
-        <dc:title>Pride and Prejudice</dc:title><dc:creator>Jane Austen</dc:creator>\
+        <dc:title>War and Peace</dc:title><dc:creator>Leo Tolstoy</dc:creator>\
         <dc:description>A novel.</dc:description><dc:subject>Novels</dc:subject>\
-        <cp:keywords>regency; manners</cp:keywords><dc:language>en-GB</dc:language>\
-        <dcterms:created>1813-01-28T00:00:00Z</dcterms:created></cp:coreProperties>";
+        <cp:keywords>history; Russia</cp:keywords><dc:language>en-GB</dc:language>\
+        <dcterms:created>1869-01-01T00:00:00Z</dcterms:created></cp:coreProperties>";
     let mut cursor = std::io::Cursor::new(Vec::new());
     {
         let mut z = zip::ZipWriter::new(&mut cursor);
         let o = zip::write::SimpleFileOptions::default();
         z.start_file("word/document.xml", o).unwrap();
-        z.write_all(b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>It is a truth universally acknowledged.</w:t></w:r></w:p></w:body></w:document>").unwrap();
+        z.write_all(b"<?xml version=\"1.0\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>Well, Prince, so Genoa and Lucca are now just family estates of the Buonapartes.</w:t></w:r></w:p></w:body></w:document>").unwrap();
         z.start_file("docProps/core.xml", o).unwrap();
         z.write_all(core.as_bytes()).unwrap();
         z.finish().unwrap();
     }
     let m = parse(&cursor.into_inner()).unwrap();
-    assert_eq!(values(&m, "^::title"), ["Pride and Prejudice"]);
-    assert_eq!(values(&m, "^::author"), ["Jane Austen"]);
+    assert_eq!(values(&m, "^::title"), ["War and Peace"]);
+    assert_eq!(values(&m, "^::author"), ["Leo Tolstoy"]);
     assert_eq!(values(&m, "^::description"), ["A novel."]);
-    assert_eq!(values(&m, "^::tags"), ["regency, manners"]);
+    assert_eq!(values(&m, "^::tags"), ["history, Russia"]);
     // the record is verbatim: the names the package writes
     assert_eq!(
         values(&m, "::head:\"dcterms:created\""),
-        ["1813-01-28T00:00:00Z"]
+        ["1869-01-01T00:00:00Z"]
     );
-    assert_eq!(values(&m, "::published"), ["1813-01-28T00:00:00Z"]);
+    assert_eq!(values(&m, "::published"), ["1869-01-01T00:00:00Z"]);
     assert_eq!(
         values(&m, "::head"),
         [concat!(
-            r#"%("dc:title" = "Pride and Prejudice"; "dc:creator" = "Jane Austen"; "#,
+            r#"%("dc:title" = "War and Peace"; "dc:creator" = "Leo Tolstoy"; "#,
             r#""dc:description" = "A novel."; "dc:subject" = "Novels"; "#,
-            r#""cp:keywords" = "regency; manners"; "dc:language" = "en-GB"; "#,
-            r#""dcterms:created" = "1813-01-28T00:00:00Z")"#
+            r#""cp:keywords" = "history; Russia"; "dc:language" = "en-GB"; "#,
+            r#""dcterms:created" = "1869-01-01T00:00:00Z")"#
         )]
     );
     // the declared language is the curated `::lang`

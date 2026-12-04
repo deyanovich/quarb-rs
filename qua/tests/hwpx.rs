@@ -16,14 +16,14 @@ fn package() -> Vec<u8> {
     );
     let section = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?><hs:sec {ns}>{}{}{}</hs:sec>"#,
-        p(1, "Chapter I"),
+        p(1, "Chapter 1"),
         p(
             0,
-            "Emma Woodhouse, handsome, clever, and rich. She had lived nearly twenty-one years."
+            "Happy families are all alike; every unhappy family is unhappy in its own way. Everything was in confusion in the Oblonskys' house."
         ),
         p(0, "Her mother had died too long ago.")
     );
-    let hpf = r#"<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:metadata><opf:title>Emma</opf:title><opf:meta name="creator" content="text">Jane Austen</opf:meta></opf:metadata><opf:manifest><opf:item id="header" href="Contents/header.xml" media-type="application/xml"/><opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/></opf:manifest></opf:package>"#;
+    let hpf = r#"<?xml version="1.0" encoding="UTF-8"?><opf:package xmlns:opf="http://www.idpf.org/2007/opf/"><opf:metadata><opf:title>Anna Karenina</opf:title><opf:meta name="creator" content="text">Leo Tolstoy</opf:meta></opf:metadata><opf:manifest><opf:item id="header" href="Contents/header.xml" media-type="application/xml"/><opf:item id="section0" href="Contents/section0.xml" media-type="application/xml"/></opf:manifest></opf:package>"#;
     let container = r#"<?xml version="1.0" encoding="UTF-8"?><ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container"><ocf:rootfiles><ocf:rootfile full-path="Contents/content.hpf" media-type="application/hwpml-package+xml"/></ocf:rootfiles></ocf:container>"#;
     let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, body) in [
@@ -44,7 +44,7 @@ fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-hwpx-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("emma.hwpx"), package()).unwrap();
+    std::fs::write(dir.join("karenina.hwpx"), package()).unwrap();
     dir
 }
 
@@ -73,29 +73,35 @@ fn ok(dir: &Path, args: &[&str]) -> String {
 fn the_text_level_and_the_corpus_reading() {
     let dir = fixture("text");
     assert_eq!(
-        ok(&dir, &["/section::lemma", "text:emma.hwpx"]),
-        "Chapter I"
+        ok(&dir, &["/section::lemma", "text:karenina.hwpx"]),
+        "Chapter 1"
     );
-    assert_eq!(ok(&dir, &["//paragraph @| count", "text:emma.hwpx"]), "2");
     assert_eq!(
-        ok(&dir, &["^ | %(::title; ::author)", "text:emma.hwpx"]),
-        "%(title = \"Emma\"; author = \"Jane Austen\")"
+        ok(&dir, &["//paragraph @| count", "text:karenina.hwpx"]),
+        "2"
+    );
+    assert_eq!(
+        ok(&dir, &["^ | %(::title; ::author)", "text:karenina.hwpx"]),
+        "%(title = \"Anna Karenina\"; author = \"Leo Tolstoy\")"
     );
     // The heading is a sentence too: 1 + 2 + 1. The title the
     // file declares is none (ruling 2026-11-15; it was a fifth).
-    assert_eq!(ok(&dir, &["//sentence @| count", "corpus:emma.hwpx"]), "4");
+    assert_eq!(
+        ok(&dir, &["//sentence @| count", "corpus:karenina.hwpx"]),
+        "4"
+    );
 }
 
 #[test]
 fn lit_refuses_and_the_plain_mount_is_the_package() {
     let dir = fixture("doors");
-    let (_, err, ok) = qua(&dir, &["//paragraph @| count", "lit:emma.hwpx"]);
+    let (_, err, ok) = qua(&dir, &["//paragraph @| count", "lit:karenina.hwpx"]);
     assert!(
         !ok && err.contains("a Hangul Word Processor document"),
         "{err}"
     );
     assert_eq!(
-        ok_(&dir, &["/* | :name", "emma.hwpx"]),
+        ok_(&dir, &["/* | :name", "karenina.hwpx"]),
         "mimetype\nMETA-INF\nContents"
     );
 }

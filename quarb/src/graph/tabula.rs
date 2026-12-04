@@ -441,11 +441,32 @@ fn cell_text(
     sci: bool,
     title: bool,
 ) -> String {
-    let mut text = adapter
-        .property(cell, "body")
-        .or_else(|| adapter.default_value(cell))
-        .map(|v| v.to_string())
-        .unwrap_or_default();
+    // A cell that holds blocks (two paragraphs, a list): the break
+    // between two blocks is a space, as a line break is (spec: The
+    // Table, "a line break and the break between two blocks of a
+    // cell a space"). An adapter that knows a node's block anatomy
+    // answers its three parts with the edges as white space; the
+    // bare projection concatenates as written, and read
+    // `<p>sailor</p><p>narrator</p>` as "sailornarrator".
+    let anatomy = |key: &str| match adapter.metadata(cell, key) {
+        Some(Value::Str(s)) if !s.is_empty() => Some(s),
+        _ => None,
+    };
+    let blocks = anatomy("grammata").map(|grammata| {
+        [anatomy("lemma"), Some(grammata), anatomy("hypograph")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    let mut text = match blocks {
+        Some(text) => text,
+        None => adapter
+            .property(cell, "body")
+            .or_else(|| adapter.default_value(cell))
+            .map(|v| v.to_string())
+            .unwrap_or_default(),
+    };
     if let Some(l) = label
         && let Some(rest) = text.strip_prefix(&format!("{l}: "))
     {
@@ -654,9 +675,53 @@ pub(crate) fn node_table_with(
         ));
     }
     let site = locate(adapter, table);
-    // The lowered text table: every cell carries its column as its
-    // lemma, so the frame is keyed by the lemmas in order of first
-    // appearance and a missing lemma is a hole.
+    // A text reading's table answers its grid as its producer laid
+    // it out ([`TABLE_GRID`](crate::adapter::TABLE_GRID)): the header
+    // row, the cells by the column each stands in, a spanning cell
+    // repeated across its span, and a table of labeled rows already
+    // turned (its labels the columns, each column of cells a row).
+    // So `| #` over the text reading answers what it answers over
+    // the format's own tree. (The lowered tree was read by its
+    // lemmas alone: a cell after a spanning cell under the wrong
+    // header, a row header taken for a column, an infobox as one
+    // half-empty row per label.)
+    if part == Part::Whole
+        && let Some(Value::Record(grid)) = adapter.metadata(table, crate::adapter::TABLE_GRID)
+    {
+        let texts = |v: &Value| -> Vec<String> {
+            match v {
+                Value::List(items) => items.iter().map(|c| c.to_string()).collect(),
+                _ => Vec::new(),
+            }
+        };
+        let header: Option<Vec<String>> = match grid.get("header") {
+            Some(h @ Value::List(_)) => Some(texts(h)),
+            _ => None,
+        };
+        let rows: Vec<Vec<String>> = match grid.get("rows") {
+            Some(Value::List(rows)) => rows
+                .iter()
+                .map(|r| texts(r).iter().map(|c| normalize(c, opts)).collect())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let width = rows
+            .iter()
+            .map(Vec::len)
+            .chain(header.iter().map(Vec::len))
+            .max()
+            .unwrap_or(0);
+        // every body row opening with a header cell: the row headers
+        let th_index = opts.th_index
+            && header.is_some()
+            && width > 1
+            && !rows.is_empty()
+            && matches!(grid.get("index"), Some(Value::Bool(true)));
+        return build(header, rows, opts, &site, th_index);
+    }
+    // The lowered table of another adapter: every cell carries its
+    // column as its lemma, so the frame is keyed by the lemmas in
+    // order of first appearance and a missing lemma is a hole.
     if rows
         .iter()
         .any(|(cells, _)| cells.iter().any(|c| c.label.is_some()))
@@ -687,6 +752,53 @@ pub(crate) fn node_table_with(
             })
             .collect();
         return build(Some(header), body, opts, &site, false);
+    }
+    // A table of labeled rows (the user's ruling of 2026-12-03, on
+    // lang's AS53): no header row, and every row of two or more
+    // cells opens with a header cell, its label, and holds data
+    // cells after it (an infobox; `Ship` / `Pequod`, `Port` /
+    // `Nantucket`). The labels are the columns, in the order they
+    // first stand, and each column of data cells is a row, as the
+    // text reading has it: an empty cell keeps its place. A row of
+    // one cell, a title or a subheading, is no part of the table,
+    // and neither is a label whose cells are all empty. (It read as
+    // a headerless table, a list a row.)
+    if part == Part::Whole && rows.iter().all(|(_, place)| *place != Place::Head) {
+        let wide: Vec<&Vec<Cell>> = rows
+            .iter()
+            .filter(|(cells, place)| *place == Place::Body && cells.len() >= 2)
+            .map(|(cells, _)| cells)
+            .collect();
+        let valued = |c: &&&Vec<Cell>| c[1..].iter().any(|x| !x.text.is_empty());
+        // (an empty header cell is no label: a row of values after
+        // one is a plain row, and the table a grid)
+        if wide.iter().any(|c| valued(&c))
+            && wide.iter().all(|c| {
+                c[0].head
+                    && c[1..].iter().all(|x| !x.head)
+                    && (!c[0].text.is_empty() || !valued(&c))
+            })
+        {
+            let mut by_label: Vec<(String, Vec<String>)> = Vec::new();
+            for cells in wide.iter().filter(valued) {
+                let data = cells[1..].iter().map(|c| normalize(&c.text, opts));
+                match by_label.iter_mut().find(|(l, _)| *l == cells[0].text) {
+                    Some((_, column)) => column.extend(data),
+                    None => by_label.push((cells[0].text.clone(), data.collect())),
+                }
+            }
+            let depth = by_label.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+            let header: Vec<String> = by_label.iter().map(|(l, _)| l.clone()).collect();
+            let turned: Vec<Vec<String>> = (0..depth)
+                .map(|k| {
+                    by_label
+                        .iter()
+                        .map(|(_, c)| c.get(k).cloned().unwrap_or_default())
+                        .collect()
+                })
+                .collect();
+            return build(Some(header), turned, opts, &site, false);
+        }
     }
     // A grid: spans repeated, the header where the format declares
     // one (a first row of head cells, or one under `thead`).
@@ -885,20 +997,20 @@ fn build(
 
 /// Why a cell nearly reads as a number, when it does: the cleanup
 /// that would make it one.
-fn nearly(text: &str, opts: &ReadOptions) -> Option<&'static str> {
+pub(crate) fn nearly(text: &str, opts: &ReadOptions) -> Option<&'static str> {
     use crate::value::number::{Decimal, read};
     let t = text.trim();
-    if t.is_empty() || read(t, Decimal::Point).is_some() {
+    if t.is_empty() || read(t, Decimal::Canonical).is_some() {
         return None;
     }
     if DEFAULT_NULLS.contains(&t) && !opts.nulls.iter().any(|n| n == t) {
         return Some("a null word: --null");
     }
-    if strip_trailing_mark(t) != t && read(strip_trailing_mark(t), Decimal::Point).is_some() {
+    if strip_trailing_mark(t) != t && read(strip_trailing_mark(t), Decimal::Canonical).is_some() {
         return Some("a footnote mark");
     }
     if let Some(p) = t.strip_suffix('%')
-        && read(p.trim(), Decimal::Point).is_some()
+        && read(p.trim(), Decimal::Canonical).is_some()
     {
         return Some("a percent");
     }
@@ -907,26 +1019,95 @@ fn nearly(text: &str, opts: &ReadOptions) -> Option<&'static str> {
         .map(|(_, s)| (t[..t.len() - s.len()].to_string(), s))
         && (matches!(suffix.trim(), "k" | "M" | "G" | "m" | "bn" | "mn")
             || (suffix.trim() == "K" && !opts.sci))
-        && read(num.trim(), Decimal::Point).is_some()
+        && read(num.trim(), Decimal::Canonical).is_some()
     {
         return Some("a scale suffix");
     }
-    if crate::stdlib::power(t, Decimal::Point).is_some() {
+    if crate::stdlib::power(t, Decimal::Canonical).is_some() {
         return Some(if t.contains("10^") {
             "a power of ten"
         } else {
             "a power"
         });
     }
-    if read(t, Decimal::Comma).is_some()
+    // grouped digits, or a decimal comma: a number under a locale
+    // the query has not named
+    if read(t, Decimal::Point).is_some()
+        || read(t, Decimal::Comma).is_some()
         || t.contains(' ') && read(&t.replace(' ', ""), Decimal::Comma).is_some()
     {
-        return Some("a number under another locale: --locale");
+        return Some(LOCALE_NUMBER);
     }
     if crate::value::quantity::parse_unit_text(t).is_some() {
         return Some("a quantity");
     }
     None
+}
+
+/// What [`nearly`] says of grouped digits or a decimal comma: a
+/// number once the query names the locale, and a text until then
+/// (the canonical reading, 0.77). Plain `| clean` reads it no more
+/// than the table's own reading does.
+pub(crate) const LOCALE_NUMBER: &str = "a number under a locale: --locale";
+
+/// The cells a warning of a text column shows, three at most with
+/// their rows and what each holds, and the count of the rest.
+fn shown_cells(near: &[(usize, String, &'static str)]) -> String {
+    let shown: Vec<String> = near
+        .iter()
+        .take(3)
+        .map(|(row, text, why)| format!("row {row} holds \"{text}\" ({why})"))
+        .collect();
+    let more = if near.len() > 3 {
+        format!(" and {} more", near.len() - 3)
+    } else {
+        String::new()
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// A column `clean` worked on and left as text because its cells are
+/// numbers under a locale the call did not name: the warning of the
+/// table's reading again, in the words of what `clean` left, with
+/// the one remedy that mends it. The reading's own line named plain
+/// `| clean` first, that call answered the line and left the cells
+/// (lang's replay of 2026-12-04, D1: the column of "5,200,000" was
+/// still text and standard error empty).
+///
+/// `cells` are the column's cells after the cleaning, a text for
+/// each cell that is still one and `None` for a value or a null;
+/// `values` counts the cells that are values.
+pub(crate) fn warn_left_by_clean(
+    column: &str,
+    cells: &[Option<String>],
+    values: usize,
+    opts: &ReadOptions,
+) {
+    use crate::value::number::{Decimal, read};
+    let mut numeric = values;
+    let mut near: Vec<(usize, String, &'static str)> = Vec::new();
+    for (i, c) in cells.iter().enumerate() {
+        let Some(c) = c else { continue };
+        if c.trim().is_empty() {
+            continue;
+        }
+        if read(c, Decimal::Canonical).is_some() {
+            numeric += 1;
+        } else if nearly(c, opts) == Some(LOCALE_NUMBER) {
+            near.push((i + 1, c.clone(), LOCALE_NUMBER));
+        }
+    }
+    if near.is_empty() || numeric + near.len() < 2 {
+        return;
+    }
+    crate::value::ambient::record_diagnostic(crate::Diagnostic::warning(
+        crate::diagnostic::TABLE_TEXT,
+        "clean".to_string(),
+        format!(
+            "column '{column}' stays text after clean: {}; cleanup: clean(--locale=…)",
+            shown_cells(&near)
+        ),
+    ));
 }
 
 /// One warning per column that fell to text while a cell of it is a
@@ -946,7 +1127,7 @@ fn warn_text_columns(t: &Table, rows: &[Vec<String>], opts: &ReadOptions, site: 
             if c.trim().is_empty() {
                 continue;
             }
-            if crate::value::number::read(c, crate::value::number::Decimal::Point).is_some() {
+            if crate::value::number::read(c, crate::value::number::Decimal::Canonical).is_some() {
                 numeric += 1;
             } else if let Some(why) = nearly(c, opts) {
                 near.push((i + 1, c.clone(), why));
@@ -955,16 +1136,6 @@ fn warn_text_columns(t: &Table, rows: &[Vec<String>], opts: &ReadOptions, site: 
         if near.is_empty() || numeric + near.len() < 2 {
             continue;
         }
-        let shown: Vec<String> = near
-            .iter()
-            .take(3)
-            .map(|(row, text, why)| format!("row {row} holds \"{text}\" ({why})"))
-            .collect();
-        let more = if near.len() > 3 {
-            format!(" and {} more", near.len() - 3)
-        } else {
-            String::new()
-        };
         let mut cleanup: Vec<String> = Vec::new();
         if near.iter().any(|(_, _, w)| w.starts_with("a null word")) {
             let words: Vec<String> = near
@@ -993,10 +1164,17 @@ fn warn_text_columns(t: &Table, rows: &[Vec<String>], opts: &ReadOptions, site: 
                 t.column_name(j)
             ));
         }
+        // the first remedy is the one that mends every cell shown:
+        // plain `| clean` leaves a number under a locale as it is
+        let clean = if near.iter().any(|(_, _, w)| *w == LOCALE_NUMBER) {
+            "| clean(--locale=…)"
+        } else {
+            "| clean"
+        };
         let msg = format!(
-            "column '{}' falls to text: {}{more}; cleanup: | clean (or {})",
+            "column '{}' falls to text: {}; cleanup: {clean} (or {})",
             t.column_name(j),
-            shown.join(", "),
+            shown_cells(&near),
             cleanup.join(", or ")
         );
         crate::value::ambient::record_diagnostic(crate::Diagnostic::warning(
@@ -1110,7 +1288,7 @@ pub fn table_node_records(adapter: &dyn AstAdapter, node: NodeId) -> Option<Vec<
 /// A row's cells in order: the descendants carrying the `cell`
 /// trait, found below whatever list node the lowering put between
 /// (a Markdown row is a list of cells).
-fn cells_of(adapter: &dyn AstAdapter, row: NodeId) -> Vec<NodeId> {
+pub(crate) fn cells_of(adapter: &dyn AstAdapter, row: NodeId) -> Vec<NodeId> {
     let mut out = Vec::new();
     let mut stack: Vec<NodeId> = adapter.children(row);
     stack.reverse();

@@ -15,7 +15,7 @@ fn lazy(tag: &str, model: &str) -> ModelAdapter<SqliteAdapter> {
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER);
-         INSERT INTO books VALUES (1,'Iliad',300),(2,'Emma',400),(3,'Odyssey',350),(4,'Persuasion',250);",
+         INSERT INTO books VALUES (1,'Iliad',300),(2,'Anna Karenina',400),(3,'Odyssey',350),(4,'Resurrection',250);",
     )
     .unwrap();
     let base = SqliteAdapter::open(&path).unwrap();
@@ -34,10 +34,13 @@ fn a_count_and_a_prefix_under_a_model_are_the_sources() {
     let a = lazy("plain", "");
     assert_eq!(values(&a, "/books/* @| count"), ["4"]);
     assert_eq!(values(&a, "/books:::\"n-loaded\""), ["0"]);
-    assert_eq!(values(&a, "/books/* @| [..2] | ::title"), ["Iliad", "Emma"]);
+    assert_eq!(
+        values(&a, "/books/* @| [..2] | ::title"),
+        ["Iliad", "Anna Karenina"]
+    );
     assert_eq!(values(&a, "/books:::\"n-loaded\""), ["2"]);
     assert_eq!(
         values(&a, "/books/* | ::title"),
-        ["Iliad", "Emma", "Odyssey", "Persuasion"]
+        ["Iliad", "Anna Karenina", "Odyssey", "Resurrection"]
     );
 }

@@ -11,7 +11,7 @@ use quarb_json::JsonAdapter;
 use quarb_model::{ModelAdapter, parse_model};
 
 const DOC: &str = r#"{"items": [
-    {"kind": "book", "pages": 320, "title": "Pride and Prejudice"},
+    {"kind": "book", "pages": 320, "title": "War and Peace"},
     {"kind": "book", "pages": 48,  "title": "The Whitewash"},
     {"kind": "map",  "pages": 1,   "title": "Jackson's Island"}
 ]}"#;
@@ -45,7 +45,7 @@ fn a_declared_trait_is_decided_at_the_node() {
     // `entry` by name: the node's own name is what the matcher tests.
     assert_eq!(values(&a, "//*<entry> @| count"), ["1"]);
     // Predicates, trait expressions, and combinations.
-    assert_eq!(values(&a, "//*<long>::title"), ["Pride and Prejudice"]);
+    assert_eq!(values(&a, "//*<long>::title"), ["War and Peace"]);
     assert_eq!(values(&a, "//*<titled> @| count"), ["3"]);
     assert_eq!(values(&a, "//*<short-book>::title"), ["The Whitewash"]);
     // The algebra, and the listing.

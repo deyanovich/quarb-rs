@@ -100,6 +100,18 @@ pub enum Value {
     Float(f64),
     /// A string (e.g. `:name`, file content).
     Str(String),
+    /// Bytes (spec: Bytes; the user's ruling of 2026-12-03): a run
+    /// of octets a substrate holds as they are, the blob cell of a
+    /// database, the content of a file or of an archive's member
+    /// that is no text. It has a length and no textual form: no text
+    /// coercion and no numeric one, so a command that takes a text
+    /// refuses it and names `decode`. Two are equal when their
+    /// octets are, they are not ordered, the empty one is falsy.
+    /// It prints as a placeholder naming its length, `[bin 16_B]`,
+    /// and the interchange serializations write it as base64.
+    /// Shared behind an `Arc`, so a value is two words here and a
+    /// copy is a pointer's.
+    Bytes(std::sync::Arc<[u8]>),
     /// A list of values (produced by aggregating pipeline commands).
     /// Shared behind an `Arc`: a register read or a group's topic
     /// copies a pointer, not the elements, so a large list used as a
@@ -1506,6 +1518,9 @@ pub enum ColumnType {
     /// `@| edges`. The cells stay references — node operands inside
     /// the query (`:source:.l`) — and print as the node's path.
     Node,
+    /// A column of bytes values (spec: Bytes): the blob column of a
+    /// database read into a table. The cells stay bytes.
+    Bytes,
     Text,
     /// A TUPLE column (spec: The Table, draft 166), declared only:
     /// `key<(int; text)>` holds lists of that arity and those types,
@@ -1660,6 +1675,7 @@ impl ColumnType {
             ColumnType::Period => "period".to_string(),
             ColumnType::Quantity => "quantity".to_string(),
             ColumnType::Node => "node".to_string(),
+            ColumnType::Bytes => "bytes".to_string(),
             ColumnType::Text => "text".to_string(),
             ColumnType::Unit(u) => format!("_{u}"),
             ColumnType::Offset(m) => offset_spelling(*m),
@@ -1735,7 +1751,7 @@ impl ColumnType {
         ColumnType::ORDER.iter().map(ColumnType::word).collect()
     }
 
-    const ORDER: [ColumnType; 9] = [
+    const ORDER: [ColumnType; 10] = [
         ColumnType::Boolean,
         ColumnType::Integer,
         ColumnType::Float,
@@ -1744,6 +1760,7 @@ impl ColumnType {
         ColumnType::Period,
         ColumnType::Quantity,
         ColumnType::Node,
+        ColumnType::Bytes,
         ColumnType::Text,
     ];
 
@@ -1765,6 +1782,7 @@ impl ColumnType {
             Value::Period { .. } => ColumnType::Period,
             Value::Quantity { .. } => ColumnType::Quantity,
             Value::Node(_) => ColumnType::Node,
+            Value::Bytes(_) => ColumnType::Bytes,
             _ => ColumnType::Text,
         })
     }
@@ -1874,7 +1892,7 @@ pub(crate) fn cast_unit(v: &Value, unit: &str) -> Option<Value> {
             value, base: held, ..
         } => converted(*value, held),
         Value::Str(s) => {
-            match crate::value::number::read(s, crate::value::number::Decimal::Point) {
+            match crate::value::number::read(s, crate::value::number::Decimal::Canonical) {
                 Some(Value::Int(n)) => Some(minted(n as f64)),
                 Some(Value::Float(x)) => Some(minted(x)),
                 _ => match parse_unit_text(s) {
@@ -2030,7 +2048,7 @@ pub(crate) fn cast_cell(v: &Value, t: &ColumnType) -> Option<Value> {
         // refused "3.0"); inference never does, so a column of such
         // text is a float column
         (Value::Str(s), ColumnType::Integer) => {
-            match crate::value::number::read(s, crate::value::number::Decimal::Point) {
+            match crate::value::number::read(s, crate::value::number::Decimal::Canonical) {
                 Some(Value::Float(f)) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
                     Some(Value::Int(f as i64))
                 }
@@ -2071,11 +2089,12 @@ pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
             "false" => Some(Value::Bool(false)),
             _ => None,
         },
-        T::Integer => match crate::value::number::read(s, crate::value::number::Decimal::Point) {
+        T::Integer => match crate::value::number::read(s, crate::value::number::Decimal::Canonical)
+        {
             Some(n @ Value::Int(_)) => Some(n),
             _ => None,
         },
-        T::Float => match crate::value::number::read(s, crate::value::number::Decimal::Point) {
+        T::Float => match crate::value::number::read(s, crate::value::number::Decimal::Canonical) {
             Some(Value::Int(n)) => Some(Value::Float(n as f64)),
             Some(f @ Value::Float(_)) => Some(f),
             _ => None,
@@ -2111,7 +2130,7 @@ pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
                 }
             })
         }
-        T::Node => None,
+        T::Node | T::Bytes => None,
         T::Text => Some(Value::Str(s.to_string())),
     }
 }
@@ -2209,6 +2228,11 @@ fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
         // a reference stays one; nothing else is a node
         T::Node => match v {
             Value::Node(_) => Some(v.clone()),
+            _ => None,
+        },
+        // bytes stay bytes; nothing else is bytes
+        T::Bytes => match v {
+            Value::Bytes(_) => Some(v.clone()),
             _ => None,
         },
         T::Text => Some(match v {
@@ -3748,9 +3772,40 @@ impl Value {
         }
     }
 
+    /// A bytes value of `octets` (spec: Bytes). ([`Value::bytes`] is
+    /// older and another thing: a size, the quantity in `B`.)
+    pub fn bin(octets: impl Into<std::sync::Arc<[u8]>>) -> Value {
+        Value::Bytes(octets.into())
+    }
+
+    /// The octets a command defined on octets takes (spec: Bytes,
+    /// "Each takes a bytes value as it takes the bytes of a text"):
+    /// a bytes value's own, a text's UTF-8. `None` for any other
+    /// kind.
+    pub fn octets(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(b) => Some(b),
+            Value::Str(s) => Some(s.as_bytes()),
+            _ => None,
+        }
+    }
+
+    /// Whether the value is a file record whose content is bytes and
+    /// that names no encoding: `%(path = …; content = [bin …])`.
+    fn is_file_record_of_bytes(&self) -> bool {
+        match self {
+            Value::Record(r) => {
+                matches!(r.get("content"), Some(Value::Bytes(_)))
+                    && matches!(r.get("path"), Some(Value::Str(_)))
+                    && r.get("encoding").is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// Truthiness, for predicate coercion: `Null`, `false`, `0`, the
-    /// empty string, and the empty list and record are falsy;
-    /// everything else is truthy.
+    /// empty string, the empty bytes value, and the empty list and
+    /// record are falsy; everything else is truthy.
     pub fn is_truthy(&self) -> bool {
         match self {
             Value::Null => false,
@@ -3758,6 +3813,7 @@ impl Value {
             Value::Int(n) => *n != 0,
             Value::Float(f) => *f != 0.0,
             Value::Str(s) => !s.is_empty(),
+            Value::Bytes(b) => !b.is_empty(),
             Value::List(l) => !l.is_empty(),
             Value::Record(o) => !o.is_empty(),
             Value::Table(t) => t.n_rows() != 0,
@@ -4132,15 +4188,24 @@ impl Value {
             // JSON has no spelling for infinity or NaN.
             Value::Float(_) => "null".to_string(),
             Value::Str(s) => json_string(s),
+            // base64, the interchange form of bytes (spec: Bytes)
+            Value::Bytes(b) => json_string(&crate::value::encoding::base64(b)),
             Value::List(l) => {
                 let inner: Vec<String> = l.iter().map(Value::to_json).collect();
                 format!("[{}]", inner.join(", "))
             }
             Value::Record(o) => {
-                let inner: Vec<String> = o
+                let mut inner: Vec<String> = o
                     .iter()
                     .map(|(k, v)| format!("{}: {}", json_string(k), v.to_json()))
                     .collect();
+                // A file record whose content is bytes says beside it
+                // how the content is written here (spec: File
+                // records): what reads the JSON back has a text and
+                // the word that it is base64.
+                if self.is_file_record_of_bytes() {
+                    inner.push("\"encoding\": \"base64\"".to_string());
+                }
                 format!("{{{}}}", inner.join(", "))
             }
             Value::Instant { .. } | Value::Period { .. } | Value::Quantity { .. } => {
@@ -4228,8 +4293,10 @@ impl Value {
         match self {
             Value::Int(n) => Some(*n as f64),
             Value::Float(f) => Some(*f),
-            Value::Str(s) => crate::value::number::read(s, crate::value::number::Decimal::Point)
-                .and_then(|v| v.numeric()),
+            Value::Str(s) => {
+                crate::value::number::read(s, crate::value::number::Decimal::Canonical)
+                    .and_then(|v| v.numeric())
+            }
             // A quantity's base magnitude, so aggregates work
             // (`::power @| sum` sums watts). Arithmetic never sees
             // this: the quantital fragment intercepts first.
@@ -4247,11 +4314,14 @@ impl Value {
         match self {
             Value::Int(n) => Some(Value::Int(*n)),
             Value::Float(f) => Some(Value::Float(*f)),
-            // The canonical form, and under the default convention
-            // grouped thousands (`1,234`, `1 234`); a source that
-            // writes decimal commas declares it (`?decimal=comma`)
-            // and its text arrives in canonical form.
-            Value::Str(s) => crate::value::number::read(s, crate::value::number::Decimal::Point),
+            // The canonical form, the underscore its one group
+            // separator (`1_234`). A source that writes its numbers
+            // otherwise declares it (`?decimal=`), and its text
+            // arrives in the canonical form. (Until 0.76.0 the comma
+            // and the space grouped here by default: `1,234`.)
+            Value::Str(s) => {
+                crate::value::number::read(s, crate::value::number::Decimal::Canonical)
+            }
             // a quantity of dimension one (a percent, an angle) reads
             // as the number it is, its base magnitude (ruling
             // 2026-11-09); a dimensioned quantity has no numeric
@@ -4353,6 +4423,8 @@ pub(crate) enum SortKey {
     Version(Version),
     /// Text, by codepoint order.
     Text(String),
+    /// Bytes, by their octets.
+    Bytes(std::sync::Arc<[u8]>),
     /// Lists then records order after scalars, by display form.
     ListText(String),
     RecordText(String),
@@ -4396,6 +4468,7 @@ impl std::hash::Hash for SortKey {
             }
             SortKey::Version(v) => v.hash(state),
             SortKey::Text(s) | SortKey::ListText(s) | SortKey::RecordText(s) => s.hash(state),
+            SortKey::Bytes(b) => b.hash(state),
         }
     }
 }
@@ -4421,8 +4494,9 @@ impl SortKey {
             SortKey::Period(..) => 3,
             SortKey::Version(_) => 4,
             SortKey::Text(_) => 5,
-            SortKey::ListText(_) => 6,
-            SortKey::RecordText(_) => 7,
+            SortKey::Bytes(_) => 6,
+            SortKey::ListText(_) => 7,
+            SortKey::RecordText(_) => 8,
         }
     }
 
@@ -4464,6 +4538,7 @@ impl SortKey {
             }
             (Period(a, g), Period(b, h)) => a.cmp(b).then(g.cmp(h)),
             (Version(a), Version(b)) => a.cmp(b),
+            (Bytes(a), Bytes(b)) => a.cmp(b),
             (Text(a), Text(b)) | (ListText(a), ListText(b)) | (RecordText(a), RecordText(b)) => {
                 a.cmp(b)
             }
@@ -4769,7 +4844,7 @@ pub(crate) fn shape(s: &str) -> Shape {
 pub(crate) fn written_as(s: &str, shape: Shape) -> Option<(f64, Written)> {
     match shape {
         Shape::No => None,
-        Shape::Number => crate::value::number::read(s, crate::value::number::Decimal::Point)
+        Shape::Number => crate::value::number::read(s, crate::value::number::Decimal::Canonical)
             .and_then(|n| n.numeric())
             .map(|n| (n, Written::Number)),
         Shape::Unit => {
@@ -4905,7 +4980,7 @@ fn text_key(
     scale: &dyn Fn(&str) -> Option<(f64, String)>,
 ) -> SortKey {
     let number = || {
-        crate::value::number::read(s, crate::value::number::Decimal::Point)
+        crate::value::number::read(s, crate::value::number::Decimal::Canonical)
             .and_then(|v| v.numeric())
             .map(SortKey::line)
     };
@@ -5053,6 +5128,10 @@ fn sort_key(v: &Value, scale: &dyn Fn(&str) -> Option<(f64, String)>) -> SortKey
         // A table keys by its literal, after lists and records.
         Value::Table(t) => SortKey::RecordText(format!("\u{0}table:{}", t.to_quarb())),
         Value::Str(s) => text_key(s, KEY_READING.get(), scale),
+        // Bytes are not ordered by `<`; a sort still has to place
+        // them, and a key still has to tell two of them apart: a
+        // class of their own after the texts, by their octets.
+        Value::Bytes(b) => SortKey::Bytes(b.clone()),
         Value::List(_) => SortKey::ListText(keyed_text(v)),
         Value::Record(_) => SortKey::RecordText(keyed_text(v)),
     }
@@ -5141,6 +5220,8 @@ impl fmt::Display for Value {
             Value::Int(n) => write!(f, "{n}"),
             Value::Float(x) => write!(f, "{}", format_float(*x)),
             Value::Str(s) => write!(f, "{s}"),
+            // no textual form: a placeholder that names the length
+            Value::Bytes(b) => write!(f, "[bin {}_B]", b.len()),
             Value::Projection { key, .. } => write!(f, "{key}"),
             Value::Quarq(q) => write!(f, "{}", q.source),
             Value::List(items) => {

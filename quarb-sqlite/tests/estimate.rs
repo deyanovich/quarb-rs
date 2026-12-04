@@ -15,7 +15,7 @@ fn db(analyzed: bool) -> std::path::PathBuf {
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, author TEXT);
-         INSERT INTO books VALUES (1,'Emma','Austen'), (2,'Persuasion','Austen'), (3,'The Iliad','Homer');
+         INSERT INTO books VALUES (1,'Anna Karenina','Tolstoy'), (2,'Resurrection','Tolstoy'), (3,'The Iliad','Homer');
          CREATE INDEX books_author ON books (author);
          CREATE INDEX books_title ON books (title);",
     )
@@ -29,7 +29,7 @@ fn db(analyzed: bool) -> std::path::PathBuf {
 #[test]
 fn analyzed_statistics_estimate_the_table_and_the_catalog_claims_the_equality() {
     let a = SqliteAdapter::open(&db(true)).unwrap();
-    let plan = quarb::Query::parse("/books/*[::author = \"Austen\"] | ::title", &a)
+    let plan = quarb::Query::parse("/books/*[::author = \"Tolstoy\"] | ::title", &a)
         .unwrap()
         .plan(&a);
     let step = &plan.branches[0].steps[1];

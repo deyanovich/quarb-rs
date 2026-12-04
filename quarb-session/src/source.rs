@@ -348,7 +348,7 @@ impl Doc {
                     return Err(no_such_reading(level, kind));
                 }
                 ("sqlite" | "db", None, _) => bail!("a database is handed over as bytes"),
-                // the base is the option's alone, as `web:site.tgz` is
+                // the base is the option's alone, as `web:site.tar.gz` is
                 // read natively: the pages link by the paths they sit at
                 ("site-tar" | "web", Some(bytes), _) => {
                     site_tarball(bytes, opts.base.unwrap_or(""))?

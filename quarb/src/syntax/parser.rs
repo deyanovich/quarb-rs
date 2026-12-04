@@ -5216,7 +5216,7 @@ impl Parser<'_> {
         };
         if quant.is_some() {
             return Err(QuarbError::parse(format!(
-                "a quantifier doesn't ride the pipe; quantify '&{name}' \
+                "a quantifier has no place after the pipe; quantify '&{name}' \
                  at path position"
             )));
         }
@@ -6056,6 +6056,12 @@ impl Parser<'_> {
                 Some(w) if names => {
                     self.pos += 1;
                     Operand::Lit(Value::Str(w))
+                }
+                // an item that holds a pipe is the body it is, as a
+                // call's operand is (`@(::path | upper; ::title)`)
+                _ if self.pipe_in_field_ahead() => {
+                    bare = false;
+                    self.piped_field()?
                 }
                 _ => {
                     bare = false;
@@ -7705,7 +7711,7 @@ impl Parser<'_> {
         }
         let Some(header) = header else {
             return Err(QuarbError::parse(
-                "the record array opens with its header list: @%(@(name; age); %(\"Austen\"; 41))",
+                "the record array opens with its header list: @%(@(name; age); %(\"Tolstoy\"; 82))",
             ));
         };
         let rows = rows
@@ -7905,23 +7911,6 @@ impl Parser<'_> {
                     break;
                 }
             }
-        }
-        // A pipe after a field's value: the field is an expression,
-        // and its pipe tail stands in parentheses of its own. (The
-        // refusal was the closing parenthesis's alone, "expected ')'
-        // to close the record", for `%(a = 1; says = v[..6] |
-        // join(" "))`.)
-        if matches!(self.peek(), Some(Token::Pipe))
-            || matches!(
-                (self.peek(), self.toks.get(self.pos + 1)),
-                (Some(Token::At), Some(Token::Pipe))
-            )
-        {
-            return Err(QuarbError::parse(
-                "a pipe after a field's value stands in the field's own parentheses: \
-                 '%(name = (value | command))'; the record's fields are separated by ';' and \
-                 it closes at ')'",
-            ));
         }
         self.expect(Token::RParen, "')' to close the record")?;
         Ok(FnCall {
@@ -8289,7 +8278,7 @@ impl Parser<'_> {
                         // (spec: Quantity Commands).
                         args.push(Arg::Lit(Value::Str(unit)));
                     } else {
-                        args.push(self.func_arg()?);
+                        args.push(self.field_arg()?);
                     }
                     // `;` is the operand separator; `,` is sugar
                     // (spaced, so the decimal comma stays a number).
@@ -8825,12 +8814,12 @@ impl Parser<'_> {
                 .filter(|v| !matches!(v, Value::Str(_)));
             if let Some(k) = typed_key {
                 args.push(Arg::Key(k));
-                let value = value_in_unit(&key, self.func_arg()?)?;
+                let value = value_in_unit(&key, self.field_arg()?)?;
                 args.push(value);
                 return Ok(());
             }
             args.push(Arg::Lit(Value::Str(key.clone())));
-            let value = value_in_unit(&key, self.func_arg()?)?;
+            let value = value_in_unit(&key, self.field_arg()?)?;
             args.push(value);
             return Ok(());
         }
@@ -8839,7 +8828,7 @@ impl Parser<'_> {
         // into it
         if record && let Some((key, typing)) = self.typed_key()? {
             args.push(Arg::Lit(Value::Str(key)));
-            let value = match self.func_arg()? {
+            let value = match self.field_arg()? {
                 Arg::Expr(e) => e,
                 Arg::Lit(v) => Operand::Lit(v),
                 _ => {
@@ -8866,7 +8855,7 @@ impl Parser<'_> {
             self.pos += 2;
             let (items, _) = self.list_items(true)?;
             self.pos += 1; // the `=`
-            let values = match self.func_arg()? {
+            let values = match self.field_arg()? {
                 Arg::Expr(e) => e,
                 Arg::Lit(Value::List(items)) => {
                     Operand::List(items.iter().cloned().map(Operand::Lit).collect())
@@ -8915,7 +8904,7 @@ impl Parser<'_> {
                 && matches!(self.peek(), Some(Token::Eq))
             {
                 self.pos += 1;
-                let values = match self.func_arg()? {
+                let values = match self.field_arg()? {
                     Arg::Expr(e) => e,
                     // (a list of literals arrives folded; keep its
                     // constructor so it prints back as one)
@@ -8934,7 +8923,7 @@ impl Parser<'_> {
             }
             self.rewind(&save);
         }
-        let arg = self.func_arg()?;
+        let arg = self.field_arg()?;
         if record && let Arg::Lit(Value::Str(name)) = &arg {
             return Err(QuarbError::parse(format!(
                 "a record field needs a name: a leading string no longer names \
@@ -8963,6 +8952,95 @@ impl Parser<'_> {
             }
         }
         None
+    }
+
+    /// Whether the field that starts here holds a pipe at its own
+    /// depth, before the `;` (or `,`) that ends it or the bracket
+    /// that closes what it stands in: `f(a | g; b)`, `@(a | g; b)`,
+    /// `%(k = a | g; b)`. Every pipe is spelled with the one token
+    /// (`@|` and `$|` end in it), and nothing else at a field's own
+    /// depth is: a pattern and a substitution are one token each.
+    fn pipe_in_field_ahead(&self) -> bool {
+        let mut depth = 0usize;
+        for t in &self.toks[self.pos.min(self.toks.len())..] {
+            match t {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::IdAnchorOpen => depth += 2,
+                Token::RParen | Token::RBracket => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                }
+                Token::Semi | Token::Comma if depth == 0 => return false,
+                Token::Pipe if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// A field that holds a pipe at its own depth, read as the body
+    /// it is: exactly what `( … )` reads between its parentheses
+    /// (`unary_primary`), so `f(a | g; b)` and `f((a | g); b)` are
+    /// one tree (the user's ruling of 2026-12-03, relayed by lang:
+    /// inside parentheses a field runs to its `;` or to the closing
+    /// parenthesis, pipes included). The body's grammar applies to
+    /// it whole: a bare word at its head names a command, where in a
+    /// field without a pipe it is a text.
+    fn piped_field(&mut self) -> Result<Operand> {
+        let saved_depth = self.arg_depth;
+        self.arg_depth = 0;
+        let parsed = (|| {
+            // a filter at the head: the thread kept or dropped by
+            // the condition, then the commands (`([cond] | …)`)
+            if matches!(self.peek(), Some(Token::LBracket)) {
+                let mut commands = vec![self.pipe_item(PipeMode::Nav)?];
+                commands.extend(self.inline_pipe_tail()?);
+                return Ok::<_, QuarbError>((Operand::Seed, commands));
+            }
+            let inner = self.cond_expr()?;
+            // A field headed by a command written with its
+            // parenthesis and no operand (`unique(--as=text) |
+            // count`) is one pipeline on the topic, as a record's
+            // field has read it since 2026-11-29 ([`func_arg`]): the
+            // tail joins the command's own pipe.
+            if let Operand::Piped { expr, mut commands } = inner {
+                if matches!(*expr, Operand::Topic)
+                    && matches!(
+                        commands.as_slice(),
+                        [Command::Func(call)]
+                            if call.args.iter().all(|a| matches!(a, Arg::Opt { .. }))
+                    )
+                {
+                    commands.extend(self.inline_pipe_tail()?);
+                    return Ok((*expr, commands));
+                }
+                let tail = self.inline_pipe_tail()?;
+                return Ok((Operand::Piped { expr, commands }, tail));
+            }
+            let commands = self.inline_pipe_tail()?;
+            Ok((inner, commands))
+        })();
+        self.arg_depth = saved_depth;
+        let (inner, commands) = parsed?;
+        Ok(if commands.is_empty() {
+            inner
+        } else {
+            Operand::Piped {
+                expr: Box::new(inner),
+                commands,
+            }
+        })
+    }
+
+    /// A field's value: the body it is where it holds a pipe
+    /// ([`Parser::piped_field`]), else an operand as ever.
+    fn field_arg(&mut self) -> Result<Arg> {
+        if self.pipe_in_field_ahead() {
+            return Ok(Arg::Expr(self.piped_field()?));
+        }
+        self.func_arg()
     }
 
     fn func_arg(&mut self) -> Result<Arg> {
@@ -12817,7 +12895,7 @@ impl Parser<'_> {
         // topic in place.
         if self.nav_command_ahead() {
             return Err(QuarbError::parse(
-                "navigation doesn't ride the map pipe; '$|' transforms \
+                "navigation does not stand after the map pipe; '$|' transforms \
                  the elements of a list topic — write '| /path' as its \
                  own command",
             ));
@@ -13862,7 +13940,7 @@ impl Parser<'_> {
                 }
                 if matches!(call.name.as_str(), "rec" | "record") {
                     return Err(QuarbError::parse(format!(
-                        "'{n}(...)' as an operand would ride its first \
+                        "'{n}(...)' as an operand would take its first \
                          field as the topic ('{n}(x, ...)' is \
                          '(x | {n}(...))'), silently re-keying the \
                          record; spell the pipe form '(x | {n}(...))' \
@@ -13926,7 +14004,7 @@ impl Parser<'_> {
                     | Some(Arg::Hole(_))
                     | None => {
                         return Err(QuarbError::parse(format!(
-                            "'{}(...)' as an operand cannot ride a range or a key as its topic",
+                            "'{}(...)' as an operand cannot take a range or a key as its topic",
                             call.name
                         )));
                     }
@@ -15063,7 +15141,7 @@ impl Parser<'_> {
         };
         if quant.is_some() {
             return Err(QuarbError::parse(format!(
-                "a quantifier doesn't ride '&{name}' in operand position; \
+                "a quantifier has no place on '&{name}' in operand position; \
                  put the quantified group inside the definition"
             )));
         }
@@ -16707,7 +16785,10 @@ fn validate_record(call: &FnCall) -> Result<()> {
         match call.args.as_slice() {
             [Arg::Lit(v)]
                 if crate::value::encoding::is_decodable(&v.to_string())
-                    || crate::value::encoding::is_structured_format(&v.to_string()) =>
+                    || crate::value::encoding::is_structured_format(&v.to_string())
+                    // a character encoding's name: what a bytes
+                    // value spells in it (spec: Bytes)
+                    || crate::value::encoding::encoding_for_label(&v.to_string()).is_some() =>
             {
                 return Ok(());
             }
@@ -16715,7 +16796,8 @@ fn validate_record(call: &FnCall) -> Result<()> {
                 return Err(QuarbError::parse(format!(
                     "decode: '{}' is not a decodable format \
                      (base64, base64url, base32, crockford32, hex, \
-                      json, yaml, toml, xml)",
+                      json, yaml, toml, xml) and no character encoding \
+                      (utf-8, windows-1251, …)",
                     v
                 )));
             }

@@ -12,7 +12,7 @@ fn fixture(tag: &str) -> PathBuf {
     let db = rusqlite::Connection::open(dir.join("lib.db")).unwrap();
     db.execute_batch(
         "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT, pages INTEGER);
-         INSERT INTO books VALUES (1, 'Iliad', 300), (2, 'Emma', 400);",
+         INSERT INTO books VALUES (1, 'Iliad', 300), (2, 'Anna Karenina', 400);",
     )
     .unwrap();
     std::fs::write(dir.join("rows.json"), r#"{"rows":[{"n":1.5}]}"#).unwrap();

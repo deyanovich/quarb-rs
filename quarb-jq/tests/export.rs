@@ -10,7 +10,7 @@ const DOC: &str = r#"{
   "books": [
     {"title": "The Histories", "author": "Herodotus", "price": 22.5, "genre": "history"},
     {"title": "Walden", "author": "Thoreau", "price": 9.99, "genre": "essay"},
-    {"title": "Emma", "author": "Austen", "price": 7.5, "genre": "classic"},
+    {"title": "Candide", "author": "Voltaire", "price": 7.5, "genre": "classic"},
     {"title": "The Peloponnesian War", "author": "Thucydides", "price": 18.0, "genre": "history"}
   ],
   "clerk": {"name": "Ines"}
@@ -314,7 +314,7 @@ fn the_not_null_test_agrees_with_jq_over_every_kind() {
         return;
     }
     const KINDS: &str = r#"{"books":[{"title":"Histories","price":22.5},
-        {"title":"Quixote","price":10},{"title":"Emma"},
+        {"title":"Quixote","price":10},{"title":"Candide"},
         {"title":"Comedy","price":null},{"title":"Iliad","price":[1,2]},
         {"title":"Odyssey","price":{"a":1}},{"title":"Aeneid","price":false},
         {"title":"Hamlet","price":""},{"title":"Faust","price":0}]}"#;
@@ -477,7 +477,7 @@ fn the_exact_forms_agree_with_jq() {
         return;
     }
     const KINDS: &str = r#"{"books":[{"title":"Histories","price":22.5},
-        {"title":"Quixote","price":10},{"title":"Emma"},
+        {"title":"Quixote","price":10},{"title":"Candide"},
         {"title":"Comedy","price":null},{"title":"Iliad","price":[1,2]},
         {"title":"Odyssey","price":{"a":1}},{"title":"Aeneid","price":false},
         {"title":"Hamlet","price":""},{"title":"Faust","price":0}]}"#;

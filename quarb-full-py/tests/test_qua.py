@@ -44,7 +44,7 @@ def answer(*args, **kw):
 def books(tmp_path):
     path = tmp_path / "books.json"
     path.write_text(
-        '{"books":[{"title":"Emma","price":10},{"title":"Iliad","price":7}]}'
+        '{"books":[{"title":"Anna Karenina","price":10},{"title":"Iliad","price":7}]}'
     )
     return path
 
@@ -71,7 +71,7 @@ def test_the_version_flag_and_the_root_word():
 
 def test_the_arguments_reach_the_command(books, tmp_path):
     assert answer("/a::", stdin='{"a": 7}') == "7\n"
-    assert answer("/books/*[::price > 8]::title", str(books)) == "Emma\n"
+    assert answer("/books/*[::price > 8]::title", str(books)) == "Anna Karenina\n"
     assert answer("= 6 * 7") == "42\n"
     # one argument with spaces and both quotes in it
     assert answer("= \"a b\" ++ \"'c\"") == "a b'c\n"
@@ -97,13 +97,13 @@ def test_an_sqlite_file(tmp_path):
     c.execute("create table books (title text, price real)")
     c.executemany(
         "insert into books values (?, ?)",
-        [("Emma", 10), ("Iliad", 7), ("Persuasion", 12)],
+        [("Anna Karenina", 10), ("Iliad", 7), ("Resurrection", 12)],
     )
     c.commit()
     c.close()
     assert (
         answer('/books/*[::price > 8]::title @| join(" ")', str(path))
-        == "Emma Persuasion\n"
+        == "Anna Karenina Resurrection\n"
     )
 
 
@@ -173,7 +173,7 @@ def test_the_resident_session_starts_itself_again(books, tmp_path):
     env = dict(os.environ, XDG_RUNTIME_DIR=str(runtime), QUARB_LOCALE="C")
     args = ["--resident", "--resident-ttl", "3"]
     code, out, err = qua(*args, "/books/*[1]::title", "books.json", cwd=books.parent, env=env)
-    assert (code, out) == (0, "Emma\n"), err
+    assert (code, out) == (0, "Anna Karenina\n"), err
     assert "resident session starting" in err, err
     code, out, err = qua(*args, "/books/*[2]::title", "books.json", cwd=books.parent, env=env)
     assert (code, out) == (0, "Iliad\n"), err

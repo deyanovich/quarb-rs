@@ -525,6 +525,7 @@ pub fn wikipedia(
                         },
                         html: None,
                         plain: None,
+                        size: None,
                     })?;
                     started = true;
                 }
@@ -565,6 +566,7 @@ pub fn wikipedia(
                     row: &p.row,
                     html: Some(&p.html),
                     plain: Some(&p.plain),
+                    size: Some(p.html.len() as u64),
                 })?;
                 for (pos, l) in p.links.iter().enumerate() {
                     sink.link(p.row.key, pos as u32, l)?;
@@ -608,6 +610,7 @@ pub fn wikipedia(
                         },
                         html: None,
                         plain: None,
+                        size: None,
                     })?;
                 }
             }
@@ -633,6 +636,7 @@ pub fn wikipedia(
                     row: &p.row,
                     html: Some(&p.html),
                     plain: Some(&p.plain),
+                    size: Some(p.html.len() as u64),
                 })?;
                 for (pos, l) in p.links.iter().enumerate() {
                     sink.link(p.row.key, pos as u32, l)?;
@@ -669,6 +673,7 @@ pub fn wikipedia(
                     },
                     html: None,
                     plain: None,
+                    size: None,
                 })?;
             }
         }

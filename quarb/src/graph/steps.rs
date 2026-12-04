@@ -3679,7 +3679,7 @@ pub(crate) fn apply_step(
             // explicit step (the descendant walk never asks).
             let host = adapter.child_host(node);
             // The leading equality (`/*[::col = v]`, `/name[::k =
-            // v]`) travels in the plan: an adapter that indexes the
+            // v]`) is part of the plan: an adapter that indexes the
             // property answers it, and the engine runs the rest.
             let conjuncts = match step.predicates.first() {
                 Some(Predicate::Expr(e)) => indexable_equality(e)

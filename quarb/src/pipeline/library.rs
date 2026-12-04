@@ -331,13 +331,13 @@ pub fn check(lib: &dyn CommandLibrary, name: &str, call: &FnCall, agg: bool) -> 
         // of 2026-11-26, A31.)
         if matches!(syn.pipes, Pipe::Agg) {
             return Err(format!(
-                "'{prefix}:{name}' rides the aggregation pipe: it reads the threads of a \
+                "'{prefix}:{name}' stands after the aggregation pipe: it reads the threads of a \
                  context, '@| {prefix}:{name}(…)', and a list in hand is spread into threads \
                  first, '($_ | ... @| {prefix}:{name}(…))'; the signature: {shown}"
             ));
         }
         return Err(format!(
-            "'{prefix}:{name}' rides {}; written after '{}'; the signature: {shown}",
+            "'{prefix}:{name}' stands after {}; written after '{}'; the signature: {shown}",
             match syn.pipes {
                 Pipe::Plain => "the plain pipe",
                 Pipe::Agg => "the aggregation pipe",

@@ -15,9 +15,9 @@ use quarb::{QueryResult, Value};
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(
-        r#"{"books":[{"k":"a","title":"Emma"},
+        r#"{"books":[{"k":"a","title":"Anna Karenina"},
                      {"k":"a","title":"Ivanhoe"},
-                     {"k":"b","title":"Persuasion"}]}"#,
+                     {"k":"b","title":"Resurrection"}]}"#,
     )
     .unwrap()
 }

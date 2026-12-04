@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 const STORE: &str = r#"{"store": "Corner Books", "books": [
  {"title": "The Histories", "author": "Herodotus", "price": 22.5, "stock": 3, "tags": ["war", "travel"]},
  {"title": "Don Quixote", "author": "Cervantes", "price": 10, "stock": 0, "tags": []},
- {"title": "Emma", "author": "Austen", "stock": 5, "note": ""},
+ {"title": "Candide", "author": "Voltaire", "stock": 5, "note": ""},
  {"title": "The Divine Comedy", "author": "Dante", "price": null, "stock": 2, "note": "verse"}
 ], "clerk": {"name": "Ines", "id": 7}}"#;
 
@@ -23,7 +23,7 @@ const SHELF: &str = r#"<library>
     <book><title>The Odyssey</title><price></price></book>
   </shelf>
   <shelf id="b">
-    <book><title>Emma <em>annotated</em> edition</title><price>7.5</price></book>
+    <book><title>Candide <em>annotated</em> edition</title><price>7.5</price></book>
     <book><title>Hamlet</title><price>9</price></book>
   </shelf>
 </library>"#;
@@ -58,40 +58,45 @@ fn qua(dir: &Path, args: &[&str]) -> (bool, Vec<String>, String) {
 }
 
 /// The conditions of jq's `select`, each with the titles jq keeps:
-/// Emma has no price, Dante's is null, Quixote's stock is 0 and
-/// Emma's note is "". (The read alone dropped 0 and ""; `!=`, `<` and
+/// Candide has no price, Dante's is null, Quixote's stock is 0 and
+/// Candide's note is "". (The read alone dropped 0 and ""; `!=`, `<` and
 /// `<=` dropped the missing key and the null; a comparison with
 /// `null` was refused.)
 #[test]
 fn jq_conditions_answer_as_jq_does() {
     let d = fixture("select");
-    let all = ["The Histories", "Don Quixote", "Emma", "The Divine Comedy"];
+    let all = [
+        "The Histories",
+        "Don Quixote",
+        "Candide",
+        "The Divine Comedy",
+    ];
     for (cond, titles) in [
         (".stock", &all[..]),
-        (".note", &["Emma", "The Divine Comedy"][..]),
+        (".note", &["Candide", "The Divine Comedy"][..]),
         (".price", &["The Histories", "Don Quixote"][..]),
         (
             ".price != 10",
-            &["The Histories", "Emma", "The Divine Comedy"][..],
+            &["The Histories", "Candide", "The Divine Comedy"][..],
         ),
         (".price == 10", &["Don Quixote"][..]),
-        (".price < 10", &["Emma", "The Divine Comedy"][..]),
+        (".price < 10", &["Candide", "The Divine Comedy"][..]),
         (
             ".price <= 10",
-            &["Don Quixote", "Emma", "The Divine Comedy"][..],
+            &["Don Quixote", "Candide", "The Divine Comedy"][..],
         ),
         (".price >= 10", &["The Histories", "Don Quixote"][..]),
-        (".price == null", &["Emma", "The Divine Comedy"][..]),
+        (".price == null", &["Candide", "The Divine Comedy"][..]),
         (".price != null", &["The Histories", "Don Quixote"][..]),
-        ("10 > .price", &["Emma", "The Divine Comedy"][..]),
+        ("10 > .price", &["Candide", "The Divine Comedy"][..]),
         (".price == .note", &[][..]),
         (".price != .note", &all[..]),
-        (".price < .stock", &["Emma", "The Divine Comedy"][..]),
+        (".price < .stock", &["Candide", "The Divine Comedy"][..]),
         (
             ".stock == 0 or .note",
-            &["Don Quixote", "Emma", "The Divine Comedy"][..],
+            &["Don Quixote", "Candide", "The Divine Comedy"][..],
         ),
-        (".title < \"M\"", &["Don Quixote", "Emma"][..]),
+        (".title < \"M\"", &["Don Quixote", "Candide"][..]),
     ] {
         let jq = format!(".books[] | select({cond}) | .title");
         let (ok, out, err) = qua(&d, &["--jq", &jq, "store.json"]);
@@ -108,11 +113,11 @@ fn jq_conditions_answer_as_jq_does() {
 #[test]
 fn an_opened_jq_slice_is_a_stream() {
     let d = fixture("slice");
-    let list = [r#"@("Don Quixote"; "Emma")"#];
+    let list = [r#"@("Don Quixote"; "Candide")"#];
     for (jq, answer) in [
-        (".books[1:3][].title", &["Don Quixote", "Emma"][..]),
-        (".books[1:3][] | .title", &["Don Quixote", "Emma"][..]),
-        (".books | .[1:3][].title", &["Don Quixote", "Emma"][..]),
+        (".books[1:3][].title", &["Don Quixote", "Candide"][..]),
+        (".books[1:3][] | .title", &["Don Quixote", "Candide"][..]),
+        (".books | .[1:3][].title", &["Don Quixote", "Candide"][..]),
         (".books[:2][].title", &["The Histories", "Don Quixote"][..]),
         (".books[-2:][].stock", &["5", "2"][..]),
         (".books[1:3] | map(.title)", &list[..]),
@@ -136,7 +141,7 @@ fn jq_extremes_and_keys() {
     for (jq, answer) in [
         ("[.books[].price] | min", "null"),
         ("[.books[].price] | max", "22.5"),
-        ("[.books[].title] | min", "Don Quixote"),
+        ("[.books[].title] | min", "Candide"),
         ("[.books[].title] | max", "The Histories"),
         ("[.books[].stock] | min", "0"),
     ] {
@@ -186,12 +191,15 @@ fn xpath_positions_text_and_sum() {
         [book(1, 1), book(2, 1)]
     );
     assert_eq!(titles("//shelf/book[1]/title"), [book(1, 1), book(2, 1)]);
-    // the first text node of the annotated title is "Emma "
+    // the first text node of the annotated title is "Candide "
     assert_eq!(
         titles("//title[contains(text(), \"edition\")]"),
         Vec::<String>::new()
     );
-    assert_eq!(titles("//title[contains(text(), \"Emma\")]"), [book(2, 1)]);
+    assert_eq!(
+        titles("//title[contains(text(), \"Candide\")]"),
+        [book(2, 1)]
+    );
     assert_eq!(
         titles("//title[starts-with(text(), \"The\")]"),
         [book(1, 1), book(1, 2)]

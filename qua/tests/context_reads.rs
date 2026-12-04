@@ -13,7 +13,7 @@ fn dir(tag: &str) -> PathBuf {
         r#"{"books": [
  {"title": "Iliad", "pages": 683, "genre": "epic"},
  {"title": "Faust", "pages": 503, "genre": "drama"},
- {"title": "Emma", "pages": 474, "genre": "novel"},
+ {"title": "Anna Karenina", "pages": 474, "genre": "novel"},
  {"title": "Hamlet", "pages": 342, "genre": "drama"}
 ]}"#,
     )
@@ -101,7 +101,7 @@ fn the_item_at_the_threads_ordinal_is_the_threads() {
             &d,
             "/books/* | .p(::pages) | %(::title; next = #.:p[$THREAD + 1])"
         ),
-        r#"%(title = "Iliad"; next = 503) %(title = "Faust"; next = 474) %(title = "Emma"; next = 342) %(title = "Hamlet"; next = null)"#
+        r#"%(title = "Iliad"; next = 503) %(title = "Faust"; next = 474) %(title = "Anna Karenina"; next = 342) %(title = "Hamlet"; next = null)"#
     );
 }
 
@@ -341,7 +341,7 @@ fn a_reduction_of_the_whole_context_is_the_commands() {
 /// whose topic `$_` is there; on the main path no context exists,
 /// and they read null, as `$_` does. (They read null in every
 /// predicate: the first three were refused, "null has no index", and
-/// the fourth answered "Emma".)
+/// the fourth answered "Anna Karenina".)
 #[test]
 fn in_a_predicate_the_context_accessors_read_as_the_topic_does() {
     let d = dir("predicate");
@@ -361,7 +361,7 @@ fn in_a_predicate_the_context_accessors_read_as_the_topic_does() {
         ),
         // the list is there, so it is not null
         (
-            r#"/books/*::pages @| [..2] | (^/books/*[::title = "Emma"][@_ = null]::title)"#,
+            r#"/books/*::pages @| [..2] | (^/books/*[::title = "Anna Karenina"][@_ = null]::title)"#,
             "null null",
         ),
         // as `$_` reads the thread's topic in the same place
@@ -372,11 +372,11 @@ fn in_a_predicate_the_context_accessors_read_as_the_topic_does() {
         // the thread beside this one, a regula's column, a reduction
         (
             "/books/*::pages | (^/books/*[::pages = @_[$THREAD + 1]]::title)",
-            "Faust Emma Hamlet null",
+            "Faust Anna Karenina Hamlet null",
         ),
         (
             "/books/* | .p(::pages) | (^/books/*[::pages = #.:p[$THREAD]]::title)",
-            "Iliad Faust Emma Hamlet",
+            "Iliad Faust Anna Karenina Hamlet",
         ),
         (
             "/books/*::pages @| [..2] | (^/books/*[::pages > mean(@_)]::title @| count)",

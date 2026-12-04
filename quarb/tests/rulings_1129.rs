@@ -684,11 +684,21 @@ fn a_call_with_no_operand_takes_its_pipe_in_a_field() {
         .unwrap(),
         "= @(1; 2; 2) | ... @| %(u = ($_ | unique(--as=text) | count))"
     );
-    // a VALUE followed by a pipe still stands in parentheses
-    let e = refused(r#"= %(a = 1; says = @("x"; "y") | join(" "))"#);
-    assert!(
-        e.contains("a pipe after a field's value stands in the field's own parentheses"),
-        "{e}"
+    // a VALUE followed by a pipe is a body too (the user's ruling of
+    // 2026-12-03: a field runs to its `;`, pipes included). It stood
+    // in parentheses of its own, and was refused without them.
+    assert_eq!(
+        quiet(r#"= %(a = 1; says = @("x"; "y") | join(" "))"#),
+        r#"%(a = 1; says = "x y")"#
+    );
+    // the canonical text keeps the parentheses
+    assert_eq!(
+        quarb::expand(
+            r#"= %(a = 1; says = @("x"; "y") | join(" "))"#,
+            &quarb::Defs::default()
+        )
+        .unwrap(),
+        r#"= ($_ | %(a = 1; says = (@("x"; "y") | join(" "))))"#
     );
 }
 
