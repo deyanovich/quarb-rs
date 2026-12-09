@@ -16,25 +16,36 @@ pub(crate) fn subcontext_traced(
 ) -> (Value, Prov) {
     let (caps, projected) = eval_query_caps_outer(body, adapter, node, trace, outer);
     if projected {
-        let mut vs: Vec<(Value, Prov)> = caps
-            .into_iter()
-            .map(|c| (c.topic.clone().unwrap_or(Value::Null), c.prov))
-            .collect();
-        match vs.len() {
-            0 => (Value::Null, Prov::default()),
-            1 => vs.pop().unwrap(),
-            _ => {
-                let (values, provs): (Vec<Value>, Vec<Prov>) = vs.into_iter().unzip();
-                (Value::list(values), Prov::list(provs))
-            }
+        // One thread is the usual answer, and its value is taken as
+        // it is: no list is made on the way. (The threads were
+        // collected into a list of pairs, in place, which gave back
+        // the rest of the threads' buffer wherever a thread's size
+        // was no multiple of a pair's: one call of the allocator a
+        // body, a row. At 504 bytes it was a multiple; the eight
+        // bytes of 0.78's first cut, and then the fold of the
+        // captures to 464, each made it none, and a scan that pushes
+        // with a body paid 180 instructions a row for it.)
+        let mut threads = caps.into_iter();
+        let Some(first) = threads.next() else {
+            return (Value::Null, Prov::default());
+        };
+        let first = (first.topic.unwrap_or(Value::Null), first.prov);
+        if threads.len() == 0 {
+            return first;
         }
+        let mut values = Vec::with_capacity(threads.len() + 1);
+        let mut provs = Vec::with_capacity(threads.len() + 1);
+        values.push(first.0);
+        provs.push(first.1);
+        for c in threads {
+            values.push(c.topic.unwrap_or(Value::Null));
+            provs.push(c.prov);
+        }
+        (Value::list(values), Prov::list(provs))
     } else {
         let mut o = Origins::default();
         for c in &caps {
-            o.insert(Origin {
-                position: (c.ext.node).into(),
-                command: command_now(),
-            });
+            o.insert(Origin::at((c.ext.node).into(), command_now()));
         }
         (Value::Int(caps.len() as i64), Prov::leaf(o))
     }

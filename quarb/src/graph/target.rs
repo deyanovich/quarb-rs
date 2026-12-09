@@ -20,6 +20,7 @@ const SECRET_OPTIONS: &[&str] = &[
     "signature",
     "apikey",
     "api_key",
+    "sas",
 ];
 
 /// `target` with what is secret in it replaced by `***`: the
@@ -27,6 +28,15 @@ const SECRET_OPTIONS: &[&str] = &[
 /// value of an option that carries a secret (`?auth=***`). A target
 /// with neither is returned as it is.
 pub fn redact(target: &str) -> String {
+    // The keyword form of a PostgreSQL connection (`host=db user=ada
+    // password=…`, alone or after a mount's name): the password's
+    // value, quoted or bare. (It was printed as written: the form
+    // has no `://` and no `?`.)
+    if !target.contains("://")
+        && let Some(masked) = keyword_password_masked(target)
+    {
+        return masked;
+    }
     let (head, rest) = match target.split_once("://") {
         Some((scheme, rest)) => (format!("{scheme}://"), rest),
         None => (String::new(), target),
@@ -64,6 +74,104 @@ pub fn redact(target: &str) -> String {
         out.push_str(f);
     }
     out
+}
+
+/// `target` with its credentials taken out, for a table that says
+/// what a mount's name stands for (spec: The Provenance Layer, the
+/// table of mounts: "its mount string without the credentials a
+/// target carries"): the userinfo of its address
+/// (`scheme://host/…`), an option that carries a secret, and the
+/// `user=` and `password=` words of a PostgreSQL connection in
+/// keyword form. The readings, the path and every other option
+/// stay: they say how the source is read. [`redact`] masks a secret
+/// where the target is quoted to its owner; this is the form that
+/// leaves the run.
+pub fn without_credentials(target: &str) -> String {
+    if !target.contains("://") && (target.contains("password=") || target.contains("user=")) {
+        // the keyword form: its words, less the two that are
+        // credentials (a quoted value has no space in a connection
+        // string that names a password)
+        let kept: Vec<&str> = target
+            .split_whitespace()
+            .filter(|word| {
+                // (a mount's name may stand before the first word,
+                // `db=user=…`)
+                !["user=", "password="]
+                    .iter()
+                    .any(|w| word.starts_with(w) || word.contains(&format!("={w}")))
+            })
+            .collect();
+        return kept.join(" ");
+    }
+    let (head, rest) = match target.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), target),
+    };
+    // The userinfo ends at the last `@` before the first `/`, `?`
+    // or `#` of the rest (a password may hold `@`).
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let rest = match (head.is_empty(), rest[..authority_end].rfind('@')) {
+        (false, Some(at)) => &rest[at + 1..],
+        _ => rest,
+    };
+    let Some((path, tail)) = rest.split_once('?') else {
+        return format!("{head}{rest}");
+    };
+    let (query, fragment) = match tail.split_once('#') {
+        Some((q, f)) => (q, Some(f)),
+        None => (tail, None),
+    };
+    let options: Vec<&str> = query
+        .split('&')
+        .filter(|option| {
+            let name = option.split_once('=').map_or(*option, |(name, _)| name);
+            !SECRET_OPTIONS.contains(&name.to_ascii_lowercase().as_str())
+        })
+        .collect();
+    let mut out = format!("{head}{path}");
+    if !options.is_empty() {
+        out.push('?');
+        out.push_str(&options.join("&"));
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    out
+}
+
+/// `target` with the value of every `password=` word replaced, where
+/// it has one: `None` for a target with no such word.
+fn keyword_password_masked(target: &str) -> Option<String> {
+    const WORD: &str = "password=";
+    let mut out = String::with_capacity(target.len());
+    let mut rest = target;
+    let mut found = false;
+    while let Some(at) = rest.find(WORD) {
+        // a word of its own: at the start, or after a space or the
+        // `=` of a mount's name
+        let alone = rest[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| c.is_whitespace() || c == '=');
+        let value = &rest[at + WORD.len()..];
+        if !alone {
+            out.push_str(&rest[..at + WORD.len()]);
+            rest = value;
+            continue;
+        }
+        // the value: to the closing quote, or to the next space
+        let len = match value.strip_prefix('\'') {
+            Some(quoted) => quoted.find('\'').map_or(value.len(), |end| end + 2),
+            None => value.find(char::is_whitespace).unwrap_or(value.len()),
+        };
+        out.push_str(&rest[..at + WORD.len()]);
+        out.push_str("***");
+        rest = &value[len..];
+        found = true;
+    }
+    out.push_str(rest);
+    found.then_some(out)
 }
 
 /// A target as an error may quote it. [`Quoted::of`] alone makes
@@ -206,5 +314,55 @@ mod tests {
             "grain.csv?delimiter=semicolon&decimal=comma"
         );
         assert_eq!(redact("x://h/p?Token=abc"), "x://h/p?Token=***");
+        // the keyword form of a PostgreSQL connection
+        assert_eq!(
+            redact("host=db user=ada password=s3cret dbname=app"),
+            "host=db user=ada password=*** dbname=app"
+        );
+        assert_eq!(
+            redact("pg=host=db password='a b c' dbname=app"),
+            "pg=host=db password=*** dbname=app"
+        );
+        assert_eq!(redact("host=db dbname=app"), "host=db dbname=app");
+        assert_eq!(
+            redact("az://account/container?sas=abc"),
+            "az://account/container?sas=***"
+        );
+    }
+}
+
+#[cfg(test)]
+mod credentials {
+    use super::without_credentials;
+
+    /// What leaves the run in a table of mounts holds no credential,
+    /// and says how the source is read.
+    #[test]
+    fn a_mount_string_without_its_credentials() {
+        for (written, said) in [
+            ("shelf.json", "shelf.json"),
+            ("text:book.atd?null=NA", "text:book.atd?null=NA"),
+            (
+                "neo4j://ada:s3cret@db:7687/app?key=id",
+                "neo4j://db:7687/app?key=id",
+            ),
+            (
+                "postgres://ada@db.example.org/app",
+                "postgres://db.example.org/app",
+            ),
+            ("firebase://db?auth=TOKEN", "firebase://db"),
+            (
+                "az://store/box?sas=SIG&prefix=logs",
+                "az://store/box?prefix=logs",
+            ),
+            (
+                "host=db port=5432 user=ada password=s3=cret dbname=app",
+                "host=db port=5432 dbname=app",
+            ),
+            // an `@` in a path is no userinfo
+            ("notes/ada@home.json", "notes/ada@home.json"),
+        ] {
+            assert_eq!(without_credentials(written), said, "{written}");
+        }
     }
 }

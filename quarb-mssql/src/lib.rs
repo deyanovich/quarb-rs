@@ -11,8 +11,9 @@
 //!
 //! Type mapping: `bit` arrives as boolean, the integer family as
 //! integers, `real`/`float` as floats, the character family as
-//! text; every other type (decimal, dates, uniqueidentifier,
-//! xml, …) is selected with a `CAST(... AS NVARCHAR(MAX))`,
+//! text, `binary`/`varbinary`/`image` as bytes; every other type
+//! (decimal, dates, uniqueidentifier, xml, …) is selected with a
+//! `CAST(... AS NVARCHAR(MAX))`,
 //! where Quarb's numeric reading and comparisons take over — the
 //! same posture as the other relational drivers. SQL `NULL` is
 //! null.
@@ -60,6 +61,10 @@ enum Decode {
     BigInt,
     Real,
     Float,
+    /// A binary column: its bytes as they are (spec: Bytes; the
+    /// user's ruling of 2026-12-05, AS102: bytes on every driver,
+    /// where a `varbinary` arrived as whatever text its cast made).
+    Bytes,
     /// Native character data, and every cast column.
     Text,
 }
@@ -74,6 +79,7 @@ fn native_decode(data_type: &str) -> Option<Decode> {
         "real" => Decode::Real,
         "float" => Decode::Float,
         "char" | "varchar" | "text" | "nchar" | "nvarchar" | "ntext" => Decode::Text,
+        "binary" | "varbinary" | "image" => Decode::Bytes,
         _ => return None,
     })
 }
@@ -100,6 +106,9 @@ fn cell(row: &Row, i: usize, d: Decode) -> Value {
             .get::<f32, _>(i)
             .map_or(Value::Null, |f| Value::Float(f as f64)),
         Decode::Float => row.get::<f64, _>(i).map_or(Value::Null, Value::Float),
+        Decode::Bytes => row
+            .get::<&[u8], _>(i)
+            .map_or(Value::Null, |b| Value::bin(b.to_vec())),
         Decode::Text => row
             .get::<&str, _>(i)
             .map_or(Value::Null, |s| Value::Str(s.to_string())),
@@ -294,6 +303,12 @@ impl MssqlAdapter {
         self.model.prefetch(table)
     }
 
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
+    }
+
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
@@ -372,6 +387,15 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
                 columns.iter().position(|c| c == col)
             })
             .flatten();
+        // (the declared primary key's columns, in the key's order:
+        // the rows come by ordinal position)
+        let key: Vec<usize> = pk_rows
+            .iter()
+            .filter_map(|r| {
+                let col = r.get::<&str, _>(0)?;
+                columns.iter().position(|c| c == col)
+            })
+            .collect();
 
         // Declared foreign keys from sys.foreign_key_columns, a row
         // a column of a key. A key of several columns declares no
@@ -414,6 +438,7 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
             name,
             columns,
             pk,
+            key,
             fks,
             json_columns: Vec::new(),
             column_types,
@@ -574,6 +599,8 @@ mod tests {
         assert!(matches!(native_decode("bit"), Some(Decode::Bool)));
         assert!(matches!(native_decode("bigint"), Some(Decode::BigInt)));
         assert!(matches!(native_decode("nvarchar"), Some(Decode::Text)));
+        assert!(matches!(native_decode("varbinary"), Some(Decode::Bytes)));
+        assert!(matches!(native_decode("image"), Some(Decode::Bytes)));
         assert!(native_decode("decimal").is_none());
         assert!(native_decode("datetime2").is_none());
     }

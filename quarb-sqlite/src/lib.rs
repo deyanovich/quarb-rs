@@ -2,10 +2,12 @@
 //!
 //! A thin catalog driver over the shared relational model
 //! (`quarb-relational`): it introspects the schema via PRAGMAs
-//! (`table_info`, `foreign_key_list`), streams every user table,
-//! maps SQLite's storage classes to values (`NULL` → null,
-//! `INTEGER`/`REAL` → numbers, text as itself, blobs as a size
-//! placeholder), and hands the result to [`RelationalModel`].
+//! (`table_info`, `foreign_key_list`), supplies rows lazily (a
+//! table whole only when a query asks for all of it, else the rows
+//! a step lands on, by key), maps SQLite's storage classes to
+//! values (`NULL` → null, `INTEGER`/`REAL` → numbers, text as
+//! itself, a blob as bytes), and hands the result to
+//! [`RelationalModel`].
 //!
 //! The arbor mapping, the foreign-key reference machinery (`-->`
 //! chains, `->`/`<-` crosslinks, `<--` reverse resolution, the
@@ -154,6 +156,9 @@ fn specs(conn: &Connection, refs: &[(String, String)]) -> Result<Vec<TableSpec>,
             name,
             columns,
             pk,
+            // (the declared primary key's columns, in the key's
+            // order: a view declares none)
+            key: pk_cols.iter().map(|(_, column)| *column).collect(),
             fks,
             json_columns,
             column_types,
@@ -578,6 +583,12 @@ impl SqliteAdapter {
     /// falls back to the scan instead of answering empty.
     pub fn prefetch(&self, table: &str) -> Result<(), String> {
         self.model.prefetch(table)
+    }
+
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
     }
 
     pub fn locator(&self, node: NodeId) -> String {

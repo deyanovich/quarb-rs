@@ -57,7 +57,7 @@ fn a_shelf_is_priced_from_the_tarballs_headers() {
         ],
     );
     assert!(ok, "{err}");
-    // Three members and the folder entry: four entries.
+    // Three members and the directory entry: four entries.
     assert!(out.contains("nodes-min=0\n!int\nnodes-max=4"), "{out}");
     assert!(out.contains("confidence=bound"), "{out}");
     let (out, err, ok) = qua(&dir, &["--plan", "//*", "text:books.tar.gz"]);
@@ -209,7 +209,7 @@ fn a_narrower_path_lowers_the_estimate() {
         dir.join("shelf/verse/iliad.txt"),
     )
     .unwrap();
-    // The whole tree, then one folder, then one file.
+    // The whole tree, then one directory, then one file.
     let (out, err, ok) = qua(&dir, &["--plan", "//*", "corpus:shelf"]);
     assert!(ok, "{err}");
     assert!(out.contains("bytes-max=129"), "{out}");
@@ -348,8 +348,8 @@ fn a_strict_budget_names_the_bound_the_walk_reached() {
 }
 
 #[test]
-fn a_folder_of_documents_is_unbounded_below_its_leaves() {
-    // The folder's tree prices its files; what a document holds is
+fn a_directory_of_documents_is_unbounded_below_its_leaves() {
+    // The directory's tree prices its files; what a document holds is
     // read only when the walk crosses into it, so a step into the
     // leaves has no upper bound before the reading: a strict budget
     // refuses it as unbounded, a lenient one lets the walk count.
@@ -379,7 +379,7 @@ fn a_folder_of_documents_is_unbounded_below_its_leaves() {
         err.contains("the plan's nodes are unbounded (at least 0) and the budget is strict"),
         "{err}"
     );
-    // The files themselves are the folder's to count: a child step
+    // The files themselves are the directory's to count: a child step
     // from the root stays exact under strict.
     let (out, err, ok) = qua(
         &dir,

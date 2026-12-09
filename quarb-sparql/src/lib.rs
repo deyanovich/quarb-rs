@@ -265,17 +265,13 @@ impl SparqlAdapter {
 
     /// A human-readable locator: `/Class/name`.
     pub fn locator(&self, node: NodeId) -> String {
-        let nodes = self.nodes.borrow();
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(n) = cur {
-            if let Some(name) = &nodes[n.0 as usize].name {
-                parts.push(name.clone());
-            }
-            cur = nodes[n.0 as usize].parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
     }
 
     /// A listing's SELECT after the connect: its bindings, or `None`

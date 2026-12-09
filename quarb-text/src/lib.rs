@@ -23,10 +23,9 @@
 //!   that leads to it, under the family's name, and the universal
 //!   search reaches it), `aside` (litogramma's fourth
 //!   deixis-attached family — anchored content, not apparatus),
-//!   `index-mark`, and the verse vocabulary
-//!  : `verse` holding `stanza`s holding `line`s, the line's
-//!   `::taxis` the citation coordinate (`strophe` and
-//!   `stichos` through 0.74).
+//!   `index-mark`, and the verse vocabulary: `poetry` holding
+//!   `stanza`s holding `line`s, the line's `::taxis` the citation
+//!   coordinate (`strophe` and `stichos` through 0.74).
 //! - `::lemma`, `::hypograph`, and `::taxis` are properties; bare
 //!   `::` (and `::text`) is the flattened prose of the subtree,
 //!   lemma first, hypograph last.
@@ -93,6 +92,17 @@ pub enum Block {
         genoses: Vec<String>,
         fields: Vec<(String, String)>,
     },
+    /// Inline code of the preceding flow block (the Readings, The
+    /// Vocabulary: "Inline code is kept as a span"): HTML's `code`
+    /// element and Markdown's backticks. The stretch of the block's
+    /// text it marks, at byte offsets into the text AS HANDED, which
+    /// the lowering folds with the text's white space as it folds a
+    /// reference's place. It makes a span named `code`, which wears
+    /// `<span>` and stands outside the tree; the block's prose is as
+    /// it was, the code's words standing in it. (The user's rulings
+    /// of 2026-12-08, AS152 and AS155. Until 0.78 no reading kept
+    /// what the source set as code.)
+    Code { lo: u32, hi: u32 },
     /// An inline node of the preceding flow block with text of its
     /// own that is NOT in the prose — the dictionary vocabulary's
     /// `inflection`, a lookup key the print never displays: named
@@ -356,6 +366,10 @@ struct TableGrid {
     /// The cells' texts by column, a spanning cell repeated across
     /// its span, an empty cell the empty text.
     rows: Vec<Vec<String>>,
+    /// The node of the cell each text of `rows` is of, where the
+    /// cell is one: none for an empty cell and for a row's label. A
+    /// writer reads a cell's links and its code from it.
+    nodes: Vec<Vec<Option<NodeId>>>,
 }
 
 impl From<String> for Cell {
@@ -1972,6 +1986,7 @@ impl TextModel {
                 Block::NoteRef { .. }
                     | Block::AtPart { .. }
                     | Block::Ref { .. }
+                    | Block::Code { .. }
                     | Block::Cite { .. }
                     | Block::IndexMark { .. }
                     | Block::Anchor { .. }
@@ -2112,6 +2127,55 @@ impl TextModel {
                     n.text = text;
                     n.genoses = genoses;
                     n.fields = fields;
+                }
+                // Inline code: a `code` span of the block its marks
+                // stand in, its two ends moved from the text as
+                // handed to the text as folded, as a reference's
+                // place is, and measured in the part the marks stand
+                // in (a heading's text is its section's lemma). Kept
+                // where the block's text holds that stretch: a
+                // paragraph that is not made and a table's header
+                // cell, which is no node, have none to mark.
+                Block::Code { lo, hi } => {
+                    if blockless {
+                        continue;
+                    }
+                    let Some(flow) = last_flow else {
+                        continue;
+                    };
+                    let fold = |a: u32| match &flow_raw {
+                        Some((base, handed)) => {
+                            (*base + normalized_offset(handed, a as usize)) as u32
+                        }
+                        None => a,
+                    };
+                    let (lo, hi) = (fold(lo), fold(hi));
+                    let host = &nodes[flow.0 as usize];
+                    let in_part = match flow_part {
+                        Some(Part::Lemma) => host.lemma.as_deref().unwrap_or(""),
+                        Some(Part::Hypograph) => host.hypograph.as_deref().unwrap_or(""),
+                        _ if host.kind == Kind::Section => host.lemma.as_deref().unwrap_or(""),
+                        _ => host.text.as_str(),
+                    };
+                    let Some(marked) = in_part.get(lo as usize..hi as usize) else {
+                        continue;
+                    };
+                    // (white space at the stretch's ends is the
+                    // prose's, not the code's)
+                    let lead = marked.len() - marked.trim_start().len();
+                    let text = marked.trim().to_string();
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let lo = lo + lead as u32;
+                    let hi = lo + text.len() as u32;
+                    let id = push(&mut nodes, Kind::Span, flow);
+                    let n = &mut nodes[id.0 as usize];
+                    n.span_kind = Some("code".to_string());
+                    n.at = Some((lo, hi));
+                    n.at_in_lemma = flow_part == Some(Part::Lemma);
+                    n.at_in_hypograph = flow_part == Some(Part::Hypograph);
+                    n.text = text;
                 }
                 Block::Hidden {
                     kind,
@@ -5032,8 +5096,9 @@ fn lower_table(
     // is a header cell. (A cell was named by its place among the
     // row's cells: the one after a spanning cell took the next
     // header by count.)
-    let mut covered: Vec<(u16, String, bool)> = Vec::new();
-    let mut grid: Vec<Vec<(String, bool)>> = Vec::with_capacity(rows.len());
+    let mut covered: Vec<(u16, String, bool, Option<NodeId>)> = Vec::new();
+    // (text, head cell, the cell's node)
+    let mut grid: Vec<Vec<(String, bool, Option<NodeId>)>> = Vec::with_capacity(rows.len());
     // A table of labeled rows (an infobox): no header row, and
     // every row of two or more cells is a label and its cells, at
     // least one of them with a value in it. The producer hands a
@@ -5056,14 +5121,14 @@ fn lower_table(
         && !rows
             .iter()
             .any(|r| r.len() >= 2 && !labeled_row(r) && !label_alone(r));
-    let mut by_label: Vec<(String, Vec<String>)> = Vec::new();
+    let mut by_label: Vec<(String, Vec<(String, Option<NodeId>)>)> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let item = push(nodes, Kind::OrderedItem, list);
         nodes[item.0 as usize].taxis = Some(i as i64 + 1);
         nodes[item.0 as usize].row = true;
         let cells = push(nodes, Kind::UnorderedList, item);
         let mut placed_row = Vec::with_capacity(row.len());
-        let mut line: Vec<(String, bool)> = Vec::new();
+        let mut line: Vec<(String, bool, Option<NodeId>)> = Vec::new();
         // the row's label, where it is a labeled row: a column of
         // the table of labeled rows (a row with no value adds
         // nothing to it), and the first cell of a grid's row
@@ -5071,16 +5136,17 @@ fn lower_table(
             .then(|| normalize_ws(row[0].label.as_deref().unwrap_or("")));
         let row_valued = valued(&row);
         if !labeled && let Some(l) = &row_label {
-            line.push((l.clone(), true));
+            line.push((l.clone(), true, None));
         }
-        let take_covered = |line: &mut Vec<(String, bool)>,
-                            covered: &mut Vec<(u16, String, bool)>| {
-            while line.len() < covered.len() && covered[line.len()].0 > 0 {
-                let j = line.len();
-                covered[j].0 -= 1;
-                line.push((covered[j].1.clone(), covered[j].2));
-            }
-        };
+        let take_covered =
+            |line: &mut Vec<(String, bool, Option<NodeId>)>,
+             covered: &mut Vec<(u16, String, bool, Option<NodeId>)>| {
+                while line.len() < covered.len() && covered[line.len()].0 > 0 {
+                    let j = line.len();
+                    covered[j].0 -= 1;
+                    line.push((covered[j].1.clone(), covered[j].2, covered[j].3));
+                }
+            };
         for cell in row {
             take_covered(&mut line, &mut covered);
             let column = line.len();
@@ -5088,20 +5154,18 @@ fn lower_table(
             let across = usize::from(cell.colspan.max(1));
             let down = cell.rowspan.max(1);
             for j in column..column + across {
-                line.push((value.clone(), cell.head));
+                line.push((value.clone(), cell.head, None));
                 if covered.len() <= j {
-                    covered.resize(j + 1, (0, String::new(), false));
+                    covered.resize(j + 1, (0, String::new(), false, None));
                 }
-                covered[j] = (down - 1, value.clone(), cell.head);
+                covered[j] = (down - 1, value.clone(), cell.head, None);
             }
             // (an empty cell keeps its place in its label's column)
-            if labeled
-                && row_valued
-                && let Some(l) = &row_label
-            {
+            let in_label_column = labeled && row_valued && row_label.is_some();
+            if in_label_column && let Some(l) = &row_label {
                 match by_label.iter_mut().find(|(name, _)| name == l) {
-                    Some((_, cells)) => cells.push(value.clone()),
-                    None => by_label.push((l.clone(), vec![value.clone()])),
+                    Some((_, cells)) => cells.push((value.clone(), None)),
+                    None => by_label.push((l.clone(), vec![(value.clone(), None)])),
                 }
             }
             if value.is_empty() {
@@ -5124,6 +5188,20 @@ fn lower_table(
             n.cell = true;
             n.lemma = label;
             n.text = value;
+            // the cell's node, wherever its text stands in the grid:
+            // across its span in this row, in the rows its span
+            // still covers, and in its label's column
+            for j in column..column + across {
+                line[j].2 = Some(cell_item);
+                covered[j].3 = Some(cell_item);
+            }
+            if in_label_column
+                && let Some(l) = &row_label
+                && let Some((_, cells)) = by_label.iter_mut().find(|(name, _)| name == l)
+                && let Some(last) = cells.last_mut()
+            {
+                last.1 = Some(cell_item);
+            }
             placed_row.push(Some((cell_item, cell.text)));
         }
         take_covered(&mut line, &mut covered);
@@ -5141,7 +5219,15 @@ fn lower_table(
                 .map(|k| {
                     by_label
                         .iter()
-                        .map(|(_, c)| c.get(k).cloned().unwrap_or_default())
+                        .map(|(_, c)| c.get(k).map(|(t, _)| t.clone()).unwrap_or_default())
+                        .collect()
+                })
+                .collect(),
+            nodes: (0..depth)
+                .map(|k| {
+                    by_label
+                        .iter()
+                        .map(|(_, c)| c.get(k).and_then(|(_, n)| *n))
                         .collect()
                 })
                 .collect(),
@@ -5163,12 +5249,20 @@ fn lower_table(
                 && !grid.is_empty()
                 && grid
                     .iter()
-                    .all(|r| r.first().is_some_and(|(_, head)| *head)),
+                    .all(|r| r.first().is_some_and(|(_, head, _)| *head)),
             header,
+            nodes: grid
+                .iter()
+                .map(|r| {
+                    let mut of: Vec<Option<NodeId>> = r.iter().map(|(_, _, n)| *n).collect();
+                    of.resize(width, None);
+                    of
+                })
+                .collect(),
             rows: grid
                 .into_iter()
                 .map(|r| {
-                    let mut texts: Vec<String> = r.into_iter().map(|(t, _)| t).collect();
+                    let mut texts: Vec<String> = r.into_iter().map(|(t, _, _)| t).collect();
                     texts.resize(width, String::new());
                     texts
                 })
@@ -7310,6 +7404,26 @@ impl AstAdapter for TextModel {
                     (
                         "rows".to_string(),
                         Value::list(g.rows.iter().map(|r| texts(r)).collect()),
+                    ),
+                    // (each cell's node, for a writer: its links and
+                    // its code are read from it)
+                    (
+                        "nodes".to_string(),
+                        Value::list(
+                            g.nodes
+                                .iter()
+                                .map(|r| {
+                                    Value::list(
+                                        r.iter()
+                                            .map(|n| match n {
+                                                Some(id) => Value::Int(id.0 as i64),
+                                                None => Value::Null,
+                                            })
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
+                        ),
                     ),
                 ])
             }),

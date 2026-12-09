@@ -1,54 +1,100 @@
 # quarb
 
-**Quarb** is a query language for *arbors* — tree-spanned graphs:
-graphs with a primary hierarchical backbone enriched by
-non-hierarchical ("crosslink") relations. File systems with
-symlinks, HTML with anchor references, JSON/XML with `$ref`-style
-links, and abstract syntax trees with name-resolution edges are
-all arbors.
+The engine of [Quarb](https://quarb.org), one path language over
+everything tree-shaped: files, JSON, databases, git history, mail.
 
-This crate is the **engine**: it lexes and parses a query, then
-evaluates it against an adapter that maps a data source onto the
-arbor model. Quarb generalizes and unifies XPath and jq, adding
-first-class graph navigation, regex-style quantifiers over *path
-elements* (not just characters), pipelines, register-based
-breadcrumbs, and subcontexts.
+Quarb queries arbors. An arbor is a tree of nodes carrying
+properties, threaded with crosslinks: a directory with its symlinks,
+an HTML page with its hyperlinks, a database with its foreign
+keys. This crate parses a query and evaluates it against an
+adapter, which maps one kind of source onto the arbor model.
 
-## Example
+To run queries from a shell, install the command line instead:
+`cargo install qua`.
 
-Implement the `AstAdapter` trait for your own data, or use a
-ready-made adapter such as
-[`quarb-json`](https://crates.io/crates/quarb-json),
-[`quarb-fs`](https://crates.io/crates/quarb-fs), or one of the
-many [others](https://quarb.org):
+## A whole program
+
+```sh
+cargo add quarb quarb-json
+```
+
+The program parses a document, runs one query and prints the
+values:
 
 ```rust
-use quarb::{run, QueryResult};
+use quarb::QueryResult;
 
-// `adapter` maps some data source onto the arbor model.
-let result = run("//user[::age > 30]::name", &adapter).unwrap();
-match result {
-    QueryResult::Nodes(nodes) => { /* matched nodes */ }
-    QueryResult::Values(values) => { /* projected scalars */ }
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let shelf = r#"{"books": [
+        {"title": "Don Quixote", "year": 1605},
+        {"title": "Candide", "year": 1759},
+        {"title": "Faust", "year": 1808},
+        {"title": "Anna Karenina", "year": 1877}
+    ]}"#;
+    let doc = quarb_json::JsonAdapter::parse(shelf)?;
+    match quarb::run("/books/*[::year > 1800]::title", &doc)? {
+        QueryResult::Values(values) => {
+            for value in values {
+                println!("{}", value.display_form());
+            }
+        }
+        QueryResult::Nodes(nodes) => println!("{} nodes", nodes.len()),
+    }
+    Ok(())
 }
 ```
 
-## The adapter ecosystem
+It prints `Faust` and `Anna Karenina`.
 
-One query language runs over many sources through separate
-adapter crates: JSON, YAML, TOML, CSV, XML, HTML, Markdown,
-spreadsheets, archives, filesystems, git, five SQL engines,
-Neo4j, cloud document stores, mailboxes, source-code ASTs, and
-more. The `qua` CLI ties them together. See
-[quarb.org](https://quarb.org) for the full list.
+## Adapters
+
+Each kind of source is a crate of its own, so a binary carries
+the adapters it mounts and no others: `quarb-json`, `quarb-csv`,
+`quarb-fs`, `quarb-git`, `quarb-postgres`, and many more. The
+[catalog](https://quarb.org/adapters.html) names them all.
+
+An adapter is one trait, `AstAdapter`. Implement it for your own
+data model and the whole language runs over it. Three methods are
+required, `root`, `children` and `name`, and the rest have
+defaults: properties, traits, links, the bounds of a walk. The
+trait is documented on [docs.rs](https://docs.rs/quarb).
+
+A program that is not written in Rust presents its data without
+these crates, over the
+[serve protocol](https://quarb.org/guides/serve.html).
+
+## Features
+
+On by default:
+
+- `colligo`: collation by locale. Off, `sort(LOCALE)` still parses
+  and orders by the standard comparison, and about 1 MB of
+  collation data is saved.
+- `decode-formats`: the structured readings of `decode` (YAML,
+  TOML, XML, JSON). Off, `decode` keeps the byte schemes.
+- `kaiv`: the commands `| kaiv` and `@| kaiv`, which render values
+  as a kaiv document.
+- `desm`: the sentence bonds of a `.desm` file. Off, `sentences`
+  segments by UAX #29 alone.
+
+Off by default:
+
+- `cjk`: the CJK encodings at the source boundary (`gbk`,
+  `shift_jis`, `euc-kr`, `big5`), whose tables are the bulk of the
+  encoding library. `qua` turns it on.
+- `debug-diagnostics`: the evaluation's own notes, for whoever
+  works on the engine.
 
 ## Documentation
 
-- The [Quarb Language Specification and User
-  Guide](https://quarb.org) — the authoritative reference and a
-  tutorial introduction.
-- Per-tool [cookbooks](https://quarb.org) mapping XPath, jq, SQL,
-  Cypher, pandas, and CSS-selector idioms to Quarb.
+- The [specification](https://quarb.org/spec/latest) is the
+  authority on what a query means.
+- The [manual](https://quarb.org/manual.html) reads the language
+  through, and the
+  [Language Reference](https://quarb.org/reference.html) has an
+  entry for each construct.
+- The [recipes](https://quarb.org/recipes.html) solve one task
+  each, with the data they run on.
 
 ## License
 

@@ -66,6 +66,15 @@ pub struct SessionStore {
     /// again". It answered, quietly, whatever node bore the same
     /// number in the arbor that stood).
     pub nodes_of: std::collections::BTreeMap<String, (u64, String)>,
+    /// The provenance tree of each value that had one when it was
+    /// filed, with the reading it was taken under (spec: Provenance
+    /// of a Value; lang's finding P4 of 2026-12-07: a session value
+    /// answered no origin, in the query that filed it and in the
+    /// session after). The origins are positions of that reading's
+    /// nodes: read under another they are not answered, the value
+    /// alone is. A value filed by a run that tracked none has none,
+    /// and a later asking brings none back.
+    pub(crate) prov_of: std::collections::BTreeMap<String, (Option<u64>, u64, Prov)>,
     pub pretty: PrettyMode,
     /// `pretty`'s digits after the point for the session.
     pub precision: usize,
@@ -78,6 +87,26 @@ pub struct SessionStore {
     /// session after it answers as a run with that seed. `None`
     /// (the opening state): each run draws its own.
     pub seed: Option<u64>,
+    /// Whether the session asks for the provenance layer with every
+    /// result that follows (`session(--prov)`, and `--prov=off`
+    /// stops asking; spec: The Provenance Layer). Off as the session
+    /// opens. What a host shows: the host reads it before a run
+    /// starts, since the layer is made for the run that asks.
+    pub prov: bool,
+    /// The bound of the origins a value keeps by name
+    /// (`session(--origins=n)`; spec: Provenance of a Value): a
+    /// number, `usize::MAX` for `all`, and `None` (the opening
+    /// state) for the engine's eight.
+    pub origins: Option<usize>,
+    /// Whether the session holds back the two rungs of a datum's
+    /// instant that vary with the machine and the run, the source's
+    /// modification time and the moment of reading
+    /// (`session(--reproducible)`, and `--reproducible=off` stops;
+    /// the user's ruling of 2026-12-07, AS118), as the reference
+    /// tool's `--reproducible` does for a run. Off as the session
+    /// opens. A notebook that shows the provenance layer prints the
+    /// same lines at a reader's machine as where it was made.
+    pub reproducible: bool,
 }
 
 impl Default for SessionStore {
@@ -85,10 +114,14 @@ impl Default for SessionStore {
         SessionStore {
             memory: Default::default(),
             nodes_of: Default::default(),
+            prov_of: Default::default(),
             pretty: PrettyMode::Off,
             precision: 6,
             diagnostics: crate::diagnostic::Severity::Warning,
             seed: None,
+            prov: false,
+            origins: None,
+            reproducible: false,
         }
     }
 }
@@ -107,7 +140,53 @@ impl SessionStore {
                 self.nodes_of.remove(name);
             }
         }
+        // (a value filed with no tree has none: what stood under
+        // the name is gone with its value)
+        self.prov_of.remove(name);
         self.memory.insert(name.to_string(), value);
+    }
+
+    /// [`file`](Self::file), with the provenance tree the value has
+    /// as it is filed: kept beside it where it holds an origin, with
+    /// the reading and the run (`run`, [`run_serial`]) that filed it.
+    pub(crate) fn file_with(
+        &mut self,
+        name: &str,
+        value: Value,
+        prov: Prov,
+        arbor: Option<u64>,
+        run: u64,
+    ) {
+        self.file(name, value, arbor);
+        if !prov.origins.is_empty() || !prov.parts.is_empty() {
+            self.prov_of.insert(name.to_string(), (arbor, run, prov));
+        }
+    }
+
+    /// The tree of the value under `name`, where it was filed with
+    /// one and is read under the reading it was taken from: the same
+    /// arbor where the host tells arbors apart, and where it tells
+    /// none (a one-shot run, which is its own session) the run that
+    /// filed it, in which nothing is mounted again.
+    pub(crate) fn prov(&self, name: &str, arbor: Option<u64>, run: u64) -> Option<&Prov> {
+        let (taken, by, prov) = self.prov_of.get(name)?;
+        match arbor {
+            Some(_) => *taken == arbor,
+            None => taken.is_none() && *by == run,
+        }
+        .then_some(prov)
+    }
+
+    /// Whether the memory holds a value filed with origins of the
+    /// reading `arbor`. Such a value answers no origin once that
+    /// reading is replaced, its origins being positions of nodes
+    /// that are gone: a host says so where it replaces the reading
+    /// (the user's ruling of 2026-12-08, AS159: "agreed", one
+    /// sentence in SOURCES_REMOUNTED).
+    pub fn holds_origins_of(&self, arbor: u64) -> bool {
+        self.prov_of
+            .values()
+            .any(|(taken, _, _)| *taken == Some(arbor))
     }
 
     /// Why a read of `name` under `arbor` is refused, where it is:
@@ -140,6 +219,19 @@ impl SessionStore {
         // pinned one answers the record it always answered
         if let Some(seed) = self.seed {
             fields.push(("seed".to_string(), Value::Int(seed as i64)));
+        }
+        // (and so are the layer where it is asked and the bound of
+        // the origins where one is set)
+        if self.prov {
+            fields.push(("prov".to_string(), Value::Bool(true)));
+        }
+        match self.origins {
+            Some(usize::MAX) => fields.push(("origins".to_string(), Value::Str("all".into()))),
+            Some(n) => fields.push(("origins".to_string(), Value::Int(n as i64))),
+            None => {}
+        }
+        if self.reproducible {
+            fields.push(("reproducible".to_string(), Value::Bool(true)));
         }
         Value::record(fields)
     }
@@ -228,6 +320,15 @@ pub struct RunOptions {
     /// reading) so the same source answers the same provenance run
     /// after run.
     pub reproducible: bool,
+    /// When the file of an apex mount was last modified (see
+    /// `Run::apex_modified`).
+    pub apex_modified: Option<(i64, u32)>,
+    /// The bound of the origins a value keeps by name (`--origins`):
+    /// a number, `usize::MAX` for all, `None` for the default, eight.
+    pub origins: Option<usize>,
+    /// Whether the run tracks where its values were read; `None`
+    /// keeps what the enclosing run does (see `Run::track`).
+    pub track: Option<bool>,
     /// The collation `sort` uses when the query names no locale
     /// (the tool's output locale).
     pub collation: Option<String>,
@@ -293,6 +394,13 @@ impl RunOptions {
 /// a query evaluated from inside another (an adapter that answers
 /// through the engine, as the model's tree identities do) gets its
 /// own state and gives the outer run's back on return, untouched.
+/// Which items of a list an index kept ([`RunState::kept_items`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum KeptItems {
+    One(usize),
+    Several(Vec<usize>),
+}
+
 #[derive(Default)]
 pub(crate) struct RunState {
     /// What this run was given.
@@ -302,6 +410,21 @@ pub(crate) struct RunState {
     /// such a path's predicates, where the predicate scope has no
     /// topic of its own.
     pub(crate) enclosing_topic: Vec<Value>,
+    /// The items the last index of a list kept, by their places in
+    /// the list (from zero), and the index that kept them (the
+    /// address of its brackets' spec): what `| $_[..2]` hands the
+    /// command that runs it, so that the items it keeps keep their
+    /// own provenance. `One` for a single ordinal, whose answer is
+    /// the item itself.
+    pub(crate) kept_items: Option<(usize, KeptItems)>,
+    /// The provenance tree of the value a constructor built, a part
+    /// a field or an item, and the operand that built it (its
+    /// address): what a record or a list constructor hands the one
+    /// that evaluated it and asked for the tree
+    /// ([`crate::pipeline::operand_tree`]), so that a value built
+    /// inside an expression, a push or another constructor keeps its
+    /// parts.
+    pub(crate) built: Option<(usize, Prov)>,
     /// The capsa of the thread a body started from, while a
     /// reduction of that body is applied to no thread
     /// ([`with_starting_capsa`]); innermost last.
@@ -311,7 +434,7 @@ pub(crate) struct RunState {
     /// answer inside such a path's predicates where the predicate
     /// has made none of its own, as `$.name` there reads the
     /// thread's regulae.
-    pub(crate) enclosing_captures: Vec<crate::pipeline::Captured>,
+    pub(crate) enclosing_captures: Vec<std::sync::Arc<crate::pipeline::Captured>>,
     /// The rows in reach, innermost last (ruling 2026-11-05): while a
     /// table projector's expression item or `map`'s body over a table
     /// evaluates, the row it evaluates for, the bare `:name` reading
@@ -319,6 +442,13 @@ pub(crate) struct RunState {
     /// path navigated inside such a body, whose predicates stand on
     /// nodes and read a node's own fields ([`out_of_row_reach`]).
     pub(crate) row_in_reach: Vec<Option<Value>>,
+    /// The rows a windowed read reads around, innermost last (spec:
+    /// Table Construction, "Windowed reads"): while an expression
+    /// item of a table's projector, the condition of a table's
+    /// bracket or `map`'s body over a table evaluates for a row, the
+    /// table and that row's place in it (0-based). `None` is a frame
+    /// with no row, as [`RunState::row_in_reach`] has them.
+    pub(crate) row_window: Vec<Option<(RowWindow, usize)>>,
     /// The headers of the tables whose rows stand as the topic's
     /// record, innermost last (ruling 2026-11-11): a row predicate
     /// on a table, a keyed command over one, `--of=` read on its
@@ -391,6 +521,11 @@ pub(crate) struct RunState {
     /// Whether the step in progress is that last one, with no test of
     /// its own that would thin the prefix after the adapter cut it.
     pub(crate) limit_armed: bool,
+    /// The run's number, one for each run a host begins and the same
+    /// in the runs begun inside it ([`run_serial`]): what a session
+    /// value's origins are filed with where the host tells no arbors
+    /// apart.
+    pub(crate) serial: u64,
     /// The unresolved external references of the run: identifiers
     /// (a URL, for html) of documents queries referenced but could
     /// not reach because they are not mounted. The engine performs
@@ -714,6 +849,15 @@ pub(crate) struct RunGuard {
     /// own threads. It inherited the outer command's cells (the
     /// review of 2026-11-23, pipeline R3).
     beside: (Option<usize>, usize, Option<usize>),
+    /// The bound of the origins a value keeps by name that stood
+    /// before this run, put back when it ends (`--origins`).
+    bound: usize,
+    /// Whether the enclosing run tracked its values' origins, put
+    /// back when this one ends.
+    tracked: bool,
+    /// Whether a row or a row window was in reach in the enclosing
+    /// run ([`IN_REACH`]), put back when this one ends.
+    reach: bool,
 }
 
 /// Begin a run with `options`, or — for a run begun from inside
@@ -732,8 +876,14 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
             bonds: options.bonds.clone(),
             ..Default::default()
         };
+        static NEXT_RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let serial = runs.last().map_or_else(
+            || NEXT_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            |r| r.serial,
+        );
         runs.push(RunState {
             options,
+            serial,
             ..RunState::default()
         });
         RunGuard {
@@ -743,6 +893,18 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
                 ORDINAL_BASE.with(|c| c.replace(0)),
                 HANDED_BASE.with(|c| c.take()),
             ),
+            // (the session's bound where one is set, the setting
+            // being the later word, else the host's)
+            bound: crate::thread::prov::set_origin_bound(runs.last().and_then(|r| {
+                r.options
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.borrow().origins)
+                    .or(r.options.origins)
+            })),
+            tracked: crate::thread::prov::set_tracking(runs.last().and_then(|r| r.options.track)),
+            // (a run begins with no row and no window in reach)
+            reach: IN_REACH.replace(false),
         }
     })
 }
@@ -864,6 +1026,9 @@ impl Drop for RunGuard {
         if let Some(done) = RUNS.with(|runs| runs.borrow_mut().pop()) {
             FINISHED.with(|fin| *fin.borrow_mut() = done);
         }
+        crate::thread::prov::restore_origin_bound(self.bound);
+        crate::thread::prov::restore_tracking(self.tracked);
+        IN_REACH.set(self.reach);
         let (items, base, handed) = self.beside;
         ITEMS_OF.with(|c| c.set(items));
         ORDINAL_BASE.with(|c| c.set(base));
@@ -871,16 +1036,188 @@ impl Drop for RunGuard {
     }
 }
 
+/// The table whose rows a windowed read reads around (spec: Table
+/// Construction, "Windowed reads"), with the partitions the reads
+/// of one evaluation have asked for: a selector's partition is made
+/// once for the table, whatever the number of rows that read it.
+#[derive(Clone)]
+pub(crate) struct RowWindow {
+    table: std::sync::Arc<crate::Table>,
+    partitions: std::rc::Rc<std::cell::RefCell<Vec<(Vec<String>, std::rc::Rc<RowPartition>)>>>,
+}
+
+/// The rows of a table partitioned by a key: the partitions in the
+/// order their values are first met, each the rows that share the
+/// value, in the table's order; and for each row its partition and
+/// its place in it.
+pub(crate) struct RowPartition {
+    groups: Vec<Vec<usize>>,
+    of_row: Vec<(usize, usize)>,
+}
+
+impl RowWindow {
+    pub(crate) fn over(table: &std::sync::Arc<crate::Table>) -> RowWindow {
+        RowWindow {
+            table: table.clone(),
+            partitions: Default::default(),
+        }
+    }
+
+    /// The partition by `keys`, made at the first read that asks for
+    /// it; a name no column bears is refused as wherever a column is
+    /// read. The key's equality is the sort key's, as the fold over
+    /// the rows partitions, and null is a value like any other.
+    fn partition(
+        &self,
+        keys: &[String],
+        scale: &dyn Fn(&str) -> Option<(f64, String)>,
+    ) -> Result<std::rc::Rc<RowPartition>, String> {
+        if let Some((_, made)) = self.partitions.borrow().iter().find(|(k, _)| k == keys) {
+            return Ok(made.clone());
+        }
+        let t = &*self.table;
+        let mut key_cols: Vec<usize> = Vec::with_capacity(keys.len());
+        for k in keys {
+            match (0..t.width()).find(|&j| t.column_name(j) == *k) {
+                Some(j) => key_cols.push(j),
+                None => return Err(t.no_column(k)),
+            }
+        }
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut of_row: Vec<(usize, usize)> = Vec::with_capacity(t.n_rows());
+        let mut by_key: HashMap<Vec<crate::value::SortKey>, usize> = HashMap::new();
+        for (i, r) in t.rows().enumerate() {
+            let sort: Vec<crate::value::SortKey> = key_cols
+                .iter()
+                .map(|&j| r.get(j).sort_key_with(scale))
+                .collect();
+            let g = *by_key.entry(sort).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            of_row.push((g, groups[g].len()));
+            groups[g].push(i);
+        }
+        let made = std::rc::Rc::new(RowPartition { groups, of_row });
+        self.partitions
+            .borrow_mut()
+            .push((keys.to_vec(), made.clone()));
+        Ok(made)
+    }
+
+    /// What a windowed read answers for the row at `row` (0-based):
+    /// the column over the row's partition (`keys`, none: the whole
+    /// table), a list in the table's order; under a span the cells
+    /// at its offsets from the row, counted inside the partition and
+    /// cut where it ends, a span that holds no row the empty list;
+    /// under a single offset the one cell, null where there is no
+    /// row.
+    pub(crate) fn read(
+        &self,
+        column: &str,
+        keys: &[String],
+        span: Option<&crate::syntax::ast::Span>,
+        row: usize,
+        scale: &dyn Fn(&str) -> Option<(f64, String)>,
+    ) -> Result<Value, String> {
+        use crate::syntax::ast::Span;
+        let t = &*self.table;
+        let Some(col) = (0..t.width()).find(|&j| t.column_name(j) == column) else {
+            return Err(t.no_column(column));
+        };
+        // the rows the offsets are counted in, and the row's place
+        // among them
+        let partition = match keys.is_empty() {
+            true => None,
+            false => Some(self.partition(keys, scale)?),
+        };
+        let (n, place) = match &partition {
+            Some(p) => {
+                let (g, at) = p.of_row.get(row).copied().unwrap_or((0, 0));
+                (p.groups.get(g).map_or(0, Vec::len), at)
+            }
+            None => (t.n_rows(), row),
+        };
+        let cell = |at: usize| -> Value {
+            let i = match &partition {
+                Some(p) => {
+                    let (g, _) = p.of_row.get(row).copied().unwrap_or((0, 0));
+                    p.groups[g][at]
+                }
+                None => at,
+            };
+            t.cell(i, col)
+        };
+        Ok(match span {
+            Some(Span::One(offset)) => {
+                crate::pipeline::window::place(*offset, place, n).map_or(Value::Null, cell)
+            }
+            Some(Span::Range(from, to)) => {
+                match crate::pipeline::window::bounds(*from, *to, place, n) {
+                    Some((lo, hi)) => Value::list((lo..=hi).map(cell).collect()),
+                    None => Value::list(Vec::new()),
+                }
+            }
+            None => Value::list((0..n).map(cell).collect()),
+        })
+    }
+}
+
+/// Run `f` for the row at `row` (0-based) of the window's table: a
+/// windowed read inside it reads around that row.
+pub(crate) fn at_window_row<R>(window: &RowWindow, row: usize, f: impl FnOnce() -> R) -> R {
+    with_run(|s| {
+        s.row_window.push(Some((window.clone(), row)));
+        IN_REACH.set(reach_now(s));
+    });
+    let out = f();
+    with_run(|s| {
+        s.row_window.pop();
+        IN_REACH.set(reach_now(s));
+    });
+    out
+}
+
+/// The table and the row a windowed read reads around: `None` where
+/// no row's cell is read, the read standing in none of its places.
+pub(crate) fn window_row() -> Option<(RowWindow, usize)> {
+    with_run(|s| s.row_window.last().cloned().flatten())
+}
+
 /// Run `f` with `row` — the record of a table's row — in reach of
 /// the bare `:name` reads inside it (ruling 2026-11-05: a table
 /// projector's expression item, `map`'s body over a table).
 pub(crate) fn with_row_in_reach<R>(row: Value, f: impl FnOnce() -> R) -> R {
-    with_run(|s| s.row_in_reach.push(Some(row)));
+    with_run(|s| {
+        s.row_in_reach.push(Some(row));
+        IN_REACH.set(reach_now(s));
+    });
     let out = f();
     with_run(|s| {
         s.row_in_reach.pop();
+        IN_REACH.set(reach_now(s));
     });
     out
+}
+
+thread_local! {
+    /// Whether a row or a row window is in reach of the read in
+    /// progress: the tops of [`RunState::row_in_reach`] and
+    /// [`RunState::row_window`] of the run in progress, kept in a
+    /// cell of the thread beside them. Every relative read asks it
+    /// ([`out_of_row_reach`]), and a scan that reads no table's row
+    /// asked the run's state for it, two stacks behind a borrow: 22
+    /// instructions a read over the gated pin of 0.78, which had the
+    /// one stack. Written wherever either stack is pushed or popped,
+    /// which is where a table's row is read, and set aside for a run
+    /// begun inside another ([`RunGuard`]).
+    static IN_REACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// What [`IN_REACH`] holds for the run's state as it stands.
+fn reach_now(s: &RunState) -> bool {
+    !s.row_in_reach.last().is_none_or(Option::is_none)
+        || !s.row_window.last().is_none_or(Option::is_none)
 }
 
 /// Run `f` while the rows of a table stand as the topic's record,
@@ -1237,13 +1574,47 @@ pub(crate) fn quantifiers() -> Vec<QFrame> {
 /// `map((^/books/*[:name = "1"] @| count))` counted 0 or refused
 /// "no column 'name'" by the table's header.)
 pub(crate) fn out_of_row_reach<R>(f: impl FnOnce() -> R) -> R {
-    if with_run(|s| s.row_in_reach.last().is_none_or(Option::is_none)) {
+    // (a windowed read is a read of the row's cell, and stands on
+    // the path's nodes no more than the bare `:name` does)
+    //
+    // Every relative read passes here, so the common case, no row
+    // and no window, is one cell of the thread ([`IN_REACH`]).
+    // (Asked of the run's state it cost a scan some twenty
+    // instructions a read, and asked there as two answers eight
+    // more.)
+    if !IN_REACH.get() {
         return f();
     }
-    with_run(|s| s.row_in_reach.push(None));
+    set_out_of_row_reach(f)
+}
+
+/// [`out_of_row_reach`] where a row or a window is in reach: each is
+/// set aside for the span.
+fn set_out_of_row_reach<R>(f: impl FnOnce() -> R) -> R {
+    let (row, window) = with_run(|s| {
+        (
+            !s.row_in_reach.last().is_none_or(Option::is_none),
+            !s.row_window.last().is_none_or(Option::is_none),
+        )
+    });
+    with_run(|s| {
+        if row {
+            s.row_in_reach.push(None);
+        }
+        if window {
+            s.row_window.push(None);
+        }
+        IN_REACH.set(reach_now(s));
+    });
     let out = f();
     with_run(|s| {
-        s.row_in_reach.pop();
+        if row {
+            s.row_in_reach.pop();
+        }
+        if window {
+            s.row_window.pop();
+        }
+        IN_REACH.set(reach_now(s));
     });
     out
 }
@@ -1279,7 +1650,7 @@ pub(crate) fn with_enclosing_topic<X: Attachment, R>(
     if let Some(t) = scope.topic {
         with_run(|s| s.enclosing_topic.push(t.clone()));
     }
-    let out = with_enclosing_captures(scope.captures, scope.named, f);
+    let out = with_enclosing_captures(scope.captured, f);
     if carried {
         with_run(|s| {
             s.enclosing_topic.pop();
@@ -1324,18 +1695,16 @@ pub(crate) fn starting_capsa() -> Option<Vec<Reg>> {
 /// path nested in a predicate landed on the outer step's threads.
 /// The navigation's map is set aside for the span and put back.
 pub(crate) fn with_enclosing_captures<R>(
-    captures: &[String],
-    named: &[(String, String)],
+    captured: Option<&std::sync::Arc<crate::pipeline::Captured>>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let carried = !captures.is_empty() || !named.is_empty();
+    let carried = captured.filter(|c| !c.0.is_empty() || !c.1.is_empty());
     // (an empty map is left where it stands: there is nothing to
     // set aside, and a new one was made and dropped at every read
     // of a relative path)
     let outer_map = with_run(|s| {
-        if carried {
-            s.enclosing_captures
-                .push((captures.to_vec(), named.to_vec()));
+        if let Some(c) = carried {
+            s.enclosing_captures.push(std::sync::Arc::clone(c));
         }
         (!s.walk_captures.is_empty()).then(|| std::mem::take(&mut s.walk_captures))
     });
@@ -1345,7 +1714,7 @@ pub(crate) fn with_enclosing_captures<R>(
             Some(map) => s.walk_captures = map,
             None => s.walk_captures.clear(),
         }
-        if carried {
+        if carried.is_some() {
             s.enclosing_captures.pop();
         }
     });
@@ -1357,7 +1726,7 @@ pub(crate) fn with_enclosing_captures<R>(
 /// 2026-11-10: a nested predicate sees the outer thread's captures,
 /// as it sees that thread's regulae).
 pub(crate) fn enclosing_captures<R>(f: impl FnOnce(Option<&crate::pipeline::Captured>) -> R) -> R {
-    with_run(|s| f(s.enclosing_captures.last()))
+    with_run(|s| f(s.enclosing_captures.last().map(|c| &**c)))
 }
 
 /// Run `f` under a fresh read frame and return what it read.
@@ -1409,30 +1778,60 @@ pub(crate) fn discard<T>(f: impl FnOnce() -> T) -> T {
 /// Every write to a frame is one of these ([`take`]), so that what an
 /// evaluation did to its frame can be recorded and done again to
 /// another ([`capture_noted`], [`replay`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Noted {
     Read(Origin),
-    Uncounted(u32),
+    /// A set past its bound, whole: its origins kept by name, its
+    /// count and the data points of each source.
+    Whole(std::sync::Arc<Origins>),
     Omitted,
 }
 
 /// The innermost frame takes `noted`, if there is a frame; a
-/// recording at that frame's depth keeps it.
-fn take(s: &mut RunState, noted: Noted) {
-    let depth = s.reads.len();
-    let Some(top) = s.reads.last_mut() else {
+/// recording at that frame's depth keeps it. The frame is taken out
+/// of the run's state while it takes the note: past its bound a set
+/// asks the run which node stands above two others, and the answer
+/// is the adapter's, which must find the state free.
+fn take(noted: Noted) {
+    // (a read into a frame that has room, which is nearly every
+    // read: taken where the frame stands)
+    let taken = with_run(|s| {
+        let depth = s.reads.len();
+        let Some(top) = s.reads.last_mut() else {
+            return true;
+        };
+        match &noted {
+            Noted::Read(o) if top.has_room() => top.insert(*o),
+            Noted::Omitted => top.omitted = true,
+            _ => return false,
+        }
+        if let Some((at, log)) = s.note_logs.last_mut()
+            && *at == depth
+        {
+            log.push(noted.clone());
+        }
+        true
+    });
+    if taken {
+        return;
+    }
+    let Some(mut top) = with_run(|s| s.reads.pop()) else {
         return;
     };
-    match noted {
-        Noted::Read(o) => top.insert(o),
-        Noted::Uncounted(n) => top.more = top.more.saturating_add(n),
+    match &noted {
+        Noted::Read(o) => top.insert(*o),
+        Noted::Whole(o) => top.union(o),
         Noted::Omitted => top.omitted = true,
     }
-    if let Some((at, log)) = s.note_logs.last_mut()
-        && *at == depth
-    {
-        log.push(noted);
-    }
+    with_run(|s| {
+        s.reads.push(top);
+        let depth = s.reads.len();
+        if let Some((at, log)) = s.note_logs.last_mut()
+            && *at == depth
+        {
+            log.push(noted);
+        }
+    });
 }
 
 /// [`capture`], with what the frame took, one by one in order: the
@@ -1457,48 +1856,116 @@ pub(crate) fn capture_noted<T>(f: impl FnOnce() -> T) -> (T, Origins, Vec<Noted>
 
 /// The innermost frame takes the notes of a recorded evaluation.
 pub(crate) fn replay(notes: &[Noted]) {
-    with_run(|s| {
-        for n in notes {
-            take(s, *n);
-        }
-    });
+    for n in notes {
+        take(n.clone());
+    }
 }
 
 /// Record a node read into the innermost frame, if any.
 pub(crate) fn note(position: Position) {
-    with_run(|s| {
+    note_read(position, crate::thread::prov::Field::NONE);
+}
+
+/// Record a read of the property `field` at a node into the
+/// innermost frame, if any ([`Field::NONE`](crate::thread::prov::Field::NONE):
+/// the node's own value).
+pub(crate) fn note_read(position: Position, field: crate::thread::prov::Field) {
+    if !crate::thread::prov::tracking() {
+        return;
+    }
+    // (one visit to the run's state for a read into a frame that has
+    // room, which is nearly every read)
+    let past_the_bound = with_run(|s| {
+        let depth = s.reads.len();
         let command = s.command;
-        take(s, Noted::Read(Origin { position, command }));
+        let top = s.reads.last_mut()?;
+        let read = Origin {
+            position,
+            command,
+            field,
+        };
+        if !top.has_room() {
+            return Some(read);
+        }
+        top.insert(read);
+        if let Some((at, log)) = s.note_logs.last_mut()
+            && *at == depth
+        {
+            log.push(Noted::Read(read));
+        }
+        None
     });
+    if let Some(read) = past_the_bound {
+        take(Noted::Read(read));
+    }
+}
+
+/// The property a projection reads, as an origin records it: the
+/// name of a named property. The node's own value (`::`), a core
+/// field and a metadata key are reads of no property (spec:
+/// Provenance of a Value: `field` is null where the node's own value
+/// was read).
+///
+/// A run that does not track records no origin, and the name is not
+/// looked up for it: every caller hands the answer to a note or to an
+/// origin, which such a run drops. (The lookup stood before that
+/// test, so a run that asks for no provenance paid a visit to the
+/// thread's list and a comparison of the name at every read of a
+/// property.)
+pub(crate) fn field_read(
+    projection: Option<&crate::syntax::ast::Projection>,
+) -> crate::thread::prov::Field {
+    if !crate::thread::prov::tracking() {
+        return crate::thread::prov::Field::NONE;
+    }
+    match projection {
+        Some(crate::syntax::ast::Projection::Property(Some(name))) => {
+            crate::thread::prov::Field::of(name)
+        }
+        _ => crate::thread::prov::Field::NONE,
+    }
 }
 
 /// A value being read came from a property the source withheld
 /// (spec: omitted data): the capture carries the mark.
 pub(crate) fn note_omitted() {
-    with_run(|s| take(s, Noted::Omitted));
+    take(Noted::Omitted);
 }
 /// Record a value's origins into the innermost frame, if any: each
 /// of its coordinates in turn, then its count of the rest and its
 /// mark (what [`Origins::union`] does).
 pub(crate) fn note_all(o: &Origins) {
-    with_run(|s| {
-        if s.reads.is_empty() {
-            return;
-        }
-        for k in &o.known {
-            take(s, Noted::Read(*k));
-        }
-        if o.more > 0 {
-            take(s, Noted::Uncounted(o.more));
-        }
+    if !crate::thread::prov::tracking() {
+        // (the mark of a withheld property alone)
         if o.omitted {
-            take(s, Noted::Omitted);
+            take(Noted::Omitted);
         }
-    });
+        return;
+    }
+    if with_run(|s| s.reads.is_empty()) {
+        return;
+    }
+    if o.more > 0 || o.many.is_some() {
+        // (a set past its bound is taken whole: its count and the
+        // data points of each source with its origins)
+        take(Noted::Whole(std::sync::Arc::new(o.clone())));
+        return;
+    }
+    for k in &o.known {
+        take(Noted::Read(*k));
+    }
+    if o.omitted {
+        take(Noted::Omitted);
+    }
 }
 
 pub(crate) fn command_now() -> u32 {
     with_run(|s| s.command)
+}
+
+/// The number of the run in progress ([`RunState::serial`]).
+pub(crate) fn run_serial() -> u64 {
+    with_run(|s| s.serial)
 }
 
 pub(crate) fn record_ref(id: String) {

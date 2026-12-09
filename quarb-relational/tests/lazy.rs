@@ -12,6 +12,7 @@ fn spec(name: &str, columns: &[&str], pk: Option<usize>, fks: &[(usize, &str)]) 
         name: name.to_string(),
         columns: columns.iter().map(|c| c.to_string()).collect(),
         pk,
+        key: pk.into_iter().collect(),
         fks: fks
             .iter()
             .map(|(c, t)| (*c, t.to_string(), String::new()))

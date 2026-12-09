@@ -20,14 +20,14 @@ use crate::value::Value;
 /// `<=>` (the outer marker glued to the operator), and the driving
 /// pipeline closes the text.
 pub fn unparse(query: &Query) -> String {
-    // The expression head: `= expr` parses as `^ | (expr)`, and
-    // prints as it was written, since `| (3)` would reparse as the
-    // capture `$3`.
-    if let [branch] = query.branches.as_slice()
-        && branch.steps.is_empty()
-        && branch.projection.is_none()
-        && matches!(branch.anchor, crate::syntax::ast::Anchor::Root)
-        && query.correlations.is_empty()
+    // The expression head prints as it was written, `= expr`: the
+    // tree says which query opens with one (`Query::head`, 0.78).
+    // The printer knew a head by its shape, one branch at the root
+    // with no step and an expression as the first command, which is
+    // `^ | expr` as well: `^ | ::title` printed as `= ::title`, a
+    // text the parser refuses, and `^ | 1` as `= 1`, which stands on
+    // no node where the query stood at the root.
+    if query.head
         && let Some((Command::Expr(head), rest)) = query.pipeline.split_first()
     {
         let mut out = format!("= {}", operand(head));
@@ -37,6 +37,13 @@ pub fn unparse(query: &Query) -> String {
         }
         return out;
     }
+    // (A projector glued to a path, `//x:%(::a)`,
+    // `/plays/*::("title")`, is the first command of the pipeline
+    // since AS177 and prints after the pipe, `//x | %(::a)`. While
+    // the parser read the path as the operand of an expression on
+    // the root's thread, a case here printed that tree as it was
+    // written. The tree is still what `^ | /plays/*::("title")`
+    // parses to, a thread at the root, and it prints as that.)
     // A body that is one read from the node it stands on, with the
     // commands after it: `.a(::age<int>)`, `.a(::age<int> | abs)`.
     // The trait glued to a projection is parsed to the read of the
@@ -643,7 +650,10 @@ fn trait_lit(lit: &str) -> String {
     }
 }
 
-/// A name, quoted when it does not lex as a bare name.
+/// A name in a query's canonical text, quoted when it does not lex
+/// as a bare name. The canonical text is the stricter writer: beside
+/// what the parser reads as a bare step it keeps to letters, digits
+/// and `. - _ + ·`, and quotes a name that opens with a dot.
 pub(crate) fn name_text(n: &str) -> String {
     // a name expansion prints as written (design paper: the
     // quasiquote)
@@ -666,6 +676,46 @@ pub(crate) fn name_text(n: &str) -> String {
     } else {
         crate::value::quarb_string(n)
     }
+}
+
+/// A name of the DATA as a path step writes it, so that the step
+/// reads back as that name (spec: Data Provenance, `:path`: "quoted
+/// where a bare step would not spell it"): bare wherever the parser
+/// reads the bare step as that one name ([`crate::bare_step_spells`],
+/// the rule itself and nothing narrower), in quotes otherwise. So a
+/// kaiv array is `/@hosts/0` and a directory's `/.git/config`, as a
+/// query writes them, and `/"shelf name"`, `/"x:y"`, `/"5_km"` take
+/// the quotes. A name that a source holds is never an expansion,
+/// whatever it looks like.
+pub(crate) fn written_name(n: &str) -> String {
+    // (the rule asks the lexer and the parser, and a path asks it of
+    // every step: a name is asked once a thread, and one of letters
+    // and digits alone never, which the parser reads bare always)
+    thread_local! {
+        static WRITTEN: std::cell::RefCell<std::collections::HashMap<String, String>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if !n.is_empty() && n.chars().all(|c| c.is_alphanumeric()) {
+        return n.to_string();
+    }
+    if let Some(held) = WRITTEN.with(|w| w.borrow().get(n).cloned()) {
+        return held;
+    }
+    let written = if crate::bare_step_spells(n) {
+        n.to_string()
+    } else {
+        crate::value::quarb_string(n)
+    };
+    WRITTEN.with(|w| {
+        let mut w = w.borrow_mut();
+        // (a source of a million distinct names does not grow the
+        // memo without end)
+        if w.len() >= 4096 {
+            w.clear();
+        }
+        w.insert(n.to_string(), written.clone());
+    });
+    written
 }
 
 /// A projection key. Like [`name_text`], but also quotes the
@@ -1016,6 +1066,20 @@ fn operand_in(o: &Operand) -> String {
             projection: read,
         } => format!("{}{}", held(base, POSTFIX), projection(read)),
         Operand::Spread(inner) => format!("{}...", held(inner, POSTFIX)),
+        // the item the star leaves out, the minus glued to its colon
+        Operand::MinusItem(name) => format!("-:{}", name_text(name)),
+        // `:Fare@{:Pclass}[-1]` — the windowed read: the selector,
+        // then the span, each where it is written
+        Operand::WindowedRead { column, keys, span } => {
+            let selector = match keys.is_empty() {
+                true => String::new(),
+                false => format!("{{{}}}", row_fold_selector(keys)),
+            };
+            let span = span
+                .as_ref()
+                .map_or_else(String::new, |s| format!("[{}]", s.spelling()));
+            format!(":{}@{selector}{span}", name_text(column))
+        }
         // `v&$.f`, `v&$.f!`, `v&$.f!!` — the glued recall
         Operand::Apply { base, reg: r, shot } => {
             let b = held(base, POSTFIX);
@@ -1937,6 +2001,18 @@ pub(crate) fn command(st: &Command) -> String {
             let rest = text.strip_prefix("@| ").unwrap_or(&text);
             format!("@|{{{}}} {rest}", fold_selector(regs))
         }
+        // `|{:k} count` — the fold over the rows: the selector glued
+        // to the plain pipe, the command as it prints after a bare
+        // `|` (a thread filter prints after `@|`, its canonical pipe,
+        // and the parser refuses a bracket here, so none arrives)
+        Command::RowFold {
+            keys,
+            command: inner,
+        } => {
+            let text = command(inner);
+            let rest = text.strip_prefix("| ").unwrap_or(&text);
+            format!("|{{{}}} {rest}", row_fold_selector(keys))
+        }
         Command::Splice(r) => format!("| &{}", reg(r)),
         Command::SpliceAs { reg: r, shot } => {
             format!("| &{}{}", reg(r), if *shot { "!!" } else { "!" })
@@ -2199,6 +2275,15 @@ pub(crate) fn fold_selector(regs: &[RegRef]) -> String {
             let full = reg(r);
             full.strip_prefix('$').unwrap_or(&full).to_string()
         })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The selector of a fold over the rows as written, `:Sex; :Pclass`:
+/// each column as a read names it, a name that is no word quoted.
+pub(crate) fn row_fold_selector(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| format!(":{}", name_text(k)))
         .collect::<Vec<_>>()
         .join("; ")
 }

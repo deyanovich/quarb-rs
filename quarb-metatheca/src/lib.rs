@@ -881,6 +881,76 @@ impl AstAdapter for MetathecaAdapter {
         }
     }
 
+    /// The names `:props` lists and `| %` reads: what the node
+    /// answers, under each name once. A state: `at`, `hash`,
+    /// `n-facts`, and `previous` where there is one. An entry: its
+    /// core facts' names and the kinds of its other facts, each as it
+    /// is asked for (`'note/status'`). An event of an entry's
+    /// history: `kind`, `at`, `entry` and the fields of the fact's
+    /// body, whose text `body` repeats and is not listed. A
+    /// directory has none, and a child is no property. (The trait's
+    /// default listed the children's names: the head's `:props` was
+    /// `entries` and `paths`, with no `at`.)
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        let answered = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| {
+                    self.property(node, name)
+                        .is_some_and(|v| !matches!(v, Value::Null))
+                })
+                .map(|name| name.to_string())
+                .collect()
+        };
+        if self.state_of(node).is_some() {
+            return answered(&["at", "hash", "previous", "n-facts"]);
+        }
+        let kind = self.nodes.borrow()[node.0 as usize].kind.clone();
+        match kind {
+            Kind::Entry { id, .. } => {
+                let mut names = answered(&[
+                    "id",
+                    "mime",
+                    "blob",
+                    "size",
+                    "path",
+                    "paths",
+                    "mtime",
+                    "ctime",
+                    "birthtime",
+                    "mode",
+                    "source-path",
+                ]);
+                // the kinds of the entry's other facts, as its history
+                // has them, where the entry has one at this state
+                let sweep = self.sweep();
+                for ev in sweep.timelines.get(&id).map(Vec::as_slice).unwrap_or(&[]) {
+                    let kind = &ev.fact.kind;
+                    if !kind.starts_with("core/")
+                        && !names.contains(kind)
+                        && self.property(node, kind).is_some()
+                    {
+                        names.push(kind.clone());
+                    }
+                }
+                names
+            }
+            Kind::FactEvent { entry, seq } => {
+                let mut names = answered(&["kind", "at", "entry"]);
+                let sweep = self.sweep();
+                if let Some(ev) = sweep.timelines.get(&entry).and_then(|t| t.get(seq)) {
+                    for key in ev.fact.body.keys() {
+                        if !names.contains(key) {
+                            names.push(key.clone());
+                        }
+                    }
+                }
+                names
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// An entry's content at its coordinate (text, lossily decoded).
     fn default_value(&self, node: NodeId) -> Option<Value> {
         let kind = self.nodes.borrow()[node.0 as usize].kind.clone();

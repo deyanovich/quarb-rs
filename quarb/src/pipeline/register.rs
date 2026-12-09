@@ -118,6 +118,29 @@ fn named_side<T: Clone>(
     fields
 }
 
+/// The provenance tree a read of the session memory recalls: the
+/// tree the value under the name was filed with, `%,` a record of
+/// them, in a run that tracks its values' origins and under the
+/// reading the value was taken from; none otherwise (a name the host
+/// answers, a value filed by a run that tracked none, the session's
+/// sources mounted or read again since).
+pub(crate) fn session_prov(r: &RegRef) -> Prov {
+    if !crate::thread::prov::tracking() {
+        return Prov::default();
+    }
+    let Some(memory) = crate::pipeline::run_option(|o| o.session.clone()) else {
+        return Prov::default();
+    };
+    let arbor = crate::pipeline::run_option(|o| o.arbor);
+    let run = crate::pipeline::run::run_serial();
+    let store = memory.borrow();
+    let of = |name: &str| store.prov(name, arbor, run).cloned().unwrap_or_default();
+    match r {
+        RegRef::Session(name) => of(name),
+        _ => Prov::record(store.memory.keys().map(|k| (k.clone(), of(k))).collect()),
+    }
+}
+
 /// `$,name` / `%,` — the session memory read (spec: Capsa Operations,
 /// "Session memory", draft 166): the value pushed under the name, or
 /// the whole memory as a record; a name the memory lacks refuses
@@ -345,6 +368,9 @@ fn unbound(register: &[Reg], r: &RegRef, body: bool) {
 /// pushed from a sub-pipeline carries a part per item, and `[$_ =
 /// $.set]` reads the register once per value of the stream.
 pub(crate) fn recall_origins(register: &[Reg], r: &RegRef) -> Origins {
+    if matches!(r, RegRef::Session(_) | RegRef::SessionRecord) {
+        return session_prov(r).origins;
+    }
     let union = |items: Vec<Origins>| {
         let mut o = Origins::default();
         for i in &items {
@@ -380,6 +406,9 @@ pub(crate) fn recall_field_origins(register: &[Reg], r: &RegRef, name: &str) -> 
 /// The provenance a register reference recalls: the regula's own,
 /// or, for the views, a record/list of the regulae's.
 pub(crate) fn recall_prov(register: &[Reg], r: &RegRef) -> Prov {
+    if matches!(r, RegRef::Session(_) | RegRef::SessionRecord) {
+        return session_prov(r);
+    }
     recall_part(
         register,
         r,

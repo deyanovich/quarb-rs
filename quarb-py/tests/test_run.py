@@ -244,3 +244,23 @@ def test_document_table_is_the_grid_rule():
     assert repr(r) == text
     r = _result(doc, "/books/*/title::")
     assert r._repr_html_() is None
+
+
+# --------------------------------------------------------------------------
+# the readers convert nothing: a node is a record where the query says so
+# --------------------------------------------------------------------------
+
+
+def test_records_refuses_nodes_and_says_how_to_have_their_records():
+    doc = quarb.loads(BOOKS_JSON, "json")
+    # a path ends on nodes, and `values` answers their locators
+    assert doc.values("/books/*") == ["/books/1", "/books/2"]
+    with pytest.raises(TypeError, match=r"answered nodes: `\| %` after it"):
+        doc.records("/books/*")
+    # the query says so, and the records come
+    assert doc.records("/books/* | %") == [
+        {"title": "Anna Karenina", "price": 25},
+        {"title": "Iliad", "price": 18},
+    ]
+    with pytest.raises(TypeError, match=r"ends in `\| %` or in %"):
+        doc.records("/books/*::title")

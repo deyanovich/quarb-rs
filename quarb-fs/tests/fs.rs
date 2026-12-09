@@ -291,12 +291,12 @@ fn flags_can_include_ignored_and_hidden() {
 #[test]
 fn provenance_is_path_and_mtime() {
     let dir = sample_tree();
-    let root = dir.path().canonicalize().unwrap();
-    // :source is the entry's canonical absolute path.
-    assert_eq!(
-        values("//guide.txt:source", &dir),
-        vec![root.join("docs/guide.txt").display().to_string()]
-    );
+    // No source of its own: the source is the name of the mount the
+    // directory stands under, none here (null displays empty), and the
+    // file is a part of the path (the user's ruling of 2026-12-05;
+    // until 0.78 the file was its own source, by its absolute path).
+    assert_eq!(values("//guide.txt:source", &dir), vec![""]);
+    assert_eq!(values("//guide.txt:path", &dir), vec!["/docs/guide.txt"]);
     // :instant is the mtime — always in agreement with the
     // adapter-metadata spelling.
     assert_eq!(
@@ -312,8 +312,7 @@ fn provenance_is_path_and_mtime() {
     let instant = values("//guide.txt:instant", &dir)[0].clone();
     assert!(instant.ends_with('Z'), "{instant}");
     let expected = format!(
-        "?{}@{}Z",
-        root.join("docs/guide.txt").display(),
+        "?/docs/guide.txt@{}Z",
         instant.split('.').next().unwrap().trim_end_matches('Z')
     );
     assert_eq!(composite, vec![expected]);
@@ -429,17 +428,17 @@ fn an_include_pattern_names_the_files_listed() {
     let plain = FsOptions::default();
     // anchored at the mount's root: the root's files alone
     assert_eq!(listed(&dir, plain, "*.txt"), ["karenina.txt", "war.txt"]);
-    // one folder's files, the folder listed with them
+    // one directory's files, the directory listed with them
     assert_eq!(
         listed(&dir, plain, "letters/*.txt"),
         ["letters", "letters/kitty.txt"]
     );
-    // every folder's
+    // every directory's
     assert_eq!(
         listed(&dir, plain, "**/*.txt"),
         ["karenina.txt", "letters", "letters/kitty.txt", "war.txt"]
     );
-    // a folder named lists what is beneath it
+    // a directory named lists what is beneath it
     assert_eq!(
         listed(&dir, plain, "letters"),
         ["letters", "letters/kitty.txt", "letters/notes.md"]
@@ -449,7 +448,7 @@ fn an_include_pattern_names_the_files_listed() {
     assert_eq!(listed(&dir, plain, "[a-m]*.txt"), ["karenina.txt"]);
     // a leading slash is the anchor written out
     assert_eq!(listed(&dir, plain, "/*.txt"), ["karenina.txt", "war.txt"]);
-    // a folder left with nothing is dropped from the list, `empty`
+    // a directory left with nothing is dropped from the list, `empty`
     // and `scripts` under every pattern above; without a pattern
     // both are listed
     let all = names("/*", &dir);
@@ -487,7 +486,7 @@ fn an_include_pattern_that_names_no_file_is_refused() {
     };
     let e = refused("*.pdf");
     assert!(e.starts_with("include=*.pdf names no file under "), "{e}");
-    // a folder alone is no file
+    // a directory alone is no file
     let e = refused("empty");
     assert!(e.starts_with("include=empty names no file under "), "{e}");
     // an empty pattern; a class left open is read as its own
@@ -496,13 +495,13 @@ fn an_include_pattern_that_names_no_file_is_refused() {
     assert!(e.starts_with("include=: the option names the files"), "{e}");
     let e = refused("[a-");
     assert!(e.starts_with("include=[a- names no file under "), "{e}");
-    // no pattern at all lists the whole folder, as before
+    // no pattern at all lists the whole directory, as before
     assert!(FsAdapter::with_include(dir.path(), FsOptions::default(), None).is_ok());
 }
 
 #[test]
-fn a_listing_under_a_folder_keeps_the_mount_s_anchor() {
-    // what an estimator walks for a query scoped to one folder of
+fn a_listing_under_a_directory_keeps_the_mount_s_anchor() {
+    // what an estimator walks for a query scoped to one directory of
     // the mount: the pattern stays anchored at the mount's root
     let dir = shelf();
     let root = dir.path().canonicalize().unwrap();
@@ -521,6 +520,6 @@ fn a_listing_under_a_folder_keeps_the_mount_s_anchor() {
     };
     assert_eq!(under("letters/*.txt"), ["kitty.txt"]);
     assert_eq!(under("**/*.md"), ["notes.md"]);
-    // the root's files are not this folder's
+    // the root's files are not this directory's
     assert!(under("*.txt").is_empty());
 }

@@ -57,10 +57,14 @@ mod value;
 pub use graph::complete;
 pub use graph::edges::GraphDeclaration;
 pub use graph::host::{QueryResult, Traced, resolved_provenance};
-pub use graph::identity::{canonical_identity, canonical_identity_at_open, is_url, name_path};
+pub use graph::identity::{
+    SiblingOrdinals, canonical_identity, canonical_identity_at_open, common_ancestor, is_url,
+    locator_path, locator_path_held, name_path, source_modified,
+};
+pub use graph::layer::{Layer, provenance_layer};
 pub use graph::mount_string::{
     MountString, format_word, read_mount_string, read_mount_string_with, requoted_target,
-    split_mount_strings, target_and_options, unquoted_target,
+    split_mount_strings, target_and_options, target_source, unquoted_target,
 };
 pub use graph::mounting;
 pub use graph::run::{Run, inherited};
@@ -78,10 +82,12 @@ pub use quarb_time::{calendar, calnames, datenames, durnames, regional};
 /// The temporal fragment (the `quarb-time` crate, at its old paths).
 pub use quarb_time::{period, temporal, timex};
 pub use stdlib::pretty_value;
-pub use stdlib::{pretty_precision, tabulate, tabulate_in, tabulate_pretty, tabulate_with};
+pub use stdlib::{
+    pretty_precision, table_keys, tabulate, tabulate_in, tabulate_pretty, tabulate_with,
+};
 use syntax::{ast, lexer, parser, unparse};
 pub use syntax::{highlight, man, registry};
-pub use thread::prov::{ORIGIN_CAP, Origin, Origins, Prov};
+pub use thread::prov::{Field, ORIGIN_CAP, Origin, Origins, Parts, Prov, Span, origin_bound};
 pub use value::encoding::{base64, base64_decode, sha256, sha256_hex};
 pub use value::pretty_float;
 // a text as a Quarb string literal that reads back as the text: what
@@ -96,7 +102,8 @@ pub use error::{Kind as ErrorKind, QuarbError, Result};
 pub use graph::adapter::{
     Ask, AstAdapter, Cap, Catalog, CatalogLookup, Cmp, Confidence, Conjunct, Estimate, ExternalRef,
     GraftRefusal, InstantFrom, Latency, LinkBy, LinkDir, NodeId, PlanAxis, Provenance,
-    ProvenanceList, Selection, StepPlan, Surface, Unopened, item_index, item_name,
+    ProvenanceList, Selection, StepPlan, Surface, Unopened, derivation_source, item_index,
+    item_name,
 };
 
 pub use pipeline::env::{EnvKind, Environment};
@@ -424,6 +431,40 @@ pub fn closes_with_table(text: &str) -> bool {
             _ => None,
         })
         .unwrap_or(false)
+}
+
+/// What the session statement that heads a query says of the
+/// provenance layer: `session(--prov) | …` asks for it, `--prov=off`
+/// stops asking, and a query with no such statement says nothing.
+fn heading_layer(query: &ast::Query) -> Option<bool> {
+    let Some(ast::Command::Func(call)) = query.pipeline.first() else {
+        return None;
+    };
+    if call.name != "session" {
+        return None;
+    }
+    call.args.iter().rev().find_map(|a| match a {
+        ast::Arg::Opt { name, value: None } if name == "--prov" => Some(true),
+        ast::Arg::Opt {
+            name,
+            value: Some(ast::Operand::Lit(Value::Str(word))),
+        } if name == "--prov" && word == "off" => Some(false),
+        _ => None,
+    })
+}
+
+/// Whether a run of `text` is asked for the provenance layer (spec:
+/// The Provenance Layer): `standing`, what the session asks as the
+/// run starts, unless the query is headed by the session statement
+/// that says otherwise. A host asks before the run, since the layer
+/// is made for the run that asks; a query that does not parse asks
+/// what stands.
+pub fn layer_asked(text: &str, standing: bool) -> bool {
+    lexer::lex(text)
+        .and_then(|tokens| parser::parse(&tokens))
+        .ok()
+        .and_then(|q| heading_layer(&q))
+        .unwrap_or(standing)
 }
 
 /// Whether `text` is a query whose closing command is a session
@@ -814,15 +855,7 @@ impl Query {
 
     /// A run's result with what the run hands beside it.
     fn outcome(&self, result: QueryResult, plan: Option<plan::Plan>) -> Outcome {
-        // (the digits of a closing `@| pretty` as the run read them,
-        // where the option is an expression)
-        let mut closing = self.closing.clone();
-        if let Some(c) = closing.as_mut()
-            && c.pretty.is_some()
-            && let Some(read) = value::ambient::take_closing_precision()
-        {
-            c.pretty = Some(read);
-        }
+        let closing = self.closing_as_read();
         Outcome {
             result,
             closing,
@@ -928,6 +961,48 @@ impl Query {
     pub fn run_traced_told_calc(&self, run: &Run) -> Result<(Vec<Traced>, Vec<Diagnostic>)> {
         let rows = self.run_traced_prov_calc(run)?;
         Ok((rows, self.take_told()))
+    }
+
+    /// The closing table command that [`for_rendering`](Self::for_rendering)
+    /// or [`without_closing`](Self::without_closing) took for the host
+    /// to draw, where the query closes with one: what a run's
+    /// [`Outcome::closing`] holds, for a door that hands no outcome
+    /// (the traced one).
+    pub fn closing(&self) -> Option<ClosingTable> {
+        self.closing_as_read()
+    }
+
+    /// The closing table with what the run that has just ended read
+    /// for it: the digits of `@| pretty` where the option is an
+    /// expression, and the columns of the one table the command
+    /// read where it names none (a table with no rows has its header
+    /// nowhere else). Before a run it is the closing table as the
+    /// query writes it.
+    fn closing_as_read(&self) -> Option<ClosingTable> {
+        let mut closing = self.closing.clone();
+        let digits = value::ambient::take_closing_precision();
+        let columns = value::ambient::take_closing_columns();
+        if let Some(c) = closing.as_mut() {
+            if c.pretty.is_some()
+                && let Some(read) = digits
+            {
+                c.pretty = Some(read);
+            }
+            if c.columns.is_empty()
+                && let Some(read) = columns
+            {
+                c.columns = read;
+            }
+        }
+        closing
+    }
+
+    /// Whether a run of this query is asked for the provenance
+    /// layer ([`layer_asked`]): `standing`, what the session asks as
+    /// the run starts, unless the query is headed by the session
+    /// statement that says otherwise.
+    pub fn asks_layer(&self, standing: bool) -> bool {
+        heading_layer(&self.ast).unwrap_or(standing)
     }
 
     /// The static plan: what the query will touch, step by step,
@@ -1133,6 +1208,19 @@ pub fn kept_prefix(query: &str) -> Option<usize> {
     graph::correlate::prefix_limit(&parsed)
 }
 
+/// A node's name as a path step writes it, so that the step reads
+/// back as that name: bare where a bare step spells it
+/// ([`bare_step_spells`]), in quotes otherwise, `"shelf name"`,
+/// `"[Content_Types].xml"`. The engine writes a node's path with it
+/// ([`locator_path`]), and an adapter's printed locator writes its
+/// names with it, so that the locator a node prints is the path its
+/// provenance answers and reads as a query (the user's ruling of
+/// 2026-12-05, AS110). Until 0.78 a printed locator held a name as
+/// the source has it, and `/shelf name/a b` read as no query.
+pub fn step_name(name: &str) -> String {
+    syntax::unparse::written_name(name)
+}
+
 /// Whether a bare path step spells `name`: whether `/NAME` reads
 /// as one child step by that literal name, and still does with a
 /// step after it. Asked of the lexer and the parser themselves, so
@@ -1199,6 +1287,8 @@ pub fn mount_name_taken(written: &str, name: &str, earlier: &str, from_model: bo
     } else {
         "the source"
     };
+    // (a target is quoted as an error may quote one)
+    let (written, earlier) = (target::redact(written), target::redact(earlier));
     QuarbError::told(
         diagnostic::NAME_TAKEN,
         "mount",

@@ -68,6 +68,23 @@ fn declared_identity() {
         strs(&a, "/sites/example.org/pages/about.html::href"),
         ["https://example.org/about.html"]
     );
+    // The address a stored page keeps of itself is the data's claim,
+    // apart from the source, which is the mount's name and none here
+    // (the user's rulings of 2026-12-05; until 0.78 the address
+    // answered `:source`). The page's path in the store is its
+    // identifier, as before.
+    assert_eq!(
+        strs(&a, "/sites/example.org/pages/about.html:claim"),
+        ["https://example.org/about.html"]
+    );
+    assert_eq!(
+        values(&a, "/sites/example.org/pages/about.html:source"),
+        [Value::Null]
+    );
+    assert_eq!(
+        strs(&a, "/sites/example.org/pages/about.html:dpid"),
+        ["example.org/about.html"]
+    );
     assert_eq!(
         strs(&a, "/sites/example.org/pages/index.html::description"),
         ["The front page"]
@@ -894,4 +911,40 @@ fn a_page_answers_the_size_of_its_source() {
     // (a null prints empty here)
     assert_eq!(strs(&a, "//dir | :::size"), [""]);
     assert_eq!(strs(&a, "//dir | :::size | type"), ["null"]);
+}
+
+/// `:props` lists a site's and a page's own stored facts and `| %`
+/// is the record of them (spec, Tables and Reshapes), each under the
+/// name the pages use. What a page answers through its document is
+/// the document's and is not listed, so a listing of pages reads no
+/// page. The listing named the children: a page's was `section`.
+#[test]
+fn a_page_lists_its_own_stored_facts() {
+    let a = site();
+    assert_eq!(strs(&a, "/sites/*:props"), ["host, href, pages, links"]);
+    assert_eq!(
+        strs(&a, "//page[1]:props"),
+        [
+            "title, href, path, category, categories, description, depth, in-degree, \
+             out-degree, mutual-degree, pagerank, redlinks"
+        ]
+    );
+    assert_eq!(
+        strs(&a, "//dir:props"),
+        ["path, name, depth, in-degree, out-degree, mutual-degree, pagerank, redlinks"]
+    );
+    assert_eq!(strs(&a, "//page[1] | % | :path"), ["index.html"]);
+    // a directory of the tree and a node inside a page's document
+    assert_eq!(strs(&a, "/sites | :props | count"), ["0"]);
+    assert_eq!(strs(&a, "//page[1]//paragraph[1] | :props | count"), ["0"]);
+    // an alias answers and is not listed
+    assert_eq!(
+        strs(
+            &a,
+            "//page[1] | %(a = ::href; b = ::url; c = ::in-degree; d = ::in_degree)"
+        ),
+        [
+            r#"%(a = "https://example.org/index.html"; b = "https://example.org/index.html"; c = 2; d = 2)"#
+        ]
+    );
 }

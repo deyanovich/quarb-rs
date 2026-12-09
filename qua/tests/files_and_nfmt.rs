@@ -5,7 +5,7 @@
 //! - `file(PATH)`: the topic named as the content of a file, the
 //!   record `%(path = PATH; content = TOPIC)`. It writes nothing.
 //! - `--save NAME.tar.gz|.tgz|.tar|.zip` and `--save NAME/`: one
-//!   file for each such record, in an archive or under a folder.
+//!   file for each such record, in an archive or under a directory.
 //!   Until 0.76.0 `--save site.tar.gz` wrote a SQLite database
 //!   under that name.
 
@@ -223,8 +223,8 @@ fn save_writes_an_archive_of_the_files() {
 }
 
 #[test]
-fn save_writes_a_folder_of_the_files() {
-    let d = fixture("folder");
+fn save_writes_a_directory_of_the_files() {
+    let d = fixture("directory");
     let (ok, _, err) = qua(
         &d,
         &[
@@ -241,7 +241,7 @@ fn save_writes_a_folder_of_the_files() {
         "## The frame\n\nLast words."
     );
     assert!(d.join("out/pages/the-poem.md").is_file());
-    // the folder is made by the save: one that exists is refused
+    // the directory is made by the save: one that exists is refused
     assert_eq!(
         refused(&d, &["--save", "out/", SECTIONS, "text:poem.md"]),
         "Error: out/ already exists (refusing to overwrite)"
@@ -300,12 +300,12 @@ fn save_refuses_what_is_no_file() {
         (
             "//section | :: | file('../' ++ ::lemma)",
             "result 1: the path \"../The poem\" holds '..': a file is written under the \
-             archive or the folder",
+             archive or the directory",
         ),
         (
             "//section | :: | file('/tmp/' ++ ::lemma)",
             "result 1: the path \"/tmp/The poem\" is absolute: a file is written under the \
-             archive or the folder",
+             archive or the directory",
         ),
         (
             "//section | :: | file('same.md')",
@@ -329,7 +329,7 @@ fn save_refuses_what_is_no_file() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The names that are no archive's and no folder's keep what they
+/// The names that are no archive's and no directory's keep what they
 /// had: `.json` a JSON array, another name a SQLite table.
 #[test]
 fn save_keeps_its_other_names() {

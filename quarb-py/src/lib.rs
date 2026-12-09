@@ -51,24 +51,31 @@ enum Doc {
     Xml(quarb_xml::XmlAdapter),
     Html(quarb_html::HtmlAdapter),
     Text(quarb_text::TextModel),
-    Mount(quarb_mount::MountAdapter),
-    Remote(Dyn),
+    /// The mounted sources, each with its own locator renderer, so a
+    /// mounted node renders as `/NAME` and the source's own locator
+    /// (`/shelf/shelf/scroll[2]`), as the command line renders it.
+    Mount(quarb_mount::MountAdapter, Vec<Render>),
+    /// Any adapter behind the trait, with its locator renderer: what
+    /// the opener hands over for a target.
+    Remote(Dyn, Render),
 }
 
-/// A name-path locator built from the adapter trait alone
-/// (`parent`/`name`) — used for the mount adapter, whose per-source
-/// render functions the CLI threads through but Python doesn't keep.
-fn generic_locator<A: AstAdapter>(a: &A, node: NodeId) -> String {
-    let mut parts = Vec::new();
-    let mut cur = Some(node);
-    while let Some(n) = cur {
-        if let Some(nm) = a.name(n) {
-            parts.push(nm);
-        }
-        cur = a.parent(n);
+/// A node's locator as its source renders it. The opener hands one
+/// over with every adapter (`quarb_open::Mounted::render`), and the
+/// binding dropped it and rendered by the names alone: three XML
+/// elements of one name came back under one locator
+/// (`/shelf/scroll` three times, where `qua` prints `[1]`, `[2]`,
+/// `[3]`), from `open` and `mount` but not from `load`, which keeps
+/// the typed adapter. Found by lang on the released 0.77.0.
+type Render = Box<dyn Fn(NodeId) -> String>;
+
+/// A node of a mount in the words of the command line: the mount's
+/// name, then the source's own locator.
+fn mount_locator(a: &quarb_mount::MountAdapter, renders: &[Render], node: NodeId) -> String {
+    match a.decode(node) {
+        None => "/".to_string(),
+        Some((m, inner)) => quarb_mount::mounted_locator(a.mount_name(m), &renders[m](inner)),
     }
-    parts.reverse();
-    format!("/{}", parts.join("/"))
 }
 
 impl Doc {
@@ -181,8 +188,8 @@ impl Doc {
             Doc::Xml(a) => go!(a),
             Doc::Html(a) => go!(a),
             Doc::Text(a) => go!(a),
-            Doc::Mount(a) => go!(a),
-            Doc::Remote(a) => go!(a),
+            Doc::Mount(a, _) => go!(a),
+            Doc::Remote(a, _) => go!(a),
         }
     }
 
@@ -215,8 +222,8 @@ impl Doc {
             Doc::Xml(a) => go!(a),
             Doc::Html(a) => go!(a),
             Doc::Text(a) => go!(a),
-            Doc::Mount(a) => go!(a),
-            Doc::Remote(a) => go!(a),
+            Doc::Mount(a, _) => go!(a),
+            Doc::Remote(a, _) => go!(a),
         }
     }
 
@@ -252,8 +259,8 @@ impl Doc {
             Doc::Xml(a) => go!(a),
             Doc::Html(a) => go!(a),
             Doc::Text(a) => go!(a),
-            Doc::Mount(a) => go!(a),
-            Doc::Remote(a) => go!(a),
+            Doc::Mount(a, _) => go!(a),
+            Doc::Remote(a, _) => go!(a),
         }
     }
 
@@ -264,8 +271,8 @@ impl Doc {
             Doc::Xml(a) => a.locator(node),
             Doc::Html(a) => a.locator(node),
             Doc::Text(a) => a.locator(node),
-            Doc::Mount(a) => generic_locator(a, node),
-            Doc::Remote(a) => generic_locator(a, node),
+            Doc::Mount(a, renders) => mount_locator(a, renders, node),
+            Doc::Remote(_, render) => render(node),
         }
     }
 }
@@ -278,7 +285,12 @@ struct Dyn(Box<dyn AstAdapter>);
 impl Doc {
     /// The code level rides the boxed door (no typed variant).
     fn boxed_code(m: quarb_code::CodeModel) -> Doc {
-        Doc::Remote(Dyn(Box::new(quarb_mount::Shared(std::rc::Rc::new(m)))))
+        let m = std::rc::Rc::new(m);
+        let r = m.clone();
+        Doc::Remote(
+            Dyn(Box::new(quarb_mount::Shared(m))),
+            Box::new(move |n| r.locator(n)),
+        )
     }
 }
 
@@ -288,14 +300,18 @@ impl AstAdapter for Dyn {
 
 /// Open one source as a boxed adapter — the building block for a
 /// multi-source [`mount`], through quarb-open like [`open`].
-fn open_boxed(path: &str, graft: bool, no_graft: bool) -> Result<Box<dyn AstAdapter>, String> {
+fn open_boxed(
+    path: &str,
+    graft: bool,
+    no_graft: bool,
+) -> Result<(Box<dyn AstAdapter>, Render), String> {
     let opts = quarb_open::OpenOpts {
         graft,
         no_graft,
         ..Default::default()
     };
     quarb_open::open_target(path, &opts)
-        .map(|m| m.adapter)
+        .map(|m| (m.adapter, m.render))
         .map_err(|e| format!("{e:#}"))
 }
 
@@ -322,6 +338,7 @@ fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyRe
         return open(&paths[0], graft, no_graft, false);
     }
     let mut mounts: Vec<quarb_mount::Mount> = Vec::new();
+    let mut renders: Vec<Render> = Vec::new();
     for path in &paths {
         let stem = Path::new(path.strip_prefix("git:").unwrap_or(path))
             .file_stem()
@@ -339,7 +356,8 @@ fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyRe
                 earlier.target.as_deref().unwrap_or(&earlier.name)
             )));
         }
-        let adapter = open_boxed(path, graft, no_graft).map_err(PyValueError::new_err)?;
+        let (adapter, render) = open_boxed(path, graft, no_graft).map_err(PyValueError::new_err)?;
+        renders.push(render);
         mounts.push(quarb_mount::Mount {
             name: stem,
             target: Some(path.clone()),
@@ -350,6 +368,7 @@ fn mount(paths: Vec<String>, graft: bool, no_graft: bool, descend: bool) -> PyRe
         doc: Doc::Mount(
             quarb_mount::MountAdapter::try_new(mounts)
                 .map_err(|e| PyValueError::new_err(format!("mount: {e}")))?,
+            renders,
         ),
         fmt: "mount".into(),
         session: notebook_session(),
@@ -564,21 +583,32 @@ fn session_model(cells: &[String]) -> PyResult<Option<quarb_model::Model>> {
 /// sources can tell of a declaration (a `ref` whose container is not
 /// there) is refused here, where the cell is taken.
 fn modeled(doc: Doc, model: quarb_model::Model) -> PyResult<Doc> {
-    fn over<A: AstAdapter + 'static>(base: A, model: quarb_model::Model) -> PyResult<Doc> {
-        let enriched = quarb_model::ModelAdapter::new(base, model);
+    // (a node the model derives renders as the model names it, and
+    // every other as its source does: `ModelAdapter::locator` over
+    // the document's own renderer)
+    fn over<A: AstAdapter + 'static>(
+        base: A,
+        render: impl Fn(&A, NodeId) -> String + 'static,
+        model: quarb_model::Model,
+    ) -> PyResult<Doc> {
+        let enriched = std::rc::Rc::new(quarb_model::ModelAdapter::new(base, model));
         enriched
             .check()
             .map_err(|e| model_told("reading the model", e))?;
-        Ok(Doc::Remote(Dyn(Box::new(enriched))))
+        let r = enriched.clone();
+        Ok(Doc::Remote(
+            Dyn(Box::new(quarb_mount::Shared(enriched))),
+            Box::new(move |n| r.locator(n, |bn| render(r.base(), bn))),
+        ))
     }
     match doc {
-        Doc::Json(a) => over(a, model),
-        Doc::Csv(a) => over(a, model),
-        Doc::Xml(a) => over(a, model),
-        Doc::Html(a) => over(a, model),
-        Doc::Text(a) => over(a, model),
-        Doc::Mount(a) => over(a, model),
-        Doc::Remote(a) => over(a, model),
+        Doc::Json(a) => over(a, |a, n| a.pointer(n), model),
+        Doc::Csv(a) => over(a, |a, n| a.locator(n), model),
+        Doc::Xml(a) => over(a, |a, n| a.locator(n), model),
+        Doc::Html(a) => over(a, |a, n| a.locator(n), model),
+        Doc::Text(a) => over(a, |a, n| a.locator(n), model),
+        Doc::Mount(a, renders) => over(a, move |a, n| mount_locator(a, &renders, n), model),
+        Doc::Remote(a, render) => over(a, move |_, n| render(n), model),
     }
 }
 
@@ -698,7 +728,7 @@ fn session_sources(
             let m = quarb_open::open_target(target, &opts)
                 .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
             Ok(Document {
-                doc: Doc::Remote(Dyn(m.adapter)),
+                doc: Doc::Remote(Dyn(m.adapter), m.render),
                 fmt: m.family.to_string(),
                 session,
                 hosted: Default::default(),
@@ -706,6 +736,7 @@ fn session_sources(
         }
         many => {
             let mut mounts = Vec::new();
+            let mut renders: Vec<Render> = Vec::new();
             for (name, target) in many {
                 let name = name
                     .clone()
@@ -716,7 +747,9 @@ fn session_sources(
                              'NAME={target}'"
                         ))
                     })?;
-                let adapter = open_boxed(target, graft, no_graft).map_err(PyValueError::new_err)?;
+                let (adapter, render) =
+                    open_boxed(target, graft, no_graft).map_err(PyValueError::new_err)?;
+                renders.push(render);
                 mounts.push(quarb_mount::Mount {
                     name,
                     target: Some(target.clone()),
@@ -727,6 +760,7 @@ fn session_sources(
                 doc: Doc::Mount(
                     quarb_mount::MountAdapter::try_new(mounts)
                         .map_err(|e| PyValueError::new_err(format!("mount: {e}")))?,
+                    renders,
                 ),
                 fmt: "mount".into(),
                 session,
@@ -1199,12 +1233,16 @@ impl Document {
                 .map(|v| match v {
                     Value::Record(_) => value_to_py(py, v),
                     other => Err(PyTypeError::new_err(format!(
-                        "records() expects record results (a query ending in %(…)); got {other}"
+                        "records() expects records (a query that ends in `| %` or in %(…)); got {other}"
                     ))),
                 })
                 .collect(),
+            // (nothing is converted on the way: a node is a record
+            // where the query says so, and the refusal says how)
             QueryResult::Nodes(_) => Err(PyTypeError::new_err(
-                "records() expects record results; the query returned nodes",
+                "records() expects records, and the query answered nodes: `| %` after it makes \
+                 each node the record of its properties, %(…) a record of the fields named \
+                 (values() answers the nodes' locators)",
             )),
         }
     }
@@ -1364,7 +1402,7 @@ fn open(path: &str, graft: bool, no_graft: bool, descend: bool) -> PyResult<Docu
     let m = quarb_open::open_target(path, &opts)
         .map_err(|e| PyValueError::new_err(format!("{e:#}")))?;
     Ok(Document {
-        doc: Doc::Remote(Dyn(m.adapter)),
+        doc: Doc::Remote(Dyn(m.adapter), m.render),
         fmt: m.family.to_string(),
         session: notebook_session(),
         hosted: Default::default(),

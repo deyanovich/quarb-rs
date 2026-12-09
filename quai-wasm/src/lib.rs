@@ -930,6 +930,13 @@ impl QuaiSession {
             None => executor,
         };
         self.sources = sources;
+        // (asked of the reading that stands, before it is replaced:
+        // the values filed with origins answer none afterwards, and
+        // the info that says the sources were read again says so)
+        let mut warnings = warnings;
+        if self.session.origins_at_stake() {
+            quarb_session::mounting::say_origins_lost(&mut warnings);
+        }
         self.session.set_executor(Box::new(executor));
         let label = format!("&{}", self.session.line_no());
         self.session.commit(line.trim(), Vec::new());
@@ -967,6 +974,15 @@ impl QuaiSession {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        // (the site of what the line is told: its first mount
+        // string, as the plan of a mount line names it)
+        let site = statements
+            .first()
+            .map(|(name, options)| match name.is_empty() {
+                true => format!("?{options}"),
+                false => format!("{name}=?{options}"),
+            })
+            .unwrap_or_default();
         // every statement resolved before anything is re-read
         let mut changes: Vec<(usize, String)> = Vec::new();
         for (name, options) in statements {
@@ -1023,6 +1039,8 @@ impl QuaiSession {
             Some(memory) => executor.with_session(memory),
             None => executor,
         };
+        // (asked of the reading that stands, before it is replaced)
+        let origins_at_stake = self.session.origins_at_stake();
         self.session.set_executor(Box::new(executor));
         let label = format!("&{}", self.session.line_no());
         self.session.commit(text, Vec::new());
@@ -1046,13 +1064,24 @@ impl QuaiSession {
             .iter()
             .map(|(at, options)| json!({"name": self.sources[*at].name, "options": options}))
             .collect();
+        // The info a line that reads a source again gives in every
+        // host (SOURCES_REMOUNTED): the sources beside the line's
+        // own were read again with it. This line said nothing here
+        // where quai said it (lang's finding of 2026-12-08).
+        let mut told: Vec<quarb::Diagnostic> =
+            quarb_session::mounting::read_again_info(&again, &site)
+                .into_iter()
+                .collect();
+        if origins_at_stake {
+            quarb_session::mounting::say_origins_lost(&mut told);
+        }
         Some(
             json!({
                 "label": label,
                 "lines": Vec::<String>::new(),
                 "html": null,
                 "note": note,
-                "diagnostics": Vec::<serde_json::Value>::new(),
+                "diagnostics": told.iter().map(diag_json).collect::<Vec<_>>(),
                 "error": null,
                 "refs": Vec::<String>::new(),
                 "mount": mounts,
@@ -1471,7 +1500,9 @@ impl QuaiSession {
         match result {
             Ok((cells, html)) => {
                 let refs = self.session.refs();
-                let lines = cells.iter().map(|c| c.display()).collect();
+                // (each result's line, with the lines of the
+                // provenance layer under it where the session asks)
+                let lines = self.session.printed_plain(&cells);
                 let files = file_records(&cells);
                 let note = if self.session.commit(query, cells) {
                     None
@@ -1843,6 +1874,34 @@ mod tests {
         );
     }
 
+    /// The provenance layer in the browser's session (spec: The
+    /// Provenance Layer): after `session(--prov)` each result's line
+    /// has under it a line for each of its fields with where it was
+    /// read, as the reference tool prints them, and `--prov=off`
+    /// ends it. A source given as text has no file, so its instant is
+    /// the moment of reading, the session's own.
+    #[test]
+    fn the_session_shows_the_layer_where_it_is_asked() {
+        let two = r#"[{"name": "org", "format": "json", "text": "{\"n\": 1}"},
+                      {"name": "duty", "format": "csv", "text": "who\nada\n"}]"#;
+        let mut s = QuaiSession::mount(two, 1_753_500_000_000.0).unwrap();
+        let said = |r: &str| -> serde_json::Value { serde_json::from_str(r).unwrap() };
+        let query = "/duty/row | %(w = ::who; n = 1)";
+        assert_eq!(said(&s.run(query))["lines"][0], "%(w = \"ada\"; n = 1)");
+        let r = said(&s.run("session(--prov)"));
+        assert!(r["error"].is_null(), "{r}");
+        let r = said(&s.run(query));
+        assert_eq!(
+            r["lines"][0],
+            "%(w = \"ada\"; n = 1)\n    w  /duty/row::who@2025-07-26T03:20:00Z\n    n",
+            "{r}"
+        );
+        assert!(r["html"].is_null(), "{r}");
+        let r = said(&s.run("session(--prov=off)"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(said(&s.run(query))["lines"][0], "%(w = \"ada\"; n = 1)");
+    }
+
     /// `unmount NAME …`: the named mounts leave, what is held of the
     /// others stays, and the last one away leaves a session with no
     /// source, from which a source with no name is an apex mount again.
@@ -2161,6 +2220,69 @@ mod tests {
             r["error"], "'&1#' is retired: the stored result of line 1 is '&1='",
             "{r}"
         );
+    }
+
+    /// A line that reads one source again under options reads the
+    /// sources beside it again too, and says so as quai does: the
+    /// info SOURCES_REMOUNTED under the line's mount string (lang's
+    /// finding of 2026-12-08: the line said nothing here). Where the
+    /// session's memory holds a value filed with origins the info
+    /// says that they answer none after it (the user's ruling of
+    /// 2026-12-08, AS159), once: the values of an earlier reading
+    /// have none left to lose.
+    #[test]
+    fn a_re_read_under_options_tells_what_was_read_again() {
+        let sources = r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,NA\n", "named": true},
+                          {"name": "ports", "format": "json", "text": "{\"n\": 2}", "named": true}]"#;
+        let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
+        let plain = "/ports read again: a line that changes the sources reads every source that \
+                     stands";
+        let r = read(s.run("mount grain=?null=NA"));
+        assert!(r["error"].is_null(), "{r}");
+        assert_eq!(
+            r["note"], "mounted: /grain, /ports (read again: /ports)",
+            "{r}"
+        );
+        assert_eq!(r["diagnostics"].as_array().unwrap().len(), 1, "{r}");
+        assert_eq!(r["diagnostics"][0]["code"], "SOURCES_REMOUNTED", "{r}");
+        assert_eq!(r["diagnostics"][0]["severity"], "info", "{r}");
+        assert_eq!(r["diagnostics"][0]["site"], "grain=?null=NA", "{r}");
+        assert_eq!(r["diagnostics"][0]["message"], plain, "{r}");
+        // A push asks for nothing (the user's ruling of 2026-12-08,
+        // AS178): a value filed by a line that tracked no origins
+        // has none, a later line that asks does not bring them
+        // back, and a line that reads the sources again has nothing
+        // to say of it.
+        let r = read(s.run("/grain/row[1]::port | ,plain"));
+        assert!(r["error"].is_null(), "{r}");
+        let r = read(s.run("= $,plain | :%origin:id"));
+        assert_eq!(lines(&r), ["null"], "{r}");
+        let r = read(s.run("mount grain=?null=NA"));
+        assert_eq!(r["diagnostics"][0]["message"], plain, "{r}");
+        // a value filed with its origins, by a line that asks for
+        // them with the key it reads: the next line that reads the
+        // sources again says what becomes of them
+        let r = read(s.run("/grain/row[1]::port | ,p | :%origin:id"));
+        assert!(r["error"].is_null(), "{r}");
+        let r = read(s.run("= $,p | :%origin:id"));
+        assert!(!lines(&r).is_empty() && lines(&r)[0] != "null", "{r}");
+        let r = read(s.run("mount grain=?"));
+        assert_eq!(
+            r["diagnostics"][0]["message"],
+            format!("{plain}, and the values in the session's memory answer no origins after it"),
+            "{r}"
+        );
+        let r = read(s.run("= $,p | :%origin:id"));
+        assert_eq!(lines(&r), ["null"], "{r}");
+        // read again once more: the line's own info alone
+        let r = read(s.run("mount grain=?null=NA"));
+        assert_eq!(r["diagnostics"][0]["message"], plain, "{r}");
+        // one source alone: nothing beside it is read again
+        let sources = r#"[{"name": "grain", "format": "csv", "text": "port,tons\nPiraeus,NA\n"}]"#;
+        let mut s = QuaiSession::mount(sources, 1_753_500_000_000.0).unwrap();
+        let r = read(s.run("mount ?null=NA"));
+        assert!(r["error"].is_null(), "{r}");
+        assert!(r["diagnostics"].as_array().unwrap().is_empty(), "{r}");
     }
 
     /// `mount NAME=?options` (ruling 2026-11-12): a line of the

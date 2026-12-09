@@ -755,13 +755,14 @@ impl OfdText {
         }
     }
 
+    /// The locator a node prints as: its path, as on every mount
+    /// (spec: Provenance of a Value, "No source prints a node
+    /// otherwise: what a source knows of a node beside its path … is
+    /// read by a key"). Until 0.78 a line printed as `p1:y700` and a
+    /// page as `page 1`, where their address is their path. A line's
+    /// page and place are read at `:::page`, `:::x` and `:::y`.
     pub fn locator(&self, node: NodeId) -> String {
-        match &self.nodes[node.0 as usize] {
-            Node::Root { .. } => "/".into(),
-            Node::Section { lemma, .. } => format!("section '{lemma}'"),
-            Node::Page { index, .. } => format!("page {index}"),
-            Node::Line { line, .. } => format!("p{}:y{}", line.page, line.baseline),
-        }
+        quarb::locator_path(self, node)
     }
 }
 
@@ -826,6 +827,18 @@ impl AstAdapter for OfdText {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
+    }
+
+    /// A document held in memory opens to the walk of the whole
+    /// arbor (spec: Reverse Resolution, "Adapters over documents and
+    /// other small sources do"), and its siblings are listed for a
+    /// node's path, which has the ordinal among the siblings of its
+    /// name wherever the name repeats (spec: Provenance of a Value).
+    /// Until 0.78 this reading did not say so: three pages answered
+    /// the one path `/page`, and a reverse arrow with no scope was
+    /// refused here where a `.docx` of the same text answered.
+    fn walks_for_references(&self) -> bool {
+        true
     }
 
     fn root(&self) -> NodeId {

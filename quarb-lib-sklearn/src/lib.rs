@@ -3,7 +3,7 @@
 //! over the stream after `@|` (spec: Command Libraries, "The stream
 //! as a table"), and every other estimator by reflection
 //! (`sklearn:cluster.KMeans.fit_predict(3; --random-state=0)`,
-//! `sklearn:decomposition.PCA.fit.explained_variance_ratio_(-n=2)`;
+//! `sklearn:decomposition.PCA.fit.explained_variance_ratio_(--n-components=2)`;
 //! spec: "Reflected commands"): the class on the path is constructed
 //! with the options its constructor declares, the method takes the
 //! stream as its matrix, an attribute of the fitted result is read. The same table rule as `scipy:`: a list of records

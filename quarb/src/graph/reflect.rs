@@ -867,6 +867,15 @@ impl QueryArbor {
                 let id = self.intern(Some("spread"), Vec::new(), Some(parent));
                 self.walk_operand(inner, id);
             }
+            // `-:Cabin` — the item the star leaves out (0.78), by the
+            // name it writes
+            Operand::MinusItem(name) => {
+                self.intern(
+                    Some("minus-item"),
+                    vec![("name".to_string(), Value::Str(name.clone()))],
+                    Some(parent),
+                );
+            }
             // the gathering is the callee's input reading, no node
             Operand::Gathered(inner) => self.walk_operand(inner, parent),
             // `&::n` in a value's brackets: the projection beneath
@@ -923,6 +932,43 @@ impl QueryArbor {
                     Some(parent),
                 );
                 self.walk_operand(base, id);
+            }
+            // `:Fare@{:Pclass}[-1]` — the windowed read: the field
+            // read it stands on, with the selector as written under
+            // `group`, as the windowed push reflects its own, and
+            // the span a `span` child of the kind the push's has (a
+            // single offset the kind `offset`, a range `range`)
+            Operand::WindowedRead { column, keys, span } => {
+                let mut props = vec![("name".to_string(), Value::Str(column.clone()))];
+                if !keys.is_empty() {
+                    props.push((
+                        "group".to_string(),
+                        Value::Str(crate::syntax::unparse::row_fold_selector(keys)),
+                    ));
+                }
+                let id = self.intern(Some("field"), props, Some(parent));
+                self.intern(Some("topic"), Vec::new(), Some(id));
+                if let Some(span) = span {
+                    use crate::syntax::ast::Span;
+                    let (kind, from, to) = match *span {
+                        Span::One(k) => ("offset", Some(k), Some(k)),
+                        Span::Range(a, b) => ("range", a, b),
+                    };
+                    let mut props = vec![
+                        (
+                            "form".to_string(),
+                            Value::Str(format!("[{}]", span.spelling())),
+                        ),
+                        ("kind".to_string(), Value::Str(kind.to_string())),
+                    ];
+                    if let Some(f) = from {
+                        props.push(("from".to_string(), Value::Int(f)));
+                    }
+                    if let Some(t) = to {
+                        props.push(("to".to_string(), Value::Int(t)));
+                    }
+                    self.intern(Some("span"), props, Some(id));
+                }
             }
             // `t[[x; y]]` — the lookup by label (draft 166): the base,
             // then each label
@@ -1580,6 +1626,20 @@ impl QueryArbor {
                     node.props.push((
                         "group".to_string(),
                         Value::Str(crate::syntax::unparse::fold_selector(regs)),
+                    ));
+                }
+            }
+            // `t |{:k} count` — the fold over the rows, as the fold
+            // by a regula: the command's own node, the selector as
+            // written under `group` (`:Sex; :Pclass`), the node's
+            // form the fold's own text
+            Command::RowFold { keys, command } => {
+                let first = self.nodes.len();
+                self.walk_command_inner(command, parent);
+                if let Some(node) = self.nodes.get_mut(first) {
+                    node.props.push((
+                        "group".to_string(),
+                        Value::Str(crate::syntax::unparse::row_fold_selector(keys)),
                     ));
                 }
             }
@@ -2732,7 +2792,7 @@ fn collect_usage(arbor: &QueryArbor) -> RegUsage {
 /// here (the root is none of them), and are not told.
 ///
 /// A step so named that REACHED a node is not told: the name is a
-/// right one there, a folder named `verse` under `corpus:shelf`, a
+/// right one there, a directory named `verse` under `corpus:shelf`, a
 /// `verse` key of a JSON file mounted beside a scripture (`verse`
 /// became an old name with `poetry`, and the note was told on both,
 /// `--fail-on-warning` failing a query that was right). The query's

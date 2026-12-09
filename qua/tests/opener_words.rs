@@ -68,3 +68,44 @@ fn every_word_the_openers_test_for_is_known_at_the_door() {
         "{e}"
     );
 }
+
+/// Every `WORD://` the openers test for is a server's address, and
+/// the offline switch knows it: a scheme added to the dispatch and
+/// not to the switch's table would be opened under `QUARB_OFFLINE=1`,
+/// which promises that nothing on the network is reached. (The TLS
+/// schemes of FalkorDB and ArangoDB were in neither, so the door read
+/// them as file names; adding them to the dispatch alone would have
+/// let them through the switch.)
+#[test]
+fn every_address_the_openers_test_for_is_held_by_the_offline_switch() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut open = Vec::new();
+    for file in ["quarb-open/src/lib.rs", "qua/src/lib.rs"] {
+        let source = std::fs::read_to_string(root.join(file)).unwrap();
+        let code = source.split("#[cfg(test)]").next().unwrap_or(&source);
+        for word in tested_words(code) {
+            let prefix = format!("{word}://");
+            if !code.contains(&format!("\"{prefix}\"")) {
+                continue;
+            }
+            if quarb_open::offline::reach(&format!("{prefix}db.example/x")).is_none() {
+                open.push(format!("{file}: {prefix}"));
+            }
+        }
+    }
+    assert!(
+        open.is_empty(),
+        "addresses the openers connect to that the offline switch lets through (add them to \
+         quarb_open::offline::OUTSIDE): {open:?}"
+    );
+    // the three TLS schemes of the graph stores, by name
+    for target in [
+        "neo4j+s://db.example/movies",
+        "falkors://db.example/g",
+        "arango+s://db.example/db",
+    ] {
+        assert!(quarb_open::offline::reach(target).is_some(), "{target}");
+        let read = qua::read_mount_string(&format!("g={target}")).unwrap();
+        assert_eq!(read.target, target);
+    }
+}

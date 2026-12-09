@@ -34,6 +34,28 @@ pub struct Run {
     /// Raise the debug diagnostics (`--diagnostics=debug`).
     pub debug: bool,
     pub reproducible: bool,
+    /// When the file of an apex mount was last modified
+    /// ([`crate::source_modified`]), where the run's one source is a
+    /// file and has no name: the source rung of the instant for its
+    /// nodes, as a named mount supplies it for its own. The host
+    /// that opened the source says it. Until 0.78 a file at the apex
+    /// answered the moment of reading where the same file under a
+    /// name answered its modification time.
+    pub apex_modified: Option<(i64, u32)>,
+    /// The bound of the origins a value keeps by name (`--origins`;
+    /// spec: Provenance of a Value, the third layer): a number,
+    /// `usize::MAX` for every origin, `None` for the default, eight.
+    /// Past it a value keeps the count of its data points for each
+    /// source.
+    pub origins: Option<usize>,
+    /// Whether the run tracks where its values were read (the user's
+    /// ruling of 2026-12-05, D18: tracking only when asked). A host
+    /// that will read provenance from the run's values says
+    /// `Some(true)` before the run starts. `None` leaves it to the
+    /// run's door and its query (`graph::track`): the traced door
+    /// tracks, and the plain door tracks where the query itself
+    /// needs origins.
+    pub track: Option<bool>,
     /// Mounted-document roots by external-reference identifier
     /// (fragment-stripped), consulted when a property references
     /// another document (`::href-->`).
@@ -88,6 +110,9 @@ impl Run {
             graph_bound: self.graph_bound,
             debug: self.debug,
             reproducible: self.reproducible,
+            apex_modified: self.apex_modified,
+            origins: self.origins,
+            track: self.track,
             collation: self.collation.clone(),
             bonds: self.bonds.clone(),
             topic: self.topic.clone(),
@@ -107,6 +132,21 @@ pub(crate) struct GraphRun {
     pub(crate) last_out: LastLinks,
     pub(crate) last_in: LastLinks,
     pub(crate) children: HashMap<NodeId, Rc<Vec<NodeId>>>,
+    /// What the run has learnt of the names that repeat among a
+    /// parent's children, by adapter (its address, as the scope
+    /// memos are keyed): the paths of a file's rows list the file
+    /// once.
+    pub(crate) ordinals: HashMap<usize, Rc<SiblingOrdinals>>,
+}
+
+/// The run's sibling ordinals for the adapter at `at`; none outside
+/// a run.
+pub(crate) fn run_ordinals(at: usize) -> Option<Rc<SiblingOrdinals>> {
+    RUNS.with(|r| {
+        r.borrow_mut()
+            .last_mut()
+            .map(|g| g.ordinals.entry(at).or_default().clone())
+    })
 }
 
 thread_local! {
@@ -139,6 +179,11 @@ pub(crate) fn enter(run: Option<Run>) -> GraphGuard {
     GraphGuard {
         _pipeline: pipeline,
     }
+}
+
+/// Whether a run is in progress on this thread.
+pub(crate) fn in_a_run() -> bool {
+    RUNS.with(|r| !r.borrow().is_empty())
 }
 
 /// The run in progress, or the ambient.

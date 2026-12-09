@@ -428,7 +428,9 @@ impl GclAdapter {
             match &n.kind {
                 Kind::Root => {}
                 Kind::Entry(i) => parts.push(format!("entry[{}]", i + 1)),
-                Kind::Field(_) => parts.push(n.name.clone().unwrap_or_default()),
+                Kind::Field(_) => {
+                    parts.push(quarb::step_name(n.name.as_deref().unwrap_or_default()))
+                }
             }
             cur = n.parent;
         }
@@ -556,6 +558,21 @@ impl AstAdapter for GclAdapter {
 
     fn children(&self, node: NodeId) -> Vec<NodeId> {
         self.kids_of(node)
+    }
+
+    /// An entry's path has the ordinal its print has (spec: Provenance
+    /// of a Value, the path "with its ordinal among the siblings of
+    /// that name wherever the name repeats"). Every entry is named
+    /// `entry`, and the engine lists a node's siblings for a walked
+    /// document only: until 0.78 the provenance line and a reference
+    /// of the third entry said `/entry`, where it prints `/entry[3]`.
+    /// The place is the entry's among those this reading fetched,
+    /// which another reading may give to another entry.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        quarb::Provenance {
+            path: Some(self.locator(node)),
+            ..Default::default()
+        }
     }
 
     fn name(&self, node: NodeId) -> Option<String> {
@@ -877,5 +894,31 @@ mod tests {
             got,
             vec!["%(failed = \"payment failed\"; upstream = \"handling /pay for o-77\")"]
         );
+    }
+
+    /// An entry's path has the ordinal its print has, and the path of
+    /// every node below starts with it (spec: Provenance of a Value,
+    /// the path "with its ordinal among the siblings of that name
+    /// wherever the name repeats"). Typed again, the print finds its
+    /// node and no other. Until 0.78 the adapter said no path, and
+    /// the line of the second entry said `/entry`.
+    #[test]
+    fn a_node_says_the_path_it_prints() {
+        let a = GclAdapter::from_json("demo", &fixture(), true);
+        let printed: Vec<String> = a.children(a.root()).iter().map(|n| a.locator(*n)).collect();
+        assert_eq!(printed, vec!["/entry[1]", "/entry[2]", "/entry[3]"]);
+        let mut below = a.children(a.root());
+        let mut seen = 0;
+        while let Some(n) = below.pop() {
+            let path = a.locator(n);
+            assert_eq!(a.provenance(n).path.as_deref(), Some(path.as_str()));
+            match quarb::run(&path, &a).unwrap() {
+                quarb::QueryResult::Nodes(found) => assert_eq!(found, vec![n], "{path}"),
+                quarb::QueryResult::Values(_) => panic!("{path}: values"),
+            }
+            seen += 1;
+            below.extend(a.children(n));
+        }
+        assert!(seen > 6, "{seen} nodes");
     }
 }

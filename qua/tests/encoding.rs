@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-encoding-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    std::fs::create_dir_all(dir.join("directory")).unwrap();
     let w = |p: &str, bytes: &[u8]| std::fs::write(dir.join(p), bytes).unwrap();
     // windows-1251, declared in the prologue.
     let xml = concat!(
@@ -28,13 +28,13 @@ fn fixture(tag: &str) -> PathBuf {
     w("bom.json", &bom);
     // UTF-8 with one malformed byte.
     w("bad.json", b"{\"title\": \"\xd0\x98\xd0\xbb\xff\xd0\xb0\"}");
-    // A folder of the same, for grafting.
-    w("folder/iliada.xml", &cp1251(xml));
-    w("folder/page.html", &koi8r(html));
-    w("folder/k.txt", &koi8r("Ахилл"));
-    // One archive of the folder.
+    // A directory of the same, for grafting.
+    w("directory/iliada.xml", &cp1251(xml));
+    w("directory/page.html", &koi8r(html));
+    w("directory/k.txt", &koi8r("Ахилл"));
+    // One archive of the directory.
     let tar = std::process::Command::new("tar")
-        .args(["czf", "ar.tar.gz", "-C", "folder", "."])
+        .args(["czf", "ar.tar.gz", "-C", "directory", "."])
         .current_dir(&dir)
         .status()
         .unwrap();
@@ -157,7 +157,7 @@ fn nothing_said_means_strict_utf8() {
 }
 
 #[test]
-fn mounts_folders_and_archives_carry_the_rule() {
+fn mounts_directories_and_archives_carry_the_rule() {
     let dir = fixture("layers");
     // each mount its own record
     assert_eq!(
@@ -168,18 +168,21 @@ fn mounts_folders_and_archives_carry_the_rule() {
         text(&dir, &["/b:::encoding", "a=iliada.xml", "b=page.html"]),
         "KOI8-R"
     );
-    // a grafted folder: the leaf answers for the document it grafted
+    // a grafted directory: the leaf answers for the document it grafted
     assert_eq!(
-        text(&dir, &["/iliada.xml:::encoding", "--graft", "folder"]),
+        text(&dir, &["/iliada.xml:::encoding", "--graft", "directory"]),
         "windows-1251"
     );
     assert_eq!(
-        text(&dir, &["/page.html//title | ::", "--graft", "folder"]),
+        text(&dir, &["/page.html//title | ::", "--graft", "directory"]),
         "Илиада"
     );
-    // a plain leaf reads under the folder's option
+    // a plain leaf reads under the directory's option
     assert_eq!(
-        text(&dir, &["/k.txt | ::", "--graft", "folder?encoding=koi8-r"]),
+        text(
+            &dir,
+            &["/k.txt | ::", "--graft", "directory?encoding=koi8-r"]
+        ),
         "Ахилл"
     );
     // archive members decode under the archive's rule
@@ -270,4 +273,97 @@ fn the_output_boundary() {
     let (_, err, ok) = qua(&dir, &["//песнь | :: @| encoding(nonesuch)", "iliada.xml"]);
     assert!(!ok);
     assert!(err.contains("unknown label"), "{err}");
+}
+
+/// A repository and a mailbox take the option as a file does. Both
+/// crates take a decoding, and their arms passed the one in force,
+/// but nothing took the option off the target: `git:repo?encoding=…`
+/// went to git as the directory's name and was refused (found by
+/// lang's review of the READMEs, 2026-12-05).
+#[test]
+fn a_repository_and_a_mailbox_take_the_option() {
+    let dir = fixture("git-mail");
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .env("GIT_AUTHOR_NAME", "Ada")
+            .env("GIT_AUTHOR_EMAIL", "ada@example.org")
+            .env("GIT_COMMITTER_NAME", "Ada")
+            .env("GIT_COMMITTER_EMAIL", "ada@example.org")
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("ru.txt"), cp1251("Гнев\n")).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "a cp1251 file"]);
+    assert_eq!(
+        text(&dir, &["/HEAD/ru.txt::", "git:repo?encoding=windows-1251"]),
+        "Гнев"
+    );
+    // with nothing said the bytes are no text
+    assert_eq!(text(&dir, &["/HEAD/ru.txt:: | type", "git:repo"]), "null");
+    // the option alone: another is refused by its name
+    let (_, err, ok) = qua(&dir, &["/HEAD::subject", "git:repo?graft"]);
+    assert!(!ok);
+    assert_eq!(
+        err,
+        "Error: unknown option \"graft\" on git:repo: it takes encoding= alone"
+    );
+
+    // a mailbox whose headers and body are Latin-1, with no charset said
+    std::fs::write(
+        dir.join("box.mbox"),
+        b"From ada@example.org Mon Jan  5 09:00:00 2026\nFrom: ada@example.org\n\
+          Subject: caf\xe9 at noon\nDate: Mon, 05 Jan 2026 09:00:00 +0000\n\nUn caf\xe9.\n",
+    )
+    .unwrap();
+    assert_eq!(
+        text(
+            &dir,
+            &[
+                "/1 | %(::subject; body = ::)",
+                "mail:box.mbox?encoding=latin1"
+            ]
+        ),
+        "%(subject = \"café at noon\"; body = \"Un café.\")"
+    );
+    let (_, err, ok) = qua(&dir, &["/1::subject", "mail:box.mbox?encoding=nosuch"]);
+    assert!(!ok);
+    assert_eq!(err, "Error: unknown encoding label \"nosuch\"");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The root of a CSV file answers the encoding its read took, as the
+/// root of any other file does. A CSV is streamed at any size, the
+/// stream made no record of its read, and the root answered null.
+#[test]
+fn a_csv_file_says_the_encoding_its_read_took() {
+    let dir = fixture("csv");
+    std::fs::write(dir.join("ships.csv"), "leader,ships\nNestor,90\n").unwrap();
+    std::fs::write(dir.join("allies.tsv"), "ally\tships\nSarpedon\t50\n").unwrap();
+    std::fs::write(dir.join("ships.json"), r#"{"leader": "Nestor"}"#).unwrap();
+    for target in ["ships.csv", "allies.tsv", "ships.json"] {
+        assert_eq!(
+            text(&dir, &["^ | %(:::encoding; :::replaced)", target]),
+            "%(encoding = \"UTF-8\"; replaced = 0)",
+            "{target}"
+        );
+    }
+    assert_eq!(
+        text(&dir, &["^:::encoding", "ships.csv?encoding=latin1"]),
+        "windows-1252"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

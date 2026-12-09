@@ -1,160 +1,120 @@
 # quarb
 
-Python bindings for the [Quarb][quarb] query engine — `import
-quarb`, plus `qua`, its command-line face. Quarb reads
-structured text as an *arbor* — a tree-spanned graph — and runs
-one query language over all of it, generalizing what XPath does
-for XML and jq does for JSON to JSON, YAML, TOML, CSV/TSV, XML,
-HTML, and Markdown alike. Try it live in the
-[playground][playground].
+The Python package of [Quarb](https://quarb.org), one path language
+over everything tree-shaped. `import quarb` loads a source once and
+asks it any number of queries, and the answers come back as Python
+values.
 
-[quarb]: https://quarb.org/
-[playground]: https://demo.quarb.org/
-
-## Install
-
-```bash
+```sh
 pip install quarb
 ```
 
-This installs the `quarb` Python module and the `qua` command
-(the language is Quarb; `qua` is its CLI).
-
-Wheels are published for Linux (x86_64, aarch64), macOS (arm64,
-x86_64), and Windows (x86_64). The extension is built against
-PyO3's stable ABI (`abi3-py38`); a single wheel covers CPython
-3.8 and later.
-
-## The `qua` command
-
-The entry point covers what the bindings cover — one query over
-a text document:
-
-```bash
-qua '/books/*[/price:: > 20]/title::' store.json
-echo '{"users":[{"name":"ada"}]}' | qua -f json '/users/*/name::'
+```python
+>>> import quarb
+>>> shelf = quarb.loads("""{"books": [
+...   {"title": "Don Quixote", "year": 1605, "pages": 863},
+...   {"title": "Candide", "year": 1759, "pages": 129},
+...   {"title": "Anna Karenina", "year": 1877, "pages": 864}
+... ]}""", "json")
+>>> shelf.values('/books/*[::year > 1700]::title')
+['Candide', 'Anna Karenina']
+>>> shelf.value('/books/*::pages @| sum')
+1856
+>>> shelf.records('/books/*[::year < 1700] | %(::title; ::year)')
+[{'title': 'Don Quixote', 'year': 1605}]
+>>> shelf.nodes('/books/*[::pages > 800]')
+['/books/1', '/books/3']
 ```
 
-Beyond text, `quarb.open(path)` dispatches on kind over the full
-local fleet — SQLite, kaiv (typed units), the filesystem
-(`descend=True` grafts parseable leaves), git (`git:PATH`),
-archives, XLSX, and source code — and `quarb.mount([a, b, ...])`
-mounts several sources under one root so a single query joins
-across them (a YAML file `<=>` a SQLite database). The networked
-adapters — Postgres, MySQL, BigQuery, Neo4j, object stores,
-mail — and DuckDB live in the Rust binary: `cargo install qua`.
+A query is a path, and a pipe after it works on what the path
+found. The same query text runs at the command line and in the
+browser.
 
-## Quick start
+## Sources
+
+`quarb.loads(text, "json")` reads a text in the notation it names,
+and `quarb.load(path)` a file of JSON, YAML, TOML, CSV, XML, HTML
+or Markdown. `quarb.open(target)` opens any source this package
+reads: those files, a SQLite database, a spreadsheet, an archive, a
+directory, a repository (`git:PATH`) and source code.
+`quarb.mount(["shelf.json", "library.db"])` puts several sources
+under one root, each under its name, so one query relates them.
+The stores that are reached over a network belong to the command
+line of the package `quarb-full`.
+
+## Answers
+
+`values` answers whatever a query yields, each result as a Python
+value: a number as an `int` or a `float`, a text as a `str`, null
+as `None`, a record as a `dict`, a list as a `list`, and a node as
+its locator, a `str`.
+
+The other three readers answer the same and check a promise.
+`records` is for a query that yields records and raises
+`TypeError` where a result is a node or a scalar. `nodes` is for a
+query that ends on nodes and raises `TypeError` where it projected
+values. `value` is for a query that yields one value: it answers
+that value, `None` where there is none, and raises `ValueError`
+where there are more. Nothing is converted on the way: a node
+becomes a record where the query says so, with `| %`.
 
 ```python
-import quarb
-
-doc = quarb.loads("""{
-  "books": [
-    {"title": "The Odyssey", "price": 25},
-    {"title": "The Iliad",  "price": 18}
-  ]
-}""", "json")
-
-doc.values('/books/*[/price:: > 20]/title::')
-# ['The Odyssey']
-
-doc.value('/books/*/price:: @| mean')
-# 21.5
-
-doc.records('/books/* | %(t = /title::; p = /price::)')
-# [{'t': 'The Odyssey', 'p': 25}, {'t': 'The Iliad', 'p': 18}]
-
-doc.plan('/books/*')                 # the static plan, as kaiv
-doc.values('/books/*/title::', budget='nodes=1')
-# ValueError: refused: the plan estimates 2 nodes; the budget allows 1
+>>> shelf.values('/books/*[::year < 1700]')
+['/books/1']
+>>> shelf.records('/books/*[::year < 1700] | %')
+[{'title': 'Don Quixote', 'year': 1605, 'pages': 863}]
 ```
 
-`loads(text, format)` / `load(path)` parse once into a
-`Document`, queried many times. Results come back **typed**:
-ints, floats, strings, `None` for null, tz-aware `datetime` for
-instants, `timedelta` for durations, `Quantity` for unit-carrying
-values, dicts for records. Formats: `json`, `yaml`, `toml`,
-`csv`, `tsv`, `xml`, `html`, `markdown`.
+An instant is a `datetime` with its zone, a duration a
+`timedelta`, and a quantity keeps its unit:
 
-The lower-level `quarb.run(query, text, format)` and
-`quarb.run_file(query, path)` return the result *lines as
-strings* — exactly what the `qua` CLI prints. All errors raise
-`ValueError` with the engine's message.
+```python
+>>> shelf.value('= 1900-01-01 + 12d')
+datetime.datetime(1900, 1, 13, 0, 0, tzinfo=datetime.timezone.utc)
+>>> shelf.value('= 5km + 300m')
+Quantity(magnitude=5300, unit="m", written="5.3 km")
+```
 
-For the query language itself — steps, criteria, readings,
-patterns, joins — see the [user guide and spec][quarb].
+A query the engine refuses raises `ValueError` with the engine's
+own sentence. What a run warned of is data:
 
-## License
+```python
+>>> shelf.values('/books/*::isbn')
+[None, None, None]
+>>> shelf.diagnostics()
+[('warning', 'UNKNOWN_PROPERTY', '::isbn', "none of the 3 nodes read has the property 'isbn'; their properties: title, year, pages")]
+```
 
-Licensed under either of Apache License, Version 2.0 or the MIT
-license at your option. Both texts are bundled in the package.
+`quarb.run(query, text, notation)` answers the lines the command
+line prints, `quarb.translate(source, "jq")` turns a jq filter, an
+XPath expression or a SQL statement into a query, and
+`quarb.man("count")` is a command's page.
+
+## The command
+
+The package installs a small `qua` that runs one query over one
+source of those above. The whole command line, with every option
+and every adapter, is the package `quarb-full`. Both install a
+command of that name and the one installed last wins, so install
+`quarb-full` second where both are wanted.
 
 ## Jupyter
 
-```
-%load_ext quarb.ipython
-%quarb_mount fleet.json
-%quarb /hosts/*[::power<_kW> > 200_W]::name
-```
-
-The line of `%quarb` reaches the engine as written: IPython's own
-`$name` and `{expr}` are not filled into it, so a query keeps its
-`$_`, its `$$0` and its `{2}`. A query that ran is kept under the
-number of its cell: `&7` is the query of `In [7]`, `&_` the last
-query that ran, `&-2` the one before it.
-
-The notebook's Python is in reach of a query, from the load of the
-extension:
-
-```
-least = 100
-def shout(s, mark="!"):
-    return s.upper() + mark
-
-%quarb /hosts/*[::disk > $,least]::name | py:shout
-```
-
-A variable is read as `$,name` wherever the session holds no value
-pushed under that name (a pushed name wins): a number, a text, a
-list, a `dict` as a record, a `datetime` as an instant, a
-`timedelta` as a duration, a `DataFrame` as a table. The answer of
-an earlier `%quarb` cell is `$,_5` (IPython's name for `Out[5]`;
-`$,_` is the last one). A function is a command under `py:`: the
-thread's value is its first parameter, operands are the parameters
-after it, options the keywords (`| py:shout(--mark="?")`), and
-`@| py:total` calls it once over the whole stream. A function, a
-class and a module are no values: `$,shout` is refused toward
-`| py:shout`.
-
-`%%quarb [NAME]` runs a cell-sized query against a named mount.
-A result closing in `@| pretty` renders as an HTML table (a table
-value as its grid on its own; a record stream without it prints
-its records); every result iterates as typed values (quantities
-keep magnitude + unit) and converts with `.df` /
-`.df_magnitudes()`. A query closing in a drawing renders rich
-too: `@| tree` as a folding outline (every node with children
-opens and closes, with *expand all* / *collapse all* on top),
-`@| histogram` as a bar grid — the text the terminal prints
-stays the plain form (`Document.values_html` answers both,
-`quarb.closes_with_drawing` says when a query has a drawing).
-
-For a notebook where *every* cell is a query, install the
-dedicated kernel and pick **Quarb** in the launcher:
-
-```
+```sh
+pip install "quarb[jupyter]"
 python -m quarb.kernel install
-python -m quarb.kernel demo      # writes quarb-demo.ipynb to try
 ```
 
-Cells are queries; `%mount`, `%connect`, `%use`, `%docs`,
-`%translate`, and `%python` (an escape hatch — the rest of the
-cell is Python, with the live `session` and the last result `_`
-in scope) are the directives. Tab-completion offers the mounted
-arbor's real child names, and the bundled JupyterLab extension
-highlights Quarb syntax in cells automatically.
-`%connect NAME PATH...` (magic:
-`%quarb_connect`) attaches to a `qua --resident` daemon — for
-arbors too large to rebuild per notebook, queried from a
-standing session. `pip install quarb[jupyter]` pulls IPython,
-pandas, and the kernel runtime.
+In the kernel every cell is a query over what the session has
+mounted, and a cell that holds `mount org.json` mounts. In an
+IPython notebook `%load_ext quarb.ipython` brings the same in as
+magics: `%quarb` takes its line as a query, and `%%quarb` the
+whole cell. JupyterLab's highlighting of Quarb is in the wheel.
+
+More in [The Quarb Jupyter Guide](https://quarb.org/guides/jupyter.html)
+and on the [install page](https://quarb.org/install.html).
+
+## License
+
+Dual-licensed under either of MIT or Apache-2.0, at your option.
+Both texts are in the package.

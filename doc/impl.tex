@@ -1038,7 +1038,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   both first-class inputs for later queries (the reference syntax
   is the existing file/mount mechanism). A name ending in
   \texttt{.tar.gz}, \texttt{.tgz}, \texttt{.tar} or
-  \texttt{.zip}, or in a slash for a folder, writes the result's
+  \texttt{.zip}, or in a slash for a directory, writes the result's
   files: one for each record with the fields \texttt{path} and
   \texttt{content}, which \texttt{| file(PATH)} makes. The
   records are checked and packed by
@@ -1049,7 +1049,7 @@ concerns\,---\,the core engine, one crate per adapter, and the CLI:
   A content is a text or a bytes value
   (\texttt{Value::Bytes}, an \texttt{Arc} of octets, two words
   in the nine a value takes): the kind a blob cell of SQLite, a
-  file of a folder and a member of an archive answer where they
+  file of a directory and a member of an archive answer where they
   are no text. It prints as \texttt{[bin 16\_B]}, is base64 in
   JSON and kaiv, a \texttt{BLOB} in a saved table and
   \texttt{bytes} in Python; \texttt{bc}, \texttt{sha256}, the
@@ -1818,6 +1818,64 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{qua/tests/windowed\_push.rs}, whose net holds each
     kernel to the same push under a condition every neighbour
     meets \\
+\texttt{t |\{:Sex\} count}, \texttt{:Fare@\{:Sex\}[-1]},
+\texttt{:Fare | rank(:Fare@\{:Sex\})}, \texttt{t:\#(:*; -:Age)}
+  & \live the table work of 0.78 (rulings 2026-12-07, AS142 to
+    AS150). The fold over the rows is \texttt{Command::RowFold},
+    the selector's columns and the plain-pipe command. The lexer
+    reads the brace glued to a plain pipe as the selector, and the
+    parser refuses a regula, an expression, a bracket or a pipe
+    after it, each with the form that is meant.
+    \texttt{row\_fold\_command} partitions the table's rows in the
+    order their keys are first met, runs the command over each
+    partition as over a table without the key's columns
+    (\texttt{Table::take\_part}) and binds the answers under the
+    key (\texttt{FoldAnswer}: a record a row, a table its rows,
+    one value a column named by
+    \texttt{row\_fold\_value\_name}). The windowed read is
+    \texttt{Operand::WindowedRead}, the column, the selector's
+    columns and the span. The lexer reads the \texttt{@} glued to
+    a column read as the push's sigil, so the selector and the span
+    lex as the windowed push's do. It is evaluated only where a row
+    is in reach: the three readers of a table's rows, a projector's
+    expression item, a bracket's condition and \texttt{map}'s
+    body, set the row with \texttt{at\_window\_row} over one
+    \texttt{RowWindow}, which partitions the table once for each
+    selector (\texttt{RowPartition}) and answers the cells at the
+    span. Anywhere else \texttt{window\_row} is empty, and the
+    read is refused with its three places
+    (\texttt{WINDOWED\_READ\_PLACES}). Whether a row or a window
+    is in reach is one cell of the thread, \texttt{run::IN\_REACH},
+    written wherever either stack is pushed or popped and set aside
+    by \texttt{RunGuard}: every relative read asks it
+    (\texttt{out\_of\_row\_reach}), and asked of the run's state
+    it cost a scan that reads no table's row 22 instructions a
+    read. \texttt{rank} is one
+    function, \texttt{stdlib::functions::ranks} (the values, the
+    list they are ranked among, the direction, and the scale
+    \texttt{sort} orders by), behind three doors: a list topic, a
+    topic with a list as the operand (\texttt{rank\_values}), and
+    the row-aligned command after \texttt{@|}. The minus item is
+    \texttt{Operand::MinusItem}: its two characters reach the
+    parser as the reverse arrow's alias, so it is read where an
+    item starts and refused where no \texttt{:*} stands, and the
+    star of a table's shape and of a record's projector leaves the
+    name out. A cell that is a structure is refused wherever a
+    table is built (\texttt{Table::typed}, by
+    \texttt{unflat\_cell\_refusal}), a list under a column
+    declared as a tuple excepted, in the literal as under a shape.
+    A table with no rows keeps its header under the two grid
+    writers: \texttt{tabulate\_table} and
+    \texttt{tabulate\_table\_pretty} name the table's own columns
+    (\texttt{table\_keys}) where the command names none, the stream
+    form reads them off the one table before its rows are opened,
+    and a closing command that a tool draws hands them over beside
+    the rows (\texttt{ambient::note\_closing\_columns}, read into
+    \texttt{ClosingTable::columns} by
+    \texttt{Query::closing\_as\_read}, with the digits of
+    \texttt{pretty}).
+    Tests: \texttt{qua/tests/row\_fold.rs},
+    \texttt{qua/tests/empty\_table.rs} \\
 \texttt{"\$\{::name\} (\$\{::age\})"},
 \texttt{macro \&m(\$p, @rest): body;}
   & \live string interpolation (double-quoted \texttt{\$\{expr\}}
@@ -1942,12 +2000,200 @@ root-anchored sequence of steps, each an axis followed by a name:
     pointer to \texttt{:\%provenance:source}, and on a node the same
     keys are the core rung (\texttt{/x:source},
     \texttt{/x:\%provenance}). \texttt{resolved\_provenance} fills the
-    name-path within the source and completes the instant ladder
+    path and completes the instant ladder
     node $\to$ source (mount target mtime) $\to$ access
     (invocation instant); \texttt{--reproducible} holds the two
     lower rungs back. \texttt{qua --kaiv} exports per field and
     per plural on the semicolon with \texttt{;+N} elision
-    (\texttt{--kaiv-origins}) \\
+    (\texttt{--kaiv-origins}).
+    Since 0.78 (rulings of 2026-12-05) the source and the path are
+    the run's own: \texttt{Provenance::source} is the mount's NAME,
+    which \texttt{quarb-mount} answers for every node beneath it
+    whatever an adapter says (none at the apex; a node a model
+    elevates keeps its derivation, \texttt{derivation\_source}), and
+    the path is the locator path (\texttt{locator\_path} in
+    \texttt{graph/identity.rs}): a step a node, the name written as
+    a query writes it (\texttt{written\_name}), \texttt{[k]} where
+    a name repeats among siblings, the file one step among the
+    others and \texttt{!} where the path enters a grafted document
+    (\texttt{quarb-compose}). The siblings are listed only where the
+    adapter opens its arbor to a walk
+    (\texttt{walks\_for\_references}), once a parent
+    (\texttt{SiblingOrdinals}: the run holds them for a bare adapter,
+    the mount and the graft layer hold their own, cleared at
+    \texttt{refresh}). What a datum's own record declares of its
+    source (a kaiv line, a stored page's address) is
+    \texttt{Provenance::claim}, which the kaiv export declares and
+    no key reads yet. A node has one entry
+    (\texttt{ProvenanceList::own}), and the line is
+    \texttt{?LOCATOR@instant\#dpid} (\texttt{Provenance::canonical}).
+    A file at the apex takes its modification time from the run
+    (\texttt{Run::apex\_modified}, which the host says).
+    An origin records the property a read was of
+    (\texttt{Origin::field}, a symbol; \texttt{Field::ALL} for a row
+    read whole, which is one value with one origin), and a value's
+    entries are one a datum, the node and the property, written
+    \texttt{LOCATOR::name}. A value's provenance is a tree, a part a
+    field or an item: \texttt{operand\_tree} answers a value with
+    its tree, a read of a value the thread holds answers that
+    value's own part (\texttt{held\_prov}), and a constructor hands
+    its tree over through \texttt{RunState::built}. A type, a unit
+    or an offset on a read keeps the tree of what it read
+    (\texttt{built\_through}). The tail of a parenthesized
+    pipeline has a frame of its own in a run that tracks, and
+    answers the origins of its final threads, with the tree of the
+    thread where there is one. A reduction that hands back one of
+    its inputs keeps that input's part and no other's: \texttt{max}
+    and \texttt{min}, and \texttt{first} and \texttt{last} with no
+    operand, over what \texttt{--of=} read on each input or over a
+    list with a part an item (the plain reducer's last lines in
+    \texttt{commands.rs}). \texttt{values} of a record is the list
+    of its fields' parts, \texttt{++} of two records takes each
+    field's part from the side the field came from, and a
+    projector's record built on the standing node hands a part a
+    field as the constructor does. A capture keeps the origins of
+    the text it was matched in, the third member of
+    \texttt{pipeline::Captured} (\texttt{CapturedFrom}), noted by
+    \texttt{\$N} and \texttt{\%+}. What a match left is one
+    value behind one pointer, \texttt{Thread::captured}
+    (\texttt{Option<Arc<Captured>>}), which the scope borrows
+    (\texttt{Scope::captured}, read through \texttt{captures()},
+    \texttt{named()} and \texttt{captured\_from()}): the thread's
+    record and the scope are copied at every command and at every
+    call of the evaluator, and a test holds their sizes
+    (\texttt{the\_thread\_and\_the\_scope\_keep\_their\_size}).
+    A session value is filed with its tree
+    (\texttt{SessionStore::file\_with}) under the arbor and the run
+    that filed it (\texttt{run\_serial}), and
+    \texttt{SessionStore::prov} answers it under the same arbor,
+    or in the same run where the host tells no arbors apart. Tests:
+    \texttt{qua/tests/provenance\_winner.rs}. A table's rows
+    held as nodes are \texttt{Parts::rows}, made into parts only
+    when read as a slice. Past the bound of its origins
+    (\texttt{origin\_bound}: eight, or \texttt{--origins}) a set
+    keeps for each source a \texttt{Span}: the count of its data
+    points, told apart exactly while they are up to eight runs of
+    evenly spaced node ids, the node above them all (asked of the
+    run through \texttt{ambient::common\_ancestor}), and whether
+    the count is an upper bound. Its entries are then one a source,
+    \texttt{LOCATOR×COUNT}, and for an aggregate at the top level
+    the text of the query before it (\texttt{Prov::stamp\_query}).
+    A run tracks only where it is asked (\texttt{graph/track.rs},
+    ruling D18): the traced door asks, a host asks with
+    \texttt{Run::track}, and the plain door tracks unless a pass over
+    the expanded query proves it unneeded (a read of a value's
+    provenance, the table command \texttt{\#}, a quarq, an applier or
+    an expansion). A write to the session's memory is no such case
+    (ruling AS178 of 2026-12-08): a push asks for nothing, and the
+    value is filed with the origins its run has, none where none was
+    asked. Where a run does
+    not track, \texttt{Origins::insert} and the notes are no-ops and
+    parts are made only where one bears the mark of a withheld
+    property, which flows either way. \texttt{QUARB\_TRACK=always}
+    and \texttt{never} force the pass's answer, for holding it to its
+    rule.
+    The provenance layer (\texttt{graph/layer.rs}, rulings D26 to
+    D29) is made from the traced door's results.
+    \texttt{provenance\_layer} answers for a result a
+    \texttt{Layer}, the lists of entries in the answer's shape: a
+    record has one for each field, a list one for each item, a table
+    whose cells were each read one for each cell, and a scalar and a
+    value that a command computed as a whole have one list. A host
+    shows it as lines (\texttt{Layer::lines}) or hands it as data
+    (\texttt{Layer::value}). \texttt{qua --prov} prints the lines
+    under each result, and with \texttt{--json} one document of
+    \texttt{results}, \texttt{provenance}, \texttt{mounts} and
+    \texttt{diagnostics}. The table of mounts holds each mount
+    string with its credentials taken out
+    (\texttt{target::without\_credentials}). Where provenance is
+    asked (\texttt{--prov}, \texttt{--kaiv}) the SQL door's whole
+    plan is off, since its rows are no nodes, and the prefilter
+    stays on for every store (\texttt{partial\_plan\_with}): an
+    entry names a row as the plain run names it. A store built on
+    \texttt{RelationalModel::lazy\_where} reads whole a table whose
+    rows are named by their place (no key, or a key of several
+    columns), under a prefilter too
+    (\texttt{RelationalModel::declines\_filter}), and the account
+    says so under \texttt{CONDITION\_NOT\_PUSHED}
+    (\texttt{note\_read\_whole}). On BigQuery and Athena, whose
+    one fetch of a table is the filtered one, such a row is named
+    by its place in that fetch, in the plain run and under the
+    layer alike (AS120, AS137).
+    A session asks with \texttt{session(--prov)}
+    (\texttt{SessionStore::prov}; \texttt{origins} holds the bound
+    of \texttt{session(--origins=n)}, which \texttt{begin\_run}
+    reads before the host's). A host decides before a run starts,
+    since the layer is made by the traced door:
+    \texttt{quarb::layer\_asked} and \texttt{Query::asks\_layer}
+    answer the setting as it stands, unless the session statement
+    heads the query and says otherwise. The session's executor then
+    runs \texttt{Doc::run\_layered} and keeps each result's layer
+    beside its cells (\texttt{Executor::layers}), and \texttt{quai}
+    and the browser's session print its lines under each result
+    (\texttt{Layer::printed}, \texttt{Session::printed}). A session's
+    mounts carry their targets (\texttt{Doc::mount\_docs\_at}), so a
+    file's modification time is its nodes' instant there as in the
+    tool. \texttt{session(--reproducible)}
+    (\texttt{SessionStore::reproducible}, ruling AS118) holds back
+    the two rungs that vary with the machine and the run, read by
+    \texttt{resolved\_provenance} beside the host's own word.
+    A printed form is no datum: the locator of an archive entry
+    writes a name in quotes where a path step would, and a store
+    over the archive keys its files by \texttt{entry\_path}. That a
+    node is the root of a document of its own, a file of a directory,
+    is said apart from its path (\texttt{Provenance::document}),
+    and \texttt{identity\_of} stops there for the base of a
+    relative reference. Where a file is on the disk is the
+    filesystem adapter's \texttt{:::fspath}, the path as the mount's
+    target wrote it (AS112, AS126). The syntax level and the kaiv adapter
+    print \texttt{locator\_path} as every mount does (AS113,
+    AS114). In the line a name that holds one of the line's own
+    marks, \texttt{@}, \texttt{\#}, \texttt{;} or \texttt{×}, is
+    written in quotes (\texttt{in\_line} in
+    \texttt{Provenance::canonical}, AS125), so a mark outside
+    quotes is the line's. The path and the printed locator go by
+    the parser's rule alone. An adapter's \texttt{locator} is
+    \texttt{locator\_path} of the node, so the print, the line and
+    a reference held in a value are one by construction; what a
+    source knows of a node beside its path is a key's to answer
+    (LDAP's \texttt{:::dn}, a document store's \texttt{:::path} of
+    the names as the source has them). An adapter that knows a
+    place the names do not give says it in
+    \texttt{Provenance::path}: the log adapters, whose entries are
+    all named \texttt{entry}, say \texttt{/entry[3]}, and
+    \texttt{quarb-mount} keeps a path the adapter says where it
+    records nothing else of the node (a list holds no entry that is
+    a path alone, so the list form asks the single one).
+    The layer written apart (rulings AS122, AS127, AS129 to AS131):
+    \texttt{qua --prov=FILE} and \texttt{--prov-fd=N} print the
+    answer by the plain run's own printer (\texttt{print\_result},
+    the traced door run on \texttt{for\_rendering} under the plain
+    form) and write the mirror by the same printer over a second
+    list (\texttt{emit\_mirror}): \texttt{Layer::in\_shape\_of}
+    where the format holds structure, \texttt{lines\_in\_shape\_of}
+    where a cell is a text. A descriptor is taken as the command
+    line is read (\texttt{adopt\_descriptor}), checked open for
+    writing, and written through as it is: its path opened again
+    would be a second opening at the file's start, and a number
+    the caller did not open is the tool's own next file. The
+    sidecar (\texttt{write\_sidecar}) holds the table of mounts
+    and what else the layer stands on, beside a named mirror or
+    where \texttt{--prov-meta} names it
+    (\texttt{MOUNTS\_NOT\_WRITTEN} otherwise). Beside
+    \texttt{--save} (ruling AS133) the layer is saved beside the
+    answer by the save's own writer (\texttt{save\_with\_layer},
+    two calls of \texttt{save\_result}): under the saved file's
+    name with \texttt{.prov} before its extension
+    (\texttt{prov\_beside}) or under the name \texttt{--prov=FILE}
+    gives, the entries in a \texttt{.json} file and the lines in a
+    SQLite table of the answer's name and columns, with the sidecar
+    beside the layer. What stands in the way of either file is
+    asked before anything is written (\texttt{save\_taken}), and a
+    save of files has no layer yet. Tests:
+    \texttt{qua/tests/provenance\_save.rs}. The traced door
+    hands a thread that stands on a node and holds no value as a
+    node result, as the plain door does (\texttt{traced},
+    \texttt{to\_result}) \\
 \texttt{.:name(body)}, \texttt{X:.name}, \texttt{:.name}, \texttt{X:\%.}
   & \live attached regulae (2026-10-31; the location-based
     cross-capsa read of 2026-09-07 retired): \texttt{Command::Attach}
@@ -2348,6 +2594,230 @@ root-anchored sequence of steps, each an axis followed by a name:
     carries the code and says ``in the query''. A mark a thread
     lacks answers nothing, as before. Tests:
     \texttt{qua/tests/unbound.rs}. \\
+\texttt{UNBOUND\_CAPTURE}, \texttt{NOT\_A\_NODE}
+  & \live two warnings of 0.78 (rulings 2026-12-07, AS146 and
+    AS149), neither of which moves an answer. A capture read on a
+    thread that holds no match answers null and is tallied under
+    the capture as written (\texttt{ambient::unbound\_capture},
+    from the two arms of \texttt{eval\_operand} that read
+    \texttt{\$N} and \texttt{\%+:name}). An arrow step evaluated
+    inside an expression on a thread that stands on no node matches
+    nothing and is tallied under the step as written
+    (\texttt{ambient::step\_off\_node}, from the relative path's
+    arm): a thread is unplaced (\texttt{Host::placed}) after a
+    reduction, the streamed table's among them, and at the
+    expression head, below. \texttt{Step::rounded} keeps that
+    the incoming arrow was written by its alias, the glued
+    \texttt{-:name}, for the line to name the negation. Each line
+    names its capture or its step in its text, since a run tells a
+    line once by its code and text (\texttt{Query::take\_told}).
+    Tests: \texttt{qua/tests/unbound\_and\_off\_node.rs}. \\
+\texttt{Query::head}, \texttt{GraphExt::head}
+  & \live the expression head's thread stands on no node until
+    the query navigates (the user's ruling of 2026-12-08, IM13).
+    The head is the tree's own mark, \texttt{Query::head}, set by
+    the parser where the head's arm ends (\texttt{head\_opened},
+    taken by \texttt{parse\_query} right after its first union
+    element), where a word-led expression was read through the arm
+    of the head whose expression is left out (\texttt{= .not.
+    true}), and where a fragment or a graft whose body is a head is
+    spliced whole. Until 0.78 the tree did not tell \texttt{=
+    expr} from \texttt{\textasciicircum{} | expr}, and the printer
+    and the run knew a head by that shape. \texttt{run\_query\_caps}
+    opens the thread unplaced with \texttt{GraphExt::head}, which a
+    navigation, a reduction and a re-seating end, each making the
+    attachment anew. Two things tell it from a reduction's thread
+    (\texttt{Host::at\_head}): a path with no anchor goes on from
+    the root without \texttt{NAVIGATION\_RESTARTED}, and a read of
+    the thread's node is tallied for \texttt{NOT\_A\_NODE}
+    (\texttt{ambient::read\_off\_node}), from the three places a
+    relative read finds no node (\texttt{told\_at\_head} in
+    \texttt{graph/host.rs}, a cold call inside the branch that has
+    already answered nothing, so a thread on a node pays nothing)
+    and from the two arms that read a core field
+    (\texttt{core\_field\_here}, asked only of a read that
+    answered null). A reduction's thread answers null in silence, as
+    before. The printer writes \texttt{= expr} by the mark. The
+    calculator's host answers
+    \texttt{at\_head} for every thread. A head whose expression is
+    left out, \texttt{= .f(0) | \ldots}, opens the root's thread
+    (AS169 is open). Tests: \texttt{qua/tests/head\_on\_no\_node.rs}. \\
+\texttt{projector\_alone}
+  & \live the ampersand among a call's operands.
+    \texttt{projector\_alone} says what a projector alone is: one
+    read of the thread's own node (\texttt{::name}, \texttt{:name},
+    \texttt{:::name}, \texttt{::}), the same under a type, a unit or
+    an offset, a key held after two or three colons, each with a
+    chain of its own value's fields and brackets. It is what
+    \texttt{\&::name} dereferences (\texttt{Operand::Deref}, read
+    once on the thread, which stood in a value's brackets alone):
+    \texttt{call\_with\_name} lets it stand among the operands of a
+    call that is no constructor, and \texttt{fragment\_operand}
+    takes the one colon too. After a pipe a call's items are
+    operands, a projector written bare among them as well
+    (\texttt{| offset(::tz)}), so the ampersand there answers what
+    the bare projector answers. In a value position's call form the
+    ampersand as the first item is refused: that item is the call's
+    input and is written bare. The candidates of 2026-12-08 held a
+    notice under the code \texttt{PROJECTOR\_OPERAND\_DEPRECATED},
+    for a reading of 0.79 in which a projector written first in a
+    call after a pipe was the call's input
+    (\texttt{value\_projector\_told}, a block of
+    \texttt{default\_command}, a code on
+    \texttt{Operand::Doubled}). The user withdrew that reading on
+    2026-12-09 (``go ahead and withdraw the wrapped projector.
+    We'll keep it simple and rely on piping''), and the notice was
+    taken out before 0.78 was released: no run says it. Tests:
+    \texttt{qua/tests/projector\_operand.rs}. \\
+\texttt{glued\_projector}, \texttt{Branch::yields\_values}
+  & \live a projector glued to a path is an item of the branch's
+    chain (the user's ruling of 2026-12-08, AS177): the structured
+    ones, a computed core key, a held list of keys and a key held
+    after two or three colons. \texttt{union\_element} reads the
+    shape after the branch's fields and brackets and files the
+    command it is after the pipe (\texttt{glued\_projector}: the
+    projector on the topic, and for a held key the read on the
+    node the thread stands on). \texttt{parse\_query} places it as
+    it places every chain: a branch alone has it as the pipeline's
+    first command, so \texttt{/row:\%(::title)} is the tree of
+    \texttt{/row | \%(::title)}, prints as it and plans as it, and
+    in a union whose branches differ each keeps its own in
+    \texttt{Branch::fields}, applied to its own threads before the
+    union is made (\texttt{union\_branches}, in navigation mode
+    where the branch has no projection) and printed glued. A
+    branch with a chain and no projection is new:
+    \texttt{Branch::yields\_values} is what the pipeline's entering
+    mode and the run's typing ask (the parser, \texttt{correlate.rs},
+    \texttt{machine.rs}). Until then the parser made the path the
+    operand of an expression on the root's thread, a thread a node,
+    each standing at the root: a read after the shape read the
+    root, and a union was refused. A record glued to a path is
+    parsed as the record after the pipe item for item
+    (\texttt{project\_shape\_folding}): its typed items stay the
+    typed reads they are written as, which the record's build reads,
+    casts and gives an origin. Every other shape after a colon has
+    its typed items folded to typed projectors
+    (\texttt{fold\_typed}), which the projection operator reads on
+    its base after the build (\texttt{walk\_projections}). The short
+    path of a record projector on a node's thread
+    (\texttt{short\_record} in \texttt{expr\_command\_at}) does not
+    walk, so it leaves a shape that holds a projector to the
+    operator: on dev 4ca789bd it handed on
+    \texttt{\$\_:\%(::Age<float>)} with the projector in the record,
+    and on dev e3fc8904 the glued record too (lang's finding of
+    2026-12-08 on the manual's example). Still owed: on the explicit
+    topic the typed field has no origin of its own under
+    \texttt{--prov}, as the folded shape never had. Tests:
+    \texttt{qua/tests/glued\_projector.rs}, the printed forms in
+    \texttt{quarb/tests/held\_key.rs}. \\
+\texttt{ambient::property\_of\_no\_node}
+  & \live a property read through a value that names no node,
+    \texttt{\$.n::title} where the regula holds a number, is null
+    and told under \texttt{NOT\_A\_NODE} with the count of such
+    values and the first (IM15), from the last arm of
+    \texttt{operand::through}. A null asks nothing. A core field
+    glued to a regula that holds a node, \texttt{\$.m:path}, is
+    read through the node (IM18, a defect by the spec's Node
+    references): the arm of a field read on a recall now hands a
+    node reference, or a list holding one, to \texttt{through}
+    where the name is a core field. A key that is no core field
+    stays null there. \\
+\texttt{parser::body\_ends\_on\_a\_selection}
+  & \live a push body that ends on the nodes a thread command
+    keeps is refused at parse (IM14): its last command, through a
+    fold, is an aggregate that \texttt{command\_projects} calls
+    no value (\texttt{collapse} apart, which the mode refuses as
+    navigation) and \texttt{pipeline\_projected} says the body
+    holds none. That is the run's own typing, by which
+    \texttt{subcontext\_traced} filed the number of the nodes.
+    The refusal prints the command as written. Tests:
+    \texttt{qua/tests/push\_body\_selection.rs}. \\
+\texttt{graph::operand::subcontext\_traced}
+  & \live a body's one value is taken with no list on the way.
+    The threads were collected into a list of pairs in place, and
+    an in-place collection gives back the rest of its buffer
+    through the allocator wherever the source's size is no multiple
+    of the destination's: one call a body, a row, at any size of
+    \texttt{Thread} but a lucky one (504 bytes was one; 512 and
+    464 are none). Found by counting allocator calls by caller
+    under gdb. After a change of \texttt{Thread}'s size, count
+    them again on the push with a body. \\
+\texttt{koine::pipe\_table}, \texttt{html\_table}
+  & \live \texttt{| markdown} and \texttt{| html} draw a table
+    value (AS168) by the writer of a document's table: the two free
+    writers take a \texttt{Grid}, which \texttt{value\_grid} makes
+    of a table value (a cell as \texttt{csv} writes it before the
+    quoting) and \texttt{table\_grid} of a table node. Tests:
+    \texttt{qua/tests/table\_writers.rs}, which also hold
+    \texttt{rank --average} (\texttt{stdlib::ranks}, AS164: the
+    mean of the tied ranks, a float always) and the refusal of a
+    minus item that names a table's index (AS154, the table shape's
+    arm in \texttt{operand.rs}). \\
+\texttt{SessionStore::holds\_origins\_of}
+  & \live the info \texttt{SOURCES\_REMOUNTED} says that the
+    session's values answer no origins after the read (AS159),
+    where the memory holds a value filed with origins of the
+    reading that stands: asked before the executor is replaced
+    (\texttt{Executor::origins\_at\_stake},
+    \texttt{Session::origins\_at\_stake}) and added by the host
+    (\texttt{mounting::say\_origins\_lost}) in quai's mount cell
+    and unmount and in the browser session's \texttt{stand}. The
+    browser session's re-read under options says the same info line
+    as quai (\texttt{mounting::read\_again\_info}, one text for
+    every host). Tests: \texttt{quai/tests/mount\_line.rs}, the
+    session's own in \texttt{quai-wasm}. \\
+\texttt{Block::Code}; a link wherever it stands
+  & \live inline code and links in the text readings and their
+    writers (the user's rulings of 2026-12-08, AS152, AS155 and
+    AS157; the Readings, draft 26). \texttt{Block::Code} is the
+    stretch of the block's text the source sets as code, at byte
+    offsets into the text as handed: the lowering folds its two
+    ends through \texttt{flow\_raw} as it folds a reference's
+    place and makes a \texttt{Kind::Span} named \texttt{code},
+    measured in the part its marks stand in (a heading's text is
+    its section's lemma). \texttt{mark\_outside\_spans} puts it
+    outside the tree, so no tree and no count of nodes moves for
+    it. quarb-text-html marks \texttt{code} in
+    \texttt{text\_and\_notes\_in} (the walk's stack holds the
+    element's end) and keeps a link in a run of bare text
+    (\texttt{Met}, filed by \texttt{flush}), in a cell
+    (\texttt{cell\_notes}, the place folded) and in a term
+    (\texttt{dl\_groups}, emitted after the item's opening under
+    \texttt{Block::AtPart}). A verbatim block and a table's title
+    keep their callouts alone (\texttt{callouts\_of}). A callout
+    or an id under inline markup of a bare run is not read, as
+    before. quarb-text-markdown marks \texttt{Event::Code} and no
+    longer takes the place off a body cell's reference. The writers
+    (\texttt{graph/koine.rs}): \texttt{code\_spans} finds a
+    block's spans by what leads to it as a \texttt{start}, to the
+    block or to its tokens; \texttt{Ctx::linked} writes links and
+    code at their places, code inside a link's words inside the
+    link (\texttt{markdown\_code}: more backticks than the code
+    holds). It cuts the text at every end of a link and of a span
+    and writes stretch by stretch: a span that holds a link beside
+    other words is one \texttt{code} element around the link in
+    HTML, and in Markdown, whose code holds no link, its parts,
+    the white space at a cut outside the marks. Two spans with
+    nothing between them are one code span in Markdown, where
+    their backticks would run together and read back as part of
+    the text (found on 14 pages of the site, 2026-12-08). A
+    table's cell is
+    written by \texttt{Ctx::flow} from
+    its node, which the reading's grid names beside each text
+    (\texttt{TableGrid::nodes}, answered under the internal key
+    \texttt{TABLE\_GRID}), and a header cell's link, the table's
+    own, in the first header cell that holds its words. Tests:
+    \texttt{qua/tests/inline\_code\_and\_links.rs}, and the page
+    written and read back in
+    \texttt{qua/tests/link\_writer.rs}. \\
+\texttt{InstantFrom::Source} for a file
+  & \live quarb-fs answers a file's modification time on the layer
+    \texttt{source}, and a graft keeps the layer it finds (AS160,
+    AS161): \texttt{Provenance::as\_source\_rung} is gone with its
+    three calls in quarb-compose. A file node under a directory
+    says \texttt{instant-from = "source"} and
+    \texttt{--reproducible} holds its time back. A commit's date
+    stays \texttt{node} through a graft. \\
 \texttt{ast::PRIVATE}; the private binder
   & \live \texttt{.\&t}, read \texttt{\$.\&t} (rounded
     \texttt{.=t}, \texttt{(.=t)}; a mark \texttt{\$\$.\&m},
@@ -3392,7 +3862,7 @@ Three observations that the filesystem work has already forced:
   members, the estimate counts nodes: a child step reaches at most the
   entries, an unfiltered descendant step at least every entry),
   the catalog is a lookup by literal path
-  (\texttt{CatalogLookup}: a folder's own listing, one member's
+  (\texttt{CatalogLookup}: a directory's own listing, one member's
   header), so \texttt{Estimate::at\_catalog} narrows the price
   to the path the plan records — a bare step by name is one entry,
   the reading step under it is priced by that entry's catalog, a
@@ -3831,7 +4301,19 @@ nothing about encodings.
   Each grammar is a hand-written reader of the standard's
   punctuation (GOST's areas at \texttt{. –}, GB's type code after
   the title, Chicago's sentences and quoted titles, AMS's comma
-  fields), the numbering prefix stripped first. The same module
+  fields), the numbering prefix stripped first. Pages are read
+  by one accumulator in every reader (\texttt{Pages}): a span, and
+  each further span after a comma that goes on upward from the
+  last, kept whole as \texttt{46–49, 64–66}
+  (\texttt{leading\_spans} where the pages open a text,
+  \texttt{page\_spans} where they are all of it). Under ISO 690 a
+  serial's title is every open element between the article's
+  title, or the host's In, and the numbering, joined as written,
+  an initial that keeps its element open is a letter, and an
+  element that is a volume's designation alone fills
+  \texttt{volume} (\texttt{volume\_alone}); under DIN 1505-2 a
+  journal's parenthesis may hold a span of years, whose first is
+  the year (\texttt{journal\_year}). The same module
   finds citations in prose (bracketed numbers and ranges with a
   pinpoint, author-year parentheses) and
   \texttt{TextModel::lower\_references} (quarb-text) applies both

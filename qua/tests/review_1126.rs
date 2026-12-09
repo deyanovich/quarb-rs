@@ -1108,7 +1108,7 @@ fn a_line_of_verse_is_cited_by_the_marker_that_governs_it() {
     assert_eq!(lit("//milestone @| count"), "0");
     assert_eq!(
         lit(r#"*//web/mrk.1.3->milestone | %(w = ::; at = :path)"#),
-        r#"%(w = "the"; at = "/poetry/stanza/line/sentence/token")"#
+        r#"%(w = "the"; at = "/poetry/stanza/line[3]/sentence/token[1]")"#
     );
     assert_eq!(
         lit("//line//token[<-milestone] | %(w = ::; v = (<-milestone::value))"),

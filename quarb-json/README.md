@@ -1,17 +1,58 @@
 # quarb-json
 
-JSON adapter for the Quarb query engine.
+The JSON adapter of [Quarb](https://quarb.org), one path language
+over everything tree-shaped. A JSON document is read as a tree:
+objects, arrays and scalars are all nodes, each named by the key or
+the ordinal that leads to it. A field that holds a scalar is also a
+property of its object.
 
-Part of [Quarb](https://quarb.org), a query language for *arbors*
-— tree-spanned graphs (a hierarchical backbone enriched with
-non-hierarchical "crosslink" relations). This crate is an adapter:
-it maps its data source onto the arbor model so the shared
-[`quarb`](https://crates.io/crates/quarb) engine can query it, and
-the [`qua`](https://quarb.org) CLI can reach it alongside every
-other source.
+```text
+$ cat library.json
+{
+  "library": "Alexandria",
+  "founded": -283,
+  "open": true,
+  "keeper": {"name": "Callimachus", "since": -260},
+  "shelves": [
+    {"id": 1, "subject": "epic", "scrolls": ["Iliad", "Odyssey"]},
+    {"id": 2, "subject": "history", "scrolls": ["Histories"], "keeper": {"$ref": "#/keeper"}},
+    {"id": 3, "subject": "lyric", "scrolls": [], "note": null}
+  ]
+}
 
-See [quarb.org](https://quarb.org) for the language specification,
-the user guide, and the full list of adapters.
+$ qua '/shelves/2/scrolls/*::' library.json
+Histories
+
+$ qua '/shelves/* | %(::id; ::subject)' library.json
+%(id = 1; subject = "epic")
+%(id = 2; subject = "history")
+%(id = 3; subject = "lyric")
+
+$ qua "/shelves/2/keeper::'\$ref'--> | %(::name; ::since)" library.json
+%(name = "Callimachus"; since = -260)
+```
+
+The file is at <https://data.quarb.org/adapters/library.json>.
+
+Ordinals count from one, and the root has no name. A node's trait
+is its JSON type: `<object>`, `<array>`, `<string>`, `<number>`,
+`<boolean>` or `<null>`, the last four with `<scalar>` beside it.
+`:::type` and `:::length` are metadata. A property named `$ref`
+holds a JSON Pointer, and the resolution arrow `-->` follows it. A
+`.jsonl` or `.ndjson` file is JSON Lines, its lines the children of
+the root. The prefix `json2:` takes the property reading: objects
+and arrays are the only nodes, and a scalar is a value of its object.
+
+## Where it is used
+
+`qua`, the command-line tool, mounts a `.json` file through this
+crate: `cargo install qua`. So do the session `quai`, the Python
+package and the build for the browser. `qua` reads JSON on standard
+input as well. The YAML and TOML adapters read their documents into
+its tree. In Rust the adapter is `quarb_json::JsonAdapter`, on
+[docs.rs](https://docs.rs/quarb-json).
+
+More on [the JSON adapter](https://quarb.org/adapters/json.html).
 
 ## License
 

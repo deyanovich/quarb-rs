@@ -1,17 +1,56 @@
 # quarb-oracle
 
-Oracle Database adapter for the Quarb query engine.
+The Oracle Database adapter of [Quarb](https://quarb.org), one
+path language over everything tree-shaped. A schema is read as a
+tree two levels deep: the tables of the connected user are the
+children of the root, the rows are the children of a table, and a
+column is a property of its row. A foreign key of one column is a
+crosslink from row to row. The target is
+`oracle://USER:PASS@HOST[:PORT]/SERVICE`.
 
-Part of [Quarb](https://quarb.org), a query language for *arbors*
-— tree-spanned graphs (a hierarchical backbone enriched with
-non-hierarchical "crosslink" relations). This crate is an adapter:
-it maps its data source onto the arbor model so the shared
-[`quarb`](https://crates.io/crates/quarb) engine can query it, and
-the [`qua`](https://quarb.org) CLI can reach it alongside every
-other source.
+A row is named by its primary key, so one row is a path of two
+steps, `/TABLE/KEY`, and `::COLUMN` reads a column of it. Tables
+and columns bear the names the data dictionary has, in capitals
+for a name that was created without quotes. A foreign key is
+followed by the arrow after its column, `::COLUMN-->`. No join is
+written: the schema says how the tables meet.
 
-See [quarb.org](https://quarb.org) for the language specification,
-the user guide, and the full list of adapters.
+A `NUMBER` of scale zero arrives as an integer, `BINARY_FLOAT` and
+`BINARY_DOUBLE` as floats, and the character types as text. A
+`DATE` or a `TIMESTAMP` arrives written in ISO 8601, and a
+`NUMBER` of any other scale as a text. Beside an instant or a
+number, a text that writes one is read as it, in a comparison and
+in arithmetic. A `BLOB` and a `RAW` are bytes. A `LONG`, a
+`LONG RAW` and a `BFILE` read as null.
+
+The driver is ODPI-C, which loads the Oracle client library when
+it connects. The schema is read at the mount. A table is read
+whole only when a query asks for all of it, and a step reads the
+rows it lands on, by key. Where a whole query can be said in SQL,
+the server answers it, and `--info` shows the statement. The
+adapter sends queries, with one exception: where a plan or a
+budget is asked for (`--plan`, `--budget`), it asks the optimizer
+for an estimate with `EXPLAIN PLAN`, a statement that fills
+Oracle's plan table.
+
+## Options of the mount
+
+In the URL's query string:
+
+- `crosslinks=LABEL,LABEL` changes no answer. It holds the foreign
+  keys of the named labels in memory, at the price of one whole
+  read of their tables, and a reverse step along one is then a
+  lookup.
+
+## Where it is used
+
+`qua`, the command-line tool, mounts an `oracle://` target through
+this crate: `cargo install qua`. In Rust the adapter is
+`quarb_oracle::OracleAdapter`, on
+[docs.rs](https://docs.rs/quarb-oracle). It is built on
+`quarb-relational`, the model the relational adapters share.
+
+More in [Quarb for SQL Users](https://quarb.org/guides/sql.html).
 
 ## License
 

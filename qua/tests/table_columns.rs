@@ -6,10 +6,12 @@
 
 use quarb::{QueryResult, Value};
 
-/// A table with the columns `name` and `floor`, built on a document
-/// whose root has the property `limit` and no `floor`.
-const T: &str =
-    r#"= @(%(name = "Ada"; floor = 3); %(name = "Bob"; floor = 5); %(name = "Cy"; floor = 4)) | #"#;
+/// A table with the columns `name` and `floor`, built at the root of
+/// a document whose root has the property `limit` and no `floor`.
+/// (It was built at an expression head, whose thread stood at the
+/// root until 0.78 and stands on no node since: the tests that read
+/// the node's own property beside a row need a node.)
+const T: &str = r#"^ | @(%(name = "Ada"; floor = 3); %(name = "Bob"; floor = 5); %(name = "Cy"; floor = 4)) | #"#;
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(r#"{"limit": 3, "w": [1]}"#).unwrap()

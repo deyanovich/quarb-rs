@@ -43,8 +43,9 @@
 //!   `CreatedDate`, `ModifiedDate`), under the HTML head's keys.
 //!
 //! The binary HWP 5 (`.hwp`, a compound file whose streams hold the
-//! same records) is the second container of this reading and is not
-//! read yet; the plain mount of an `.hwpx` is the zip of its XML.
+//! same records) is the second container of this reading, read by
+//! [`parse_hwp`] into the same model; the plain mount of an `.hwpx`
+//! is the zip of its XML.
 use std::collections::HashMap;
 use std::io::Read;
 

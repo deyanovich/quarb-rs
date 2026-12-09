@@ -527,3 +527,52 @@ fn an_options_file_is_found_beside_the_notebook() {
     let (out, err) = quai(&nb, &["--run", "nb.quai"], "");
     assert!(out.starts_with(want), "{out}\n{err}");
 }
+
+/// A line that reads the sources again says what becomes of the
+/// values the session filed with their origins (the user's ruling of
+/// 2026-12-08, AS159): they answer none after it, the nodes those
+/// origins name being gone with the reading. One clause in the info
+/// SOURCES_REMOUNTED, where the memory holds such a value of the
+/// reading that stood and nowhere else: the line after says its own
+/// alone, the values of an earlier reading having none left to lose.
+/// `remount` says nothing of it, as it says nothing of what it reads.
+///
+/// A push asks for nothing (the user's ruling of 2026-12-08, AS178),
+/// so each line that files here asks for the origins itself, with the
+/// key it reads after the push.
+#[test]
+fn the_info_says_what_becomes_of_the_origins() {
+    let d = dir("origins");
+    let (out, err) = quai(
+        &d,
+        &["g=grain.csv"],
+        "= 1 | session(--diagnostics=info)\nmount ports.json\n\
+         /g/row[1]::port | ,p | :%origin:command\n\
+         = $,p | :%origin:command\nmount g=?null=NA\n= $,p | :%origin:command\nmount g=?\n\
+         /g/row[2]::port | ,q | :%origin:command\nunmount ports\nremount\n",
+    );
+    assert!(
+        out.contains(
+            "mounted: /g, /ports (read again: /g)\n\
+             info SOURCES_REMOUNTED (ports.json): /g read again: a line that changes the \
+             sources reads every source that stands\n\
+             0\n\
+             0\n\
+             mounted: /g, /ports (read again: /ports)\n\
+             info SOURCES_REMOUNTED (g=?null=NA): /ports read again: a line that changes the \
+             sources reads every source that stands, and the values in the session's memory \
+             answer no origins after it\n\
+             null\n\
+             mounted: /g, /ports (read again: /ports)\n\
+             info SOURCES_REMOUNTED (g=?): /ports read again: a line that changes the sources \
+             reads every source that stands\n\
+             0\n\
+             unmounted: /ports; mounted: /g (read again: /g)\n\
+             info SOURCES_REMOUNTED (unmount): /g read again: a line that changes the sources \
+             reads every source that stands, and the values in the session's memory answer no \
+             origins after it\n\
+             remounted: /g\n"
+        ),
+        "{out}\n{err}"
+    );
+}

@@ -28,7 +28,7 @@ fn fixture(tag: &str) -> PathBuf {
         "prices-excel.csv",
         b"sep=;\ntitle;price\nThe Iliad;12.50\nThe Odyssey;1234.5\nAeneid;9.75\n",
     );
-    // The same list in the shelf, for a folder graft.
+    // The same list in the shelf, for a directory graft.
     w(
         "shelf/prices.csv",
         "title;price\nThe Iliad;12,50\nThe Odyssey;1 234,5\nAeneid;9,75\n".as_bytes(),
@@ -180,7 +180,7 @@ fn canonical_form_rides_the_declared_convention() {
         ),
         "1234.5"
     );
-    // a folder's grafted leaves read under the folder's options
+    // a directory's grafted leaves read under the directory's options
     assert_eq!(
         ok(
             &dir,

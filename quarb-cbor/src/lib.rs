@@ -20,8 +20,9 @@
 //!   tag number answering as `:::tag`.
 //! - `:::type` and `:::length` (a count) as in the JSON adapter.
 //!
-//! Map entries keep document order. Non-finite floats and
-//! bignums render as strings rather than lying about precision.
+//! Map entries keep document order. A non-finite float is a float
+//! (`nan`, `inf`). A bignum (tags 2 and 3) is its bytes in hex,
+//! as any byte string, with the tag's number at `:::tag`.
 
 use ciborium::value::Value as Cbor;
 use quarb::{AstAdapter, NodeId, Value};
@@ -372,7 +373,7 @@ impl CborAdapter {
         while let Some(id) = cur {
             let n = &self.nodes[id.0 as usize];
             if let Some(name) = &n.name {
-                parts.push(name.clone());
+                parts.push(quarb::step_name(name));
             }
             cur = n.parent;
         }

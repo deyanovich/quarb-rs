@@ -120,7 +120,7 @@ fn references_of_one_node_are_one_value() {
         ),
         (
             r#"/row[..3] | .n($$_) @|{.n} %(k = "$.n"; rows = count)"#,
-            r#"%(k = "/row"; rows = 1) %(k = "/row"; rows = 1) %(k = "/row"; rows = 1)"#,
+            r#"%(k = "/row[1]"; rows = 1) %(k = "/row[2]"; rows = 1) %(k = "/row[3]"; rows = 1)"#,
         ),
         (
             "/row[..2] | $$_ @| @ | .l | ^/row[2] | ($$_ <<= $.l)",
@@ -236,6 +236,6 @@ fn nodes_and_references_order_in_document_order() {
         String::from_utf8_lossy(&out.stdout)
             .trim()
             .replace('\n', " "),
-        "/items/1 /items/2 /row"
+        "/items/1 /items/2 /row[1]"
     );
 }

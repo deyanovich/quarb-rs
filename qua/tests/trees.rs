@@ -87,6 +87,55 @@ fn a_mounts_own_target_is_its_identity() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A reference is relative to the file it is written in, whatever
+/// directory of the mount the file lies in: `searching.html` in
+/// `guide/reading.html` is the file beside that one, and `../` leaves
+/// its directory. (0.78's first pin resolved such a link against the
+/// directory that was mounted, since a file no longer answers `/` as its
+/// path: the link from a page of a subdirectory landed nowhere, and one
+/// from a page at the top did by coincidence.)
+#[test]
+fn a_link_is_relative_to_the_file_it_is_written_in() {
+    let dir = fixture("relative");
+    std::fs::create_dir_all(dir.join("mirror/guide/deep")).unwrap();
+    let w = |p: &str, text: &str| std::fs::write(dir.join(p), text).unwrap();
+    w(
+        "mirror/index.html",
+        r#"<html><body><h1>Home</h1><a href="guide/reading.html">reading</a></body></html>"#,
+    );
+    w(
+        "mirror/guide/reading.html",
+        r#"<html><body><h1>Reading</h1><a href="searching.html">searching</a>
+           <a href="../index.html">home</a><a href="deep/notes.html">notes</a></body></html>"#,
+    );
+    w(
+        "mirror/guide/searching.html",
+        "<html><body><h1>Searching</h1></body></html>",
+    );
+    w(
+        "mirror/guide/deep/notes.html",
+        r#"<html><body><h1>Notes</h1><a href="../searching.html">up</a></body></html>"#,
+    );
+    let lands = "%(text = \"reading\"; lands = \"reading.html\")\n\
+                 %(text = \"searching\"; lands = \"searching.html\")\n\
+                 %(text = \"home\"; lands = \"index.html\")\n\
+                 %(text = \"notes\"; lands = \"notes.html\")\n\
+                 %(text = \"up\"; lands = \"searching.html\")";
+    // at the apex, and under a name
+    for (q, mount) in [
+        ("//a | %(text = ::; lands = (-->):name)", "mirror"),
+        ("/m//a | %(text = ::; lands = (-->):name)", "m=mirror"),
+    ] {
+        let (out, err) = qua(&dir, &["--graft", q, mount]);
+        let mut got: Vec<&str> = out.lines().collect();
+        let mut want: Vec<&str> = lands.lines().collect();
+        got.sort();
+        want.sort();
+        assert_eq!(got, want, "{mount}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn declared_trees_exact_base_urn_and_locator() {
     let dir = fixture("model");

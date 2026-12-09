@@ -297,7 +297,102 @@ pub fn resolver_for(dir: Option<&std::path::Path>) -> kaiv::Resolver {
     kaiv::Resolver::new(config)
 }
 
+/// The first line of a kaiv text that says something: a byte-order
+/// mark, empty lines and comment lines before it are passed over.
+/// Empty where the text has no such line.
+pub fn first_line(text: &str) -> &str {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap_or("")
+}
+
+/// The form a kaiv text declares on its first line: `"kaiv"`, a
+/// document as it is written (`.!kaiv`), `"daiv"`, the canonical
+/// form (`.!daiv`), or `"raiv"`, the relational one (`.!raiv`).
+/// `None` where that line declares none of the three.
+pub fn declared_form(text: &str) -> Option<&'static str> {
+    let rest = first_line(text).strip_prefix(".!")?;
+    ["kaiv", "daiv", "raiv"].into_iter().find(|form| {
+        rest.strip_prefix(form)
+            .is_some_and(|after| after.is_empty() || after.starts_with(char::is_whitespace))
+    })
+}
+
+/// The refusal of a text whose first line declares no form: it names
+/// the line, and the form the text was read under (a file's
+/// extension, a notation's word).
+fn undeclared(text: &str, named: &str) -> String {
+    let line = first_line(text);
+    let found = if line.is_empty() {
+        "the text has no line".to_string()
+    } else {
+        let shown: String = line.chars().take(60).collect();
+        format!("the first line, '{shown}', declares no form of kaiv")
+    };
+    let forms = [
+        ("kaiv", "a document as it is written"),
+        ("daiv", "a canonical document"),
+        ("raiv", "a relational document"),
+    ];
+    if forms.iter().any(|(f, _)| *f == named) {
+        let others: Vec<String> = forms
+            .iter()
+            .filter(|(f, _)| *f != named)
+            .map(|(f, what)| format!("{what} with '.!{f}'"))
+            .collect();
+        format!(
+            "{found}. A .{named} file opens with '.!{named}', {}",
+            others.join(" and ")
+        )
+    } else {
+        format!("{found}. A kaiv document opens with '.!kaiv', '.!daiv' or '.!raiv'")
+    }
+}
+
 impl KaivAdapter {
+    /// Mount a kaiv text in the form its first line declares, whatever
+    /// the name it was read under says (the user's ruling of
+    /// 2026-12-05, AS93): a document saved under another form's
+    /// extension reads as what it is. Read by the name, an authored
+    /// document under `.daiv` mounted as an empty arbor with no word:
+    /// `qua --kaiv … > out.daiv` and then a query over `out.daiv`
+    /// answered nothing. A text whose first line declares no form is
+    /// refused, and the refusal names the line and `named`, the form
+    /// the name says. The offline resolver, as [`Self::parse_kaiv`].
+    pub fn parse_declared(text: &str, named: &str) -> Result<Self, String> {
+        Self::declared(text, named, |form| match form {
+            "kaiv" => Self::parse_kaiv(text),
+            "raiv" => Self::parse_raiv(text),
+            _ => Self::parse_daiv(text),
+        })
+    }
+
+    /// [`Self::parse_declared`] with the document's directory.
+    pub fn parse_declared_at(
+        text: &str,
+        dir: Option<&std::path::Path>,
+        named: &str,
+    ) -> Result<Self, String> {
+        Self::declared(text, named, |form| match form {
+            "kaiv" => Self::parse_kaiv_at(text, dir),
+            "raiv" => Self::parse_raiv_at(text, dir),
+            _ => Self::parse_daiv_at(text, dir),
+        })
+    }
+
+    fn declared(
+        text: &str,
+        named: &str,
+        parse: impl FnOnce(&str) -> Result<Self, kaiv::PipelineError>,
+    ) -> Result<Self, String> {
+        let Some(form) = declared_form(text) else {
+            return Err(undeclared(text, named));
+        };
+        parse(form).map_err(|e| format!("parsing {form}: {e}"))
+    }
+
     /// Mount a canonical `.daiv` document (the end of kaiv's own
     /// pipeline — `qua --daiv` output, `kaiv build` output). No
     /// compilation: canonical lines lex directly.
@@ -488,40 +583,16 @@ impl KaivAdapter {
         cur
     }
 
-    /// The kaiv namepath of `node` — the identity locator: `/` for
-    /// the root, `/a/@b/0` for containers, `/a/@b/0::field` for
-    /// field leaves.
+    /// A human-readable locator: the node's path as every mount
+    /// prints one, `/` for the root, `/a/@b/0` for a container and
+    /// `/a/@b/0/field` for a field's leaf (the user's ruling of
+    /// 2026-12-07, AS114). It is the path the node's provenance
+    /// answers, and it reads as a query. Until 0.78 a field's leaf
+    /// printed as its kaiv namepath, `/a/@b/0::field`, which is the
+    /// file format's own spelling of a line and is written there
+    /// still.
     pub fn locator(&self, node: NodeId) -> String {
-        let i = node.0 as usize;
-        if i == 0 || i >= self.nodes.len() {
-            return "/".to_string();
-        }
-        let mut segs = Vec::new();
-        let mut cur = Some(i);
-        let mut field = None;
-        while let Some(c) = cur {
-            if c == 0 {
-                break;
-            }
-            let n = &self.nodes[c];
-            if n.leaf.is_some() && field.is_none() && segs.is_empty() {
-                field = Some(n.name.clone());
-            } else {
-                segs.push(n.name.clone());
-            }
-            cur = n.parent;
-        }
-        segs.reverse();
-        let mut out = String::new();
-        for s in &segs {
-            out.push('/');
-            out.push_str(s);
-        }
-        match field {
-            Some(f) => format!("{out}::{f}"),
-            None if out.is_empty() => "/".to_string(),
-            None => out,
-        }
+        quarb::locator_path(self, node)
     }
 
     fn node(&self, id: NodeId) -> Option<&Node> {
@@ -626,14 +697,18 @@ impl AstAdapter for KaivAdapter {
         }
     }
 
-    /// The resolved data-provenance triple (`:source` /
-    /// `:instant` / `:dpid`): the leaf's anchoring (first)
-    /// entry, with the source id resolved through the document's
-    /// `.?` declarations to its URI (the id alone names nothing in
-    /// another mount; the raw id stays on `:source`) and the
-    /// timestamp — dashed, or the deprecated compact form — bridged
-    /// to a typed Instant. Containers answer nothing — a mount layer
-    /// above fills what it knows.
+    /// What the leaf's line declares of the datum (`?src@ts#dpid`):
+    /// the leaf's anchoring (first) entry. The source it names is
+    /// the data's own CLAIM, resolved through the document's `.?`
+    /// declarations to its URI (the id alone names nothing in
+    /// another mount; the raw id is `:::source-id`, its URI
+    /// `:::source-uri` and the list `:::sources`), and it is kept
+    /// apart from the provenance's source, which is the mount's
+    /// name (the user's ruling of 2026-12-05, D21; until 0.78 the
+    /// declared source answered `:source`). The time the line
+    /// declares is the datum's instant, dashed or in the deprecated
+    /// compact form, and its identifier the dpid. Containers answer
+    /// nothing: a mount layer above fills what it knows.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         self.provenance_list(node).first()
     }
@@ -646,19 +721,19 @@ impl AstAdapter for KaivAdapter {
             return quarb::ProvenanceList::default();
         };
         let resolve = |e: &ProvEntry| quarb::Provenance {
-            source: Some(&e.source).filter(|s| !s.is_empty()).map(|id| {
+            claim: Some(&e.source).filter(|s| !s.is_empty()).map(|id| {
                 self.sources
                     .iter()
                     .find(|(i, _)| i == id)
                     .map(|(_, uri)| uri.clone())
                     .unwrap_or_else(|| id.clone())
             }),
-            path: None,
             instant: e.timestamp.as_deref().and_then(|t| {
                 quarb::temporal::parse_iso(t).or_else(|| quarb::temporal::parse_iso_compact(t))
             }),
             instant_from: e.timestamp.as_ref().map(|_| quarb::InstantFrom::Node),
             dpid: e.dpid.clone(),
+            ..quarb::Provenance::default()
         };
         quarb::ProvenanceList {
             entries: l
@@ -784,12 +859,19 @@ mod tests {
             ["https://sensors.example.com/1"]
         );
         assert_eq!(values(&a, "/readings/temp:dpid"), ["req-42"]);
-        // The resolved core tier: URI-resolved source, the compact
-        // timestamp bridged to a typed Instant (displays dashed),
-        // dpid passed through, and the composite. The raw string
-        // stays on the adapter tier (`:::timestamp` above).
+        // The resolved core tier: the compact timestamp bridged to a
+        // typed Instant (displays dashed), dpid passed through, and
+        // the composite. The raw string stays on the adapter tier
+        // (`:::timestamp` above). The source a line declares is the
+        // data's own claim and no `:source` (the user's ruling of
+        // 2026-12-05): that is the mount's name, none here.
+        assert_eq!(values(&a, "/readings/temp:source"), [""]);
         assert_eq!(
-            values(&a, "/readings/temp:source"),
+            values(&a, "/readings/temp:claim"),
+            ["https://sensors.example.com/1"]
+        );
+        assert_eq!(
+            values(&a, "/readings/temp:%provenance:claim"),
             ["https://sensors.example.com/1"]
         );
         assert_eq!(
@@ -799,7 +881,7 @@ mod tests {
         assert_eq!(values(&a, "/readings/temp:dpid"), ["req-42"]);
         assert_eq!(
             values(&a, "/readings/temp:provenance"),
-            ["?https://sensors.example.com/1@2025-01-15T09:30:00Z#req-42"]
+            ["?/readings/temp@2025-01-15T09:30:00Z#req-42"]
         );
         assert_eq!(
             values(&a, "/readings/temp:::timestamp"),
@@ -809,32 +891,62 @@ mod tests {
         // list-carrying leaf's newest entry qualifies it too).
         assert_eq!(values(&a, "//*[:instant > 2025-01-01]::"), ["100", "21.7"]);
         // A leaf listing several sources: the raw tier reads the
-        // first entry and names every id; the core tier answers the
-        // whole list, the newest instant, and the elision count.
+        // first entry and names every id. The sources are declared of
+        // one datum, so the node has one entry, its own (spec: Data
+        // Provenance): the newest instant the line declares, the
+        // first identifier, and as `:elided` how many further sources
+        // the line left unlisted. Until 0.78 the line listed the
+        // sources, `?URI@ts#x;URI@ts#y;+3`, and `:@provenance` both.
         assert_eq!(values(&a, "/readings/mean:::source-id"), ["sensor1"]);
         assert_eq!(values(&a, "/readings/mean:dpid"), ["req-42"]);
         assert_eq!(values(&a, "/readings/mean:::sources"), ["sensor1, backup"]);
         assert_eq!(values(&a, "/readings/mean:::sources | count"), ["2"]);
         assert_eq!(
             values(&a, "/readings/mean:provenance"),
-            [
-                "?https://sensors.example.com/1@2025-01-15T09:30:00Z#req-42;https://sensors.example.com/2@2025-01-16T09:30:00Z#req-43;+3"
-            ]
+            ["?/readings/mean@2025-01-16T09:30:00Z#req-42"]
         );
-        assert_eq!(
-            values(&a, "/readings/mean:source"),
-            ["https://sensors.example.com/1"]
-        );
+        assert_eq!(values(&a, "/readings/mean:source"), [""]);
         assert_eq!(
             values(&a, "/readings/mean:instant"),
             ["2025-01-16T09:30:00Z"]
         );
-        assert_eq!(values(&a, "/readings/mean:@provenance | count"), ["2"]);
+        assert_eq!(values(&a, "/readings/mean:@provenance | count"), ["1"]);
         assert_eq!(values(&a, "/readings/mean:elided"), ["3"]);
+        // the claim lists the sources in the line's order
+        assert_eq!(
+            values(&a, "/readings/mean:claim"),
+            ["https://sensors.example.com/1;https://sensors.example.com/2"]
+        );
+        // a leaf whose line declares nothing makes no claim
+        assert_eq!(values(&a, "/trip/length:claim"), [""]);
+        {
+            // (the adapter keeps every source the line declares, each
+            // the data's claim, for the export)
+            let mean = match quarb::run("/readings/mean", &a).unwrap() {
+                quarb::QueryResult::Nodes(ns) => ns[0],
+                other => panic!("{other:?}"),
+            };
+            let claims: Vec<_> = a
+                .provenance_list(mean)
+                .entries
+                .into_iter()
+                .filter_map(|e| e.claim)
+                .collect();
+            assert_eq!(
+                claims,
+                [
+                    "https://sensors.example.com/1",
+                    "https://sensors.example.com/2"
+                ]
+            );
+        }
         assert_eq!(values(&a, "/readings/temp:elided"), ["0"]);
-        // Containers and provenance-less leaves answer null (which
-        // displays as the empty string).
-        assert_eq!(values(&a, "/readings:provenance"), [""]);
+        // A container and a leaf whose line declares nothing answer
+        // null for each component (which displays as the empty
+        // string), and their line is the locator alone: a node
+        // always has its place (until 0.78 the line was null).
+        assert_eq!(values(&a, "/readings:provenance"), ["?/readings"]);
+        assert_eq!(values(&a, "/readings:instant"), [""]);
         assert_eq!(values(&a, "/trip/length:source"), [""]);
         assert_eq!(values(&a, "/trip/length:::unit"), ["km"]);
         // Unit-annotated: a quantity, filterable in ANY compatible
@@ -947,5 +1059,72 @@ mod tests {
         assert_eq!(values(&a, "/@numbers::1"), ["two"]);
         assert_eq!(values(&a, "/@numbers/* @| count"), ["2"]);
         assert_eq!(values(&a, "/cfg::'server name'"), ["prod-1"]);
+    }
+
+    /// The first line that says something declares the form: a
+    /// byte-order mark, empty lines and comments stand before it.
+    #[test]
+    fn the_first_line_declares_the_form() {
+        for (text, form) in [
+            (".!kaiv 1\n\na=1\n", Some("kaiv")),
+            (".!kaiv\n.?q stdin\n", Some("kaiv")),
+            (".!daiv\n!int'::a=1\n", Some("daiv")),
+            (".!raiv\n!int'::a=1\n", Some("raiv")),
+            ("# a payload\n\n.!kaiv\n", Some("kaiv")),
+            ("\u{feff}.!daiv\r\n", Some("daiv")),
+            ("a=1\n", None),
+            (".!daivx\n", None),
+            (".!types std/time\n.!kaiv 1\n", None),
+            ("", None),
+            ("# nothing but a comment\n", None),
+        ] {
+            assert_eq!(declared_form(text), form, "{text:?}");
+        }
+    }
+
+    /// The user's ruling of 2026-12-05 (AS93): the line decides,
+    /// whatever the name says. A written document read under the
+    /// canonical form's name mounted as an empty arbor with no word.
+    #[test]
+    fn a_text_mounts_in_the_form_it_declares() {
+        let written = ".!kaiv 1\n\n[/@cfg]\n!int\nport=8080\n[]\n";
+        let canonical = ".!daiv\n!int'/@cfg/0::port=8080\n";
+        for named in ["kaiv", "daiv", "raiv"] {
+            for text in [written, canonical] {
+                let a = KaivAdapter::parse_declared(text, named).unwrap();
+                assert_eq!(values(&a, "/@cfg/0::port"), ["8080"], "{named}: {text:?}");
+            }
+        }
+        // read by the name alone, the written document is empty
+        let a = KaivAdapter::parse_daiv(written).unwrap();
+        assert_eq!(values(&a, "//* @| count"), ["0"]);
+    }
+
+    /// A text whose first line declares no form is refused, and the
+    /// refusal names the line and the form the name says.
+    #[test]
+    fn a_text_that_declares_no_form_is_refused() {
+        let why = |text: &str, named: &str| {
+            KaivAdapter::parse_declared(text, named)
+                .err()
+                .unwrap_or_else(|| panic!("{text:?} mounted"))
+        };
+        assert_eq!(
+            why("!int'/cfg::port=8080\n", "daiv"),
+            "the first line, '!int'/cfg::port=8080', declares no form of kaiv. A .daiv file \
+             opens with '.!daiv', a document as it is written with '.!kaiv' and a relational \
+             document with '.!raiv'"
+        );
+        assert_eq!(
+            why("a=1\n", "kaiv"),
+            "the first line, 'a=1', declares no form of kaiv. A .kaiv file opens with \
+             '.!kaiv', a canonical document with '.!daiv' and a relational document with \
+             '.!raiv'"
+        );
+        assert!(
+            why("", "raiv").starts_with("the text has no line. A .raiv file opens with '.!raiv'")
+        );
+        // a declared form keeps its parser's own refusal
+        assert!(why(".!kaiv 1\n!int'/cfg::port=8080\n", "daiv").starts_with("parsing kaiv: "));
     }
 }

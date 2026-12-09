@@ -36,17 +36,22 @@ pub struct Item {
     pub kind: &'static str,
 }
 
-/// A model/defs file starts with a statement keyword; v1
-/// diagnostics cover query files only (the defs grammar has its
-/// own statement-level errors the engine reports per statement).
+/// A model file opens with a statement of a model. The list of
+/// statements is the model parser's own (`quarb_model::STATEMENTS`),
+/// less `def` and `macro`, which every host reads as definitions or
+/// as a query: the rule a session's cell is read by. (Five words
+/// were listed here by hand, so a model file that opened with
+/// `trait`, `alias` or `unit` was given a query's diagnostics.)
+/// Diagnostics cover query files only: the model grammar has its
+/// own statement-level errors, which the engine reports per
+/// statement.
 fn is_defs(text: &str) -> bool {
     text.lines()
         .map(str::trim_start)
         .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .is_some_and(|l| {
-            ["node ", "ref ", "edge ", "rel ", "mount "]
-                .iter()
-                .any(|k| l.starts_with(k))
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|first| {
+            quarb_model::STATEMENTS.contains(&first) && !matches!(first, "def" | "macro")
         })
 }
 
@@ -161,6 +166,27 @@ mod tests {
     #[test]
     fn defs_files_pass_through() {
         assert!(diagnostics("node /people/person: /teams/*;").is_empty());
+    }
+
+    /// A model file is left alone whichever statement opens it: the
+    /// model parser's list says what a statement is.
+    #[test]
+    fn a_model_file_is_left_alone_whatever_statement_opens_it() {
+        for text in [
+            "trait <late>: [::year > 1700];",
+            "alias b: /books/*;",
+            "unit parasang = 5.5 km;",
+            "units si;",
+            "\n  mount s=shelf.json;\nnode /x: /y;",
+            "weight-potential x: 1;",
+            "property ::year: int;",
+        ] {
+            assert!(diagnostics(text).is_empty(), "{text}");
+        }
+        // a path whose first name begins as a statement's word does is
+        // a query, and is diagnosed as one
+        assert_eq!(diagnostics("/nodes/* | %(:)").len(), 1);
+        assert_eq!(diagnostics("//trait | %(:)").len(), 1);
     }
 
     /// Ruling 2026-11-10: what stands after a pipe is a command,

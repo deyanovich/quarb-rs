@@ -57,6 +57,37 @@ fn values(a: &GitAdapter, q: &str) -> Vec<String> {
     }
 }
 
+/// A ref named with a slash is one node, and prints as its path: the
+/// name in quotes, as a path step writes it, so the printed node
+/// reads as a query (the user's ruling of 2026-12-05, AS110: a node
+/// prints as its source and its path on every mount, a repository's
+/// too). It printed `/branches/topic/epic`, three steps for two
+/// nodes, where its path answered `/branches/"topic/epic"`.
+#[test]
+fn a_ref_named_with_a_slash_prints_as_its_path() {
+    let dir = fixture("slash");
+    sh(&dir, &["branch", "topic/epic", "start"]);
+    let a = GitAdapter::open(&dir).unwrap();
+    assert_eq!(
+        values(&a, r#"/branches/"topic/epic""#),
+        [r#"/branches/"topic/epic""#]
+    );
+    assert_eq!(
+        values(&a, r#"/branches/"topic/epic"/README.md"#),
+        [r#"/branches/"topic/epic"/README.md"#]
+    );
+    // the print is the path the node answers
+    assert_eq!(
+        values(&a, r#"/branches/"topic/epic"/README.md:path"#),
+        [r#"/branches/"topic/epic"/README.md"#]
+    );
+    // a plain name prints as it did
+    assert_eq!(
+        values(&a, "/branches/master/README.md"),
+        ["/branches/master/README.md"]
+    );
+}
+
 #[test]
 fn refs_commits_and_time_travel() {
     let dir = fixture("refs");
@@ -155,17 +186,21 @@ fn provenance_repo_and_commit_instant() {
         values(&a, "/tags/start/src/lib.rs:instant"),
         ["2020-01-01T00:00:00Z"]
     );
-    // The source is the repository path, on every node; structural
-    // dirs have no commit ancestor, so no instant (null displays
-    // empty), and git assigns no dpid.
-    assert_eq!(values(&a, "/commits:source"), [dir.display().to_string()]);
+    // No source of its own: the source is the name of the mount the
+    // repository stands under, none here (the user's ruling of
+    // 2026-12-05; until 0.78 it was the repository's path).
+    // Structural dirs have no commit ancestor, so no instant (null
+    // displays empty), and git assigns no dpid.
+    assert_eq!(values(&a, "/commits:source"), [""]);
     assert_eq!(values(&a, "/commits:instant"), [""]);
     assert_eq!(values(&a, "/HEAD:dpid"), [""]);
-    // The composite: repo, plus the commit instant where one exists.
+    // The composite: the node's locator, plus the commit instant
+    // where one exists.
     assert_eq!(
         values(&a, "/tags/start:provenance"),
-        [format!("?{}@2020-01-01T00:00:00Z", dir.display())]
+        ["?/tags/start@2020-01-01T00:00:00Z"]
     );
+    assert_eq!(values(&a, "/commits:provenance"), ["?/commits"]);
 }
 
 /// Finding 22: a blob is bytes; it decodes under the mount's rule
@@ -398,4 +433,34 @@ fn a_look_at_the_refs_finds_what_moved() {
     sh(&dir, &["tag", "-d", "c04"]);
     assert!(a.refresh());
     assert_eq!(values(&a, "/tags/* | :name"), ["c03"]);
+}
+
+/// `:props` lists a commit's header and `| %` is the record of it
+/// (spec, Tables and Reshapes: "On a node, `| %` is the record of
+/// its properties ... whose names `:props` lists"). The files under
+/// a commit are its children and no properties: the listing named
+/// them, with `parent`, and none of the header.
+#[test]
+fn a_commit_lists_its_header_as_its_properties() {
+    let dir = fixture("props");
+    let a = GitAdapter::open(&dir).unwrap();
+    assert_eq!(
+        values(&a, "/HEAD:props"),
+        ["hash, author, email, date, committer, subject, message, tree, parent, changed"]
+    );
+    // the first commit has no parent, and a tag names it
+    assert_eq!(
+        values(&a, "/tags/*:props"),
+        ["hash, author, email, date, committer, subject, message, tree, changed"]
+    );
+    assert_eq!(
+        values(
+            &a,
+            "/HEAD | % | %(:author; :subject; n = (:changed | count))"
+        ),
+        [r#"%(author = "Ada"; subject = "merge: feature"; n = 0)"#]
+    );
+    // a file and a structural directory have no properties
+    assert_eq!(values(&a, "/HEAD/* | :props | count"), ["0", "0", "0"]);
+    assert_eq!(values(&a, "/commits | :props | count"), ["0"]);
 }

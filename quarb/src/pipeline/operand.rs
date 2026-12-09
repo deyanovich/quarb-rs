@@ -43,6 +43,188 @@ pub(crate) fn eval_operand<H: Host>(
     })
 }
 
+thread_local! {
+    /// The operand whose evaluation [`eval_held_part`] has just
+    /// asked for, which goes on to the arms that evaluate it.
+    static HELD_NOW: std::cell::Cell<*const Operand> =
+        const { std::cell::Cell::new(std::ptr::null()) };
+}
+
+/// Whether the evaluation of `operand`, a field or an item read, is
+/// to go by [`eval_held_part`]: in a run that tracks its values'
+/// origins, and not in the evaluation that function itself makes.
+fn asks_held_part(operand: &Operand) -> bool {
+    crate::thread::prov::tracking()
+        && HELD_NOW.with(|held| held.replace(std::ptr::null())) != std::ptr::from_ref(operand)
+}
+
+/// A field or an item read back from a value the thread holds, in a
+/// run that tracks: the part's own origins (spec: Provenance of a
+/// Value, "a record keeps one part per field and a list one per
+/// item"). The read of the whole notes the whole, and is set aside
+/// for the part's. Until 0.78 this held for a field of a pushed
+/// record and nowhere else, so `@(a; b) | $_[1]` answered the origins
+/// of both items (lang's finding S8).
+///
+/// It is asked from the evaluator's own arm for these two kinds of
+/// operand, so that an operand of any other kind, and every operand
+/// of a run that does not track, is evaluated as before 0.78 (the
+/// user's word of 2026-12-07: a run that asks for no provenance pays
+/// nothing). The question first stood in [`eval_operand`], the one
+/// line every operand goes through, which then no longer fell into
+/// its callers: a predicate that reads nothing cost 84 instructions
+/// a row more than in 0.77.0.
+///
+/// In a run that does not track there are no origins to tell apart,
+/// and the mark of a withheld property flows from the read of the
+/// whole as it does here.
+#[inline(never)]
+fn eval_held_part<H: Host>(
+    host: &H,
+    ext: &H::Ext,
+    operand: &Operand,
+    trace: &H::Trace,
+    scope: Scope<'_, H::Ext>,
+) -> Vec<Value> {
+    let part = held_prov(operand, &scope);
+    // (the evaluation below is this operand's own: it goes on to the
+    // arms that evaluate it)
+    HELD_NOW.with(|held| held.set(std::ptr::from_ref(operand)));
+    let Some(part) = part else {
+        return eval_operand_in(host, ext, operand, trace, scope);
+    };
+    let (values, read) = capture(|| eval_operand_in(host, ext, operand, trace, scope));
+    note_all(&part.origins);
+    if read.omitted {
+        note_omitted();
+    }
+    values
+}
+
+/// One value of an operand ([`operand_value`]) with its provenance
+/// TREE: the origins it read, and, where the value is a record or a
+/// list whose fields or items are known apart, a part for each. A
+/// read of a value the thread holds answers that value's own tree
+/// ([`held_prov`]), a record or a list constructor the tree it
+/// built, and anything else its origins with no parts. What the
+/// operand read is the caller's to note where a frame above listens:
+/// a push, a record's field and the value command ask here, and each
+/// keeps the tree with the value. Until 0.78 they kept the origins
+/// alone, so a record pushed, a list built at an expression's head
+/// or a record inside a record answered the whole's origins for
+/// every field and item (lang's findings S8 and S9).
+pub(crate) fn operand_tree<H: Host>(
+    host: &H,
+    ext: &H::Ext,
+    expr: &Operand,
+    trace: &H::Trace,
+    scope: Scope<'_, H::Ext>,
+) -> (Value, Prov) {
+    let before = with_run(|s| s.built.take());
+    let (value, read) = capture(|| operand_value(host, ext, expr, trace, scope));
+    let built = with_run(|s| std::mem::replace(&mut s.built, before));
+    (value, tree_of(expr, &scope, built, read))
+}
+
+/// The tree of the one value `expr` answered: the value's own where
+/// the operand read a value the thread holds, the constructor's
+/// where it built one (`built`, what was handed over while the
+/// operand was evaluated), else what it read, with no parts.
+pub(crate) fn tree_of<X: Attachment>(
+    expr: &Operand,
+    scope: &Scope<'_, X>,
+    built: Option<(usize, Prov)>,
+    read: Origins,
+) -> Prov {
+    let omitted = read.omitted;
+    let mut tree = match (held_prov(expr, scope), built) {
+        (Some(held), _) => held,
+        (None, Some((of, built))) if of == built_through(expr) => built,
+        _ => Prov::leaf(read),
+    };
+    tree.origins.omitted |= omitted;
+    tree
+}
+
+/// The mark of the operand whose tree `expr` keeps: its own, or
+/// that of the operand under a reading that keeps the value's shape.
+/// A type, a unit or an offset on a read answers a list item by
+/// item and a value as one, so the parts of what was read are the
+/// parts of the reading (`(::year<int> | max)` in a fold's record:
+/// the list of the members' years keeps a part a member through the
+/// cast).
+fn built_through(expr: &Operand) -> usize {
+    match expr {
+        Operand::Typed { inner, .. }
+        | Operand::InType { inner, .. }
+        | Operand::InUnit { inner, .. }
+        | Operand::InOffset { inner, .. } => built_through(inner),
+        other => built_by(other),
+    }
+}
+
+/// The mark of the operand that built a value, for
+/// [`RunState::built`](crate::pipeline::run::RunState::built).
+fn built_by(expr: &Operand) -> usize {
+    std::ptr::from_ref(expr) as usize
+}
+
+/// A constructor hands over the tree of the value it built.
+fn hand_tree(expr: &Operand, tree: Prov) {
+    with_run(|s| s.built = Some((built_by(expr), tree)));
+}
+
+/// The provenance tree of an operand that only READS a value the
+/// thread holds: the topic, a regula, a field of a record among
+/// them, an item of a list among them by a written ordinal, to any
+/// depth (`$.r:author:name`, `$_[2]`, `$.rows[1]:title`). The tree,
+/// so that what is read keeps the parts of its own fields and items.
+/// `None` for an operand that computes, and where the value's
+/// provenance has no part for the field or the item (a value made
+/// whole, whose origins are the whole's).
+pub(crate) fn held_prov<X: Attachment>(operand: &Operand, scope: &Scope<'_, X>) -> Option<Prov> {
+    match operand {
+        Operand::Topic | Operand::Seed => scope.topic.and(scope.prov).cloned(),
+        Operand::Recall(r) => Some(recall_prov(scope.register, r)),
+        Operand::Field { base, name, .. } => {
+            let whole = held_prov(base, scope)?;
+            if let Some(part) = whole.parts.get(name) {
+                return Some(part);
+            }
+            // A row read whole is one value with one origin, every
+            // property of its node: a field of it is the node's
+            // property of that name.
+            if let ([row], 0, true) = (
+                whole.origins.known.as_slice(),
+                whole.origins.more,
+                whole.parts.is_empty(),
+            ) && row.field.is_all()
+            {
+                return Some(Prov::read(row.position, row.command, Field::of(name)));
+            }
+            // A field of a part that keeps no parts of its own (an
+            // item of a list, read for a field it does not tell
+            // apart) answers that item's origins, and no more of the
+            // list's.
+            matches!(**base, Operand::Index { .. } | Operand::Field { .. }).then(|| whole.flat())
+        }
+        Operand::Index {
+            base,
+            rows: IndexSpec::At(n),
+            cols: None,
+        } => {
+            let whole = held_prov(base, scope)?;
+            // (a list's parts are keyed by the decimal index, from
+            // zero, one an item: the count of them is the list's
+            // length, which a negative ordinal counts back from)
+            whole
+                .parts
+                .item(crate::pipeline::resolve_pos(*n, whole.parts.len())?)
+        }
+        _ => None,
+    }
+}
+
 /// A position's read, `$$_…`, `$$__…` or `$$0…`, at the node `ext`:
 /// the operand evaluated there. Its metadata read, `$$_:::key`, is
 /// the NODE's whatever the topic (the user's ruling of 2026-11-26):
@@ -111,7 +293,10 @@ fn eval_operand_in<H: Host>(
             arms,
             other,
         } => {
-            let subject = discard(|| operand_scalar(host, ext, scrutinee, trace, scope));
+            // (the subject's reads are no origins of the answer, and
+            // are what a pattern arm's groups were cut from)
+            let (subject, subject_read) =
+                capture(|| operand_scalar(host, ext, scrutinee, trace, scope));
             if matches!(subject, Value::Bool(_)) {
                 record_refusal(
                     "the switch compares a VALUE, and its scrutinee is a boolean: \
@@ -158,7 +343,7 @@ fn eval_operand_in<H: Host>(
                                                 })
                                             })
                                             .collect();
-                                        (numbered, named)
+                                        (numbered, named, captured_from(&subject_read))
                                     })
                                 });
                         }
@@ -169,11 +354,10 @@ fn eval_operand_in<H: Host>(
                     }
                 });
                 if hit {
-                    return match &groups {
-                        Some((numbered, named)) => {
+                    return match groups.map(std::sync::Arc::new) {
+                        Some(held) => {
                             let arm = Scope {
-                                captures: numbered,
-                                named,
+                                captured: Some(&held),
                                 ..scope
                             };
                             eval_operand(host, ext, result, trace, arm)
@@ -231,6 +415,29 @@ fn eval_operand_in<H: Host>(
         }
         // `base:name` — a record's field; null on a non-record. A
         // field of a recalled record keeps that field's origins.
+        // A field or an item read back from a held value, in a run
+        // that tracks: the part's own origins.
+        Operand::Field { .. } | Operand::Index { .. } if asks_held_part(operand) => {
+            eval_held_part(host, ext, operand, trace, scope)
+        }
+        // `%+:year` where no match has bound a group: null, and told
+        // when the run ends under the capture as written
+        // (UNBOUND_CAPTURE). The empty record lacks every field, and
+        // the word of a field no record has is not said beside it.
+        Operand::Field { base, name, .. }
+            if matches!(**base, Operand::NamedCaptures)
+                && scope.captures().is_empty()
+                && scope.named().is_empty()
+                && crate::pipeline::run::enclosing_captures(|c| {
+                    c.is_none_or(|(numbered, named, _)| numbered.is_empty() && named.is_empty())
+                }) =>
+        {
+            crate::value::ambient::unbound_capture(&format!(
+                "%+:{}",
+                crate::syntax::unparse::name_text(name)
+            ));
+            vec![Value::Null]
+        }
         Operand::Field { base, name, .. } if matches!(base.as_ref(), Operand::Recall(_)) => {
             let Operand::Recall(r) = base.as_ref() else {
                 unreachable!()
@@ -246,12 +453,44 @@ fn eval_operand_in<H: Host>(
                 t @ (Value::Table(_) | Value::Quarq(_)) => {
                     crate::pipeline::commands::record_field(t, name)
                 }
+                // A core field read through the node the regula
+                // holds, `$.m:path`, `$.m:name` (spec: Node
+                // references, "a property or a core field read on a
+                // reference reads the node it names"), as `$.m |
+                // :path` and `$.m::title` read it. It answered null
+                // without a word (the finding IM18 of 2026-12-08,
+                // a defect by the spec's text). A key that is no
+                // core field stays the null it was: what that read
+                // answers on a node is refused, and is the user's to
+                // rule here.
+                v @ (Value::Node(_) | Value::List(_))
+                    if crate::graph::navigate::CORE_FIELDS.contains(&name.as_str())
+                        && !crate::graph::navigate::ref_nodes(&v).is_empty() =>
+                {
+                    through(host, &v, &Projection::CoreMeta(name.clone()))
+                }
                 // (a regula holding a scalar: no field, and told)
                 other => {
                     crate::value::ambient::field_of_no_record(name, &other);
                     Value::Null
                 }
             }]
+        }
+        // A shaped key on a thread that stands on a node with nothing
+        // projected (`/x | :%provenance`, `| $_:%origin`, `| %(from =
+        // :%provenance)`): the node is its own origin, at command 0
+        // (spec: Provenance of a Value), so the key answers as it
+        // does glued to the path. Until 0.77 the topic's origins,
+        // which a node thread has none of, answered the all-null
+        // record, null and the empty list, without a word (lang's
+        // finding of 2026-12-04).
+        Operand::ValueMeta { base, key }
+            if matches!(**base, Operand::Topic | Operand::Seed)
+                && scope.topic.is_none()
+                && with_run(|s| s.enclosing_topic.last().is_none()) =>
+        {
+            note(host.origin_at(ext).position);
+            vec![host.project(ext, &Projection::CoreMeta(key.clone()))]
         }
         // `value:key` — the value's provenance over the origins it
         // was read from; the answer's own origins are those.
@@ -329,7 +568,7 @@ fn eval_operand_in<H: Host>(
             if matches!(**base, Operand::Topic) && scope.topic.is_none() =>
         {
             note(host.origin_at(ext).position);
-            vec![host.project(ext, &Projection::CoreMeta(name.clone()))]
+            vec![core_field_here(host, ext, name)]
         }
         Operand::Field { base, name, .. }
             if matches!(**base, Operand::Topic)
@@ -347,9 +586,9 @@ fn eval_operand_in<H: Host>(
             } else if crate::graph::navigate::CORE_FIELDS.contains(&name.as_str()) {
                 // (a core field's name reads the node the thread
                 // stands on, whatever its topic: no read of the
-                // topic, and nothing to tell)
+                // topic, and nothing to tell of it)
                 note(host.origin_at(ext).position);
-                vec![host.project(ext, &Projection::CoreMeta(name.clone()))]
+                vec![core_field_here(host, ext, name)]
             } else {
                 // a scalar topic read for a field it cannot hold:
                 // null, and told when the run ends (NOT_A_RECORD)
@@ -379,6 +618,33 @@ fn eval_operand_in<H: Host>(
                 peers.keep_column(slot, name, column);
             }
             read
+        }
+        // A field of the topic, where the topic is a record that
+        // keeps a part per field: the read notes that field's
+        // origins and no other's (spec: Provenance of a Value, "a
+        // record keeps one part per field"). Until 0.78 it noted
+        // the whole record's, so a literal field answered the
+        // sources of the fields beside it (lang's findings S6 and
+        // S8).
+        Operand::Field { base, name, .. }
+            if matches!(**base, Operand::Topic)
+                && matches!(scope.topic, Some(Value::Record(_)))
+                && scope.prov.is_some_and(|p| !p.parts.is_empty()) =>
+        {
+            let p = scope.prov.expect("checked above");
+            match p.parts.iter().find(|(k, _)| k == name) {
+                Some((_, part)) => note_all(&part.origins),
+                // A field the record lacks: the null is computed
+                // from the record and keeps its origins, the union
+                // of its parts ("What is computed from a value that
+                // has origins keeps them"), as a property a node
+                // lacks notes its node. (The first cut of this arm
+                // noted nothing there; lang's reading of
+                // 2026-12-05.)
+                None => note_all(&p.origins),
+            }
+            let topic = scope.topic.cloned().unwrap_or(Value::Null);
+            vec![record_field(topic, name)]
         }
         Operand::Field { base, name, .. } => eval_operand(host, ext, base, trace, scope)
             .into_iter()
@@ -566,13 +832,24 @@ fn eval_operand_in<H: Host>(
                                     && let [Command::Func(call)] = commands.as_slice()
                                     && matches!(call.name.as_str(), "rec" | "record") =>
                             {
+                                let tracked = crate::thread::prov::tracking();
                                 let build = |pscope: Scope<'_, H::Ext>| match record_build(
                                     &call.args, host, x, trace, pscope,
                                 ) {
-                                    Ok((r, _)) => Value::Record(r),
+                                    Ok((r, provs)) => {
+                                        let tree = tracked.then(|| {
+                                            Prov::record(
+                                                r.iter()
+                                                    .map(|(k, _)| k.clone())
+                                                    .zip(provs)
+                                                    .collect(),
+                                            )
+                                        });
+                                        (Value::Record(r), tree)
+                                    }
                                     Err(why) => {
                                         crate::pipeline::record_refusal(why);
-                                        Value::Null
+                                        (Value::Null, None)
                                     }
                                 };
                                 match topic {
@@ -590,11 +867,32 @@ fn eval_operand_in<H: Host>(
                                                         topic: Some(item),
                                                         ..pscope
                                                     })
+                                                    .0
                                                 })
                                                 .collect(),
                                         )]
                                     }
-                                    _ => vec![build(pscope)],
+                                    _ => {
+                                        let (value, tree) = build(pscope);
+                                        // The record built on the node
+                                        // the thread stands on, which
+                                        // holds no value, hands over a
+                                        // part a field, as the
+                                        // constructor with named items
+                                        // does: for the one that asks
+                                        // for the tree, the left of
+                                        // `++` among them (`%(::title;
+                                        // ::year) ++ %(::shelf)` gave
+                                        // each of the left's fields
+                                        // both cells).
+                                        if topic.is_none()
+                                            && probes.len() == 1
+                                            && let Some(tree) = tree
+                                        {
+                                            hand_tree(operand, tree);
+                                        }
+                                        vec![value]
+                                    }
                                 }
                             }
                             other => eval_operand(host, x, other, trace, pscope),
@@ -724,11 +1022,60 @@ fn eval_operand_in<H: Host>(
                                 {
                                     v.push(name.clone());
                                 }
+                                // `-:Cabin` — the star leaves it out
+                                // (ruling AS144)
+                                if let Operand::MinusItem(k) = o {
+                                    v.push(k.clone());
+                                }
                                 v
                             })
                             .collect();
                         let is_rest = |o: &Operand| matches!(o, Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) && name == "*");
                         for (name, item) in items {
+                            // `-:Cabin` — no place of its own; a name no
+                            // column bears is refused as wherever a
+                            // column is read (spec: Projection by the
+                            // Glued Colon)
+                            if let Operand::MinusItem(k) = item {
+                                if let Some(Value::Table(t)) = topic
+                                    && t.column(k).is_none()
+                                {
+                                    crate::pipeline::record_refusal(format!(
+                                        "no column '{k}' (the columns: {})",
+                                        (0..t.width())
+                                            .map(|j| t.column_name(j))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    ));
+                                    refused = true;
+                                    break;
+                                }
+                                // The star is the table's data columns
+                                // and the projector keeps the index
+                                // beside them, so an item that names
+                                // an index column has nothing to leave
+                                // out: refused (the user's ruling of
+                                // 2026-12-08, AS154; spec: Projection
+                                // by the Glued Colon). It passed as if
+                                // it were not written.
+                                if let Some(Value::Table(t)) = topic
+                                    && (0..t.index).any(|j| t.column_name(j) == *k)
+                                {
+                                    let role = if t.index == 1 {
+                                        "the table's index"
+                                    } else {
+                                        "a level of the table's index"
+                                    };
+                                    crate::pipeline::record_refusal(format!(
+                                        "'-:{k}' leaves a column out of ':*', and '{k}' is {role}, \
+                                         which ':*' does not hold and a projector keeps: drop the \
+                                         role first ('| # | #(:*; -:{k})')"
+                                    ));
+                                    refused = true;
+                                    break;
+                                }
+                                continue;
+                            }
                             // `#($.h...)` — the spread: every projector
                             // the held list holds is a column, keyed
                             // and declared as it is (draft 166)
@@ -842,19 +1189,32 @@ fn eval_operand_in<H: Host>(
                                         }
                                     }
                                 }
-                                (Some(Value::Table(t)), item) => Value::list(
-                                    (1..=t.n_rows())
-                                        .map(|i| {
-                                            let row = t.row(i).unwrap_or(Value::Null);
-                                            with_row_in_reach(row, || {
-                                                walk_projections(
-                                                    operand_value(host, x, item, trace, pscope),
-                                                    &read,
+                                (Some(Value::Table(t)), item) => {
+                                    // (the rows a windowed read in
+                                    // the item reads around)
+                                    let window = crate::pipeline::run::RowWindow::over(t);
+                                    Value::list(
+                                        (1..=t.n_rows())
+                                            .map(|i| {
+                                                let row = t.row(i).unwrap_or(Value::Null);
+                                                crate::pipeline::run::at_window_row(
+                                                    &window,
+                                                    i - 1,
+                                                    || {
+                                                        with_row_in_reach(row, || {
+                                                            walk_projections(
+                                                                operand_value(
+                                                                    host, x, item, trace, pscope,
+                                                                ),
+                                                                &read,
+                                                            )
+                                                        })
+                                                    },
                                                 )
                                             })
-                                        })
-                                        .collect(),
-                                ),
+                                            .collect(),
+                                    )
+                                }
                                 _ => walk_projections(
                                     operand_value(host, x, item, trace, pscope),
                                     &read,
@@ -962,27 +1322,75 @@ fn eval_operand_in<H: Host>(
         }
         // a spread outside a record item reads as what it spreads
         Operand::Spread(inner) => eval_operand(host, ext, inner, trace, scope),
+        // `-:Cabin` narrows the star of the projector it stands in,
+        // whose loop reads it; it is no value anywhere else, and
+        // the parser puts it nowhere else
+        Operand::MinusItem(_) => Vec::new(),
+        // `:Fare@{:Pclass}[-1]` — the windowed read: the column over
+        // the rows around the row whose cell is being read. Where no
+        // row's cell is read (a record's field, a value after a
+        // pipe, a path's predicate) it is refused, naming its places.
+        Operand::WindowedRead { column, keys, span } => {
+            let Some((window, row)) = crate::pipeline::run::window_row() else {
+                crate::pipeline::record_refusal(format!(
+                    "{}: '{}' is read where no row of a table is",
+                    crate::syntax::lexer::WINDOWED_READ_PLACES,
+                    crate::syntax::unparse::operand_text(operand)
+                ));
+                return Vec::new();
+            };
+            match window.read(column, keys, span.as_ref(), row, &|e| host.scale_of(e)) {
+                Ok(v) => vec![v],
+                Err(why) => {
+                    crate::pipeline::record_refusal(why);
+                    Vec::new()
+                }
+            }
+        }
         // `@(a; b)` — the list literal: every value of every item. A
         // typed projector among the items is a header's or a
         // structured projector's item (draft 166): it reads its
         // projection and casts the reading.
-        Operand::List(items) => vec![Value::list(
-            items
-                .iter()
-                .flat_map(|item| match item {
-                    Operand::Typed { inner, typing } => {
-                        let key = crate::syntax::ast::auto_field_name(inner)
-                            .unwrap_or_default()
-                            .to_string();
-                        eval_operand(host, ext, inner, trace, scope)
-                            .into_iter()
-                            .map(|v| cast_reading(v, &key, Some(typing.clone())))
-                            .collect::<Vec<_>>()
-                    }
-                    other => eval_operand(host, ext, other, trace, scope),
-                })
-                .collect(),
-        )],
+        Operand::List(items) => {
+            // Each item under its own frame: the list keeps one part
+            // per item (spec: Provenance of a Value). An item that
+            // yields one value brings that value's tree; one that
+            // yields several (a path's values, `@(/tags/*::)`) gives
+            // each of them what the item read. What the items read is
+            // noted for the frame above, in their order, as a read in
+            // place noted it.
+            let mut values = Vec::new();
+            let mut parts = Vec::new();
+            for item in items {
+                let (inner, typing) = match item {
+                    Operand::Typed { inner, typing } => (inner.as_ref(), Some(typing)),
+                    other => (other, None),
+                };
+                let before = with_run(|s| s.built.take());
+                let (yielded, read) = capture(|| eval_operand(host, ext, inner, trace, scope));
+                let built = with_run(|s| std::mem::replace(&mut s.built, before));
+                note_all(&read);
+                let tree = match (yielded.len(), held_prov(inner, &scope), built) {
+                    (1, Some(held), _) => held,
+                    (1, None, Some((of, built))) if of == built_by(inner) => built,
+                    _ => Prov::leaf(read),
+                };
+                for v in yielded {
+                    values.push(match typing {
+                        Some(typing) => {
+                            let key = crate::syntax::ast::auto_field_name(inner)
+                                .unwrap_or_default()
+                                .to_string();
+                            cast_reading(v, &key, Some(typing.clone()))
+                        }
+                        None => v,
+                    });
+                    parts.push(tree.clone());
+                }
+            }
+            hand_tree(operand, Prov::list(parts));
+            vec![Value::list(values)]
+        }
         // `a ?? b` — the null default: the left side once, the right
         // only where the left is null (false, 0 and "" stay).
         // `a ?? b` — the null default; over a structure it
@@ -1191,7 +1599,18 @@ fn eval_operand_in<H: Host>(
                         },
                     },
                     Value::List(items) => {
-                        Value::list(items.iter().filter(|i| holds(i)).cloned().collect())
+                        let mut kept = Vec::new();
+                        let out: Vec<Value> = items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, i)| holds(i))
+                            .map(|(at, i)| {
+                                kept.push(at);
+                                i.clone()
+                            })
+                            .collect();
+                        keep_items(rows, crate::pipeline::run::KeptItems::Several(kept));
+                        Value::list(out)
                     }
                     Value::Record(_) => {
                         crate::pipeline::record_refusal(
@@ -1229,6 +1648,7 @@ fn eval_operand_in<H: Host>(
                 }];
             }
             // a computed index (`[@(2; 4)]`, `[$.pos]`) is read now
+            let written = rows;
             let resolve = |s: &IndexSpec| resolve_index_spec(host, ext, s, trace, scope);
             let (rows, cols) = match (resolve(rows), cols.as_ref().map(|c| resolve(c)).transpose())
             {
@@ -1250,6 +1670,31 @@ fn eval_operand_in<H: Host>(
             // UNKNOWN_PROPERTY, when the run ends.
             if matches!(v, Value::Null) {
                 return vec![Value::Null];
+            }
+            // which items of a list the ordinals keep: the same
+            // index asked of the items' places
+            if cols.is_none()
+                && let Value::List(items) = &v
+            {
+                let places = Value::list((0..items.len() as i64).map(Value::Int).collect());
+                match crate::stdlib::index_value(places, &rows, None) {
+                    Ok(Value::Int(at)) => {
+                        keep_items(written, crate::pipeline::run::KeptItems::One(at as usize))
+                    }
+                    Ok(Value::List(kept)) => {
+                        let kept: Option<Vec<usize>> = kept
+                            .iter()
+                            .map(|k| match k {
+                                Value::Int(at) => Some(*at as usize),
+                                _ => None,
+                            })
+                            .collect();
+                        if let Some(kept) = kept {
+                            keep_items(written, crate::pipeline::run::KeptItems::Several(kept));
+                        }
+                    }
+                    _ => {}
+                }
             }
             match crate::stdlib::index_value(v, &rows, cols.as_ref()) {
                 Ok(v) => vec![v],
@@ -1388,12 +1833,22 @@ fn eval_operand_in<H: Host>(
             };
             // a predicate that made no capture reads the thread's
             // that navigates its path
-            vec![if scope.captures.is_empty() && scope.named.is_empty() {
-                crate::pipeline::run::enclosing_captures(|c| {
-                    record(c.map_or(&[][..], |(_, named)| named))
-                })
+            vec![if scope.captures().is_empty() && scope.named().is_empty() {
+                let (read, from) = crate::pipeline::run::enclosing_captures(|c| {
+                    (
+                        record(c.map_or(&[][..], |(_, named, _)| named)),
+                        c.and_then(|(_, _, from)| from.clone()),
+                    )
+                });
+                if let Some(from) = from {
+                    note_all(&from);
+                }
+                read
             } else {
-                record(scope.named)
+                if let Some(from) = scope.captured_from() {
+                    note_all(from);
+                }
+                record(scope.named())
             }]
         }
         // `$THREAD`: the thread's position in its context; in a
@@ -1539,7 +1994,15 @@ fn eval_operand_in<H: Host>(
                 && matches!(call.name.as_str(), "rec" | "record") =>
         {
             match record_build(&call.args, host, ext, trace, scope) {
-                Ok((r, _)) => vec![Value::Record(r)],
+                Ok((r, provs)) => {
+                    // (a part a field, for the one that asked for the
+                    // tree: a record inside a record, a pushed record)
+                    hand_tree(
+                        operand,
+                        Prov::record(r.iter().map(|(k, _)| k.clone()).zip(provs).collect()),
+                    );
+                    vec![Value::Record(r)]
+                }
                 Err(why) => {
                     crate::pipeline::record_refusal(why);
                     vec![Value::Null]
@@ -1629,10 +2092,22 @@ fn eval_operand_in<H: Host>(
                 register: scope.register.to_vec(),
                 topic,
                 members: crate::thread::Members::None,
-                captures: scope.captures.to_vec(),
-                named: scope.named.to_vec(),
+                captured: scope.captured.cloned(),
                 ext: x,
             };
+            // In a run that tracks its values' origins the tail is
+            // read under a frame of its own: the origins of what it
+            // yields are its threads' (noted below, and the tree of
+            // one thread handed over), and what the head and the
+            // commands read on the way is theirs alone. Until 0.78
+            // the head's reads went to the enclosing frame as they
+            // were made, so `(::year | max)` in a fold's record
+            // named every member where the bare fold names the
+            // winner (lang's finding P7 of 2026-12-07).
+            let framed = crate::thread::prov::tracking();
+            if framed {
+                with_run(|s| s.reads.push(Origins::default()));
+            }
             let caps: Vec<Thread<H::Ext>> = match expr.as_ref() {
                 // A path head keeps its nodes: `(<-link | ::rank @| sum)`
                 // reads each reached node, not the node the operand sits
@@ -1680,9 +2155,8 @@ fn eval_operand_in<H: Host>(
                     .into_iter()
                     .map(|(x, topic, prov, captured)| {
                         let mut thread = capsa(x, topic, prov);
-                        if let Some((numbered, named)) = captured {
-                            thread.captures = numbered;
-                            thread.named = named;
+                        if let Some(captured) = captured {
+                            thread.captured = Some(std::sync::Arc::new(captured));
                         }
                         thread
                     })
@@ -1752,8 +2226,7 @@ fn eval_operand_in<H: Host>(
                         register: scope.register.to_vec(),
                         topic: Some(Value::list(topics)),
                         members,
-                        captures: scope.captures.to_vec(),
-                        named: scope.named.to_vec(),
+                        captured: scope.captured.cloned(),
                         ext: host.restate(&scope, ext),
                     }]
                 }
@@ -1779,8 +2252,22 @@ fn eval_operand_in<H: Host>(
                         .collect()
                 }
                 _ => {
+                    // (one value brings its tree, where the run
+                    // tracks: a list read of a regula or of the
+                    // members keeps a part an item for the tail)
+                    let before = framed.then(|| with_run(|s| s.built.take()));
                     let (values, o) = capture(|| eval_operand(host, ext, expr, trace, scope));
-                    let prov = Prov::leaf(o);
+                    let prov = match (before, values.len()) {
+                        (Some(before), 1) => {
+                            let built = with_run(|s| std::mem::replace(&mut s.built, before));
+                            tree_of(expr, &scope, built, o)
+                        }
+                        (Some(before), _) => {
+                            with_run(|s| s.built = before);
+                            Prov::leaf(o)
+                        }
+                        (None, _) => Prov::leaf(o),
+                    };
                     values
                         .into_iter()
                         .map(|v| capsa(host.restate(&scope, ext), Some(v), prov.clone()))
@@ -1802,6 +2289,15 @@ fn eval_operand_in<H: Host>(
             // call form's word behind: taken back here)
             crate::value::ambient::take_call_form_told();
             crate::value::ambient::take_lone_from();
+            if framed {
+                // (the mark of a withheld property goes on up)
+                if with_run(|s| s.reads.pop()).is_some_and(|inner| inner.omitted) {
+                    note_omitted();
+                }
+                if let [one] = caps.as_slice() {
+                    hand_tree(operand, one.prov.clone());
+                }
+            }
             // What the tail finally yields is noted into the
             // enclosing frame; a row still a node reads as existence.
             for c in &caps {
@@ -1983,12 +2479,32 @@ fn eval_operand_in<H: Host>(
             };
             // a predicate that made no capture reads the thread's
             // that navigates its path (ruling 2026-11-10)
-            vec![if scope.captures.is_empty() && scope.named.is_empty() {
-                crate::pipeline::run::enclosing_captures(|c| {
-                    own(c.map_or(&[][..], |(numbered, _)| numbered))
-                })
+            vec![if scope.captures().is_empty() && scope.named().is_empty() {
+                let (read, held, from) = crate::pipeline::run::enclosing_captures(|c| {
+                    (
+                        own(c.map_or(&[][..], |(numbered, _, _)| numbered)),
+                        c.is_some_and(|(numbered, named, _)| {
+                            !numbered.is_empty() || !named.is_empty()
+                        }),
+                        c.and_then(|(_, _, from)| from.clone()),
+                    )
+                });
+                // read where no match has bound a group: null, and
+                // told when the run ends (UNBOUND_CAPTURE)
+                if !held {
+                    crate::value::ambient::unbound_capture(&format!("${n}"));
+                }
+                // (a capture is a piece of the text its match was
+                // made in, and keeps what that text was read from)
+                if let Some(from) = from {
+                    note_all(&from);
+                }
+                read
             } else {
-                own(scope.captures)
+                if let Some(from) = scope.captured_from() {
+                    note_all(from);
+                }
+                own(scope.captures())
             }]
         }
         // The descriptors (spec: Field Projections): on a record, a
@@ -2104,9 +2620,75 @@ fn eval_operand_in<H: Host>(
             steps,
             projection,
             anchor,
-        } => crate::pipeline::run::out_of_row_reach(|| {
-            host.rel(ext, steps, anchor, projection.as_ref(), trace, scope)
-        }),
+        } => {
+            let read = crate::pipeline::run::out_of_row_reach(|| {
+                host.rel(ext, steps, anchor, projection.as_ref(), trace, scope)
+            });
+            // In a body fed its context as a whole a bare projection
+            // is the list of the members' properties: its tree has a
+            // part a member, the member's own read, as the head of a
+            // tail gives it (`whole_projection`). Handed over only in
+            // a run that tracks its values' origins.
+            if scope.whole
+                && steps.is_empty()
+                && projection.is_some()
+                && matches!(anchor, crate::syntax::ast::Anchor::Current)
+                && crate::thread::prov::tracking()
+                && let [Value::List(items)] = read.as_slice()
+                && items.len() == scope.members.len()
+            {
+                let field = field_read(projection.as_ref());
+                let now = command_now();
+                hand_tree(
+                    operand,
+                    Prov::list(
+                        scope
+                            .members
+                            .iter()
+                            .map(|m| Prov::read(host.origin_at(&m.ext).position, now, field))
+                            .collect(),
+                    ),
+                );
+            }
+            // An arrow step walks from the node the thread stands on:
+            // where it stands on none the step matches nothing, and
+            // the run says so when it ends (NOT_A_NODE), naming the
+            // negation where the incoming arrow was written by its
+            // alias, the glued `-:name`. A thread stands on no node
+            // after a reduction and at the expression head, before
+            // the query navigates.
+            if read.is_empty()
+                && let Some(crate::syntax::ast::PathElem::Step(step)) = steps.first()
+                && matches!(
+                    step.axis,
+                    crate::syntax::ast::Axis::OutLink
+                        | crate::syntax::ast::Axis::InLink
+                        | crate::syntax::ast::Axis::BothLink
+                )
+                && matches!(anchor, crate::syntax::ast::Anchor::Current)
+                && !host.placed(ext)
+            {
+                let negated = match &step.matcher {
+                    crate::syntax::ast::Matcher::Name(name)
+                        if step.rounded
+                            && steps.len() == 1
+                            && projection.is_none()
+                            && step.labels.is_empty()
+                            && step.traits.is_empty()
+                            && step.predicates.is_empty() =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                };
+                let written = match &negated {
+                    Some(name) => format!("-:{}", crate::syntax::unparse::name_text(name)),
+                    None => crate::syntax::unparse::step(step),
+                };
+                crate::value::ambient::step_off_node(written, negated);
+            }
+            read
+        }
         // An operand that reaches several values forks the
         // expression (spec: Value Expressions, draft 164): one result
         // per value, each its own row; two forking operands give the
@@ -2206,14 +2788,43 @@ fn eval_operand_in<H: Host>(
         // the left's header, its items gathered as a constructor's
         // are. A refusal nulls the result.
         Operand::Concat { mode, left, right } => {
+            // A record made of two keeps the part of each field, from
+            // the side the field came from (spec: Provenance of a
+            // Value, "a record keeps the origins of each field";
+            // lang's finding P3 of 2026-12-07: `a ++ b` answered both
+            // sides' origins for every field). The trees of the two
+            // sides are read only in a run that tracks its values'
+            // origins, and what the sides read is noted for the frame
+            // above as a read in place notes it.
+            let tracked = crate::thread::prov::tracking();
+            let read_tree = |expr: &Operand| -> (Vec<Value>, Option<Prov>) {
+                if !tracked {
+                    return (eval_operand(host, ext, expr, trace, scope), None);
+                }
+                let before = with_run(|s| s.built.take());
+                let (values, read) = capture(|| eval_operand(host, ext, expr, trace, scope));
+                let built = with_run(|s| std::mem::replace(&mut s.built, before));
+                note_all(&read);
+                (values, Some(tree_of(expr, &scope, built, read)))
+            };
+            // (the trees of a row's items, one for each cell of the
+            // row, in a tracked run)
+            let row_trees: std::cell::RefCell<Vec<Prov>> = std::cell::RefCell::new(Vec::new());
             let row_of = |items: &[RowItem]| -> Result<Vec<(Option<RowKey>, Value)>, String> {
                 let mut row: Vec<(Option<RowKey>, Value)> = Vec::with_capacity(items.len());
                 let mut node_items = false;
+                let item = |e: &Operand| -> Vec<Value> {
+                    let (values, tree) = read_tree(e);
+                    if let Some(tree) = tree {
+                        row_trees.borrow_mut().push(tree);
+                    }
+                    values
+                };
                 for (name, e) in items {
                     match e {
                         // a declared field casts its value
                         Operand::Typed { inner, typing } => {
-                            let v = gathered(eval_operand(host, ext, inner, trace, scope));
+                            let v = gathered(item(inner));
                             let key = name.as_ref().map(|k| k.text.as_str()).unwrap_or_default();
                             row.push((name.clone(), cast_reading(v, key, Some(typing.clone()))));
                         }
@@ -2228,8 +2839,12 @@ fn eval_operand_in<H: Host>(
                         // item with no name that is no node stays a
                         // positional cell.
                         e if name.is_none() && crate::syntax::ast::node_item(e) => {
-                            let exts = node_item_exts(host, ext, e, trace, scope)?;
-                            for (k, v) in node_item_fields(host, &exts) {
+                            let (fields, read) = capture(|| {
+                                node_item_exts(host, ext, e, trace, scope)
+                                    .map(|exts| node_item_fields(host, &exts))
+                            });
+                            note_all(&read);
+                            for (k, v) in fields? {
                                 row.push((
                                     Some(RowKey {
                                         text: k,
@@ -2237,13 +2852,13 @@ fn eval_operand_in<H: Host>(
                                     }),
                                     v,
                                 ));
+                                if tracked {
+                                    row_trees.borrow_mut().push(Prov::leaf(read.clone()));
+                                }
                             }
                             node_items = true;
                         }
-                        e => row.push((
-                            name.clone(),
-                            gathered(eval_operand(host, ext, e, trace, scope)),
-                        )),
+                        e => row.push((name.clone(), gathered(item(e)))),
                     }
                 }
                 // A positional item beside a node (0.71): the node
@@ -2310,9 +2925,15 @@ fn eval_operand_in<H: Host>(
                     }
                 }];
             }
-            let ls = forking(eval_operand(host, ext, left, trace, scope));
+            let side = |expr: &Operand| -> (Vec<Value>, Option<Prov>) {
+                let (values, tree) = read_tree(expr);
+                (forking(values), tree)
+            };
+            let has = |rec: &crate::value::Record, k: &str| rec.iter().any(|(name, _)| name == k);
+            let (ls, left_tree) = side(left);
             let rs: Vec<Result<Value, String>> = match right.as_ref() {
                 Operand::Row(items) => {
+                    row_trees.borrow_mut().clear();
                     let row = match row_of(items) {
                         Ok(row) => row,
                         Err(why) => {
@@ -2320,12 +2941,42 @@ fn eval_operand_in<H: Host>(
                             return vec![Value::Null];
                         }
                     };
-                    ls.iter()
+                    let out: Vec<Result<Value, String>> = ls
+                        .iter()
                         .map(|l| crate::stdlib::concat_row(*mode, l.clone(), row.clone()))
-                        .collect()
+                        .collect();
+                    // one record with a row of named items: each
+                    // field's part from the side it came from, the
+                    // left's where both name it and the left's stays
+                    // (`++?`)
+                    let trees = row_trees.borrow();
+                    if let Some(lt) = &left_tree
+                        && let [Value::Record(l)] = ls.as_slice()
+                        && let [Ok(Value::Record(made))] = out.as_slice()
+                        && trees.len() == row.len()
+                        && row.iter().all(|(name, _)| name.is_some())
+                    {
+                        let parts = made
+                            .iter()
+                            .map(|(k, _)| {
+                                let at = row.iter().position(|(name, _)| {
+                                    name.as_ref().is_some_and(|n| n.text == *k)
+                                });
+                                let keeps_left = has(l, k)
+                                    && matches!(mode, crate::syntax::ast::ConcatMode::Keep);
+                                let part = match at {
+                                    Some(i) if !keeps_left => trees[i].clone(),
+                                    _ => lt.part(k),
+                                };
+                                (k.clone(), part)
+                            })
+                            .collect();
+                        hand_tree(operand, Prov::record(parts));
+                    }
+                    out
                 }
                 _ => {
-                    let rs = forking(eval_operand(host, ext, right, trace, scope));
+                    let (rs, right_tree) = side(right);
                     if let Some(refusal) = product_past_bound(ls.len(), rs.len()) {
                         crate::pipeline::record_refusal(refusal);
                         return vec![Value::Null];
@@ -2335,6 +2986,26 @@ fn eval_operand_in<H: Host>(
                         for r in &rs {
                             out.push(crate::stdlib::concat(*mode, l.clone(), r.clone()));
                         }
+                    }
+                    // one record of two: each field's part from the
+                    // side it came from, the left's where both name
+                    // it and the left's stays (`++?`)
+                    if let (Some(lt), Some(rt)) = (left_tree, right_tree)
+                        && let ([Value::Record(l)], [Value::Record(r)]) =
+                            (ls.as_slice(), rs.as_slice())
+                        && let [Ok(Value::Record(made))] = out.as_slice()
+                    {
+                        let parts = made
+                            .iter()
+                            .map(|(k, _)| {
+                                let from_left = has(l, k)
+                                    && (!has(r, k)
+                                        || matches!(mode, crate::syntax::ast::ConcatMode::Keep));
+                                let part = if from_left { lt.part(k) } else { rt.part(k) };
+                                (k.clone(), part)
+                            })
+                            .collect();
+                        hand_tree(operand, Prov::record(parts));
                     }
                     out
                 }
@@ -2490,8 +3161,15 @@ fn eval_operand_in<H: Host>(
             if let PredExpr::Compare(l, op, r) = e.as_ref()
                 && !matches!(r, Operand::Pattern(_))
             {
-                let lhs = discard(|| eval_operand(host, ext, l, trace, scope));
-                let rhs = discard(|| eval_operand(host, ext, r, trace, scope));
+                // (in value position the truth value is computed
+                // from what its sides read and keeps their origins:
+                // spec, Provenance of a Value, "a comparison of a
+                // property with a literal carries the property's
+                // origins". A predicate's test runs under `tested`
+                // and keeps none. Until 0.78 both sides were
+                // discarded here too; lang's finding S10.)
+                let lhs = eval_operand(host, ext, l, trace, scope);
+                let rhs = eval_operand(host, ext, r, trace, scope);
                 if lhs.len() == 1
                     && rhs.len() == 1
                     && (matches!(lhs[0], Value::List(_)) || matches!(rhs[0], Value::List(_)))
@@ -2523,9 +3201,7 @@ fn eval_operand_in<H: Host>(
                     host.scale_of(e)
                 }))];
             }
-            vec![Value::Bool(discard(|| {
-                eval_pred_expr(host, ext, e, trace, scope)
-            }))]
+            vec![Value::Bool(eval_pred_expr(host, ext, e, trace, scope))]
         }
         Operand::Ctx {
             index,
@@ -2533,6 +3209,13 @@ fn eval_operand_in<H: Host>(
             projection,
         } => host.ctx(ext, *index, steps, projection.as_ref(), trace, scope),
     }
+}
+
+/// Note which items of a list the index written as `spec` kept
+/// ([`crate::pipeline::run::RunState::kept_items`]).
+fn keep_items(spec: &IndexSpec, kept: crate::pipeline::run::KeptItems) {
+    let by = spec as *const IndexSpec as usize;
+    with_run(|s| s.kept_items = Some((by, kept)));
 }
 
 /// Whether a cursor operand's tail is bare — no path, no
@@ -3346,6 +4029,8 @@ pub(crate) fn record_build<H: Host>(
                         v.push(k.to_string());
                     }
                 }
+                // `-:b` — the star leaves it out (ruling AS144)
+                Arg::Expr(Operand::MinusItem(name)) => v.push(name.clone()),
                 _ => {}
             }
         }
@@ -3372,10 +4057,7 @@ pub(crate) fn record_build<H: Host>(
                         decl = typing.declared();
                         (cast_reading(v, &name, Some(typing.clone())), Prov::leaf(o))
                     }
-                    Some(Arg::Expr(e)) => {
-                        let (v, o) = capture(|| operand_value(host, ext, e, trace, scope));
-                        (v, Prov::leaf(o))
-                    }
+                    Some(Arg::Expr(e)) => operand_tree(host, ext, e, trace, scope),
                     Some(Arg::Lit(v)) => (v.clone(), Prov::default()),
                     Some(Arg::Range(_, _))
                     | Some(Arg::Key(_))
@@ -3454,6 +4136,17 @@ pub(crate) fn record_build<H: Host>(
                 ));
                 keys.push(None);
                 declared.push(typing.declared());
+            }
+            // `%(:*; -:b)` — the field the star leaves out (ruling
+            // AS144): no field of its own. One the record lacks
+            // leaves the record as it is and is told as a missing
+            // field is (UNKNOWN_FIELD). Until 0.78 the item was read
+            // as the reverse arrow, which gave no node on a record,
+            // and the record came back whole with nothing said.
+            Arg::Expr(Operand::MinusItem(name)) => {
+                if let Some(Value::Record(r)) = scope.topic {
+                    crate::value::ambient::field_read(r, name, r.get(name).is_some());
+                }
             }
             // `%(:*; …)` — the rest: the topic record's fields the
             // items neither produce nor take, in its order, where it
@@ -3616,6 +4309,16 @@ pub(crate) fn record_build<H: Host>(
         }
     }
     let provs: Vec<Prov> = fields.iter().map(|(_, _, p)| p.clone()).collect();
+    // The record is computed from what its fields read: whoever
+    // takes it as one value (a push body, an operand, a projector
+    // in an expression) has those origins, where each field's was
+    // caught above and went no further. Until 0.78 only a caller
+    // that kept the parts kept any: `.r(%(a = ::title)) | $.r:a`
+    // had none (found 2026-12-04, when the export stopped lending a
+    // value the node of its thread).
+    for p in &provs {
+        note_all(&p.origins);
+    }
     let mut record = if keys.iter().any(Option::is_some) {
         Record::keyed(
             fields
@@ -3645,6 +4348,13 @@ pub(crate) fn record_build<H: Host>(
 /// numbered groups, and the named ones as `(name, text)` pairs — or
 /// `None` when none matched. Non-participating groups capture as
 /// empty text.
+/// The origins of a match's subject as its groups keep them
+/// ([`CapturedFrom`](crate::pipeline::CapturedFrom)): none in a run
+/// that tracks no origins, and none for a subject read from nowhere.
+fn captured_from(read: &Origins) -> crate::pipeline::CapturedFrom {
+    (crate::thread::prov::tracking() && !read.is_empty()).then(|| std::sync::Arc::new(read.clone()))
+}
+
 pub(crate) fn extract_captures<H: Host>(
     e: &PredExpr,
     host: &H,
@@ -3664,31 +4374,36 @@ pub(crate) fn extract_captures<H: Host>(
             if re.captures_len() <= 1 {
                 return None;
             }
-            eval_operand(host, ext, l, trace, scope)
-                .iter()
-                .find_map(|v| {
-                    let text = v.to_string();
-                    re.captures(&text).map(|caps| {
-                        let numbered = caps
-                            .iter()
-                            .skip(1)
-                            .map(|g| g.map_or(String::new(), |m| m.as_str().to_string()))
-                            .collect();
-                        let named = re
-                            .capture_names()
-                            .enumerate()
-                            .filter_map(|(i, n)| {
-                                n.map(|n| {
-                                    let text = caps
-                                        .get(i)
-                                        .map_or(String::new(), |m| m.as_str().to_string());
-                                    (n.to_string(), text)
-                                })
+            // (what the subject was read from, kept in a run that
+            // tracks its values' origins: the groups are pieces of
+            // that text)
+            let (subject, read) = match crate::thread::prov::tracking() {
+                true => capture(|| eval_operand(host, ext, l, trace, scope)),
+                false => (eval_operand(host, ext, l, trace, scope), Origins::default()),
+            };
+            subject.iter().find_map(|v| {
+                let text = v.to_string();
+                re.captures(&text).map(|caps| {
+                    let numbered = caps
+                        .iter()
+                        .skip(1)
+                        .map(|g| g.map_or(String::new(), |m| m.as_str().to_string()))
+                        .collect();
+                    let named = re
+                        .capture_names()
+                        .enumerate()
+                        .filter_map(|(i, n)| {
+                            n.map(|n| {
+                                let text = caps
+                                    .get(i)
+                                    .map_or(String::new(), |m| m.as_str().to_string());
+                                (n.to_string(), text)
                             })
-                            .collect();
-                        (numbered, named)
-                    })
+                        })
+                        .collect();
+                    (numbered, named, captured_from(&read))
                 })
+            })
         }
         PredExpr::Compare(..) | PredExpr::Chain(..) | PredExpr::Truthy(_) => None,
     }
@@ -4456,8 +5171,18 @@ pub(crate) fn table_literal(
             ));
         }
         values.resize(w, Value::Null);
-        // The table is flat: a cell holds a scalar or null.
-        if let Some((j, v)) = values.iter().enumerate().find(|(_, v)| !flat_cell(v)) {
+        // The table is flat: a cell holds a scalar or null. The one
+        // exception is declared (spec: The Table): a list under a
+        // column the header declares as a tuple, `key<(int; text)>`,
+        // which the cast holds to the tuple's arity and types. (The
+        // literal refused it, 0.77.0 too, where the shape and the
+        // reshape took the same declaration.)
+        let tuple = |j: usize| matches!(declared.get(j), Some(Some(crate::ColumnType::Tuple(_))));
+        if let Some((j, v)) = values
+            .iter()
+            .enumerate()
+            .find(|(j, v)| !flat_cell(v) && !(matches!(v, Value::List(_)) && tuple(*j)))
+        {
             return Err(format!(
                 "row {n}, column {}: a table is flat, its cell a scalar or null, not {}",
                 j + 1,
@@ -4848,10 +5573,38 @@ pub(crate) fn through<H: Host>(host: &H, v: &Value, projection: &Projection) -> 
         // a quarq's own core field (`:unq`)
         Value::Quarq(q) => match projection {
             Projection::CoreMeta(key) => q.core_field(key).unwrap_or(Value::Null),
-            _ => Value::Null,
+            _ => {
+                crate::value::ambient::property_of_no_node(projection, v);
+                Value::Null
+            }
         },
-        _ => Value::Null,
+        // A value that names no node has no property to read: null,
+        // and told when the run ends, with the count of such values
+        // and the first (NOT_A_NODE; spec: A value where a step is
+        // taken; the user's ruling of 2026-12-08, IM15). It answered
+        // null without a word, where the read of a field on a value
+        // that is no record is told (NOT_A_RECORD). A null asks
+        // nothing here either.
+        other => {
+            crate::value::ambient::property_of_no_node(projection, other);
+            Value::Null
+        }
     }
+}
+
+/// A core field of the node the thread stands on, `:path`, `:name`:
+/// the host's reading, and where the thread is the expression head's
+/// and has not navigated, null and told when the run ends
+/// (NOT_A_NODE; spec: Expression Head; the user's ruling of
+/// 2026-12-08, IM13: `= 1 | :path` answered the root's path). The
+/// question is asked only of a read that answered null.
+fn core_field_here<H: Host>(host: &H, ext: &H::Ext, name: &str) -> Value {
+    let field = Projection::CoreMeta(name.to_string());
+    let v = host.project(ext, &field);
+    if matches!(v, Value::Null) && host.at_head(ext) {
+        crate::value::ambient::read_off_node(crate::syntax::unparse::projection(&field));
+    }
+    v
 }
 
 /// What UNKNOWN_UNIT says of a literal: it is a text, its letters

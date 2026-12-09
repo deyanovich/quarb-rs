@@ -21,18 +21,19 @@
 //!   universal structural vocabulary beyond that; the leaf and
 //!   container distinctions are core metadata (`:is-leaf`,
 //!   `:n-children`).
-//! - Attributes are properties: `::pages`, `::href`. The default
-//!   projection (`::`) and `::text` are the element's text
-//!   content; `:::tag`, `:::id`, `:::local-name`, `:::ns-prefix`,
-//!   `:::n-attrs`, and any `:::attr` expose metadata; `:::texts`
-//!   is the list of the element's immediate text runs (XPath's
-//!   `text()`).
+//! - Attributes are properties: `::pages`, `::href`, and `::id`
+//!   among them. The default projection (`::`) is the element's
+//!   text content; `:::tag`, `:::local-name`, `:::ns-prefix` and
+//!   `:::n-attrs` expose metadata; `:::texts` is the list of the
+//!   element's immediate text runs (XPath's `text()`).
 //! - An attribute holding an ID reference resolves: `::ref-->`
 //!   follows a bare IDREF value (`book="b1"`) or a fragment
 //!   (`href="#b1"`) to the element with that `id` or `xml:id`.
-//! - Input is UTF-8 text; an `encoding` declaration in the XML
-//!   prologue is ignored. Only the five predefined entities and
-//!   numeric character references are resolved.
+//! - [`XmlAdapter::parse`] takes text and decodes nothing. A mount
+//!   decodes the file first: by its byte-order mark, by the
+//!   `encoding` its prologue declares ([`declared_encoding`]), or
+//!   by the option `?encoding=`. Only the five predefined entities
+//!   and numeric character references are resolved.
 
 use quarb::names::Names;
 use quarb::{AstAdapter, NodeId, Value};
@@ -228,7 +229,9 @@ impl XmlAdapter {
     }
 
     fn segment(&self, node: NodeId, tag: u32) -> String {
-        let name = self.names.get(tag);
+        // (a tag as a path step writes it: `"dc:title"` for a name
+        // with a prefix, which a bare step would read otherwise)
+        let name = quarb::step_name(self.names.get(tag));
         let Some(parent) = self.nodes[node.0 as usize].parent else {
             return name.to_string();
         };

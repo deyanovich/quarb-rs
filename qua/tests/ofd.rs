@@ -121,3 +121,57 @@ fn the_plain_mount_is_the_package() {
         "Doc_0/Document.xml"
     );
 }
+
+/// A line prints as its path, as a node does on every mount (spec:
+/// Provenance of a Value, "No source prints a node otherwise: what a
+/// source knows of a node beside its path … is read by a key"). Until
+/// 0.78 a line printed as `p1:y24`, and the path its provenance
+/// answered had no ordinal, so the two lines of the section were one
+/// address.
+#[test]
+fn a_line_prints_as_its_path() {
+    let dir = fixture("path");
+    assert_eq!(
+        ok(&dir, &["--reproducible", "//*", "text:karenina.ofd"]),
+        "/line\n/section\n/section/line[1]\n/section/line[2]"
+    );
+    assert_eq!(
+        ok(
+            &dir,
+            &["--reproducible", "//line:provenance", "k=text:karenina.ofd"]
+        ),
+        "?/k/line\n?/k/section/line[1]\n?/k/section/line[2]"
+    );
+    assert_eq!(
+        ok(
+            &dir,
+            &[
+                "--reproducible",
+                "//line | %(me = $$_)",
+                "text:karenina.ofd"
+            ]
+        ),
+        "%(me = /line)\n%(me = /section/line[1])\n%(me = /section/line[2])"
+    );
+    // the page and the place of a line are read by their keys
+    assert_eq!(
+        ok(
+            &dir,
+            &[
+                "--reproducible",
+                "/section/line[2] | %(:::page; :::x; :::y)",
+                "text:karenina.ofd"
+            ]
+        ),
+        "%(page = 1; x = 30_mm; y = 30_mm)"
+    );
+    // and the printed locator is a query that finds the line again
+    assert_eq!(
+        ok(
+            &dir,
+            &["--reproducible", "/section/line[2]", "text:karenina.ofd"]
+        ),
+        "/section/line[2]"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

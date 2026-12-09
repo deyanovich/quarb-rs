@@ -116,7 +116,7 @@ fn every_door_reads_fictionbook() {
         qua(&dir, &["//book-title::", "onegin.fb2"]),
         "Евгений Онегин"
     );
-    // a folder of books, and the book in its zip
+    // a directory of books, and the book in its zip
     assert_eq!(
         qua(&dir, &["/onegin.fb2//line @| count", "text:shelf"]),
         "4"

@@ -54,7 +54,7 @@
 //! - **Verbatim** blocks keep their text as authored
 //!   (`:::lang` from the first genos); an `englossis` reads as
 //!   verbatim in its embedded dialect's name; verse stichoi
-//!   lower as `verse`/`stanza`/`line`, the line's taxis the
+//!   lower as `poetry`/`stanza`/`line`, the line's taxis the
 //!   citation coordinate.
 //! - **Tables** (litogramma's stichoi table: pipe cells, a
 //!   dash-run separating the header row) lower through the

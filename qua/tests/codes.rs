@@ -955,3 +955,95 @@ fn the_duckdb_door_sends_leading_conditions_ahead() {
         );
     }
 }
+
+/// A table whose rows are named by their place in the whole table
+/// (it declares no key, or a key of several columns) is read whole
+/// where a condition leads the query, on a store whose filtered
+/// listing would number the rows it kept. The account says so under
+/// the code of a condition whose filtering what follows would see,
+/// in a plain run and where provenance is asked alike. Until 0.78 it
+/// said "partial pushdown: WHERE lines > 1 on readings; the rest
+/// scans the filtered set" of a table it had read whole. A keyed
+/// table beside it keeps its prefilter and its line, and every row
+/// has the name the scan gives it.
+#[test]
+fn a_table_named_by_place_is_read_whole_and_says_so() {
+    let dir = std::env::temp_dir().join(format!("quarb-codes-{}-duckplace", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let db = duckdb::Connection::open(dir.join("lib.duckdb")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE poets (id INTEGER PRIMARY KEY, name VARCHAR, born INTEGER);
+             INSERT INTO poets VALUES (1, 'Homer', -800), (2, 'Sappho', -630), (3, 'Dante', 1265);
+             CREATE TABLE readings (reader VARCHAR, lines INTEGER);
+             INSERT INTO readings VALUES ('Ada', 1), ('Ben', 3), ('Cy', 1), ('Dee', 5);
+             CREATE TABLE verses (book INTEGER, line INTEGER, words INTEGER,
+               PRIMARY KEY (book, line));
+             INSERT INTO verses VALUES (1, 1, 7), (1, 2, 9), (2, 1, 8), (2, 2, 6), (3, 1, 10);",
+        )
+        .unwrap();
+    }
+    // the answer and the account of a run, the answer held against
+    // the scan's
+    let told = |switches: &[&str], q: &str| -> (String, Vec<String>) {
+        let mut args = vec!["--diagnostics=info"];
+        args.extend_from_slice(switches);
+        args.extend_from_slice(&[q, "lib.duckdb"]);
+        let (ok, plan, err) = run(&dir, &args);
+        assert!(ok, "{q}: {err}");
+        let mut args = vec!["--no-pushdown"];
+        args.extend_from_slice(switches);
+        args.extend_from_slice(&[q, "lib.duckdb"]);
+        let (ok, scan, _) = run(&dir, &args);
+        assert!(ok, "{q}");
+        assert_eq!(plan, scan, "{q}");
+        (plan, err.lines().map(str::to_string).collect())
+    };
+    let whole = |table: &str, key: &str| {
+        format!(
+            "info CONDITION_NOT_PUSHED (prefilter): the condition on {table} is not sent ahead: \
+             {key}, so its rows are named by their place in the whole table; scanning"
+        )
+    };
+    for switches in [&[][..], &["--prov"][..]] {
+        // no key: the second and the fourth row of the table, under
+        // those names
+        let (out, lines) = told(switches, "/readings/*[::lines > 1]");
+        assert!(
+            out.contains("/readings/2") && out.contains("/readings/4"),
+            "{switches:?}: {out}"
+        );
+        assert!(
+            lines.contains(&whole("readings", "readings has no key"))
+                && !lines.iter().any(|l| l.contains("partial pushdown")),
+            "{switches:?}: {lines:?}"
+        );
+        // a key of two columns names no row either
+        let (out, lines) = told(switches, "/verses/*[::words > 7]");
+        assert!(
+            ["/verses/2", "/verses/3", "/verses/5"]
+                .iter()
+                .all(|p| out.contains(p)),
+            "{switches:?}: {out}"
+        );
+        assert!(
+            lines.contains(&whole("verses", "the key of verses has 2 columns"))
+                && !lines.iter().any(|l| l.contains("partial pushdown")),
+            "{switches:?}: {lines:?}"
+        );
+        // a key of one column: the condition goes ahead, as it did
+        let (out, lines) = told(switches, "/poets/*[::born < 0]");
+        assert!(
+            out.contains("/poets/1") && out.contains("/poets/2") && !out.contains("/poets/3"),
+            "{switches:?}: {out}"
+        );
+        assert!(
+            lines.iter().any(|l| l
+                == "info PUSHED (prefilter): partial pushdown: WHERE born < 0 on poets; the \
+                    rest scans the filtered set")
+                && !lines.iter().any(|l| l.contains("CONDITION_NOT_PUSHED")),
+            "{switches:?}: {lines:?}"
+        );
+    }
+}

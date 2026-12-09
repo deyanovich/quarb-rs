@@ -1,47 +1,58 @@
 # quarb-calc
 
-**`qc`, the Quarb calculator, prebuilt** — no Rust toolchain, no
-compile:
+The Quarb Calculator of [Quarb](https://quarb.org), one path
+language over everything tree-shaped. Its command is `qc`: `qua`
+with every adapter off. It has the values of the language and
+their arithmetic, dates and durations, units, lists, records and
+tables, and the whole standard library of commands, with no source
+to mount.
 
 ```sh
 pip install quarb-calc
-qc 3 + 5
-qc '@(1; 2) +| 3'
-qc '#(@(title; year); %("Hamlet"; 1603); %("Anna Karenina"; 1877)) | types'
 ```
 
-`qc` is [`qua`](https://pypi.org/project/quarb-full/) with every
-adapter off: the value grammar, the value space (scalars,
-coercions, casts, lists, records, tables, record arrays, typed
-columns), the standard library's value commands, the pipes over
-streams of values, and subcontexts. It is the same source as
-`qua`, built without the sources `qua` can open, never a second
-implementation: the output is byte-identical.
+```text
+$ qc 3 + 5
+8
 
-`qc` runs what `qua` runs after the expression head `=`; the `=`
-is accepted, so any calculator query pastes from a `qua`
-transcript unchanged, but it is not required. The calculator
-takes no input, so every argument is expression text, joined with
-spaces: quotes are needed only around what the shell would take
-for itself (`|`, `*`, `;`, parentheses, `$`, `"`). A query that
-navigates — a path from a node, a mount — is refused by name,
-pointing at `qua`.
+$ qc '@(1; 2; 3) | * 2'
+@(2; 4; 6)
 
-A pipe is the input: `qc` reads it whole, as one text, the topic
-of its single thread, and never parses it (`cat notes.md | qc '$_
-| wc'`; a document on a pipe is `qua`'s). `-l` makes one thread
-per line, the line as its topic (`seq 5 | qc -l '$_ * 2'`, `ls |
-qc -l '@| count'`): sugar for `$_ | lines |` at the head. A query
-that opens with a pipe pipes from the topic (`echo a b c | qc '|
-words @| count'`). At a terminal the topic is null.
+$ qc '1900-01-01 + 12d'
+1900-01-13
 
-The output forms are `qua`'s: the Quarb form by default,
-`--json`, `--jsonl`, `--csv`, `--pretty`, `--save FILE` into
-SQLite, `--kaiv`.
+$ seq 5 | qc -l '@| sum'
+15
+```
 
-Part of [Quarb](https://quarb.org), a query language for
-*arbors* — tree-spanned graphs. The full CLI is
-[`quarb-full`](https://pypi.org/project/quarb-full/); the Python
-bindings are [`quarb`](https://pypi.org/project/quarb/). See
-[quarb.org](https://quarb.org) for the language specification,
-the user guide, and the cookbooks.
+`qc` joins the words of its command line with single spaces into
+one expression, so arithmetic over numbers and shell variables
+needs no quotes. Quote what the shell takes for itself: `|`, `;`,
+`*`, `$` and the parentheses. What the shell pipes in is the
+topic: `qc` reads its standard input whole, as one text, and
+parses nothing. With `-l` every line of the input is a thread of
+its own, so a command answers line by line and `@|` gathers the
+lines.
+
+`qc` runs what `qua` runs after the expression head `=`, which it
+accepts and does not ask for. A query that reads a source is
+refused with a line that names `qua`. It is the same code as
+`qua`, built without the adapters, so a rule of values holds in
+both, and the output forms are `qua`'s: `--json`, `--jsonl`,
+`--csv` and `--pretty`.
+
+## The wheel
+
+The wheel is the command and its packaging: no Python runs inside
+it and nothing else is installed with it. One wheel a platform
+serves every Python 3, on Linux (x86_64 and aarch64), macOS (Intel
+and Apple silicon) and Windows (x86_64).
+`cargo install quarb-calc` builds the same command from source.
+The whole command line, with its sources, is the package
+`quarb-full`, and the library to import is `quarb`.
+
+More in [The Quarb Calculator](https://quarb.org/guides/calculator.html).
+
+## License
+
+Dual-licensed under either of MIT or Apache-2.0, at your option.

@@ -418,6 +418,12 @@ impl AthenaAdapter {
         self.model.prefetch(table)
     }
 
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
+    }
+
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
@@ -461,6 +467,10 @@ fn introspect(client: &Client) -> Result<Vec<TableSpec>, AthenaError> {
             name,
             columns,
             pk,
+            // (Athena's catalog declares no primary key: the key
+            // that names the rows is the one the mount states, and
+            // a row has no identifier of the source's own)
+            key: Vec::new(),
             fks: Vec::new(),
             json_columns: Vec::new(),
             column_types: Vec::new(),

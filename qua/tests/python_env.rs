@@ -206,3 +206,43 @@ fn headless_the_first_operand_fills_the_slot_when_the_operands_reach() {
         vec!["%(r = 2.6)"]
     );
 }
+
+/// A class is a callee as a function is: the pipe fills its first
+/// positional parameter whatever its name (spec: The stdin slot). The
+/// rule of a reflected library held in an environment too, where a
+/// class whose first parameter is not named as data is an estimator,
+/// built from its options alone: `= 7 | b:complex` answered `0j` and
+/// `= "xyx" | c:Counter` an empty record, the input dropped without a
+/// word (lang's review of the READMEs, 2026-12-05).
+#[test]
+fn a_class_takes_the_input_as_a_function_does() {
+    let run = |q: &str| -> Vec<String> {
+        let libraries: Vec<Arc<dyn quarb::CommandLibrary>> = vec![
+            Arc::new(quarb_pyvalue::ModuleEnvironment::mount("b", "builtins").unwrap()),
+            Arc::new(quarb_pyvalue::ModuleEnvironment::mount("c", "collections").unwrap()),
+        ];
+        let run = quarb::Run {
+            libraries,
+            ..quarb::Run::ambient()
+        };
+        let out = quarb::Query::parse(q, &doc())
+            .and_then(|parsed| parsed.run(&doc(), &run))
+            .unwrap_or_else(|e| panic!("{q}: {e}"));
+        match out.result {
+            QueryResult::Values(vs) => vs.iter().map(Value::to_string).collect(),
+            QueryResult::Nodes(ns) => ns.iter().map(|n| format!("{n:?}")).collect(),
+        }
+    };
+    for (query, answer) in [
+        ("= 7 | b:complex", "(7+0j)"),
+        ("= 7 | b:complex(1)", "(7+1j)"),
+        (r#"= "xyx" | c:Counter"#, "%(x = 2; y = 1)"),
+        // a class whose first parameter is named as data, as before
+        ("= 7 | b:float", "7.0"),
+        (r#"= "7" | b:int"#, "7"),
+        // and a function
+        ("= -7 | b:abs", "7"),
+    ] {
+        assert_eq!(run(query), [answer], "{query}");
+    }
+}

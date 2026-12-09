@@ -3,7 +3,7 @@
 //! on the three\""). A named step that carries a notation trait
 //! alone, `/plays/*/meta<json>`, reads what it names wherever the
 //! text lies, a database's cell, a field of a document, a file of a
-//! folder, a member of an archive, a cell of a CSV row, and the path
+//! directory, a member of an archive, a cell of a CSV row, and the path
 //! walks on into it; a text that is not written in the notation
 //! grafts nothing and is told, NOT_IN_NOTATION, once for the step
 //! with the count and the first. `graft` answers null for such a
@@ -149,7 +149,7 @@ fn the_step_walks_into_what_it_read_wherever_the_text_lies() {
         quiet(&d, &["/plays/1/meta<json>/author/name::", "store.json"]),
         "Sophocles"
     );
-    // a file of a folder that no `--graft` opens
+    // a file of a directory that no `--graft` opens
     assert_eq!(
         quiet(&d, &["/lines.dat<json>/*::", "shelf"]),
         "1353 1419 1510"

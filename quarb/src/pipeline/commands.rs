@@ -301,8 +301,7 @@ pub(crate) fn run_commands<H: Host>(
                     register: scope.register.to_vec(),
                     topic: Some(Value::Null),
                     members: crate::thread::Members::None,
-                    captures: scope.captures.to_vec(),
-                    named: scope.named.to_vec(),
+                    captured: scope.captured.cloned(),
                     ext: host.restate(scope, ext),
                 });
             }
@@ -443,6 +442,24 @@ pub(crate) fn run_commands<H: Host>(
         }
         if lineage {
             host.note_step(written, &inputs, &mut caps);
+        }
+        // An aggregate at the top level of the query: a value of it
+        // that stands for many holds the text of the query before
+        // the aggregate, which returns its data points (spec:
+        // Provenance of a Value; AS109, `query`).
+        if let Stand::Top { offset } = stand
+            && ends_paths(command)
+        {
+            let mut text: Option<Option<std::sync::Arc<str>>> = None;
+            let mut made = || {
+                text.get_or_insert_with(|| {
+                    crate::value::ambient::query_before(offset + i).map(Into::into)
+                })
+                .clone()
+            };
+            for c in &mut caps {
+                c.prov.stamp_query(&mut made);
+            }
         }
         mode = command_mode_out(command, mode);
         if ends_paths(command) {
@@ -639,6 +656,7 @@ fn apply_command_inner<H: Host>(
             | Command::Repeat { .. }
             | Command::Attach { .. }
             | Command::Fold { .. }
+            | Command::RowFold { .. }
     );
     let snapshot =
         (!wraps && command_reads_context(command)).then(|| Peers::snapshot(caps.clone()));
@@ -792,7 +810,40 @@ fn apply_command_inner<H: Host>(
         }
         // A call of the plain pipe and a call of the aggregation pipe,
         // each by its name: `plain_command`, `aggregating_command`.
-        Command::Func(call) => plain_command(call, command, caps, host, trace, outer, peers),
+        Command::Func(call) => {
+            // A command applied to threads that stand on nodes with
+            // nothing projected answers of those nodes, and each
+            // value it makes has the node of its thread as its
+            // origin at this command (spec: Provenance of a Value,
+            // "Every read of a node at a command … records that
+            // coordinate on the value the command produces"). Until
+            // 0.78 such a value had none: `/books/2 | type |
+            // :@origin` was empty, for 27 commands of lang's sweep
+            // of 2026-12-04 (count, describe, join, rows, default,
+            // the n-grams, …). A value that kept origins of its own
+            // keeps those.
+            // `session` reads no node, the one command of the
+            // inventory that takes nothing (`null → record`): the
+            // record of the settings has no origin, where it had the
+            // root's (lang's finding of 2026-12-07).
+            let on_nodes = call.name != "session"
+                && !caps.is_empty()
+                && caps.iter().all(|c| unprojected(c, host));
+            let mut out = plain_command(call, command, caps, host, trace, outer, peers);
+            if on_nodes {
+                for c in &mut out {
+                    if c.topic.is_some()
+                        && c.prov.origins.is_empty()
+                        && c.prov.parts.is_empty()
+                        && host.placed(&c.ext)
+                    {
+                        let at_node = host.origin_at(&c.ext);
+                        c.prov = Prov::leaf(Origins::at(at_node.position, at_node.command));
+                    }
+                }
+            }
+            out
+        }
         Command::Agg(call) => {
             aggregating_command(call, command, caps, host, trace, outer, peers)
         }
@@ -826,6 +877,11 @@ fn apply_command_inner<H: Host>(
             command: inner,
         } => attach_command(name.as_deref(), inner, caps, host, trace, outer),
         Command::MapPipe(inner) => map_pipe_command(inner, caps, host, trace, outer),
+        // `t |{:k} command` — the fold over the rows.
+        Command::RowFold {
+            keys,
+            command: inner,
+        } => row_fold_command(keys, inner, caps, host, trace, outer),
         // The spread: fork a list topic into one thread per
         // element; null forks to nothing, a non-list scalar passes
         // through, a record passes whole. The outer form `...?`
@@ -872,8 +928,14 @@ fn apply_command_inner<H: Host>(
             // (the user's ruling of 2026-11-26, "no warning on
             // explicit ^": it warned of the very spelling that names
             // the root).
+            // The expression head's thread has no node either, and
+            // its path goes on from the root by the head's own rule
+            // (spec: Expression Head, "until the query navigates"):
+            // no restart, and nothing to say.
             if branch.anchor == Anchor::Current
-                && caps.iter().any(|c| host.node_ref(&c.ext).is_none())
+                && caps
+                    .iter()
+                    .any(|c| host.node_ref(&c.ext).is_none() && !host.at_head(&c.ext))
             {
                 crate::value::ambient::record_diagnostic(crate::diagnostic::Diagnostic::warning(
                     crate::diagnostic::NAVIGATION_RESTARTED,
@@ -990,10 +1052,13 @@ fn apply_command_inner<H: Host>(
                 .scope_at(crate::pipeline::run::group_ordinal(), peers, outer)
                 .of_group()
                 .whole_of(&caps);
-            let (value, o) = capture(|| operand_value(host, &seed.ext, body, trace, scope));
+            // (the value with its tree: a record or a list pushed
+            // keeps a part for each field and item)
+            let (value, tree) =
+                crate::pipeline::operand::operand_tree(host, &seed.ext, body, trace, scope);
             seed.ext = host.unplaced_ext();
             seed.register.push(Reg {
-                prov: Prov::leaf(o),
+                prov: tree,
                 site: host.origin_at(&seed.ext),
                 placed: host.placed(&seed.ext),
                 name: name.clone(),
@@ -1027,9 +1092,8 @@ fn apply_command_inner<H: Host>(
                     .scope_at(1, peers, outer)
                     .among(crate::pipeline::Count::Of(1))
                     .whole_of(&caps);
-                let (value, o) =
-                    capture(|| operand_value(host, &seed.ext, body, trace, scope));
-                let prov = Prov::leaf(o);
+                let (value, prov) =
+                    crate::pipeline::operand::operand_tree(host, &seed.ext, body, trace, scope);
                 return caps
                     .into_iter()
                     .map(|mut c| {
@@ -1073,9 +1137,8 @@ fn apply_command_inner<H: Host>(
                     .scope_at(k + 1, peers.is_some().then_some(&part), outer)
                     .among(partitions)
                     .whole_of(&part.caps);
-                let (value, o) =
-                    capture(|| operand_value(host, &seed.ext, body, trace, scope));
-                let prov = Prov::leaf(o);
+                let (value, prov) =
+                    crate::pipeline::operand::operand_tree(host, &seed.ext, body, trace, scope);
                 for (i, c) in members.into_iter().zip(part.caps) {
                     pool[i] = Some(c);
                     pushed[i] = Some((value.clone(), prov.clone()));
@@ -1260,7 +1323,27 @@ fn apply_command_inner<H: Host>(
                 _ => Value::list(topics),
             };
             let arbor = run_option(|o| o.arbor);
-            memory.borrow_mut().file(name, value, arbor);
+            // the value is filed with the tree it has (a run that
+            // tracks no origins has none to file)
+            if crate::thread::prov::tracking() {
+                let provs: Vec<Prov> = caps
+                    .iter()
+                    .map(|c| crate::pipeline::context::effective_prov(host, c))
+                    .collect();
+                let prov = match provs.len() {
+                    1 => provs.into_iter().next().unwrap_or_default(),
+                    _ => Prov::list(provs),
+                };
+                memory.borrow_mut().file_with(
+                    name,
+                    value,
+                    prov,
+                    arbor,
+                    crate::pipeline::run::run_serial(),
+                );
+            } else {
+                memory.borrow_mut().file(name, value, arbor);
+            }
             caps
         }
         // `| &$.p` — the quarq the register holds runs here on each
@@ -1403,6 +1486,9 @@ fn plain_command<H: Host>(
         // nothing stands), the keys and the labels kept; a plain
         // table moves its rows.
         "shift" => shift_values::<H>(call, caps),
+        // `v | rank`, `x | rank(v)` — the ranking command on a
+        // value (spec: The Row-Aligned Commands)
+        "rank" => rank_values(call, caps, host, trace, outer, peers),
         "markdown" | "html" | "atrep" | "conllu" => rendered_command(call, caps, host),
         "json" | "jsonl" => json_command(caps, host),
         "link" => link_command(caps, host),
@@ -1747,6 +1833,9 @@ fn aggregating_command<H: Host>(
             }
             zscore_command(call, caps, host, trace, outer, peers)
         }
+        // `@| rank` — each thread's topic becomes its rank over the
+        // context's topics. Row-aligned like `zscore`.
+        "rank" => crate::pipeline::context::rank_command(call, caps, host),
         // `@| outline[(level; text; --style="1.")]` — each thread's
         // topic becomes its line of the outline, numbered under
         // `--style`. Row-aligned like `shift`.
@@ -2050,6 +2139,80 @@ fn association_over_members<H: Host>(
 /// `| shift(n)` on a value: the items of a list, the values of a
 /// record, the rows of a table (the columns of an indexed one) moved
 /// by `n` places, null where nothing moves in. `apply_command`'s arm.
+/// `v | rank`, `x | rank(v)` — the ranking command on the plain pipe
+/// (spec: The Row-Aligned Commands): a list topic answers the list
+/// of its ranks, each value ranked among the list's own; with a list
+/// as its operand the topic is ranked in that list, a list topic
+/// item by item, a value the list does not hold answering the rank
+/// it would have there. A null topic answers null. A topic that is
+/// no list, with no operand, has no list to be ranked in and is
+/// refused, naming the three forms.
+fn rank_values<H: Host>(
+    call: &FnCall,
+    caps: Vec<Thread<H::Ext>>,
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+    peers: Option<&Peers<H::Ext>>,
+) -> Vec<Thread<H::Ext>> {
+    use crate::syntax::ast::Operand;
+    let desc = stdlib::desc_flag(call);
+    let average = stdlib::average_flag(call);
+    let operand: Option<Operand> = call.args.iter().find_map(|a| match a {
+        Arg::Expr(e) => Some(e.clone()),
+        Arg::Lit(v) => Some(Operand::Lit(v.clone())),
+        _ => None,
+    });
+    let scale = |e: &str| host.scale_of(e);
+    caps.into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            // the list the topic is ranked in, read on this thread
+            let among: Option<Value> = operand.as_ref().map(|e| {
+                let scope = c.scope_at(i + 1, peers, outer);
+                crate::pipeline::operand::operand_value(host, &c.ext, e, trace, scope)
+            });
+            if let Some(other) = &among
+                && !matches!(other, Value::List(_))
+            {
+                record_refusal(format!(
+                    "rank's operand is the list the topic is ranked in, and it is {}: \
+                     'x | rank(v)'",
+                    stdlib::kind_of(other)
+                ));
+                c.topic = Some(Value::Null);
+                return c;
+            }
+            let topic = c.topic.take().unwrap_or(Value::Null);
+            c.topic = Some(match (topic, among) {
+                (Value::Null, _) => Value::Null,
+                (Value::List(items), None) => {
+                    Value::list(stdlib::ranks(&items, &items, desc, average, &scale))
+                }
+                (Value::List(items), Some(Value::List(among))) => {
+                    Value::list(stdlib::ranks(&items, &among, desc, average, &scale))
+                }
+                (one, Some(Value::List(among))) => {
+                    stdlib::ranks(&[one], &among, desc, average, &scale)
+                        .pop()
+                        .unwrap_or(Value::Null)
+                }
+                (other, _) => {
+                    record_refusal(format!(
+                        "rank ranks the values of a list ('v | rank'), the topics of the \
+                         context ('@| rank') or the topic in a list ('x | rank(v)'), and the \
+                         topic is {} with no list to be ranked in",
+                        stdlib::kind_of(&other)
+                    ));
+                    Value::Null
+                }
+            });
+            c.prov = c.prov.flat();
+            c
+        })
+        .collect()
+}
+
 fn shift_values<H: Host>(call: &FnCall, caps: Vec<Thread<H::Ext>>) -> Vec<Thread<H::Ext>> {
     let n: i64 = match call.args.first() {
         Some(Arg::Lit(Value::Int(n))) => *n,
@@ -2142,7 +2305,12 @@ fn session_command<H: Host>(call: &FnCall, caps: Vec<Thread<H::Ext>>) -> Vec<Thr
             .into_iter()
             .map(|mut c| {
                 c.topic = Some(record.clone());
-                c.prov = c.prov.flat();
+                // (the settings are read from no node: a value
+                // computed from nothing that was read has no origin
+                // (spec: Provenance of a Value). The record kept the
+                // thread's, so under the layer it answered the root;
+                // lang's finding of 2026-12-07)
+                c.prov = crate::thread::prov::Prov::default();
                 c.members = crate::thread::Members::None;
                 c
             })
@@ -2180,11 +2348,61 @@ fn session_command<H: Host>(call: &FnCall, caps: Vec<Thread<H::Ext>>) -> Vec<Thr
             // the seed of the session's random values (spec:
             // Random Values): the runs after it draw from it
             ("--seed", Value::Int(n)) if n >= 0 => memory.borrow_mut().seed = Some(n as u64),
+            // The provenance layer with every result that follows
+            // (spec: The Provenance Layer): the host shows it, and
+            // reads the setting before a run starts.
+            ("--prov", Value::Null) => memory.borrow_mut().prov = true,
+            ("--prov", Value::Str(w)) if w == "off" => memory.borrow_mut().prov = false,
+            ("--prov", v) => {
+                return refuse_all::<H>(
+                    caps,
+                    &format!(
+                        "session: --prov asks for the provenance layer and '--prov=off' stops asking; it takes nothing else (given {})",
+                        v.display_form()
+                    ),
+                );
+            }
+            // The bound of the origins a value keeps by name (spec:
+            // Provenance of a Value): from this command on in the
+            // run that sets it, and for the runs after it.
+            ("--origins", Value::Int(n)) if n > 0 => {
+                memory.borrow_mut().origins = Some(n as usize);
+                crate::thread::prov::set_origin_bound(Some(n as usize));
+            }
+            ("--origins", Value::Str(w)) if w == "all" => {
+                memory.borrow_mut().origins = Some(usize::MAX);
+                crate::thread::prov::set_origin_bound(Some(usize::MAX));
+            }
+            ("--origins", v) => {
+                return refuse_all::<H>(
+                    caps,
+                    &format!(
+                        "session: --origins takes a number from one up, or 'all', not {}",
+                        v.display_form()
+                    ),
+                );
+            }
+            // The instants that vary with the machine and the run
+            // held back, as under the tool's `--reproducible` (spec:
+            // Session settings; ruling AS118).
+            ("--reproducible", Value::Null) => memory.borrow_mut().reproducible = true,
+            ("--reproducible", Value::Str(w)) if w == "off" => {
+                memory.borrow_mut().reproducible = false
+            }
+            ("--reproducible", v) => {
+                return refuse_all::<H>(
+                    caps,
+                    &format!(
+                        "session: --reproducible holds back the instants that vary with the machine and the run, and '--reproducible=off' stops; it takes nothing else (given {})",
+                        v.display_form()
+                    ),
+                );
+            }
             (n, v) => {
                 return refuse_all::<H>(
                     caps,
                     &format!(
-                        "session: '{n}' is no setting{}; the settings are '--pretty=always|structures|off', '--precision=n', '--diagnostics=error|warning|info|debug' and '--seed=n'",
+                        "session: '{n}' is no setting{}; the settings are '--pretty=always|structures|off', '--precision=n', '--diagnostics=error|warning|info|debug', '--prov', '--prov=off', '--origins=n|all', '--reproducible', '--reproducible=off' and '--seed=n'",
                         if matches!(v, Value::Null) {
                             String::new()
                         } else {
@@ -2333,7 +2551,17 @@ fn node_readings<H: Host>(
                     },
                 },
             };
-            c.prov = effective_prov(host, &c);
+            // A node read as the record of its properties (`| %`) is
+            // the row read whole: one value with one origin, every
+            // property of the node, so that a field read back names
+            // the property (`/row[2] | % | :title` is
+            // `/row[2]::title`).
+            c.prov = if c.topic.is_none() && call.name == "%" && matches!(v, Value::Record(_)) {
+                let at = host.origin_at(&c.ext);
+                Prov::read(at.position, at.command, Field::ALL)
+            } else {
+                effective_prov(host, &c)
+            };
             c.topic = Some(v);
             vec![c]
         })
@@ -3058,7 +3286,19 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         Value::Null
                     }
                 });
-                c.prov = c.prov.flat();
+                // A table folded from records keeps a part for each
+                // row, and in it one for each cell (the user's ruling
+                // of 2026-12-05, AS111: a table whose cells were each
+                // read has a list for each cell): the bare `| #` lays
+                // the items out as rows in their order, so the list's
+                // parts are the table's. An option may pick, order or
+                // label rows and columns, and the table then answers
+                // the whole's origins, as it did.
+                let rows_as_items = call.args.is_empty()
+                    && matches!(&c.topic, Some(Value::Table(t)) if t.n_rows() == c.prov.parts.len());
+                if !rows_as_items {
+                    c.prov = c.prov.flat();
+                }
                 c.members = crate::thread::Members::None;
                 return c;
             }
@@ -3087,9 +3327,27 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         Value::Null
                     }
                 });
-                c.prov = c.prov.flat();
+                // (a list read as a list, a table as the list of its
+                // rows: an item for each part, in their order, so the
+                // parts stay with the items)
+                let items_as_parts = matches!(
+                    &c.topic,
+                    Some(Value::List(items)) if !items.is_empty() && items.len() == c.prov.parts.len()
+                );
+                if !items_as_parts {
+                    c.prov = c.prov.flat();
+                }
                 return c;
             }
+            // what `--of=` read on each member, in a run that tracks
+            // its values' origins: the reduction's answer is made of
+            // those reads (spec: Provenance of a Value, "a read of a
+            // property records the property's name with the
+            // coordinate"). It took the thread's own provenance, in
+            // a body fed its group the members' nodes with no
+            // property, and `max` named every member (lang's
+            // findings P6 and P7 of 2026-12-07).
+            let mut read_on: Option<Vec<Origins>> = None;
             let items = match of {
                 // `| sum(--of=:n)` after `group`: the expression is
                 // read on each member in turn (each its own thread),
@@ -3128,14 +3386,16 @@ pub(crate) fn agg_as_func_command<H: Host>(
                 Some(expr) if c.members_of_scope() => {
                     c.members = crate::thread::Members::None;
                     c.topic.take();
-                    of_values_in_place(
+                    let (values, origins) = of_values_in_place(
                         expr,
                         outer.map_or(&[], |o| o.members),
                         host,
                         trace,
                         outer,
                         peers,
-                    )
+                    );
+                    read_on = origins;
+                    values
                 }
                 Some(expr) => {
                     let members = c.take_members(outer);
@@ -3185,15 +3445,18 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         }
                     };
                     let read = || of_values(expr, threads, host, trace, outer, peers);
-                    match rows_of {
+                    let read = match rows_of {
                         Some((columns, headed)) => {
                             crate::pipeline::run::with_table_rows(columns, headed, read)
                         }
                         None => read(),
+                    };
+                    if crate::thread::prov::tracking() {
+                        read_on = Some(read.iter().map(|t| t.prov.origins.clone()).collect());
                     }
-                    .into_iter()
-                    .map(|t| t.topic.unwrap_or(Value::Null))
-                    .collect()
+                    read.into_iter()
+                        .map(|t| t.topic.unwrap_or(Value::Null))
+                        .collect()
                 }
                 None => match c.topic.take() {
                     // `join` over a null topic is null, as the other
@@ -3331,6 +3594,28 @@ pub(crate) fn agg_as_func_command<H: Host>(
                 c.members = crate::thread::Members::None;
                 return c;
             }
+            // A reduction that hands back one of its inputs keeps
+            // that input's origins and no other's, as after `@|`
+            // (spec: Provenance of a Value; the manual, Anchoring on
+            // an Id): `max` and `min` the first input equal to the
+            // answer, `first` and `last` with no count the input at
+            // that end. The inputs are what `--of=` read on each
+            // member, or the items of a list held as one value with
+            // a part an item (`@| @ | max` named all four cells,
+            // lang's finding of 2026-12-07). Kept in a run that
+            // tracks its values' origins alone.
+            let picks = crate::thread::prov::tracking()
+                && match call.name.as_str() {
+                    "max" | "min" => true,
+                    "first" | "last" => call.args.is_empty(),
+                    _ => false,
+                }
+                && (read_on.is_some() || on_one_list && c.prov.parts.len() == items.len());
+            let picked_from = if picks { items.clone() } else { Vec::new() };
+            // (`values` read off one record, for its answer's parts)
+            let of_a_record = call.name == "values"
+                && crate::thread::prov::tracking()
+                && matches!(items.as_slice(), [Value::Record(_)]);
             let mut out = stdlib::apply(call, items, &|e| host.scale_of(e));
             c.topic = Some(match out.len() {
                 // a reducer that answers a list keeps it, of one
@@ -3345,7 +3630,41 @@ pub(crate) fn agg_as_func_command<H: Host>(
                 }
                 _ => Value::list(out),
             });
-            c.prov = c.prov.flat();
+            let picked = match (picked_from.len(), call.name.as_str()) {
+                (0, _) => None,
+                (_, "first") => Some(0),
+                (n, "last") => Some(n - 1),
+                _ => c
+                    .topic
+                    .as_ref()
+                    .and_then(|v| picked_from.iter().position(|t| t == v)),
+            };
+            c.prov = match (read_on, picked) {
+                // what `--of=` read on the input handed back
+                (Some(reads), Some(i)) if i < reads.len() => Prov::leaf(reads[i].clone()),
+                // a computed reduction keeps the union of the reads
+                (Some(reads), _) => {
+                    let mut all = Origins::default();
+                    for o in &reads {
+                        all.union(o);
+                    }
+                    Prov::leaf(all)
+                }
+                // the item handed back, with the parts it has
+                (None, Some(i)) => c.prov.item(i),
+                // `values` of a record: the list of its fields'
+                // values, each with its field's part, in the
+                // record's order (it answered the record's whole
+                // list for every item, lang's finding P3)
+                (None, None)
+                    if of_a_record
+                        && !c.prov.parts.is_empty()
+                        && matches!(&c.topic, Some(Value::List(l)) if l.len() == c.prov.parts.len()) =>
+                {
+                    Prov::list(c.prov.parts.iter().map(|(_, part)| part.clone()).collect())
+                }
+                (None, None) => c.prov.flat(),
+            };
             c.members = crate::thread::Members::None;
             c
         })
@@ -3586,6 +3905,81 @@ pub(crate) fn expr_command<H: Host>(
     )
 }
 
+/// The record a projector over the topic builds, `| %(::title; y =
+/// ::year)`: its constructor's call.
+///
+/// None where a projector stands in the shape as a value. A typed
+/// item of a shape written after the colon is one (`$_:%(::Age<float>)`,
+/// `/row:%(::Age<float>)`: the parser folds it to the typed projector,
+/// see `fold_typed`), at any depth of the shape. The record built
+/// holds that projector, and the projection operator's own evaluation
+/// reads it on the node, which walks the value built. Built here the
+/// record was handed on with the projector in it, `%(Age =
+/// ::Age<float>)`: on the explicit topic since this path was added
+/// (dev 4ca789bd), and glued to a path since the glued projector
+/// became the pipeline's first command (dev e3fc8904; lang's finding
+/// of 2026-12-08 on the manual's own example).
+fn short_record(expr: &Operand) -> Option<&FnCall> {
+    use crate::syntax::ast::ProjShape;
+    let Operand::Projected {
+        base,
+        shape: ProjShape::Value(v),
+    } = expr
+    else {
+        return None;
+    };
+    if !matches!(**base, Operand::Topic) {
+        return None;
+    }
+    match v.as_ref() {
+        Operand::Piped { expr, commands }
+            if matches!(**expr, Operand::Topic)
+                && let [Command::Func(call)] = commands.as_slice()
+                && matches!(call.name.as_str(), "rec" | "record")
+                && !call.args.iter().any(item_holds_projector) =>
+        {
+            Some(call)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a projector stands as a value in an item of a
+/// constructor (see [`short_record`]).
+fn item_holds_projector(arg: &Arg) -> bool {
+    match arg {
+        Arg::Expr(e) => shape_holds_projector(e),
+        Arg::Lit(v) | Arg::Key(v) => v.holds_projector(),
+        Arg::Named { value, .. } => value.holds_projector(),
+        Arg::Opt { value: Some(e), .. } => shape_holds_projector(e),
+        _ => false,
+    }
+}
+
+/// Whether a projector stands as a value in a shape, through the
+/// constructors that hold it: a list, a table, a record, and the
+/// trait brackets around one of them. The forms are those the parser
+/// folds a shape's typed items in (`fold_typed`).
+fn shape_holds_projector(op: &Operand) -> bool {
+    use crate::syntax::ast::TableRow;
+    match op {
+        Operand::Lit(v) => v.holds_projector(),
+        Operand::Typed { inner, .. } => shape_holds_projector(inner),
+        Operand::List(items) => items.iter().any(shape_holds_projector),
+        Operand::Table { rows, .. } => rows.iter().any(|row| match row {
+            TableRow::List(items) => items.iter().any(shape_holds_projector),
+            TableRow::Record(items) => items.iter().any(|(_, o)| shape_holds_projector(o)),
+        }),
+        Operand::Piped { expr, commands } if matches!(**expr, Operand::Topic | Operand::Seed) => {
+            commands.iter().any(|command| match command {
+                Command::Func(call) => call.args.iter().any(item_holds_projector),
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
 /// [`expr_command`] with the ordinal its scopes stand at: `None` for
 /// each thread's place in the context, `Some(g)` for a reducing
 /// command's seed, which stands for the group `g` (`@| ($THREAD)`).
@@ -3632,11 +4026,118 @@ fn expr_command_at<H: Host>(
                 Some(members) => scope.whole_of(members),
                 None => scope,
             };
+            // The short record item on a thread that stands on a node
+            // and holds no value (`/books/* | %(::title; ::year)`):
+            // the record is built with a provenance per field, as
+            // the keyed constructor's is (`%(t = ::title)`). Until
+            // 0.78 the projector built those and dropped them, so
+            // the row most reports write had no origins once piped
+            // on, and one short item took the keyed fields' with it
+            // (lang's finding S7 of 2026-12-04; spec: Provenance of
+            // a Value, a record keeps one part per field).
+            if whole.is_none()
+                && !c.has_members(outer)
+                && scope.topic.is_none()
+                && let Some(call) = short_record(expr)
+                && crate::pipeline::with_run(|s| s.enclosing_topic.last().is_none())
+                && host.node_form(&c.ext).is_none()
+            {
+                let at_node = Scope {
+                    topic: None,
+                    prov: None,
+                    members: &[],
+                    ..scope
+                };
+                match crate::pipeline::operand::record_build(
+                    &call.args, host, &c.ext, trace, at_node,
+                ) {
+                    // (a projector an item evaluated to, which no
+                    // look at the shape foresees, is read by the
+                    // projection operator's own evaluation below)
+                    Ok((record, _)) if record.iter().any(|(_, v)| v.holds_projector()) => {}
+                    Ok((record, provs)) => {
+                        let (_, prov) = split_fields(
+                            record
+                                .iter()
+                                .cloned()
+                                .zip(provs)
+                                .map(|((k, v), p)| (k, v, p))
+                                .collect(),
+                        );
+                        c.topic = Some(Value::Record(record));
+                        c.prov = prov;
+                        return vec![c];
+                    }
+                    Err(why) => {
+                        crate::pipeline::record_refusal(why);
+                        c.topic = Some(Value::Null);
+                        c.prov = Prov::default();
+                        return vec![c];
+                    }
+                }
+            }
+            // An index of the topic, a list that keeps a part per
+            // item (`@| @ | $_[..2]`, `| $_[1]`, `| $_[::n > 1]`):
+            // the items it keeps keep their own provenance, parts
+            // and all, and the answer has no other item's origins
+            // (spec: Provenance of a Value, "a list keeps one part
+            // per item"). Until 0.78 the answer had the whole
+            // list's origins and no parts (lang's finding S8 of
+            // 2026-12-04, its item half).
+            if whole.is_none()
+                && !c.has_members(outer)
+                && let Operand::Index {
+                    base,
+                    rows,
+                    cols: None,
+                } = expr
+                && matches!(**base, Operand::Topic)
+                && let Some(Value::List(items)) = &c.topic
+                && !items.is_empty()
+                && c.prov.parts.len() == items.len()
+            {
+                use crate::pipeline::run::KeptItems;
+                let by = rows as *const IndexSpec as usize;
+                crate::pipeline::with_run(|s| s.kept_items = None);
+                let unlisted = Scope {
+                    prov: None,
+                    ..scope
+                };
+                let (mut values, o) = capture(|| eval_operand(host, &c.ext, expr, trace, unlisted));
+                let kept = crate::pipeline::with_run(|s| s.kept_items.take())
+                    .filter(|(asked, _)| *asked == by)
+                    .map(|(_, kept)| kept);
+                // (an index answers one value; the operand is
+                // evaluated once, here)
+                {
+                    let value = values.pop().unwrap_or(Value::Null);
+                    let prov = match (&value, kept) {
+                        (_, Some(KeptItems::One(at))) if at < items.len() => Some(c.prov.item(at)),
+                        (Value::List(out), Some(KeptItems::Several(places)))
+                            if out.len() == places.len()
+                                && places.iter().all(|at| *at < items.len()) =>
+                        {
+                            Some(Prov::list(
+                                places.iter().map(|at| c.prov.item(*at)).collect(),
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let mut prov = prov.unwrap_or_else(|| c.prov.flat());
+                    // (what the brackets' own expression read)
+                    prov.origins.union(&o);
+                    c.topic = Some(value);
+                    c.prov = prov;
+                    return vec![c];
+                }
+            }
             // An operand that yields several values is a step in
             // value position: each value is its own row, as each
             // target of a navigation is.
             if !c.has_members(outer) {
+                let before = crate::pipeline::with_run(|s| s.built.take());
                 let (mut values, o) = capture(|| eval_operand(host, &c.ext, expr, trace, scope));
+                let built = crate::pipeline::with_run(|s| std::mem::replace(&mut s.built, before));
                 // a range of no values is no rows, not one null row
                 let empty_range = values.is_empty() && matches!(expr, Operand::Range { .. });
                 if values.len() > 1 || empty_range {
@@ -3692,13 +4193,17 @@ fn expr_command_at<H: Host>(
                 // the first value of the same evaluation), twice the
                 // work for every expression command and a warning
                 // raised in it counted twice.
+                let prov = tree_of(expr, &scope, built, o);
                 c.topic = Some(values.pop().unwrap_or(Value::Null));
-                c.prov = Prov::leaf(o);
+                c.prov = prov;
                 return vec![c];
             }
+            let before = crate::pipeline::with_run(|s| s.built.take());
             let (value, o) = capture(|| group_value(host, &c.ext, expr, trace, scope));
+            let built = crate::pipeline::with_run(|s| std::mem::replace(&mut s.built, before));
+            let prov = tree_of(expr, &scope, built, o);
             c.topic = Some(value);
-            c.prov = Prov::leaf(o);
+            c.prov = prov;
             vec![c]
         })
         .collect()
@@ -4459,6 +4964,9 @@ pub(crate) fn map_cells_command<H: Host>(
                         }
                         _ => Box::new(|_, _| false),
                     };
+                    // (the rows a windowed read in the body reads
+                    // around)
+                    let window = crate::pipeline::run::RowWindow::over(&t);
                     let rows = t
                         .rows()
                         .enumerate()
@@ -4466,16 +4974,18 @@ pub(crate) fn map_cells_command<H: Host>(
                             let row = Value::record(
                                 names.iter().cloned().zip(r.iter()).collect(),
                             );
-                            r.iter()
-                                .enumerate()
-                                .map(|(j, cell)| {
-                                    if on_cell(i, j) {
-                                        apply(&cell, Some(row.clone()))
-                                    } else {
-                                        cell.clone()
-                                    }
-                                })
-                                .collect()
+                            crate::pipeline::run::at_window_row(&window, i, || {
+                                r.iter()
+                                    .enumerate()
+                                    .map(|(j, cell)| {
+                                        if on_cell(i, j) {
+                                            apply(&cell, Some(row.clone()))
+                                        } else {
+                                            cell.clone()
+                                        }
+                                    })
+                                    .collect()
+                            })
                         })
                         .collect();
                     // a declared column casts the results or refuses,
@@ -4755,7 +5265,10 @@ pub(crate) fn expr_push_command<H: Host>(
         .enumerate()
         .map(|(i, mut c)| {
             let scope = c.scope_at(i + 1, peers, outer);
-            let (value, o) = capture(|| operand_value(host, &c.ext, expr, trace, scope));
+            // (the value with its tree: a record or a list pushed
+            // keeps a part for each field and item)
+            let (value, tree) =
+                crate::pipeline::operand::operand_tree(host, &c.ext, expr, trace, scope);
             // a pushed quarq records the pushing thread's topic: what
             // `&$.x!!` applies it to (the position rides the site)
             let value = match value {
@@ -4766,7 +5279,7 @@ pub(crate) fn expr_push_command<H: Host>(
                 v => v,
             };
             c.register.push(Reg {
-                prov: Prov::leaf(o),
+                prov: tree,
                 site: host.origin_at(&c.ext),
                 placed: host.placed(&c.ext),
                 name: name.clone(),
@@ -5652,6 +6165,366 @@ pub(crate) fn map_pipe_command<H: Host>(
         .collect()
 }
 
+/// `t |{:k} command` — the fold over the rows (spec: Table
+/// Construction, "The fold over the rows"): `apply_command`'s arm
+/// for `Command::RowFold`. Each thread's table is partitioned by the
+/// key's columns, the command run over each partition as over a
+/// table, and the answers bound into one table. A topic that is no
+/// table is refused, naming the constructor that reads one.
+pub(crate) fn row_fold_command<H: Host>(
+    keys: &[String],
+    inner: &Command,
+    caps: Vec<Thread<H::Ext>>,
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+) -> Vec<Thread<H::Ext>> {
+    let mut out = Vec::with_capacity(caps.len());
+    for mut c in caps {
+        // the partitions of a withheld column would say what its
+        // values were (spec: omitted data)
+        if c.prov.origins.omitted {
+            crate::value::ambient::refuse_omitted();
+            return Vec::new();
+        }
+        let t = match c.topic.take() {
+            Some(Value::Table(t)) => t,
+            other => {
+                record_refusal(format!(
+                    "the fold over the rows partitions the rows of a table by a column, and \
+                     the topic is {}: '| #' reads a table",
+                    stdlib::kind_of(&other.unwrap_or(Value::Null))
+                ));
+                return Vec::new();
+            }
+        };
+        match row_fold(keys, inner, &t, &c, host, trace, outer) {
+            Ok((table, prov)) => {
+                c.topic = Some(Value::table(table));
+                c.prov = prov;
+                out.push(c);
+            }
+            Err(why) => {
+                record_refusal(why);
+                return Vec::new();
+            }
+        }
+    }
+    out
+}
+
+/// What a partition's command answered, as the rows it gives the
+/// fold's table: a record or one value is one row, a table its rows
+/// and a list of records a row for each.
+enum FoldAnswer {
+    /// One row: the fields of a record, or the one value under its
+    /// name.
+    One(Vec<(String, Value, Option<crate::ColumnType>)>, Prov),
+    /// Several rows: under the names, the first `index` of them the
+    /// index the rows keep.
+    Rows {
+        index: usize,
+        names: Vec<String>,
+        declared: Vec<Option<crate::ColumnType>>,
+        rows: Vec<Vec<Value>>,
+        prov: Prov,
+    },
+}
+
+/// The name of the one column a command's one value stands under in
+/// a fold over the rows: the command's, `count`, or the column's
+/// where the command reduces a bare projector by `--of`
+/// (`min(--of=:Age)` answers `Age`). `None` for an expression, which
+/// no command names.
+fn row_fold_value_name(inner: &Command) -> Option<String> {
+    use crate::syntax::ast::Operand;
+    let (Command::Func(call) | Command::Agg(call)) = inner else {
+        return None;
+    };
+    Some(match call.of_expr() {
+        Some(Operand::Field { base, name, .. }) if matches!(**base, Operand::Topic) => name.clone(),
+        Some(Operand::Lit(Value::Projection { key, .. })) => key.clone(),
+        _ => crate::syntax::registry::canonical(&call.name).to_string(),
+    })
+}
+
+/// One table folded: the table of the answers and its provenance.
+fn row_fold<H: Host>(
+    keys: &[String],
+    inner: &Command,
+    t: &crate::Table,
+    c: &Thread<H::Ext>,
+    host: &H,
+    trace: &H::Trace,
+    outer: Option<&Scope<'_, H::Ext>>,
+) -> Result<(crate::Table, Prov), String> {
+    let names: Vec<String> = (0..t.width()).map(|j| t.column_name(j)).collect();
+    let mut key_cols: Vec<usize> = Vec::with_capacity(keys.len());
+    for k in keys {
+        match names.iter().position(|n| n == k) {
+            Some(j) if key_cols.contains(&j) => {}
+            Some(j) => key_cols.push(j),
+            // refused as wherever a column is read
+            None => return Err(t.no_column(k)),
+        }
+    }
+    let key_names: Vec<String> = key_cols.iter().map(|&j| names[j].clone()).collect();
+    let key_declared: Vec<Option<crate::ColumnType>> =
+        key_cols.iter().map(|&j| t.declaration(j)).collect();
+    // a partition is the table of its rows without the key's
+    // columns: an index column the selector names leaves with them
+    let rest: Vec<usize> = (0..t.width()).filter(|j| !key_cols.contains(j)).collect();
+    let part_index = (0..t.index).filter(|j| !key_cols.contains(j)).count();
+    // the partitions in the order their values are first met, the
+    // rows of each in the table's order; the key's equality is the
+    // sort key's, as the fold by a regula and `--by` partition, and
+    // null is a value like any other
+    let scale = |e: &str| host.scale_of(e);
+    let mut groups: Vec<(Vec<Value>, Vec<usize>)> = Vec::new();
+    let mut by_key: HashMap<Vec<crate::value::SortKey>, usize> = HashMap::new();
+    for (i, r) in t.rows().enumerate() {
+        let key: Vec<Value> = key_cols.iter().map(|&j| r.get(j)).collect();
+        let sort: Vec<crate::value::SortKey> =
+            key.iter().map(|v| v.sort_key_with(&scale)).collect();
+        match by_key.get(&sort) {
+            Some(&g) => groups[g].1.push(i),
+            None => {
+                by_key.insert(sort, groups.len());
+                groups.push((key, vec![i]));
+            }
+        }
+    }
+    let tracking = crate::thread::prov::tracking();
+    let selector = crate::syntax::unparse::row_fold_selector(keys);
+    // the command as written, for the refusal of an answer whose
+    // columns have no names
+    let written = || {
+        let text = crate::syntax::unparse::command(inner);
+        text.strip_prefix("| ").unwrap_or(&text).to_string()
+    };
+    let unnamed = |what: &str, record: String| {
+        format!(
+            "the fold over the rows lays its answers under named columns, and the answer of \
+             '{}' is {what}: a record names them, '|{{{selector}}} {record}'",
+            written()
+        )
+    };
+    let value_name = row_fold_value_name(inner);
+    let mut answers: Vec<(usize, FoldAnswer)> = Vec::with_capacity(groups.len());
+    for (g, (_, members)) in groups.iter().enumerate() {
+        let part = t.take_part(members, &rest, part_index);
+        let part_prov = match tracking {
+            true => Prov::list(members.iter().map(|&i| c.prov.item(i)).collect()),
+            false => c.prov.flat(),
+        };
+        let pseudo = c.with_topic(Some(Value::table(part)), part_prov);
+        let mut answered =
+            apply_command_in(inner, PipeMode::Value, vec![pseudo], host, trace, outer);
+        // (a command that refused answered nothing, and its refusal
+        // is the run's: the first one recorded is the one reported)
+        // several answers for one partition are the list of them
+        let (answer, prov) = match answered.len() {
+            0 => continue,
+            1 => {
+                let a = answered.pop().expect("one answer");
+                (a.topic.unwrap_or(Value::Null), a.prov)
+            }
+            _ => {
+                let (values, provs): (Vec<Value>, Vec<Prov>) = answered
+                    .into_iter()
+                    .map(|a| (a.topic.unwrap_or(Value::Null), a.prov))
+                    .unzip();
+                (Value::list(values), Prov::list(provs))
+            }
+        };
+        let answer = match answer {
+            Value::Record(fields) => FoldAnswer::One(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (k, v))| (k.clone(), v.clone(), fields.declaration(i)))
+                    .collect(),
+                prov,
+            ),
+            Value::Table(a) => {
+                if a.header.is_none() {
+                    return Err(unnamed("a table with no header", "%(name = …)".to_string()));
+                }
+                FoldAnswer::Rows {
+                    index: a.index,
+                    names: (0..a.width()).map(|j| a.column_name(j)).collect(),
+                    declared: (0..a.width()).map(|j| a.declaration(j)).collect(),
+                    rows: a.rows_vec(),
+                    prov,
+                }
+            }
+            Value::List(items) => {
+                // a list of records is a row for each, a null among
+                // them a row of nulls, as under `| #`; a list that
+                // holds nothing gives no row
+                if !items
+                    .iter()
+                    .all(|v| matches!(v, Value::Record(_) | Value::Null))
+                    || (!items.is_empty() && !items.iter().any(|v| matches!(v, Value::Record(_))))
+                {
+                    return Err(unnamed("a list of values", "%(name = …)".to_string()));
+                }
+                let read = stdlib::table_reading(Value::List(items))?;
+                let Value::Table(a) = read else {
+                    unreachable!("the table reading answers a table");
+                };
+                FoldAnswer::Rows {
+                    index: 0,
+                    names: (0..a.width()).map(|j| a.column_name(j)).collect(),
+                    declared: (0..a.width()).map(|j| a.declaration(j)).collect(),
+                    rows: a.rows_vec(),
+                    prov,
+                }
+            }
+            one => match &value_name {
+                Some(name) => FoldAnswer::One(vec![(name.clone(), one, None)], prov),
+                None => {
+                    return Err(unnamed(
+                        "one value with no name",
+                        format!("%(name = {})", written()),
+                    ));
+                }
+            },
+        };
+        answers.push((g, answer));
+    }
+    // What the key's columns are follows the kind of the answers,
+    // never their count: where every partition answered one row the
+    // key is the answer's index; where the partitions answered rows
+    // one label cannot key them, and the key's columns are plain,
+    // first after whatever index the rows keep; kinds that differ
+    // between partitions are plain too.
+    let keyed = answers
+        .iter()
+        .all(|(_, a)| matches!(a, FoldAnswer::One(..)));
+    let kept_index: usize = {
+        let mut kept: Option<(usize, &[String])> = None;
+        let mut same = !keyed;
+        for (_, a) in &answers {
+            match a {
+                FoldAnswer::Rows { index, names, .. } => match kept {
+                    None => kept = Some((*index, &names[..*index])),
+                    Some((n, head)) if n == *index && head == &names[..*index] => {}
+                    Some(_) => same = false,
+                },
+                FoldAnswer::One(..) => same = false,
+            }
+        }
+        match (same, kept) {
+            (true, Some((n, _))) => n,
+            _ => 0,
+        }
+    };
+    // every row a record: the index the rows keep, the key, then the
+    // answer's own fields; the records are laid under one header as
+    // records are, the names in the order first met and null where
+    // an answer lacks one
+    let mut records: Vec<Value> = Vec::new();
+    let mut provs: Vec<Prov> = Vec::new();
+    for (g, answer) in answers {
+        let (key, members) = &groups[g];
+        let key_prov = |name: &str| c.prov.item(members[0]).part(name);
+        let named_as_key = |name: &String| -> Result<(), String> {
+            match key_names.contains(name) {
+                true => Err(format!(
+                    "the answer of '{}' has a column '{name}', the name of a column of the \
+                     fold's key: the key heads the answer, and the partition holds no such \
+                     column",
+                    written()
+                )),
+                false => Ok(()),
+            }
+        };
+        let mut lay = |head: Vec<(String, Value, Option<crate::ColumnType>)>,
+                       tail: Vec<(String, Value, Option<crate::ColumnType>)>,
+                       prov: &dyn Fn(&str) -> Prov| {
+            let mut record = crate::value::Record::new(Vec::new());
+            let mut parts: Vec<(String, Prov)> = Vec::new();
+            for (name, v, ty) in head {
+                if tracking {
+                    parts.push((name.clone(), prov(&name)));
+                }
+                record.push_keyed(Value::Str(name), v, ty);
+            }
+            for ((name, v), ty) in key_names.iter().zip(key).zip(&key_declared) {
+                if tracking {
+                    parts.push((name.clone(), key_prov(name)));
+                }
+                record.push_keyed(Value::Str(name.clone()), v.clone(), ty.clone());
+            }
+            for (name, v, ty) in tail {
+                if tracking {
+                    parts.push((name.clone(), prov(&name)));
+                }
+                record.push_keyed(Value::Str(name), v, ty);
+            }
+            records.push(Value::Record(record));
+            provs.push(Prov::record(parts));
+        };
+        match answer {
+            FoldAnswer::One(fields, prov) => {
+                for (name, _, _) in &fields {
+                    named_as_key(name)?;
+                }
+                // (one value's provenance is whole; a record's is
+                // read by its field)
+                lay(Vec::new(), fields, &|name| prov.part(name));
+            }
+            FoldAnswer::Rows {
+                names,
+                declared,
+                rows,
+                prov,
+                ..
+            } => {
+                for name in &names {
+                    named_as_key(name)?;
+                }
+                for (i, row) in rows.into_iter().enumerate() {
+                    let mut cells: Vec<(String, Value, Option<crate::ColumnType>)> = names
+                        .iter()
+                        .cloned()
+                        .zip(row)
+                        .zip(declared.iter().cloned())
+                        .map(|((name, v), ty)| (name, v, ty))
+                        .collect();
+                    let tail = cells.split_off(kept_index.min(cells.len()));
+                    let row_prov = match tracking {
+                        true => prov.item(i),
+                        false => Prov::default(),
+                    };
+                    lay(cells, tail, &|name| row_prov.part(name));
+                }
+            }
+        }
+    }
+    let prov = match tracking {
+        true => Prov::list(provs),
+        false => c.prov.flat(),
+    };
+    // a table with no rows has no partition, and partitions that
+    // answered no row leave none: no rows under the key's columns
+    if records.is_empty() {
+        let empty = crate::Table::typed(Some(key_names.clone()), Vec::new(), key_declared)
+            .unwrap_or_else(|_| crate::Table::new(Some(key_names), Vec::new()));
+        return Ok((empty, prov));
+    }
+    let Value::Table(table) = stdlib::table_reading(Value::list(records))? else {
+        unreachable!("the table reading answers a table");
+    };
+    let index = match keyed {
+        true => key_names.len(),
+        false => kept_index,
+    };
+    let table = std::sync::Arc::unwrap_or_clone(table).with_index(index);
+    Ok((table, prov))
+}
+
 /// `| [cond]` as a command — `apply_command`'s filter arm.
 pub(crate) fn filter_command<H: Host>(
     cond: &PredExpr,
@@ -5773,7 +6646,7 @@ fn properties_read_of_the_cursor(cond: &PredExpr) -> Vec<String> {
 /// no such property: the row's cell was meant, the one-colon read;
 /// `None` then, the refusal recorded.
 pub(crate) fn rows_that_hold<H: Host>(
-    t: &crate::value::Table,
+    t: &std::sync::Arc<crate::value::Table>,
     cond: &PredExpr,
     host: &H,
     ext: &H::Ext,
@@ -5797,8 +6670,10 @@ pub(crate) fn rows_that_hold<H: Host>(
         None => (1..=t.width()).map(|j| j.to_string()).collect(),
     };
     let mut kept: Vec<Vec<Value>> = Vec::new();
+    // (the rows a windowed read in the condition reads around)
+    let window = crate::pipeline::run::RowWindow::over(t);
     crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
-        for row in t.rows() {
+        for (i, row) in t.rows().enumerate() {
             let record = Value::Record(match &t.header {
                 Some(h) => h.iter().cloned().zip(row.iter()).collect(),
                 None => row
@@ -5807,7 +6682,7 @@ pub(crate) fn rows_that_hold<H: Host>(
                     .map(|(j, v)| ((j + 1).to_string(), v))
                     .collect(),
             });
-            if holds(&record) {
+            if crate::pipeline::run::at_window_row(&window, i, || holds(&record)) {
                 kept.push(row.cells());
             }
         }
@@ -5866,9 +6741,8 @@ fn filter_threads<H: Host>(
             // is the match's, `$.year` the capsa's — the push is
             // explicit (`| .year(%+:year)`, or `| %+ | .%`).
             let groups = extract_captures(cond, host, &c.ext, trace, scope);
-            if let Some((groups, named)) = groups {
-                c.captures = groups;
-                c.named = named;
+            if let Some(groups) = groups {
+                c.captured = Some(std::sync::Arc::new(groups));
             }
             Some(c)
         })
@@ -6328,16 +7202,23 @@ fn of_values_in_place<H: Host>(
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
     peers: Option<&Peers<H::Ext>>,
-) -> Vec<Value> {
-    threads
+) -> (Vec<Value>, Option<Vec<Origins>>) {
+    // (what each read noted is kept in a run that tracks its values'
+    // origins, and dropped as it was in one that does not)
+    let mut origins = crate::thread::prov::tracking().then(Vec::new);
+    let values = threads
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let scope = c.scope_at(i + 1, peers, outer);
-            let (value, _) = capture(|| group_value(host, &c.ext, expr, trace, scope));
+            let (value, read) = capture(|| group_value(host, &c.ext, expr, trace, scope));
+            if let Some(origins) = origins.as_mut() {
+                origins.push(read);
+            }
             value
         })
-        .collect()
+        .collect();
+    (values, origins)
 }
 
 /// The aggregates that reveal nothing of the values they are given
@@ -6583,17 +7464,38 @@ pub(crate) fn agg_command<H: Host>(
             );
         }
     }
-    // A gather whose items may be whole rows of a file keeps each
-    // item's origin beside the union, so that the table made of the
-    // list can ask each record whether it is its row
-    // ([`whole_rows_shape`]). Any other reduction keeps the union
-    // alone, as it did.
-    let mut per_item: Option<Vec<Prov>> =
-        (matches!(call.name.as_str(), "@" | "rows") && may_be_whole_rows(&caps, host)).then(|| {
-            caps.iter()
-                .map(|c| Prov::leaf(c.prov.origins.clone()))
-                .collect()
-        });
+    // A gather keeps each item's provenance beside the union: the
+    // list has one part per item (spec: Provenance of a Value), so an
+    // item read back, `@| @ | $_[2]`, answers its own origins and its
+    // own fields'. The table made of the list asks each record by
+    // them whether it is its row ([`whole_rows_shape`]). Until 0.78
+    // only a gather whose items might be whole rows of a file kept
+    // them, and any other answered the union for every item (lang's
+    // finding S8). Any other reduction keeps the union alone.
+    let mut per_item: Option<Vec<Prov>> = matches!(call.name.as_str(), "@" | "rows").then(|| {
+        // (each item's parts with it: a record assembled field by
+        // field is told from a row read whole by them)
+        caps.iter()
+            .map(|c| crate::pipeline::effective_prov(host, c))
+            .collect()
+    });
+    // The bare `@| #` folds the threads into a table, a row a thread
+    // in their order: the table has a part for each row, and in it
+    // one for each cell (the user's ruling of 2026-12-05, AS111). A
+    // thread that stands on a node gives the row read whole. With an
+    // option the table may pick, order or label, and it answers the
+    // union, as it did.
+    let per_row: Option<Vec<Prov>> = (call.name == "#" && call.args.is_empty()).then(|| {
+        caps.iter()
+            .map(|c| match &c.topic {
+                Some(_) => c.prov.clone(),
+                None => {
+                    let at = host.origin_at(&c.ext);
+                    Prov::read(at.position, at.command, Field::ALL)
+                }
+            })
+            .collect()
+    });
     outputs
         .into_iter()
         .map(|v| {
@@ -6612,6 +7514,11 @@ pub(crate) fn agg_command<H: Host>(
             {
                 prov = Prov::list(items);
             }
+            if let Value::Table(t) = &v
+                && let Some(rows) = per_row.as_ref().filter(|rows| rows.len() == t.n_rows())
+            {
+                prov = Prov::list(rows.clone());
+            }
             Thread::reduced(node.clone(), register.clone(), Some(v), prov)
         })
         .collect()
@@ -6622,19 +7529,6 @@ pub(crate) fn agg_command<H: Host>(
 fn one_position(origins: &Origins) -> Option<Position> {
     let first = origins.known.first()?.position;
     (origins.more == 0 && origins.positions().all(|p| p == first)).then_some(first)
-}
-
-/// Whether a gather's items may be whole rows of a file with a
-/// header of its own: the first thread holds a record read at one
-/// node, of a source that hands rows of one shape (a CSV or TSV
-/// mount). The cheap question, asked once; what each item is, the
-/// table asks ([`whole_rows_shape`]).
-fn may_be_whole_rows<H: Host>(caps: &[Thread<H::Ext>], host: &H) -> bool {
-    caps.first().is_some_and(|c| {
-        matches!(c.topic, Some(Value::Record(_)))
-            && one_position(&c.prov.origins)
-                .is_some_and(|p| host.row_shape(&host.ext_at(p.into())).is_some())
-    })
 }
 
 /// The header a list of records takes from a file (spec: Tables,
@@ -6679,12 +7573,41 @@ fn whole_rows_shape<H: Host>(host: &H, prov: &Prov, list: &Value) -> Option<Vec<
         // then sliced keeps the fault this mend closes on the
         // straight way.
         let mut shape: Option<Vec<String>> = None;
+        let mut rows: Vec<Vec<String>> = Vec::new();
         for origin in &prov.origins.known {
-            let columns = host.row_shape(&host.ext_at(origin.position.into()))?;
+            let row = host.ext_at(origin.position.into());
+            let columns = host.row_shape(&row)?;
             match &shape {
                 None => shape = Some(columns),
                 Some(first) if *first == columns => {}
                 Some(_) => return None,
+            }
+            rows.push(host.property_names_of(&row));
+        }
+        // A record of such a list is a row where its keys are the
+        // own properties, in their order, of one of the rows the
+        // list was read at. A record assembled from a row's fields
+        // carries the row's origin too since 0.78 (it had none, and
+        // so fell out here), and is no row: `/row[1] | @(%(::a;
+        // ::c)) | #` takes no header from the file. Past the bound
+        // the rows are not all known by name, and a record is taken
+        // for one where its keys are columns of the file in the
+        // file's order, as every record was before.
+        let columns = shape.as_ref()?;
+        for item in items.iter() {
+            let Value::Record(record) = item else {
+                continue;
+            };
+            let is_a_known_row = rows.iter().any(|own| {
+                own.len() == record.len() && own.iter().zip(record.iter()).all(|(n, (k, _))| n == k)
+            });
+            if is_a_known_row {
+                continue;
+            }
+            let mut left = columns.iter();
+            let in_the_files_order = record.iter().all(|(k, _)| left.any(|c| c == k));
+            if prov.origins.more == 0 || !in_the_files_order {
+                return None;
             }
         }
         return shape;
@@ -6694,6 +7617,14 @@ fn whole_rows_shape<H: Host>(host: &H, prov: &Prov, list: &Value) -> Option<Vec<
         let Value::Record(record) = item else {
             return None;
         };
+        // A record assembled field by field, `%(::a; ::c)` or `%(x =
+        // ::a)`, keeps a part per field and is no whole row, whatever
+        // its keys: a row read whole (`| %`) is one value with one
+        // origin. (Until 0.78 the short spelling had no origins at
+        // all, which is what told it from a row here.)
+        if !part.parts.is_empty() {
+            return None;
+        }
         let row = host.ext_at(one_position(&part.origins)?.into());
         let columns = host.row_shape(&row)?;
         match &shape {
@@ -6917,8 +7848,7 @@ pub(crate) fn seed_capsa<H: Host>(caps: &[Thread<H::Ext>], host: &H) -> Thread<H
         register: shared_register(caps),
         topic: Some(Value::list(topics)),
         members: crate::thread::Members::None,
-        captures: Vec::new(),
-        named: Vec::new(),
+        captured: None,
         ext: caps
             .first()
             .map_or_else(|| host.root_ext(), |c| c.ext.bare()),

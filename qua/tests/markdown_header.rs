@@ -1,5 +1,5 @@
 //! A Markdown note's YAML header at the command line (approved
-//! 2026-11-13): a folder of notes answers by what each declares,
+//! 2026-11-13): a directory of notes answers by what each declares,
 //! under a reading prefix as declared identity and on the plain
 //! mount as the head's elements.
 
@@ -46,7 +46,7 @@ fn notes() -> PathBuf {
 }
 
 #[test]
-fn a_folder_of_notes_answers_by_what_each_declares() {
+fn a_directory_of_notes_answers_by_what_each_declares() {
     let dir = notes();
     for reading in ["text", "corpus"] {
         let target = format!("{reading}:{}", dir.display());
@@ -89,7 +89,7 @@ fn a_folder_of_notes_answers_by_what_each_declares() {
         );
     }
     // the plain mount of one note is its HTML rendering, the header
-    // its head (in a plain folder a note stays a leaf, as ever)
+    // its head (in a plain directory a note stays a leaf, as ever)
     let iliad = dir.join("iliad.md");
     let iliad = iliad.to_str().unwrap();
     assert_eq!(lines(&["//head/title | ::", iliad]), ["The Iliad"]);

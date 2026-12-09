@@ -13,6 +13,7 @@ fn specs() -> Vec<TableSpec> {
         name: "orders".into(),
         columns: vec!["id".into(), "customer".into()],
         pk: Some(0),
+        key: vec![0],
         fks: vec![],
         json_columns: Vec::new(),
         column_types: Vec::new(),

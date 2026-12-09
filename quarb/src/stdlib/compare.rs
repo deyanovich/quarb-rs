@@ -389,7 +389,7 @@ fn scalar(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
     // they are not ordered. A regex, a pattern and a substring are
     // tests of a text, and a bytes value has none: it takes no part
     // in them, as a null takes none, so a walk that tests the text
-    // of every file passes over an image as it passes over a folder.
+    // of every file passes over an image as it passes over a directory.
     if matches!(a, Value::Bytes(_)) || matches!(b, Value::Bytes(_)) {
         let same = matches!((a, b), (Value::Bytes(x), Value::Bytes(y)) if x == y);
         return match op {

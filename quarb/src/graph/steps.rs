@@ -206,6 +206,7 @@ pub(crate) fn navigate_paths(
                                 arrived,
                                 unplaced: false,
                                 absent: false,
+                                head: false,
                                 walk: None,
                                 trail: crate::graph::threads::landing(
                                     &ext.trail, step_first, &step_text, &step_lead, s,
@@ -1032,6 +1033,7 @@ impl GPath {
                 arrived: Vec::new(),
                 unplaced: false,
                 absent: false,
+                head: false,
                 walk: None,
                 trail: None,
             },
@@ -3457,10 +3459,7 @@ pub(crate) fn expand_elems(
                     let mut p = path.clone();
                     p.register.push(Reg {
                         prov,
-                        site: Origin {
-                            position: (path.ext.node).into(),
-                            command: command_now(),
-                        },
+                        site: Origin::at((path.ext.node).into(), command_now()),
                         placed: true,
                         name: name.clone(),
                         value,
@@ -3852,7 +3851,7 @@ pub(crate) fn apply_step(
             // second root "with all non-tree nodes under it", spelled
             // `^\`, "beyond the root", and named the metadata step).
             // The list is the
-            // adapter's whole: one document's alone, in a folder, is
+            // adapter's whole: one document's alone, in a directory, is
             // the second half of the ruling.
             let found: Vec<NodeId> = adapter
                 .non_tree_nodes()
@@ -4266,6 +4265,7 @@ fn wild_edge_step() -> Step {
         labels: Vec::new(),
         traits: Vec::new(),
         predicates: Vec::new(),
+        rounded: false,
     }
 }
 
@@ -5459,6 +5459,7 @@ pub fn node_matches_elem(adapter: &impl AstAdapter, node: NodeId, elem: &PathEle
                 labels: Vec::new(),
                 traits: g.traits.clone(),
                 predicates: g.predicates.clone(),
+                rounded: false,
             };
             tests_ok(adapter, node, &own)
                 && !apply_predicates(
@@ -5686,13 +5687,13 @@ pub(crate) fn apply_predicates<T: Clone>(
                         let node = node_of(item);
                         // the captures an earlier run of this step's
                         // predicates made (across a positional one)
-                        let mut captured: Option<crate::pipeline::Captured> =
-                            crate::pipeline::with_run(|s| s.walk_captures.get(&node).cloned());
+                        let mut captured: Option<std::sync::Arc<crate::pipeline::Captured>> =
+                            crate::pipeline::with_run(|s| s.walk_captures.get(&node).cloned())
+                                .map(std::sync::Arc::new);
                         for e in &run {
                             let scope = match &captured {
-                                Some((numbered, named)) => Scope {
-                                    captures: numbered,
-                                    named,
+                                Some(held) => Scope {
+                                    captured: Some(held),
                                     ..scope
                                 },
                                 None => scope,
@@ -5707,7 +5708,7 @@ pub(crate) fn apply_predicates<T: Clone>(
                                 trace,
                                 scope,
                             ) {
-                                captured = Some(c);
+                                captured = Some(std::sync::Arc::new(c));
                             }
                         }
                         return true;

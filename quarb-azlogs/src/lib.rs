@@ -427,7 +427,7 @@ impl AzlAdapter {
             match &n.kind {
                 Kind::Root => {}
                 Kind::Entry { idx, .. } => parts.push(format!("entry[{}]", idx + 1)),
-                _ => parts.push(n.name.clone().unwrap_or_default()),
+                _ => parts.push(quarb::step_name(n.name.as_deref().unwrap_or_default())),
             }
             cur = n.parent;
         }
@@ -562,6 +562,21 @@ impl AstAdapter for AzlAdapter {
 
     fn children(&self, node: NodeId) -> Vec<NodeId> {
         self.kids_of(node)
+    }
+
+    /// An entry's path has the ordinal its print has (spec: Provenance
+    /// of a Value, the path "with its ordinal among the siblings of
+    /// that name wherever the name repeats"). Every entry is named
+    /// `entry`, and the engine lists a node's siblings for a walked
+    /// document only: until 0.78 the provenance line and a reference
+    /// of the third entry said `/entry`, where it prints `/entry[3]`.
+    /// The place is the entry's among those this reading fetched,
+    /// which another reading may give to another entry.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        quarb::Provenance {
+            path: Some(self.locator(node)),
+            ..Default::default()
+        }
     }
 
     fn name(&self, node: NodeId) -> Option<String> {
@@ -756,5 +771,69 @@ mod tests {
         assert_eq!(run("/entry[::timestamp > 2026-07-25] @| count"), vec!["2"]);
         // Metadata names the table.
         assert_eq!(run("/entry[1]:::table"), vec!["AppRequests"]);
+    }
+
+    /// An entry's path has the ordinal its print has, and the path of
+    /// every node below starts with it (spec: Provenance of a Value,
+    /// the path "with its ordinal among the siblings of that name
+    /// wherever the name repeats"). Typed again, the print finds its
+    /// node and no other. Until 0.78 the adapter said no path, and
+    /// the line of the second entry said `/entry`.
+    #[test]
+    fn a_node_says_the_path_it_prints() {
+        let table = |code: &str| {
+            let doc: Json = serde_json::json!({
+                "name": "PrimaryResult",
+                "columns": [
+                    {"name": "TimeGenerated", "type": "datetime"},
+                    {"name": "Name", "type": "string"},
+                    {"name": "ResultCode", "type": "string"},
+                    {"name": "Properties", "type": "dynamic"}
+                ],
+                "rows": [
+                    ["2026-07-25T14:02:07.5Z", "POST /pay", code, "{\"order\": \"o-1402\"}"],
+                    ["2026-07-25T14:00:02.3Z", "POST /pay", "200", "{\"order\": \"o-1401\"}"]
+                ]
+            });
+            decode_table(&doc)
+        };
+        // two tables: each entry stands under its table, numbered there
+        let a = AzlAdapter::build(
+            "ws-demo",
+            vec![
+                ("AppRequests".into(), table("500")),
+                ("AppExceptions".into(), table("502")),
+            ],
+        );
+        let tables = a.children(a.root());
+        let under: Vec<String> = tables
+            .iter()
+            .flat_map(|t| a.children(*t))
+            .map(|n| a.locator(n))
+            .collect();
+        assert_eq!(
+            under,
+            vec![
+                "/AppRequests/entry[1]",
+                "/AppRequests/entry[2]",
+                "/AppExceptions/entry[1]",
+                "/AppExceptions/entry[2]"
+            ]
+        );
+        let printed: Vec<String> = a.children(a.root()).iter().map(|n| a.locator(*n)).collect();
+        assert_eq!(printed, vec!["/AppRequests", "/AppExceptions"]);
+        let mut below = a.children(a.root());
+        let mut seen = 0;
+        while let Some(n) = below.pop() {
+            let path = a.locator(n);
+            assert_eq!(a.provenance(n).path.as_deref(), Some(path.as_str()));
+            match quarb::run(&path, &a).unwrap() {
+                quarb::QueryResult::Nodes(found) => assert_eq!(found, vec![n], "{path}"),
+                quarb::QueryResult::Values(_) => panic!("{path}: values"),
+            }
+            seen += 1;
+            below.extend(a.children(n));
+        }
+        assert!(seen > 5, "{seen} nodes");
     }
 }

@@ -6,9 +6,10 @@
 //! Oracle client library loads dynamically at connect),
 //! introspects the connected user's schema through the `USER_*`
 //! data-dictionary views — tables, columns with types and
-//! scales, primary keys, and foreign keys (`user_cons_columns`
-//! joined position-to-position, so composite keys stay paired) —
-//! and supplies rows lazily, per table on first touch.
+//! scales, primary keys, and foreign keys of one column
+//! (`user_cons_columns` joined position-to-position; a key of
+//! several columns declares no reference) — and supplies rows
+//! lazily, per table on first touch.
 //!
 //! Type mapping: `NUMBER(p,0)` arrives as integers,
 //! `BINARY_FLOAT`/`BINARY_DOUBLE` as floats, the character
@@ -17,13 +18,16 @@
 //! ISO-8601 `TO_CHAR`, where Quarb's temporal reading takes
 //! over; unscaled `NUMBER` and everything else go through a
 //! plain `TO_CHAR`, the numeric-reading posture of the other
-//! drivers. `LONG`, `BLOB`, and friends select as SQL `NULL`
-//! rather than break the table. SQL `NULL` is null.
+//! drivers. `BLOB` and `RAW` arrive as bytes. `LONG`, `LONG RAW`
+//! and `BFILE` select as SQL `NULL` rather than break the table.
+//! SQL `NULL` is null.
 //!
 //! The arbor mapping and the foreign-key reference machinery
 //! (`-->` chains, `->`/`<-` crosslinks, `<--` reverse resolution)
-//! are documented on the shared model. Read-only: the adapter
-//! only ever issues SELECTs.
+//! are documented on the shared model. The adapter sends queries,
+//! with one exception: where a plan or a budget is asked for
+//! (`--plan`, `--budget`), it asks the optimizer for an estimate
+//! with `EXPLAIN PLAN FOR`, a statement that fills `PLAN_TABLE`.
 //!
 //! **Target**: `oracle://USER:PASS@HOST[:PORT]/SERVICE` (port
 //! defaults to 1521), or any Easy Connect / TNS string via
@@ -55,7 +59,11 @@ enum Decode {
     DateIso,
     /// TIMESTAMP WITH TIME ZONE, ISO with offset.
     DateIsoTz,
-    /// Unrepresentable (LONG, BLOB, BFILE, …): selected as NULL.
+    /// `BLOB` and `RAW`: the bytes as they are (spec: Bytes; the
+    /// user's ruling of 2026-12-05, AS102: bytes on every driver,
+    /// where a `BLOB` read as null and a `RAW` as its hex text).
+    Bytes,
+    /// Unrepresentable (LONG, LONG RAW, BFILE): selected as NULL.
     Skip,
 }
 
@@ -72,9 +80,10 @@ fn decode_of(data_type: &str, scale: Option<i32>) -> Decode {
         "DATE" => Decode::DateIso,
         t if t.starts_with("TIMESTAMP") && t.contains("TIME ZONE") => Decode::DateIsoTz,
         t if t.starts_with("TIMESTAMP") => Decode::DateIso,
-        "RAW" | "INTERVAL" => Decode::Text,
+        "INTERVAL" => Decode::Text,
         t if t.starts_with("INTERVAL") => Decode::Text,
-        "LONG" | "LONG RAW" | "BLOB" | "BFILE" => Decode::Skip,
+        "BLOB" | "RAW" => Decode::Bytes,
+        "LONG" | "LONG RAW" | "BFILE" => Decode::Skip,
         _ => Decode::Text,
     }
 }
@@ -89,7 +98,7 @@ fn quote(ident: &str) -> String {
 fn select_expr(col: &str, d: Decode) -> String {
     let q = quote(col);
     match d {
-        Decode::Int | Decode::Float => q.clone(),
+        Decode::Int | Decode::Float | Decode::Bytes => q.clone(),
         Decode::Text => format!("TO_CHAR({q}) AS {q}"),
         Decode::DateIso => {
             format!("TO_CHAR({q}, 'YYYY-MM-DD\"T\"HH24:MI:SS.FF3') AS {q}")
@@ -114,6 +123,11 @@ fn cell(row: &oracle::Row, i: usize, d: Decode) -> Value {
             .flatten()
             .map_or(Value::Null, Value::Float),
         Decode::Skip => Value::Null,
+        Decode::Bytes => row
+            .get::<usize, Option<Vec<u8>>>(i)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, Value::bin),
         _ => row
             .get::<usize, Option<String>>(i)
             .ok()
@@ -251,6 +265,12 @@ impl OracleAdapter {
         self.model.prefetch(table)
     }
 
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
+    }
+
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
@@ -309,10 +329,23 @@ fn introspect(
         let pk = (pk_cols.len() == 1)
             .then(|| columns.iter().position(|c| *c == pk_cols[0]))
             .flatten();
+        // (the declared primary key's columns, in the key's order:
+        // the rows come by their position in the key)
+        let key: Vec<usize> = pk_cols
+            .iter()
+            .filter_map(|col| columns.iter().position(|c| c == col))
+            .collect();
 
-        let mut fks = Vec::new();
+        // The declared foreign keys: a row a column of a key, with
+        // the key's name beside it. A key of several columns declares
+        // no reference (`quarb_relational::one_column_keys`; the
+        // user's ruling of 2026-11-29, "R1 now", which this adapter
+        // had not taken: each column of such a key was a reference of
+        // its own and answered a row of the target by a part of its
+        // key, a wrong row, in silence; lang's reading of 2026-12-05).
+        let mut key_rows: Vec<(String, (String, String, String))> = Vec::new();
         for r in conn.query(
-            "SELECT a.column_name, c_pk.table_name, b.column_name \
+            "SELECT a.column_name, c_pk.table_name, b.column_name, c.constraint_name \
              FROM user_constraints c \
              JOIN user_cons_columns a \
                ON c.constraint_name = a.constraint_name \
@@ -329,6 +362,11 @@ fn introspect(
             let from: String = r.get(0)?;
             let target: String = r.get(1)?;
             let to: String = r.get(2)?;
+            let key: String = r.get(3)?;
+            key_rows.push((key, (from, target, to)));
+        }
+        let mut fks = Vec::new();
+        for (from, target, to) in quarb_relational::one_column_keys(key_rows) {
             if let Some(idx) = columns.iter().position(|c| *c == from) {
                 fks.push((idx, target, to));
             }
@@ -338,6 +376,7 @@ fn introspect(
             name,
             columns,
             pk,
+            key,
             fks,
             json_columns: Vec::new(),
             column_types,
@@ -487,6 +526,9 @@ mod tests {
             decode_of("TIMESTAMP(6) WITH TIME ZONE", None),
             Decode::DateIsoTz
         ));
-        assert!(matches!(decode_of("BLOB", None), Decode::Skip));
+        assert!(matches!(decode_of("BLOB", None), Decode::Bytes));
+        assert!(matches!(decode_of("RAW", None), Decode::Bytes));
+        assert!(matches!(decode_of("LONG RAW", None), Decode::Skip));
+        assert_eq!(select_expr("BODY", Decode::Bytes), "\"BODY\"");
     }
 }

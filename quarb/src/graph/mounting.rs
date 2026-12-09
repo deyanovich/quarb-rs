@@ -123,22 +123,48 @@ fn told_read_again(
         .filter(|(_, o)| matches!(o, Origin::Kept(_)))
         .map(|(s, _)| name_of(s, host).unwrap_or_default())
         .collect();
-    if !names.is_empty() {
-        let listed = names
-            .iter()
-            .map(|n| format!("/{n}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        warnings.push(Diagnostic::info(
-            crate::diagnostic::SOURCES_REMOUNTED,
-            site,
-            format!(
-                "{listed} read again: a line that changes the sources reads every source \
-                 that stands"
-            ),
-        ));
-    }
+    warnings.extend(read_again_info(&names, site));
     names
+}
+
+/// The info that says the sources named were read again
+/// (SOURCES_REMOUNTED), under the line's site; none where no source
+/// was. One text for every host: the plan of a mount line makes it,
+/// and a host that reads a source again by its own means says the
+/// same (the browser session's `mount NAME=?options`, which said
+/// nothing where quai said this line).
+pub fn read_again_info(names: &[String], site: &str) -> Option<Diagnostic> {
+    if names.is_empty() {
+        return None;
+    }
+    let listed = names
+        .iter()
+        .map(|n| format!("/{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Diagnostic::info(
+        crate::diagnostic::SOURCES_REMOUNTED,
+        site,
+        format!(
+            "{listed} read again: a line that changes the sources reads every source that \
+             stands"
+        ),
+    ))
+}
+
+/// The clause SOURCES_REMOUNTED carries where the session's memory
+/// holds values with origins (the user's ruling of 2026-12-08,
+/// AS159): the sources were read again, the nodes those origins name
+/// are gone, and the values answer none. Added by the host, which
+/// knows its memory, to the info the line's plan made.
+pub fn say_origins_lost(warnings: &mut [Diagnostic]) {
+    for d in warnings
+        .iter_mut()
+        .filter(|d| d.code == crate::diagnostic::SOURCES_REMOUNTED)
+    {
+        d.message
+            .push_str(", and the values in the session's memory answer no origins after it");
+    }
 }
 
 impl Mounting {
@@ -265,7 +291,7 @@ pub fn mount_into(
                         "'{}' stood at the root with no name, an apex mount, and an apex mount \
                          stands alone: it is mounted as /{name} now, and the paths that opened \
                          at its root open at /{name}",
-                        apex.target
+                        crate::target::redact(&apex.target)
                     )
                 }
                 None => {
@@ -274,7 +300,7 @@ pub fn mount_into(
                             .clone()
                             .or_else(|| (host.default_name)(target))
                             .unwrap_or_else(|| "NAME".to_string());
-                        format!("{name}={target}")
+                        format!("{name}={}", crate::target::redact(target))
                     };
                     let both = std::iter::once(named(&apex.target, &None))
                         .chain(
@@ -289,14 +315,14 @@ pub fn mount_into(
                         "'{}' stood at the root with no name, an apex mount, and left the \
                          session: an apex mount stands alone, and '{}' was mounted over it; to \
                          have both, 'mount {both}'",
-                        apex.target,
-                        string.text()
+                        crate::target::redact(&apex.target),
+                        crate::target::redact(&string.text())
                     )
                 }
             };
             warnings.push(Diagnostic::warning(
                 crate::diagnostic::APEX_DROPPED,
-                string.text(),
+                crate::target::redact(&string.text()),
                 message,
             ));
         }
@@ -337,11 +363,12 @@ pub fn mount_into(
                 if path_of(&old.target) != path_of(&string.target) {
                     warnings.push(Diagnostic::warning(
                         crate::diagnostic::MOUNT_REPLACED,
-                        string.text(),
+                        crate::target::redact(&string.text()),
                         format!(
                             "/{name} was '{}' and is '{}' now: a mount under a name that stands \
                              takes that mount's place; under another name both stand",
-                            old.target, string.target
+                            crate::target::redact(&old.target),
+                            crate::target::redact(&string.target)
                         ),
                     ));
                 }

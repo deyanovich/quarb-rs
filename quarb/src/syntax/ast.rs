@@ -39,6 +39,18 @@ pub struct Query {
     /// SQL JOIN, where the plain `<=>` binds the first and keeps
     /// the driver's cardinality.
     pub every: bool,
+    /// The query opens with the expression head, `= expr`, or with a
+    /// value that can only open one (spec: Expression Head): its one
+    /// branch is the head's placeholder, anchored at the root with
+    /// no step, and the thread it opens stands on NO node until the
+    /// query navigates (the user's ruling of 2026-12-08, IM13: "=
+    /// means no data is looked at, therefore there is no root to
+    /// speak of"). Until 0.78 the tree did not tell `= expr` from
+    /// `^ | expr`: the printer and the run knew a head by that shape
+    /// with an expression as the first command, so `^ | ::title`
+    /// printed as `= ::title`, which the parser refuses, and a read
+    /// after a head read the root.
+    pub head: bool,
 }
 
 /// Where a navigation (a branch, a navigation command, or an operand
@@ -166,10 +178,26 @@ pub struct Branch {
     /// a record). Where every branch reads the same chain, and for a
     /// branch alone, the parser reads it over the pipe and this is
     /// empty.
+    ///
+    /// A projector glued to the path closes the chain, structured
+    /// (`/x:%(…)`, `/x:@(…)`, `/x:#(…)`), computed or held
+    /// (`/x:(expr)`, `/x:$.cols`, `/x::("k")`): the command it is
+    /// after the pipe, by the same rule (the user's ruling of
+    /// 2026-12-08, AS177). Such a branch may have a chain and no
+    /// projection.
     pub fields: Vec<Command>,
 }
 
 impl Branch {
+    /// Whether the branch's threads hold a value where the pipeline
+    /// takes them: a projection closes the branch, or a chain of its
+    /// own does (`/a:%(::x)` in a union, which has no projection).
+    /// The mode a pipeline enters in, and the run's typing of it,
+    /// ask this of every branch.
+    pub fn yields_values(&self) -> bool {
+        self.projection.is_some() || !self.fields.is_empty()
+    }
+
     /// The marks standing after the branch's last element that is
     /// not a mark (`/albums/*[…] .al`): how many there are.
     pub(crate) fn trailing_marks(&self) -> usize {
@@ -341,6 +369,18 @@ pub enum Command {
     /// group's values.
     Fold {
         regs: Vec<RegRef>,
+        command: Box<Command>,
+    },
+    /// `t |{:k} count` — the fold over the rows (spec: Table
+    /// Construction, "The fold over the rows"): the rows of a table
+    /// topic partitioned by the columns the selector names (one, or
+    /// several `;`-separated, the key their tuple), the plain-pipe
+    /// command run over each partition as over a table, the
+    /// partition being the table of its rows without the key's
+    /// columns, and the answers bound into one table under the
+    /// key's columns in the partitions' order.
+    RowFold {
+        keys: Vec<String>,
         command: Box<Command>,
     },
     /// `$then` in command position inside a definition body: a
@@ -596,6 +636,7 @@ pub const CORE_KEYS: &[&str] = &[
     "source",
     "instant",
     "dpid",
+    "claim",
     "provenance",
     "origin",
     "elided",
@@ -1311,6 +1352,12 @@ pub struct Step {
     pub traits: Vec<TraitClause>,
     /// `[...]` predicates. All must pass.
     pub predicates: Vec<Predicate>,
+    /// Whether the incoming arrow was written by its alias, the
+    /// glued `-:name`. A spelling: the step walks as `<-name` does
+    /// and prints as it, and one reader asks, the run where the step
+    /// is evaluated on no node, to name the negation the glued
+    /// minus most likely meant (NOT_A_NODE).
+    pub rounded: bool,
 }
 
 /// A `[...]` filter on a step.
@@ -1605,6 +1652,26 @@ pub enum Operand {
     /// by its bare key and read on the cursor (`%(:props...)` is what
     /// `| %` abbreviates).
     Spread(Box<Operand>),
+    /// `-:Cabin` as an item of a projector, `t:#(:*; -:Cabin)`,
+    /// `r:%(:*; -:Cabin)` (spec: Projection by the Glued Colon; the
+    /// user's ruling AS144 of 2026-12-07): the column, or the field,
+    /// that the star leaves out. It has no place of its own and
+    /// stands only beside a `:*`. The two characters reach the
+    /// parser as the reverse arrow's colon spelling, so the item is
+    /// read where an item starts and its name ends it.
+    MinusItem(String),
+    /// `:Fare@{:Pclass}`, `:Fare@[-1..1]`, `:Fare@{:Pclass}[-1]` —
+    /// the windowed read (spec: Table Construction, "Windowed
+    /// reads"): the column over the rows around the row whose cell a
+    /// bare read is. `keys` are the columns of the selector, the
+    /// row's partition (none: the whole table); `span` the offsets
+    /// counted from the row inside it, one offset a cell and a range
+    /// a list (none: the partition whole).
+    WindowedRead {
+        column: String,
+        keys: Vec<String>,
+        span: Option<Span>,
+    },
     /// `&::n` in a value's brackets, `::options[&::answer]` — the
     /// dereferenced projection (spec: Indexing a Value; the user,
     /// 2026-11-24: "we could make it work with an explicit syntax by

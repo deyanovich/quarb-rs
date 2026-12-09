@@ -332,7 +332,7 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
             doc
         }
         (many, _) => {
-            let mut parts: Vec<(String, Doc)> = Vec::new();
+            let mut parts: Vec<(String, Option<String>, Doc)> = Vec::new();
             for spec in many {
                 let (doc, sch) = build_doc(spec, &remount.opts)?;
                 schemed |= sch;
@@ -356,7 +356,9 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
                         spec.path.display()
                     );
                 }
-                parts.push((name, doc));
+                // (with its target: the mount answers a file's
+                // modification time as its nodes' instant)
+                parts.push((name, Some(spec.path.display().to_string()), doc));
             }
             // The fetched documents mount beside the locals, each
             // declaring its URL so the arrow lands on it and its
@@ -365,9 +367,9 @@ fn local_executor(remount: &Remount) -> Result<Box<LocalExecutor>> {
                 let mut doc = Doc::parse(&w.text, &w.format)
                     .with_context(|| format!("parsing '{}' ({})", w.name, w.url))?;
                 doc.attach_url(&w.url);
-                parts.push((w.name.clone(), doc));
+                parts.push((w.name.clone(), None, doc));
             }
-            Doc::mount_docs(parts)?
+            Doc::mount_docs_at(parts)?
         }
     };
     let urls: Vec<(String, String)> = remount
@@ -859,9 +861,10 @@ fn run_file(
                 let result = session.borrow().eval_fresh(&live);
                 match result {
                     Ok(cells) => {
-                        let memory = session.borrow().session_memory();
-                        for c in &cells {
-                            for l in c.display_in(memory.as_ref()).lines() {
+                        // (with the lines of the provenance layer
+                        // under each result where the session asks)
+                        for text in session.borrow().printed(&cells) {
+                            for l in text.lines() {
                                 println!("    {l}");
                             }
                         }
@@ -903,9 +906,8 @@ fn run_file(
                             }
                         }
                         None => {
-                            let memory = session.borrow().session_memory();
-                            for c in &cells {
-                                for l in c.display_in(memory.as_ref()).lines() {
+                            for text in session.borrow().printed(&cells) {
+                                for l in text.lines() {
                                     println!("    {l}");
                                 }
                             }
@@ -1087,12 +1089,18 @@ fn apply_model_cell(
         incoming.push(quarb::MountString { name, target });
     }
     let specs_before = ctx.specs.clone();
-    let (warnings, read_again) = if incoming.is_empty() {
+    // (asked of the reading that stands, before the line replaces
+    // it: the values filed with origins answer none afterwards)
+    let origins_at_stake = session.borrow().origins_at_stake();
+    let (mut warnings, read_again) = if incoming.is_empty() {
         (Vec::new(), Vec::new())
     } else {
         let mounting = take_mounts(ctx, &incoming, base_dir)?.1;
         (mounting.warnings, mounting.read_again)
     };
+    if origins_at_stake {
+        quarb_session::mounting::say_origins_lost(&mut warnings);
+    }
     let before = ctx.model.clone();
     let merged = match ctx.model.take() {
         None => m.clone(),
@@ -1566,9 +1574,10 @@ fn run_and_commit(session: &mut Session, remount: &mut Option<Remount>, q: &str,
             // under the session's `pretty` setting, as the runner
             // and `qua` print: `session(--pretty=always)` was
             // accepted here and not applied
-            let memory = session.session_memory();
-            for c in &cells {
-                println!("{}", c.display_in(memory.as_ref()));
+            // (and, where the session asks, the lines of the
+            // provenance layer under each result)
+            for text in session.printed(&cells) {
+                println!("{text}");
             }
             print_diagnostics(session, "");
             let n = session.line_no();
@@ -1721,6 +1730,7 @@ fn unmount(
     ctx.specs = specs;
     match local_executor(ctx) {
         Ok(executor) => {
+            let origins_at_stake = session.origins_at_stake();
             session.set_executor(executor);
             let stands = if ctx.specs.is_empty() && ctx.web.is_empty() {
                 "nothing is mounted".to_string()
@@ -1738,7 +1748,11 @@ fn unmount(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            Ok((said, left.warnings))
+            let mut warnings = left.warnings;
+            if origins_at_stake {
+                quarb_session::mounting::say_origins_lost(&mut warnings);
+            }
+            Ok((said, warnings))
         }
         Err(e) => {
             // as it was: the followed pages back in their places

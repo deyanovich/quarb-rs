@@ -33,8 +33,7 @@ pub(crate) fn eval_bare<H: Host>(
             topic: None,
             prov: Prov::default(),
             members: crate::thread::Members::None,
-            captures: outer.map(|s| s.captures.to_vec()).unwrap_or_default(),
-            named: outer.map(|s| s.named.to_vec()).unwrap_or_default(),
+            captured: outer.and_then(|s| s.captured.cloned()),
             ext: host.root_ext(),
         };
         // Branches at the same position with the same register are one
@@ -58,7 +57,9 @@ pub(crate) fn eval_bare<H: Host>(
     // the mode the pipeline enters in is static (spec: Execution
     // Modes): a projected branch in value mode, plain navigation in
     // navigation mode; the join's tail continues where the head left
-    let start = if query.branches.iter().any(|b| b.projection.is_some()) {
+    // (a branch with a chain of its own holds a value as a projected
+    // one does)
+    let start = if query.branches.iter().any(|b| b.yields_values()) {
         crate::syntax::parser::PipeMode::Value
     } else {
         crate::syntax::parser::PipeMode::Nav
@@ -100,7 +101,7 @@ pub(crate) fn eval_bare<H: Host>(
 /// set it and `@| ungroup` restored what held before; both are
 /// retired.)
 pub(crate) fn pipeline_projected(query: &Query) -> bool {
-    let mut projected = query.branches.iter().any(|b| b.projection.is_some());
+    let mut projected = query.branches.iter().any(|b| b.yields_values());
     for command in &query.pipeline {
         match command {
             // `@| collapse` gathers node threads into node threads

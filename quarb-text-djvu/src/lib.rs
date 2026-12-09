@@ -22,8 +22,10 @@
 //! - A multi-page file is one document, bundled or indirect (the
 //!   indirect form resolves its components beside the index). The
 //!   `ANT` metadata (title, author, subject, publisher, year,
-//!   keywords) is declared identity: properties of the document
-//!   node. Images are outside the text level.
+//!   keywords) is declared identity: every entry is a field of the
+//!   document node's `::head`, and the title, the author and the
+//!   keywords are its properties as well (`::title`, `::author`,
+//!   `::tags`). Images are outside the text level.
 //!
 //! The text layer is read only; OCR of a scan without one stays
 //! outside the engine.
@@ -383,15 +385,16 @@ impl DjvuText {
         }
     }
 
+    /// The locator a node prints as: its path, as on every mount
+    /// (spec: Provenance of a Value, "No source prints a node
+    /// otherwise: what a source knows of a node beside its path … is
+    /// read by a key"). Until 0.78 a page printed as `page 1` and a
+    /// zone as `p1:column@94,2`, where their address is `/page` and
+    /// `/page/column`, and under a mount's name the label stood
+    /// against the name with nothing between, `/mpage 1`. A zone's
+    /// page and place are read at `:::page`, `:::x` and `:::y`.
     pub fn locator(&self, node: NodeId) -> String {
-        match &self.nodes[node.0 as usize] {
-            Node::Root { .. } => "/".into(),
-            Node::Section { lemma, .. } => format!("section '{lemma}'"),
-            Node::Page { index, .. } => format!("page {index}"),
-            Node::Zone {
-                kind, page, rect, ..
-            } => format!("p{page}:{}@{},{}", kind.name(), rect.x, rect.y),
-        }
+        quarb::locator_path(self, node)
     }
 }
 
@@ -453,6 +456,18 @@ impl AstAdapter for DjvuText {
     /// This source defines no references to resolve.
     fn resolves_references(&self) -> bool {
         false
+    }
+
+    /// A document held in memory opens to the walk of the whole
+    /// arbor (spec: Reverse Resolution, "Adapters over documents and
+    /// other small sources do"), and its siblings are listed for a
+    /// node's path, which has the ordinal among the siblings of its
+    /// name wherever the name repeats (spec: Provenance of a Value).
+    /// Until 0.78 this reading did not say so: three pages answered
+    /// the one path `/page`, and a reverse arrow with no scope was
+    /// refused here where a `.docx` of the same text answered.
+    fn walks_for_references(&self) -> bool {
+        true
     }
 
     fn root(&self) -> NodeId {

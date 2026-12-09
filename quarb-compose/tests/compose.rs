@@ -126,9 +126,14 @@ fn grafted_nodes_inherit_outer_leaf_provenance() {
         values(&a, "/store.json/books/*[/t:: = 'Dracula']:instant"),
         values(&a, "/store.json:instant")
     );
-    // The source is the real file path, not the jar-style locator.
-    assert!(values(&a, "/store.json/books:source")[0].ends_with("store.json"));
-    assert!(!values(&a, "/store.json/books:source")[0].contains('!'));
+    // No layer names a source here (the directory is the apex): the file
+    // is a part of the path, and `!` stands where the path enters the
+    // grafted document (the user's ruling of 2026-12-05, D19 and D20;
+    // until 0.78 the file's path on the machine was the source and the
+    // path began inside the file).
+    assert_eq!(values(&a, "/store.json/books:source"), [""]);
+    assert_eq!(values(&a, "/store.json:path"), ["/store.json"]);
+    assert_eq!(values(&a, "/store.json/books:path"), ["/store.json!/books"]);
 }
 
 /// `::key` dual exposure answers *at* the graft root, not only one

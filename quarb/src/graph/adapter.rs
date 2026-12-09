@@ -110,16 +110,20 @@ pub struct NodeId(pub u64);
 /// wins per component).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Provenance {
-    /// Where the datum came from: the document, file, store or
-    /// page — the innermost source that holds the node (a grafted
-    /// node's source is the file the graft opened, not the
-    /// directory above it).
+    /// The name of the mount the node was read from, none under an
+    /// apex mount (the user's ruling of 2026-12-05, D19). The mount
+    /// answers it and no adapter does, with one exception: a node a
+    /// model elevates answers its derivation
+    /// ([`derivation_source`]). Until 0.78 it was the document, the
+    /// file, the store or the page as the innermost layer wrote it.
     pub source: Option<String>,
-    /// The node's path within its source — its name-path from the
-    /// source's root — so a source and a path name the node
-    /// without the engine's id. Filled by the layer that knows
-    /// where the source begins (a mount, a graft), else by the
-    /// engine from the arbor root.
+    /// The node's path under its mount: its locator path
+    /// ([`crate::locator_path`]), the file one step among the others
+    /// and `!` where the path enters a grafted document. The source
+    /// and the path are the node's locator, which names the node
+    /// without the engine's id. Filled by the layer that knows the
+    /// arbor above the node (a mount, a graft), else by the engine
+    /// from the arbor root.
     pub path: Option<String>,
     /// When the datum was observed — `(secs, nanos, offset_min)`,
     /// the shape `Value::Instant` carries — by the rung
@@ -131,6 +135,51 @@ pub struct Provenance {
     pub instant_from: Option<InstantFrom>,
     /// The source-assigned data-point identifier (kaiv `#dpid`).
     pub dpid: Option<String>,
+    /// What the datum's own record declares of its source: the
+    /// source a line of a kaiv file names, the address of a stored
+    /// web page. A component of its own, kept apart from `source`,
+    /// which therefore has one meaning (the user's ruling of
+    /// 2026-12-05, D21; `:claim`, AS109). The kaiv export declares
+    /// it.
+    pub claim: Option<String>,
+    /// On an entry of a value: the property the value was read from
+    /// at the node, where it was read from a property (spec:
+    /// Provenance of a Value). No adapter says it: an entry of a
+    /// node has none.
+    pub field: Option<String>,
+    /// On an entry that stands for many: the number of the value's
+    /// data points in the source. `None` on an entry of one datum.
+    pub count: Option<u64>,
+    /// On an entry that stands for many: whether the count is an
+    /// upper bound. `None` on an entry of one datum.
+    pub at_most: Option<bool>,
+    /// On an entry that stands for many, for an aggregate at the top
+    /// level of a query: the text of the query before it, which
+    /// returns the data points when it is run.
+    pub query: Option<String>,
+    /// Whether the node is the root of a document of its own inside
+    /// its source: a file of a directory. A reference written at it or
+    /// beneath it is relative to it, so `searching.html` in
+    /// `guide/reading.html` names the file beside that one
+    /// (`identity_of`). No member of the entry: no key reads it, and
+    /// no layer fills it for a node beneath. Until 0.78 such a node
+    /// said so by a path of `/` and by naming itself as its source.
+    /// Both are the mount's to say since (rulings D19 and D20), and
+    /// a link from a page in a subdirectory was then resolved against
+    /// the directory's root.
+    pub document: bool,
+}
+
+/// The source a node that a model elevates answers: its derivation,
+/// `model:/CONTAINER`. Such a node was read from no mount.
+pub fn derivation_source(container: &str) -> String {
+    format!("model:/{container}")
+}
+
+/// Whether `source` is a derivation ([`derivation_source`]) and so
+/// no mount's name.
+fn is_derivation(source: &str) -> bool {
+    source.starts_with("model:/")
 }
 
 /// The rung an instant came from — three facts that share one
@@ -173,30 +222,58 @@ impl Provenance {
             instant,
             instant_from,
             dpid: self.dpid.or(outer.dpid),
+            claim: self.claim.or(outer.claim),
+            // (an entry's own members: no layer fills them)
+            field: self.field,
+            count: self.count,
+            at_most: self.at_most,
+            query: self.query,
+            document: self.document,
         }
     }
 
     /// Nothing recorded — the path does not count, it is derivable.
     pub fn is_empty(&self) -> bool {
-        self.source.is_none() && self.instant.is_none() && self.dpid.is_none()
+        self.source.is_none()
+            && self.instant.is_none()
+            && self.dpid.is_none()
+            && self.claim.is_none()
     }
 
-    /// The instant re-labelled as the source's — what a graft does
-    /// to the file's own mtime when it fills a node inside the file.
-    pub fn as_source_rung(mut self) -> Provenance {
-        if self.instant.is_some() {
-            self.instant_from = Some(InstantFrom::Source);
+    /// Whether the source is a derivation ([`derivation_source`]):
+    /// the node was read from no mount, and no mount names it.
+    pub fn is_derived(&self) -> bool {
+        self.source.as_deref().is_some_and(is_derivation)
+    }
+
+    /// The node's locator: the source and the path together,
+    /// `/lib/books/2` for the node at `/books/2` of the mount `lib`,
+    /// and the path alone under an apex mount. A node a model
+    /// elevates is located by its derivation. `None` where neither
+    /// is known.
+    pub fn locator(&self) -> Option<String> {
+        match (&self.source, &self.path) {
+            (Some(s), _) if is_derivation(s) => Some(s.clone()),
+            (Some(s), path) => {
+                let mount = crate::syntax::unparse::written_name(s);
+                Some(match path.as_deref() {
+                    None | Some("/") => format!("/{mount}"),
+                    Some(path) => format!("/{mount}{path}"),
+                })
+            }
+            (None, path) => path.clone(),
         }
-        self
     }
 
-    /// The canonical text of a list: `?a@ts#x;b#y;+N` — one `?`,
-    /// the entries separated by `;` (kaiv's list separator), each
-    /// in its own optionality grammar, the elision marker `+N` last
-    /// when `elided > 0`. `None` when no entry has a component.
-    pub fn canonical_list(entries: &[Provenance], elided: u32) -> Option<String> {
-        // Entries that write alike are one in the text (the path is
-        // not part of it).
+    /// The line of a list: one `?`, the entries separated by `;`,
+    /// each written as [`canonical`](Self::canonical) writes it.
+    /// `None` when no entry writes anything. Every source of a value
+    /// stands in its line: past the bound of its origins a value has
+    /// an entry for each source, with the count of its data points
+    /// there. Until 0.78 the line ended in `;+N`, the number of the
+    /// origins it did not name (the user's ruling of 2026-12-05, D3).
+    pub fn canonical_list(entries: &[Provenance]) -> Option<String> {
+        // Entries that write alike are one in the text.
         let mut parts: Vec<String> = Vec::new();
         for c in entries.iter().filter_map(|e| e.canonical()) {
             let c = c.trim_start_matches('?').to_string();
@@ -207,24 +284,48 @@ impl Provenance {
         if parts.is_empty() {
             return None;
         }
-        let mut out = format!("?{}", parts.join(";"));
-        if elided > 0 {
-            out.push_str(&format!(";+{elided}"));
-        }
-        Some(out)
+        Some(format!("?{}", parts.join(";")))
     }
 
-    /// The composite canonical text `?src@ts#dpid` — kaiv's
-    /// optionality grammar (`?src`, `?src@ts`, `?@ts#dpid`, …), the
-    /// instant in Quarb's dashed-extended display form. `None` when
-    /// fully empty.
+    /// The line, made for a reader (spec: Data Provenance): `?` and
+    /// the node's locator, then the instant after `@` and the
+    /// identifier after `#`, a component the node cannot answer
+    /// absent from it, `?/lib/books/2@2026-07-28T14:00:00Z#books/2`.
+    /// The instant is in Quarb's dashed-extended display form.
+    /// `None` where nothing is known, the locator neither.
+    ///
+    /// Until 0.78 the line was `?src@ts#dpid` in kaiv's grammar, the
+    /// source as the innermost layer wrote it and no path. The kaiv
+    /// export writes kaiv's own line, from the components.
     pub fn canonical(&self) -> Option<String> {
-        if self.is_empty() {
+        let locator = self.locator();
+        if self.is_empty() && locator.is_none() {
             return None;
         }
         let mut out = String::from("?");
-        if let Some(src) = &self.source {
-            out.push_str(src);
+        if let Some(locator) = &locator {
+            out.push_str(&in_line(locator));
+        }
+        // An entry that stands for many is the locator of the node
+        // above the data points and their count after `×`, with `≤`
+        // before a count that is an upper bound: `/big×10000`,
+        // `/big×≤20000` (the user's ruling of 2026-12-05, AS108). It
+        // names no property, no instant and no identifier.
+        if let Some(count) = self.count {
+            out.push('×');
+            if self.at_most == Some(true) {
+                out.push('≤');
+            }
+            out.push_str(&count.to_string());
+            return Some(out);
+        }
+        // An entry of a value is the datum's address: the property
+        // after the locator, as a query writes it,
+        // `/lib/books/2::title`.
+        if let Some(field) = &self.field {
+            out.push_str(&crate::syntax::unparse::projection(
+                &crate::syntax::ast::Projection::Property(Some(field.clone())),
+            ));
         }
         if let Some((secs, _, offset)) = self.instant {
             // kaiv's instant has no sub-second field: whole seconds,
@@ -234,10 +335,96 @@ impl Provenance {
         }
         if let Some(dpid) = &self.dpid {
             out.push('#');
-            out.push_str(dpid);
+            out.push_str(&in_line(dpid));
         }
         Some(out)
     }
+}
+
+/// The marks of a provenance line: `@` before the instant, `#` before
+/// the identifier, `;` between two entries, `×` before a count.
+const LINE_MARKS: [char; 4] = ['@', '#', ';', '×'];
+
+/// A locator or an identifier as the provenance line writes it (the
+/// user's ruling of 2026-12-07, AS125): a name that holds one of the
+/// line's own marks stands in quotes, as a path writes a name that a
+/// bare step would not spell, so a mark outside quotes is the line's
+/// own. `/@hosts/0/name` is `/"@hosts"/0/name` in the line, and the
+/// line still reads as a query after its `?`.
+///
+/// The path a node answers and the locator it prints go by the
+/// parser's rule alone, under which a bare step spells `@hosts`: the
+/// line of a kaiv table's node then held two `@`, the name's and the
+/// instant's, and a reader that parted the line at the first cut the
+/// name.
+///
+/// `text` is steps parted by `/`, and by `!` where a path enters a
+/// grafted document. A step already in quotes is kept, with what
+/// follows its closing quote. A bare step keeps its ordinal outside
+/// the quotes, `"@t"[2]`.
+fn in_line(text: &str) -> String {
+    if !text.contains(LINE_MARKS) {
+        return text.to_string();
+    }
+    fn flush(step: &mut String, out: &mut String) {
+        if !step.contains(LINE_MARKS) {
+            out.push_str(step);
+        } else {
+            // (the ordinal among siblings of one name, `[k]`, is the
+            // path's and no part of the name)
+            let (name, ordinal) = match step.rfind('[') {
+                Some(at)
+                    if at > 0
+                        && step.ends_with(']')
+                        && step.len() > at + 2
+                        && step[at + 1..step.len() - 1]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit()) =>
+                {
+                    step.split_at(at)
+                }
+                _ => (step.as_str(), ""),
+            };
+            out.push_str(&crate::value::quarb_string(name));
+            out.push_str(ordinal);
+        }
+        step.clear();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut step = String::new();
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '/' | '!' => {
+                flush(&mut step, &mut out);
+                out.push(c);
+            }
+            // a step in quotes: kept as it stands, to the quote that
+            // closes it, and with it what follows up to the next step
+            '"' if step.is_empty() => {
+                out.push(c);
+                let mut escaped = false;
+                for q in chars.by_ref() {
+                    out.push(q);
+                    match q {
+                        '\\' if !escaped => escaped = true,
+                        '"' if !escaped => break,
+                        _ => escaped = false,
+                    }
+                }
+                for rest in chars.by_ref() {
+                    if rest == '/' || rest == '!' {
+                        out.push(rest);
+                        break;
+                    }
+                    out.push(rest);
+                }
+            }
+            _ => step.push(c),
+        }
+    }
+    flush(&mut step, &mut out);
+    out
 }
 
 /// A node's provenance as a list: several entries where the datum
@@ -264,6 +451,36 @@ impl ProvenanceList {
         self.entries.first().cloned().unwrap_or_default()
     }
 
+    /// The node's one entry, its own (spec: Data Provenance). A
+    /// record that declares several sources for one datum, a kaiv
+    /// leaf written `?a;b`, declares them of one datum still: the
+    /// entry is the first's, with the newest instant the record
+    /// declares and the rung that answered it.
+    pub fn own(&self) -> Provenance {
+        let mut own = self.first();
+        let newest = self
+            .entries
+            .iter()
+            .filter(|p| p.instant.is_some())
+            .max_by_key(|p| p.instant.map(|i| (i.0, i.1)));
+        if let Some(newest) = newest {
+            own.instant = newest.instant;
+            own.instant_from = newest.instant_from;
+        }
+        // The claim lists the sources the record declares, in its
+        // order, separated by `;` (spec: Data Provenance).
+        let mut claims: Vec<&str> = Vec::new();
+        for claim in self.entries.iter().filter_map(|p| p.claim.as_deref()) {
+            if !claims.contains(&claim) {
+                claims.push(claim);
+            }
+        }
+        if claims.len() > 1 {
+            own.claim = Some(claims.join(";"));
+        }
+        own
+    }
+
     /// The latest instant any entry carries: a datum with several
     /// sources is as fresh as its newest.
     pub fn instant_max(&self) -> Option<(i64, u32, Option<i16>)> {
@@ -275,7 +492,7 @@ impl ProvenanceList {
 
     /// The canonical list text, `?a@ts#x;b#y;+N`.
     pub fn canonical(&self) -> Option<String> {
-        Provenance::canonical_list(&self.entries, self.elided)
+        Provenance::canonical_list(&self.entries)
     }
 
     /// Component-wise layering of every entry over `outer` (see
@@ -689,7 +906,7 @@ pub struct Unopened(pub CatalogLookup);
 
 /// A catalog by literal path from a source's root: `&[]` is the
 /// whole source, `&["shelf", "karenina.txt"]` one entry under it (a
-/// folder's own listing, one member's header), `None` where the
+/// directory's own listing, one member's header), `None` where the
 /// path names nothing the catalog can see. The cap says where
 /// counting may stop.
 pub type CatalogLookup = Box<dyn Fn(&Ask<'_>) -> Option<Catalog>>;
@@ -2851,6 +3068,68 @@ pub fn reference_labels<'a>(properties: impl IntoIterator<Item = &'a str>) -> Ve
         }
     }
     out
+}
+
+#[cfg(test)]
+mod line {
+    use super::*;
+
+    /// In the line a name that holds one of the line's marks stands
+    /// in quotes, and nothing else moves (ruling AS125).
+    #[test]
+    fn a_name_that_holds_a_mark_is_quoted_in_the_line() {
+        for (written, in_the_line) in [
+            // no mark: as it is
+            ("/lib/books/2", "/lib/books/2"),
+            ("/", "/"),
+            ("/row[3]", "/row[3]"),
+            // a kaiv table's name, with an ordinal, under a mount
+            ("/@hosts/0/name", "/\"@hosts\"/0/name"),
+            ("/h/@hosts/0", "/h/\"@hosts\"/0"),
+            ("/x/@t[2]/y", "/x/\"@t\"[2]/y"),
+            // each of the four marks
+            ("/a#1/b", "/\"a#1\"/b"),
+            ("/a;b", "/\"a;b\""),
+            ("/a×b/c", "/\"a×b\"/c"),
+            // a name in quotes already is kept, a mark inside it too,
+            // and an escaped quote does not end it
+            ("/\"a b\"/c", "/\"a b\"/c"),
+            ("/\"a@b\"/c", "/\"a@b\"/c"),
+            ("/\"a\\\"@b\"[2]/@c", "/\"a\\\"@b\"[2]/\"@c\""),
+            // into a grafted document
+            ("/d/notes.kaiv!/@hosts/0", "/d/notes.kaiv!/\"@hosts\"/0"),
+            // an identifier: steps with no leading slash
+            ("books/2", "books/2"),
+            ("users/ada@example.org", "users/\"ada@example.org\""),
+        ] {
+            assert_eq!(in_line(written), in_the_line, "{written}");
+        }
+    }
+
+    #[test]
+    fn the_line_of_an_entry() {
+        let entry = Provenance {
+            source: Some("h".to_string()),
+            path: Some("/@hosts/0/name".to_string()),
+            instant: Some((1_785_247_200, 0, Some(0))),
+            dpid: Some("hosts/a@b".to_string()),
+            ..Provenance::default()
+        };
+        assert_eq!(
+            entry.canonical().as_deref(),
+            Some("?/h/\"@hosts\"/0/name@2026-07-28T14:00:00Z#hosts/\"a@b\"")
+        );
+        // the path and the locator are as the parser's rule has them
+        assert_eq!(entry.locator().as_deref(), Some("/h/@hosts/0/name"));
+        // an entry that stands for many
+        let many = Provenance {
+            path: Some("/@hosts".to_string()),
+            count: Some(2000),
+            at_most: Some(true),
+            ..Provenance::default()
+        };
+        assert_eq!(many.canonical().as_deref(), Some("?/\"@hosts\"×≤2000"));
+    }
 }
 
 #[cfg(test)]

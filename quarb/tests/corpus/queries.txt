@@ -1813,7 +1813,7 @@ sentences/ru.desm
 /row[::genre = "epic"] | %(::title; ::shelf)
 /row[::shelf = "A1"] | %(::title; ::genre) @| # | pretty @| count
 /row[::shelf = "A1"] | %(::title; ::genre) @| #
-= #(@(title; genre); %("The Iliad"; "epic"); %("Beowulf"; "epic")) | pretty
+= #(@(title; genre); %("The Iliad"; "epic"); %("The Epic of Gilgamesh"; "epic")) | pretty
 /row[::полка = "Б1"] | %(::название; ::жанр; ::полка)
 /row[::полка = "Б1"] | %(::название; ::жанр; ::полка) @| # | pretty
 /row[::год < 1840] | %(::название; ::жанр; ::год) @| pretty(год; название)

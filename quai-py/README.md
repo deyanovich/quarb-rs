@@ -1,49 +1,79 @@
 # quai
 
-Interactive [Quarb][quarb] — a session REPL where every line becomes a
-reusable query.
+The interactive session of [Quarb](https://quarb.org), one path
+language over everything tree-shaped. `quai` opens a prompt over
+one or more sources and holds it. Each line that runs takes a
+label, `&1`, `&2`, and the label is the query itself, ready for a
+later line to continue.
 
-```bash
+```sh
 pip install quai
-quai data.json
 ```
 
-`quai` opens a session over one or more sources and holds it. Each line
-you run is labelled `&1`, `&2`, … — and every label is a reusable
-*fragment*: not the printed value, but the *query* that produced it,
-ready to continue through the pipe. It is the notebook loop, cell by
-cell, except a cell is a path into your data.
+## A session
 
+The file is an org chart: teams, their members, and the languages
+each member knows. It is at <https://data.quarb.org/guides/org.json>.
+
+```text
+$ quai org.json
+quai - interactive Quarb over org.json.  :help for commands, :quit (or Ctrl-D) to leave.
+&1 /teams/*/members/*
+/teams/1/members/1
+/teams/1/members/2
+/teams/2/members/1
+/teams/2/members/2
+/teams/3/members/1
+/teams/3/members/2
+&2 &1::name
+ada
+bo
+cy
+di
+eu
+fi
+&3 &1 @| count
+6
+&4 &1[::level = 'staff']::name
+ada
+cy
 ```
-&1  /teams/*/members/*
-    /teams/1/members/1  ⋮  (every member, across all teams, one path)
-&2  &1 @| [/langs/*:: = 'Go'] | /name::
-    ada
-    eu
-&3  &1 @| count
-    6
-```
 
-- `&N` re-runs line N; continue with a pipe (`&N | /key::`,
-  `&N @| [pred]`, `&N @| count`).
-- `&N=` replays line N's output frozen, as it was when it ran.
-- `def &x: … ;` adds a named fragment; `:history`, `:reset`, `:help`,
-  `:quit` are the commands.
+`&1` is the walk, held. The lines after it continue it, with a
+projection, a count and a predicate, and nothing is read again
+between them.
 
-The engine comes with the [`quarb`][quarb] dependency, so `quai`
-reaches every local source `quarb` does — JSON, YAML, TOML, CSV, XML,
-HTML, Markdown, SQLite, kaiv, the filesystem, git, archives, XLSX, and
-source code — and several at once mount under one root for
-cross-source `<=>` joins.
+## The prompt's own words
 
-Try it in the browser at [demo.quarb.org/quai.html][playground] (no
-install), and read the [graph cookbook][cookbook] for the recipes.
+- `&N=` reprints what line N printed when it ran.
+- `def &staff: [::level = 'staff'];` names a fragment for the rest
+  of the session, and `&1&staff` applies it.
+- `:history` lists the fragments the session holds, `:reset`
+  starts over, `:help` lists these words and `:quit` leaves. A
+  line that opens with a colon is a command to the session and no
+  part of a query.
 
-[quarb]: https://quarb.org/
-[playground]: https://demo.quarb.org/quai.html
-[cookbook]: https://quarb.org/cookbooks/quai.html
+## Sources
+
+This package is the prompt in Python over the package `quarb`,
+which pip installs with it. A session reads what that package
+reads: a file of JSON, YAML, TOML, CSV, XML, HTML or Markdown, a
+SQLite database, a spreadsheet, an archive, a directory, a repository
+(`git:PATH`) and source code. Several sources named on the command
+line stand under one root, each under its name, so one query
+relates them.
+
+The prompt over every adapter, with the session's memory, the
+commands' pages and sessions kept as files, is the build from
+Rust: `cargo install quai`.
+
+## Where to read more
+
+- [The quai Guide](https://quarb.org/guides/quai.html) walks one
+  session of the whole prompt, from its first path on.
+- The prompt runs in the browser, with nothing to install, at
+  <https://demo.quarb.org/quai.html>.
 
 ## License
 
-Licensed under either of Apache License, Version 2.0 or the MIT license
-at your option.
+Dual-licensed under either of MIT or Apache-2.0, at your option.

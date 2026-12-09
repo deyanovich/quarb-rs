@@ -284,6 +284,98 @@ fn pages_range(s: &str) -> Option<String> {
     ok.then(|| t.replace('-', "–"))
 }
 
+/// The pages of an entry as they are read: a span, and each further
+/// span that goes on upward from the last, `46-49, 64-66`, kept
+/// whole in the order written, each with its dash, a comma and a
+/// space between them. A number that does not go on upward is no
+/// further page: an edition's, a year's. (Every reader kept one span
+/// and dropped the rest in silence, and GOST's lost the field, 0.77.0
+/// too; lang's finding R2 of 2026-12-08.)
+#[derive(Default)]
+struct Pages {
+    text: String,
+    last: u64,
+}
+
+impl Pages {
+    /// Take `span` where it is one and goes on from what is held.
+    fn take(&mut self, span: &str) -> bool {
+        let Some(written) = pages_range(span) else {
+            return false;
+        };
+        let (lo, hi) = span_bounds(&written);
+        if !self.text.is_empty() {
+            if lo <= self.last {
+                return false;
+            }
+            self.text.push_str(", ");
+        }
+        self.text.push_str(&written);
+        self.last = hi;
+        true
+    }
+
+    fn done(self) -> Option<String> {
+        (!self.text.is_empty()).then_some(self.text)
+    }
+}
+
+/// The first and the last number of a span of pages.
+fn span_bounds(span: &str) -> (u64, u64) {
+    let mut numbers = span
+        .split(['–', '-'])
+        .filter_map(|n| n.trim().parse::<u64>().ok());
+    let first = numbers.next().unwrap_or(0);
+    (first, numbers.next_back().unwrap_or(first))
+}
+
+/// The run of digits and dashes `s` opens with, a span of pages as
+/// it is written.
+fn page_run(s: &str) -> &str {
+    let end = s
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_digit() || *c == '–' || *c == '-'))
+        .map_or(s.len(), |(i, _)| i);
+    &s[..end]
+}
+
+/// The pages `s` opens with: a span, and the further spans after a
+/// comma. What follows a span ends it: the end, a full stop, a
+/// space.
+fn leading_spans(s: &str) -> Option<String> {
+    let s = s.trim_start();
+    let mut pages = Pages::default();
+    let run = page_run(s);
+    if !pages.take(run) {
+        return None;
+    }
+    let mut rest = &s[run.len()..];
+    while let Some(next) = rest.strip_prefix(',').map(str::trim_start) {
+        let span = page_run(next);
+        let ends = next[span.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if !ends || !pages.take(span) {
+            break;
+        }
+        rest = &next[span.len()..];
+    }
+    pages.done()
+}
+
+/// A text that is spans of pages and nothing else, `45–52`,
+/// `161–176, 180–182`.
+fn page_spans(s: &str) -> Option<String> {
+    let mut pages = Pages::default();
+    for span in s.trim().trim_end_matches('.').split(',') {
+        if !pages.take(span.trim()) {
+            return None;
+        }
+    }
+    pages.done()
+}
+
 // ---------------------------------------------------------------
 // GOST R 7.0.100-2018
 // ---------------------------------------------------------------
@@ -568,7 +660,7 @@ fn gost(body: &str) -> Option<Reference> {
         // Pages: `320 с.` (a book's extent), `С. 45–52` (an
         // article's range).
         if let Some(p) = a.strip_prefix("С.").or_else(|| a.strip_prefix("C.")) {
-            if let Some(p) = pages_range(p) {
+            if let Some(p) = page_spans(p) {
                 r.set("pages", p);
             }
             continue;
@@ -751,7 +843,12 @@ fn gb7714(body: &str) -> Option<Reference> {
             if let Some(j) = parts.next().filter(|j| !j.is_empty()) {
                 r.set("journal", j);
             }
+            let mut cited = Pages::default();
             for p in parts {
+                // (a further span of the pages, `185-188, 190-192`)
+                if !cited.text.is_empty() && cited.take(p) {
+                    continue;
+                }
                 if r.get("year").is_none()
                     && year_in(p).is_some()
                     && p.chars().take(4).all(|c| c.is_ascii_digit())
@@ -772,14 +869,30 @@ fn gb7714(body: &str) -> Option<Reference> {
                 } else if !vol_no.is_empty() && vol_no.chars().all(|c| c.is_ascii_digit()) {
                     r.set("volume", vol_no);
                 }
-                if let Some(pg) = pages.and_then(pages_range) {
-                    r.set("pages", pg);
+                if let Some(pg) = pages {
+                    cited.take(pg);
                 }
+            }
+            if let Some(pg) = cited.done() {
+                r.set("pages", pg);
             }
         }
         _ => {
             // `出版地: 出版者, 年: 页` (a thesis `学位授予单位`, a
             // report `机构`).
+            // (the further spans of the cited pages, `年: 12-15,
+            // 20-22`, are set aside before the year is looked for)
+            let mut rest = rest;
+            let mut further: Vec<&str> = Vec::new();
+            while let Some((before, last)) = rest.rsplit_once(',')
+                && pages_range(last.trim()).is_some()
+                && before
+                    .rsplit_once(':')
+                    .is_some_and(|(_, held)| page_spans(held).is_some())
+            {
+                further.push(last.trim());
+                rest = before;
+            }
             let (place_pub, year_pages) = match rest.rsplit_once(',') {
                 Some((a, b)) if year_in(b).is_some() => (a.trim(), b.trim()),
                 _ => (rest, ""),
@@ -797,7 +910,13 @@ fn gb7714(body: &str) -> Option<Reference> {
             if let Some(y) = year_in(year) {
                 r.set("year", y);
             }
-            if let Some(pg) = pages.and_then(pages_range) {
+            let mut cited = Pages::default();
+            if pages.is_some_and(|pg| cited.take(pg)) {
+                for span in further.iter().rev() {
+                    cited.take(span);
+                }
+            }
+            if let Some(pg) = cited.done() {
                 r.set("pages", pg);
             }
         }
@@ -969,12 +1088,25 @@ fn cmos(body: &str) -> Option<Reference> {
             r.genus = Some("incollection");
             r.set("booktitle", book.split(',').next().unwrap_or(book));
             // `…, edited by X, 101–159.`: the pages close the part.
-            if let Some(p) = book
-                .rsplit(',')
-                .next()
-                .and_then(|p| pages_range(p.trim().trim_end_matches('.')))
-            {
-                r.set("pages", p);
+            // (the last span is the anchor, as it was, and a span
+            // before it is a page where it stands below it)
+            let mut closing: Vec<String> = Vec::new();
+            let mut first = u64::MAX;
+            for part in book.rsplit(',') {
+                let part = part.trim().trim_end_matches('.');
+                let Some(span) = pages_range(part) else {
+                    break;
+                };
+                let (lo, hi) = span_bounds(&span);
+                if hi >= first {
+                    break;
+                }
+                first = lo;
+                closing.push(span);
+            }
+            if !closing.is_empty() {
+                closing.reverse();
+                r.set("pages", closing.join(", "));
             }
             if let Some(y) = year_in(&tail) {
                 r.set("year", y);
@@ -1003,7 +1135,7 @@ fn cmos(body: &str) -> Option<Reference> {
                     .trim()
                     .trim_start_matches(':')
                     .trim();
-                if let Some(p) = pages_range(after.split(['.', ' ']).next().unwrap_or("")) {
+                if let Some(p) = leading_spans(after) {
                     r.set("pages", p);
                 }
                 // `Journal 12, no. 3`
@@ -1158,14 +1290,16 @@ fn ams(body: &str) -> Option<Reference> {
         if let Some(v) = vol {
             r.set("volume", v);
         }
+        let mut cited = Pages::default();
         for p in &rest[ji + 1..] {
             if let Some(n) = p.strip_prefix("no. ") {
                 r.set("number", n);
-            } else if let Some(pg) = pages_range(p) {
-                r.set("pages", pg);
-            } else if let Some(pg) = p.strip_prefix("pp. ").and_then(pages_range) {
-                r.set("pages", pg);
+            } else {
+                cited.take(p.strip_prefix("pp. ").unwrap_or(p));
             }
+        }
+        if let Some(pg) = cited.done() {
+            r.set("pages", pg);
         }
     } else {
         r.genus = Some("book");
@@ -1400,12 +1534,7 @@ fn pages_after(s: &str, words: &[&str]) -> Option<String> {
             {
                 continue;
             }
-            let run: String = s[at + w.len()..]
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '–' || *c == '-')
-                .collect();
-            if let Some(p) = pages_range(&run) {
+            if let Some(p) = leading_spans(&s[at + w.len()..]) {
                 return Some(p);
             }
         }
@@ -1565,13 +1694,14 @@ fn din1505(body: &str) -> Option<Reference> {
         // A journal: its volume, then the year in parentheses.
         let journal = host.find('(').and_then(|open| {
             let close = host[open..].find(')')? + open;
-            let year = host[open + 1..close].trim();
+            // (a span of years gives its first, `44 (1936/37)`: the
+            // parenthesis had to hold four characters, and a span
+            // made the article a contribution with a cut host;
+            // lang's finding R3 of 2026-12-08)
+            let year = journal_year(host[open + 1..close].trim())?;
             let (name, volume) = host[..open].trim().rsplit_once(' ')?;
-            (year.len() == 4
-                && year_in(year).is_some()
-                && volume.chars().all(|c| c.is_ascii_digit())
-                && !name.is_empty())
-            .then(|| (name, volume, year, &host[close + 1..]))
+            (volume.chars().all(|c| c.is_ascii_digit()) && !name.is_empty())
+                .then(|| (name, volume, year, &host[close + 1..]))
         });
         if let Some((name, volume, year, tail)) = journal {
             r.genus = Some("article");
@@ -1681,6 +1811,31 @@ fn din1505(body: &str) -> Option<Reference> {
     Some(r)
 }
 
+/// The year a journal's parenthesis holds under DIN 1505-2: a year
+/// alone, or the first of a span of years (`1936/37`, `1936-1937`).
+fn journal_year(inner: &str) -> Option<&str> {
+    let year = inner.get(..4)?;
+    if !year.chars().all(|c| c.is_ascii_digit()) || year_in(year).is_none() {
+        return None;
+    }
+    match inner[4..].strip_prefix(['/', '-', '–']) {
+        None => inner.len() == 4,
+        Some(more) => matches!(more.len(), 2 | 4) && more.chars().all(|c| c.is_ascii_digit()),
+    }
+    .then_some(year)
+}
+
+/// The number of an element that is a volume's designation and
+/// nothing else, `Vol. 1`, `Bd. 2`.
+fn volume_alone(element: &str) -> Option<&str> {
+    let (word, number) = element.trim().split_once(' ')?;
+    let number = number.trim();
+    (ISO_VOLUME.iter().any(|w| w.eq_ignore_ascii_case(word))
+        && !number.is_empty()
+        && number.chars().all(|c| c.is_ascii_digit()))
+    .then_some(number)
+}
+
 /// The elements of an ISO 690 entry: each ends in a full stop.
 /// Brackets and parentheses hold theirs, an initial and the
 /// abbreviations of the three editions do not end an element, and
@@ -1706,7 +1861,9 @@ fn iso_elements(s: &str) -> Vec<String> {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let abbr = word.chars().count() == 1
+            // (an initial is a letter: a digit alone, `Vol. 1.`,
+            // ends its element; lang's finding R4 of 2026-12-08)
+            let abbr = (word.chars().count() == 1 && word.chars().all(char::is_alphabetic))
                 || matches!(
                     word.to_lowercase().as_str(),
                     "vol" | "bd" | "no" | "nr" | "pp" | "eds" | "hrsg" | "dir" | "al"
@@ -1873,8 +2030,15 @@ fn iso690(body: &str) -> Option<Reference> {
             && !article
             && let Some(year) = first_year(element)
             && (volume.is_some() || number.is_some() || pages.is_some())
-            && let Some(serial) = open.pop()
+            && open.len() > host.unwrap_or(0)
         {
+            // The serial's title is what stands between the
+            // article's title, or the host's In, and the numbering:
+            // a full stop inside it (`St. Bartholomew's Hospital
+            // Journal`, `J. Reine Angew. Math.`) ended an element,
+            // and the part before it reached no field (0.77.0 too;
+            // lang's finding R1 of 2026-12-08).
+            let serial = open.split_off(host.unwrap_or(0)).join(". ");
             article = true;
             r.genus = Some("article");
             r.set("journal", serial);
@@ -1888,6 +2052,12 @@ fn iso690(body: &str) -> Option<Reference> {
             if let Some(p) = pages {
                 r.set("pages", p);
             }
+            continue;
+        }
+        // A volume's designation alone, before the imprint or
+        // after it: the volume of a work in several.
+        if !article && let Some(v) = volume_alone(element) {
+            r.set("volume", v);
             continue;
         }
         // The series: an element after the imprint.
@@ -2775,5 +2945,215 @@ mod tests {
             Some("2")
         );
         assert_eq!(resolve_author_year("Smith", "2018", &entries), None);
+    }
+
+    /// Pages given as several spans are kept whole under every
+    /// standard, in the order written, each span with its dash and a
+    /// comma between them; a further span is one that goes on upward
+    /// from the last (lang's finding R2 of 2026-12-08: every reader
+    /// kept one span, Chicago's and GOST's lost the field).
+    #[test]
+    fn several_spans_of_pages_are_kept_whole() {
+        assert_eq!(
+            leading_spans("46-49, 64-66.").as_deref(),
+            Some("46–49, 64–66")
+        );
+        assert_eq!(
+            leading_spans(" 891-921,1000-1002").as_deref(),
+            Some("891–921, 1000–1002")
+        );
+        assert_eq!(
+            page_spans(" 161–176, 180–182.").as_deref(),
+            Some("161–176, 180–182")
+        );
+        assert_eq!(page_spans("45–52").as_deref(), Some("45–52"));
+        assert_eq!(page_spans("45–52, с ил."), None);
+        // a number that does not go on upward is no further page,
+        // and neither is one that a word follows
+        assert_eq!(
+            pages_after("S. 12, 3. Aufl.", &["S."]).as_deref(),
+            Some("12")
+        );
+        assert_eq!(
+            pages_after("p. 46-49, 64a.", &["p."]).as_deref(),
+            Some("46–49")
+        );
+        let pages = |standard: &str, text: &str| {
+            parse(standard, text)
+                .unwrap()
+                .expect("a reference")
+                .get("pages")
+                .map(str::to_string)
+        };
+        assert_eq!(
+            pages(
+                "iso690",
+                "JUNG, Carl Gustav. The Concept of the Collective Unconscious. St Bartholomew's Hospital Journal. 1936-1937, vol. 44, p. 46-49, 64-66."
+            )
+            .as_deref(),
+            Some("46–49, 64–66")
+        );
+        assert_eq!(
+            pages(
+                "din1505",
+                "Einstein, Albert: Zur Elektrodynamik bewegter Körper. In: Annalen der Physik 17 (1905), Nr. 10, S. 891-921"
+            )
+            .as_deref(),
+            Some("891–921")
+        );
+        assert_eq!(
+            pages(
+                "gost",
+                "Иванов, И. И. Геродот и его источники / И. И. Иванов // Вестник древней истории. – 2019. – Т. 79, № 3. – С. 45–52, 60–61."
+            )
+            .as_deref(),
+            Some("45–52, 60–61")
+        );
+        assert_eq!(
+            pages(
+                "gb7714",
+                "王明, 李华. 《论语》成书考[J]. 文史哲, 2015, 10(3): 12-15, 20-22."
+            )
+            .as_deref(),
+            Some("12–15, 20–22")
+        );
+        let book = fields(
+            "gb7714",
+            "[1] 司马迁. 史记[M]. 北京: 中华书局, 1959: 100-120, 130-135.",
+        );
+        assert_eq!(get(&book, "pages"), Some("100–120, 130–135"));
+        assert_eq!(get(&book, "year"), Some("1959"));
+        assert_eq!(get(&book, "publisher"), Some("中华书局"));
+        // (a year that closes a book's entry is no page)
+        let plain = fields("gb7714", "[1] 司马迁. 史记[M]. 北京: 中华书局, 1959.");
+        assert_eq!(get(&plain, "year"), Some("1959"));
+        assert_eq!(get(&plain, "pages"), None);
+        assert_eq!(
+            pages(
+                "ams",
+                "G. Cantor, Über eine Eigenschaft des Inbegriffes aller reellen algebraischen Zahlen, J. Reine Angew. Math. 77 (1874), 258–262, 264."
+            )
+            .as_deref(),
+            Some("258–262, 264")
+        );
+        assert_eq!(
+            pages(
+                "cmos",
+                "Conrad, Joseph. \"The Heart of Darkness.\" Blackwood's Edinburgh Magazine 165, no. 1000 (1899): 193–220, 479–502."
+            )
+            .as_deref(),
+            Some("193–220, 479–502")
+        );
+        assert_eq!(
+            pages(
+                "cmos",
+                "Johnson, Samuel. \"The Life of Milton.\" In The Lives of the Most Eminent English Poets, 101–159, 170–180. London: Bathurst, 1781."
+            )
+            .as_deref(),
+            Some("101–159, 170–180")
+        );
+        // (the last span is the chapter's anchor: a number before
+        // it that does not stand below it is none of its pages)
+        assert_eq!(
+            pages(
+                "cmos",
+                "Johnson, Samuel. \"The Life of Milton.\" In The Lives of the Most Eminent English Poets, 1781, 101–159. London: Bathurst, 1781."
+            )
+            .as_deref(),
+            Some("101–159")
+        );
+    }
+
+    /// A serial's title under ISO 690 is everything between the
+    /// article's title and the numbering, the full stops inside it
+    /// included (R1); under DIN 1505-2 a span of years in the
+    /// journal's parenthesis gives its first (R3); and a volume's
+    /// designation that is an element of its own is the entry's
+    /// volume, a digit before a full stop being no initial (R4).
+    #[test]
+    fn a_serials_title_a_span_of_years_and_a_volume_alone() {
+        let r = parse(
+            "iso690",
+            "JUNG, Carl Gustav. The Concept of the Collective Unconscious. St. Bartholomew's Hospital Journal. 1936, vol. 44, p. 46-49, 64-66.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("article"));
+        assert_eq!(r.get("journal"), Some("St. Bartholomew's Hospital Journal"));
+        assert_eq!(r.get("volume"), Some("44"));
+        assert_eq!(r.get("year"), Some("1936"));
+        let r = parse(
+            "iso690",
+            "CANTOR, Georg. Über eine Eigenschaft des Inbegriffes aller reellen algebraischen Zahlen. J. Reine Angew. Math. 1874, vol. 77, p. 258-262.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.get("journal"), Some("J. Reine Angew. Math"));
+        assert_eq!(r.get("pages"), Some("258–262"));
+        // a host after In is the serial where the numbering follows
+        let r = parse(
+            "iso690",
+            "EINSTEIN, Albert. Zur Elektrodynamik bewegter Körper. In: Annalen der Physik. 1905, vol. 17, no. 10, p. 891-921.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("article"));
+        assert_eq!(r.get("journal"), Some("Annalen der Physik"));
+        assert_eq!(r.get("number"), Some("10"));
+        for parenthesis in ["1936/37", "1936/1937", "1936-37", "1936–1937", "1936"] {
+            let r = parse(
+                "din1505",
+                &format!(
+                    "Jung, Carl Gustav: The Concept of the Collective Unconscious. In: St. Bartholomew's Hospital Journal 44 ({parenthesis}), S. 46-49, 64-66"
+                ),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(r.genus, Some("article"), "{parenthesis}");
+            assert_eq!(
+                r.get("journal"),
+                Some("St. Bartholomew's Hospital Journal"),
+                "{parenthesis}"
+            );
+            assert_eq!(r.get("volume"), Some("44"), "{parenthesis}");
+            assert_eq!(r.get("year"), Some("1936"), "{parenthesis}");
+            assert_eq!(r.get("pages"), Some("46–49, 64–66"), "{parenthesis}");
+        }
+        // (a parenthesis that is no year and no span of years is no
+        // journal's numbering, as before)
+        let r = parse(
+            "din1505",
+            "Jung, Carl Gustav: The Concept of the Collective Unconscious. In: St. Bartholomew's Hospital Journal 44 (1936/7), S. 46-49",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.genus, Some("incollection"));
+        for entry in [
+            "Alighieri, Dante. La divina commedia. Vol. 1. Rome: Fulgoni, 1791.",
+            "ALIGHIERI, Dante. La divina commedia. Rome : Fulgoni, 1791. Vol. 1.",
+            "ALIGHIERI, Dante. La divina commedia. Bd. 1. Rom : Fulgoni, 1791.",
+        ] {
+            let r = parse("iso690", entry).unwrap().unwrap();
+            assert_eq!(r.genus, Some("book"), "{entry}");
+            assert_eq!(r.get("volume"), Some("1"), "{entry}");
+            assert_eq!(r.get("publisher"), Some("Fulgoni"), "{entry}");
+            assert_eq!(r.get("year"), Some("1791"), "{entry}");
+            assert_eq!(r.get("series"), None, "{entry}");
+            assert!(
+                matches!(r.get("address"), Some("Rome" | "Rom")),
+                "{entry}: {:?}",
+                r.get("address")
+            );
+        }
+        // an edition numbered by one digit is still the edition
+        let r = parse(
+            "iso690",
+            "GOETHE, Johann Wolfgang von. Faust. 3. Aufl. Tübingen : Cotta, 1808.",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(r.get("edition"), Some("3. Aufl"));
+        assert_eq!(r.get("address"), Some("Tübingen"));
+        assert_eq!(r.get("volume"), None);
     }
 }

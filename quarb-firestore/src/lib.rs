@@ -97,6 +97,23 @@ enum Field {
     Array(Vec<Field>),
 }
 
+/// A timestamp of the store, RFC 3339, as an instant (the user's
+/// ruling of 2026-12-05, AS101: as MongoDB's dates and the log
+/// adapters' timestamps are; the cell was the text of it, so it
+/// compared as a text and no date arithmetic read it). A text that
+/// does not read as one stays a text.
+fn timestamp(s: &str) -> Value {
+    match quarb::temporal::parse_iso(s) {
+        Some((secs, nanos, offset_min)) => Value::Instant {
+            secs,
+            nanos,
+            offset_min,
+            calendar: Default::default(),
+        },
+        None => Value::Str(s.to_string()),
+    }
+}
+
 fn decode(v: &Json) -> Field {
     let obj = v.as_object();
     let get = |k: &str| obj.and_then(|o| o.get(k));
@@ -113,7 +130,7 @@ fn decode(v: &Json) -> Field {
         return Field::Scalar(Value::Bool(b));
     }
     if let Some(s) = get("timestampValue").and_then(|v| v.as_str()) {
-        return Field::Scalar(Value::Str(s.to_string()));
+        return Field::Scalar(timestamp(s));
     }
     if let Some(r) = get("referenceValue").and_then(|v| v.as_str()) {
         // ".../databases/DB/documents/coll/doc" → "coll/doc"
@@ -201,6 +218,18 @@ impl FirestoreAdapter {
 
     /// A human-readable locator: the document/field path.
     pub fn locator(&self, node: NodeId) -> String {
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
+    }
+
+    /// The names from the root down as the source writes them,
+    /// with no quotes: what `:::path` answers.
+    fn name_path(&self, node: NodeId) -> String {
         let nodes = self.nodes.borrow();
         let mut parts = Vec::new();
         let mut cur = Some(node);
@@ -490,6 +519,7 @@ impl AstAdapter for FirestoreAdapter {
                 Field::Scalar(Value::Str(_)) => "string",
                 Field::Scalar(Value::Int(_) | Value::Float(_)) => "number",
                 Field::Scalar(Value::Bool(_)) => "boolean",
+                Field::Scalar(Value::Instant { .. }) => "instant",
                 Field::Scalar(_) => "null",
             },
         };
@@ -539,7 +569,7 @@ impl AstAdapter for FirestoreAdapter {
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
-            "path" => Some(Value::Str(self.locator(node))),
+            "path" => Some(Value::Str(self.name_path(node))),
             "n-fields" => match &self.nodes.borrow()[node.0 as usize].kind {
                 Kind::Doc { path } => Some(Value::Int(self.docs.borrow().get(path)?.len() as i64)),
                 _ => None,
@@ -599,5 +629,34 @@ impl AstAdapter for FirestoreAdapter {
             .zip(labels)
             .filter_map(|((_, p), label)| self.doc_node(&p).map(|n| (label, n)))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A timestamp is an instant (ruling 2026-12-05, AS101), with the
+    /// trait that says so. A string that writes a date stays a string:
+    /// the store's own type decides.
+    #[test]
+    fn a_timestamp_is_an_instant() {
+        assert!(matches!(
+            decode(&json!({"timestampValue": "2026-01-05T09:00:00.250Z"})),
+            Field::Scalar(Value::Instant { .. })
+        ));
+        match decode(&json!({"timestampValue": "2026-01-05T09:00:00.250Z"})) {
+            Field::Scalar(value) => assert_eq!(value.to_string(), "2026-01-05T09:00:00.25Z"),
+            _ => panic!("no scalar"),
+        }
+        assert!(matches!(
+            decode(&json!({"stringValue": "2026-01-05T09:00:00Z"})),
+            Field::Scalar(Value::Str(_))
+        ));
+        assert!(matches!(
+            decode(&json!({"timestampValue": "soon"})),
+            Field::Scalar(Value::Str(_))
+        ));
     }
 }

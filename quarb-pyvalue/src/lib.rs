@@ -1,9 +1,10 @@
 //! Quarb values as Python objects and back — the one pyo3 mapping,
 //! used in both directions: the Python bindings (`quarb-py`) hand
 //! query results to Python with it, and a command library that
-//! embeds Python (`quarb-lib-morph`, `quarb-lib-scipy`,
-//! `quarb-lib-sklearn`) hands operands in and takes results out with
-//! it; [`glue`] holds the call plumbing those libraries share.
+//! embeds Python (`quarb-lib-morph`, `quarb-lib-numpy`,
+//! `quarb-lib-pandas`, `quarb-lib-scipy`, `quarb-lib-sklearn`) hands
+//! operands in and takes results out with it; [`glue`] holds the
+//! call plumbing those libraries share.
 //!
 //! null ↔ None; booleans, integers, floats and strings to their
 //! Python selves; bytes ↔ `bytes`; a list ↔ `list`; a record ↔ `dict` (insertion

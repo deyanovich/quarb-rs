@@ -75,14 +75,16 @@ fn the_query_says_from_where() {
     assert_eq!(after("%(t = ^::title)"), "%(t = \"Hamlet\")");
     assert_eq!(after("%(w = /speeches/*[1]::who)"), "%(w = \"BARNARDO\")");
     // a thread that keeps its place reads its node as ever: the
-    // push that passes the threads on, and an expression head, which
-    // stands on the root
+    // push that passes the threads on, and a query that opens at the
+    // root. (An expression head stood here too, read at the root:
+    // its thread stands on no node since 0.78, the user's ruling of
+    // 2026-12-08, and is held in head_on_no_node.rs.)
     assert_eq!(
         ok(&d, "/speeches/* | .n@(count) | ::who"),
         "BARNARDO FRANCISCO BARNARDO"
     );
     assert_eq!(
-        ok(&d, "= 5 | %(a = ::title; b = $$_)"),
+        ok(&d, "^ | 5 | %(a = ::title; b = $$_)"),
         "%(a = \"Hamlet\"; b = /)"
     );
 }

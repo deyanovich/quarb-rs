@@ -899,6 +899,43 @@ pub(crate) fn zscore_command<H: Host>(
         .collect()
 }
 
+/// `@| rank` — the ranking command after the aggregation pipe (spec:
+/// The Row-Aligned Commands): row-aligned, each thread's topic
+/// replaced by its rank over the context's topics, a null topic by
+/// null. The rank in a list is the plain pipe's, `x | rank(v)`, and
+/// an operand here is refused naming it.
+pub(crate) fn rank_command<H: Host>(
+    call: &FnCall,
+    caps: Vec<Thread<H::Ext>>,
+    host: &H,
+) -> Vec<Thread<H::Ext>> {
+    if call.args.iter().any(|a| !matches!(a, Arg::Opt { .. })) {
+        record_refusal(
+            "after '@|' rank ranks each thread's topic among the context's and takes no \
+             operand: the rank of the topic in a list is the plain pipe's, '| rank(v)'"
+                .into(),
+        );
+        return Vec::new();
+    }
+    let topics: Vec<Value> = caps.iter().map(|c| effective_topic(c, host)).collect();
+    let ranks = stdlib::ranks(
+        &topics,
+        &topics,
+        stdlib::desc_flag(call),
+        stdlib::average_flag(call),
+        &|e| host.scale_of(e),
+    );
+    caps.into_iter()
+        .zip(ranks)
+        .map(|(mut c, rank)| {
+            c.prov = effective_prov(host, &c);
+            c.topic = Some(rank);
+            c.members = crate::thread::Members::None;
+            c
+        })
+        .collect()
+}
+
 /// The threads whose read of a key was a list, which is no number
 /// and pairs nothing: how many, and the first list.
 #[derive(Default)]
@@ -1173,8 +1210,7 @@ pub(crate) fn association_command<H: Host>(
         register: shared_register(&caps),
         topic: Some(value),
         members: crate::thread::Members::None,
-        captures: Vec::new(),
-        named: Vec::new(),
+        captured: None,
         ext: node.clone(),
     }]
 }

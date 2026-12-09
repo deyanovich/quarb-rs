@@ -95,7 +95,7 @@ pub type Declared = fn(name: &str, bytes: &[u8]) -> Option<String>;
 /// What a mount carries to the boundary: its `?encoding=` option
 /// and the reporter to consult. One per mount, handed to every
 /// layer that turns bytes into text under it (an archive's
-/// members, a folder's grafted files, a crawl store's pages).
+/// members, a directory's grafted files, a crawl store's pages).
 #[derive(Clone, Default)]
 pub struct SourceDecoding {
     pub explicit: Option<String>,

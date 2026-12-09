@@ -28,7 +28,7 @@ export const COMMANDS: string[] = [
   'duration', 'td', 'strftime', 'tfmt', 'strptime', 'tp', 'now',
   'rnd', 'random', 'calendar', 'era', 'period', 'grain', 'timex',
   'time_anchor', 'timeline', 'collapse', 'edges', 'nodes',
-  'shift', 'zscore', 'number', 'nfmt', 'file', 'outline',
+  'shift', 'zscore', 'number', 'nfmt', 'file', 'rank', 'outline',
   'sort_by', 'unique_by', 'min_by', 'max_by', 'top', 'bottom',
   'count', 'any', 'all', 'sum', 'prod', 'product', 'min', 'max',
   'mean', 'avg', 'median', 'percentile', 'std', 'stddev', 'var',

@@ -178,18 +178,13 @@ impl DynamodbAdapter {
 
     /// A human-readable locator: `table/hash-key-value…`.
     pub fn locator(&self, node: NodeId) -> String {
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            let nodes = self.nodes.borrow();
-            let n = &nodes[id.0 as usize];
-            if let Some(name) = &n.name {
-                parts.push(name.clone());
-            }
-            cur = n.parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
     }
 
     fn call(&self, op: &str, body: &serde_json::Value) -> Result<serde_json::Value, DynamodbError> {

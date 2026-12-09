@@ -421,6 +421,12 @@ impl BigqueryAdapter {
         self.model.prefetch(table)
     }
 
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
+    }
+
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
@@ -477,6 +483,12 @@ fn introspect(client: &Client, dataset: &str) -> Result<Vec<TableSpec>, Bigquery
         let pk = (table_pks.len() == 1)
             .then(|| columns.iter().position(|c| *c == table_pks[0]))
             .flatten();
+        // (the declared primary key's columns, in the key's order:
+        // the rows come by ordinal position)
+        let key: Vec<usize> = table_pks
+            .iter()
+            .filter_map(|col| columns.iter().position(|c| c == col))
+            .collect();
         let table_fks = quarb_relational::one_column_keys(
             fks.iter()
                 .filter(|r| text(&r[0]) == name)
@@ -495,6 +507,7 @@ fn introspect(client: &Client, dataset: &str) -> Result<Vec<TableSpec>, Bigquery
             name,
             columns,
             pk,
+            key,
             fks: table_fks,
             json_columns: Vec::new(),
             column_types: Vec::new(),
@@ -638,6 +651,7 @@ mod tests {
             name: "orders".into(),
             columns: vec!["id".into(), "customer".into(), "total".into()],
             pk: Some(0),
+            key: vec![0],
             fks: vec![],
             json_columns: Vec::new(),
             column_types: Vec::new(),

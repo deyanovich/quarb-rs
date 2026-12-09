@@ -1,17 +1,58 @@
 # quarb-toml
 
-TOML adapter for the Quarb query engine.
+The TOML adapter of [Quarb](https://quarb.org), one path language
+over everything tree-shaped. A TOML document is read as the tree of
+the JSON adapter: every table and every value is a node, named by
+its key, and a key that holds a scalar is also a property of its
+table.
 
-Part of [Quarb](https://quarb.org), a query language for *arbors*
-— tree-spanned graphs (a hierarchical backbone enriched with
-non-hierarchical "crosslink" relations). This crate is an adapter:
-it maps its data source onto the arbor model so the shared
-[`quarb`](https://crates.io/crates/quarb) engine can query it, and
-the [`qua`](https://quarb.org) CLI can reach it alongside every
-other source.
+```text
+$ cat room.toml
+# The east room of the library.
+library = "Alexandria"
+open = true
+founded = -283
+catalogued = 2026-01-05
+keeper.name = "Callimachus"
+keeper.since = -260
+door = { side = "east", width = 2.5 }
 
-See [quarb.org](https://quarb.org) for the language specification,
-the user guide, and the full list of adapters.
+[hours.summer]
+opens = 08:00:00
+
+[[shelves]]
+subject = "epic"
+scrolls = ["Iliad", "Odyssey"]
+
+[[shelves]]
+subject = "lyric"
+scrolls = []
+
+$ qua '/keeper | %(::name; ::since)' room.toml
+%(name = "Callimachus"; since = -260)
+
+$ qua '/shelves/* | %(:name; ::subject; n = /scrolls:::length)' room.toml
+%(name = "1"; subject = "epic"; n = 2)
+%(name = "2"; subject = "lyric"; n = 0)
+```
+
+The file is at <https://data.quarb.org/adapters/room.toml>.
+
+A table header, a dotted key and an inline table all make a nested
+table, with the trait `<object>`. An array of tables is one
+`<array>` node, and its tables are named by ordinal, counted from
+one. A date and a time are read as the text they are written as.
+The prefix `toml2:` takes the property reading of the JSON adapter.
+
+## Where it is used
+
+`qua`, the command-line tool, mounts a `.toml` file through this
+crate: `cargo install qua`. So do the session `quai`, the Python
+package and the build for the browser. In Rust, `quarb_toml::parse`
+reads a text into a `quarb_json::JsonAdapter`, on
+[docs.rs](https://docs.rs/quarb-toml).
+
+More on [the TOML adapter](https://quarb.org/adapters/toml.html).
 
 ## License
 

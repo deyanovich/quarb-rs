@@ -210,6 +210,18 @@ impl MongodbAdapter {
 
     /// A human-readable locator: the document/field path.
     pub fn locator(&self, node: NodeId) -> String {
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
+    }
+
+    /// The names from the root down as the source writes them,
+    /// with no quotes: what `:::path` answers.
+    fn name_path(&self, node: NodeId) -> String {
         let nodes = self.nodes.borrow();
         let mut parts = Vec::new();
         let mut cur = Some(node);
@@ -479,7 +491,7 @@ impl AstAdapter for MongodbAdapter {
     /// embedded document, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
-            "path" => Some(Value::Str(self.locator(node))),
+            "path" => Some(Value::Str(self.name_path(node))),
             "n-fields" => match &self.nodes.borrow()[node.0 as usize].kind {
                 Kind::Doc { path } => Some(Value::Int(self.docs.borrow().get(path)?.len() as i64)),
                 _ => None,

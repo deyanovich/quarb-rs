@@ -358,6 +358,13 @@ pub(crate) fn is_quantity_head(text: &str) -> bool {
             .is_some_and(crate::value::quantity::is_name_char)
 }
 
+/// Where a windowed read stands, for the refusal of one written
+/// anywhere else (spec: Table Construction, "Windowed reads").
+pub(crate) const WINDOWED_READ_PLACES: &str = "a windowed read stands on a read of the row's \
+     cell: in an expression item of a table's projector ('t:#(:*; prev = :Fare@[-1])'), in the \
+     condition of a table's bracket ('t[:Fare > :Fare@[-1]]') and in the body of 'map' over a \
+     table";
+
 /// Characters allowed in a bare name. The middle dot joins a fresh
 /// name's parts (`t·1`, a macro template's binder renamed at the
 /// graft: design paper, Hygiene), so an expansion's print lexes
@@ -1567,6 +1574,36 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             {
                 tokens.push(Token::PushAt);
                 i += 1;
+            }
+            // `:Fare@{:Pclass}[-1]`, `:Fare@[..0]` — the windowed
+            // read (spec: Table Construction, "Windowed reads"): the
+            // `@` glued to a read's name, its selector or its span
+            // glued after it. The push's sigil token, after which the
+            // selector and the span lex as the windowed push's do;
+            // the parser reads them on the column read before.
+            '@' if glued
+                && matches!(at(i + 1), Some('{' | '['))
+                && matches!(tokens.as_slice(), [.., Token::Field, Token::Name { .. }]) =>
+            {
+                tokens.push(Token::PushAt);
+                i += 1;
+            }
+            // (on a property of a node, `::name@[…]`, it is refused)
+            '@' if glued
+                && matches!(at(i + 1), Some('{' | '['))
+                && matches!(
+                    tokens.as_slice(),
+                    [
+                        ..,
+                        Token::ColonColon | Token::ColonColonColon,
+                        Token::Name { .. }
+                    ]
+                ) =>
+            {
+                return Err(QuarbError::lex(format!(
+                    "{}: a property of a node is none of them",
+                    WINDOWED_READ_PLACES
+                )));
             }
             // `@(a; b)` — the list literal — follows whitespace.
             '@' if at(i + 1) == Some('(') => {
@@ -2933,6 +2970,42 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                 };
                 let text: String = chars[i + 1..i + 1 + len].iter().collect();
                 let glued = i > 0 && matches!(chars[i - 1], '|' | '_' | '@');
+                tokens.push(Token::FoldSel { text, glued });
+                i += len + 2;
+            }
+            // `|{:k}` — the selector of the fold over the rows, on
+            // the plain pipe (spec: Table Construction, "The fold
+            // over the rows"; `__{:k}` after the rounded pipe): the
+            // columns it names, as written; glued to the pipe's last
+            // character, or refused by the parser. A quoted name may
+            // hold a closing brace. The map pipe takes no selector,
+            // and a brace after it is the quantifier it was.
+            '{' if matches!(tokens.as_slice(), [.., Token::Pipe])
+                && !matches!(tokens.as_slice(), [.., Token::Dollar, Token::Pipe]) =>
+            {
+                let mut quoted = false;
+                let mut len = None;
+                let mut k = i + 1;
+                while k < chars.len() {
+                    match chars[k] {
+                        '\\' if quoted => k += 1,
+                        '"' => quoted = !quoted,
+                        '}' if !quoted => {
+                            len = Some(k - i - 1);
+                            break;
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                let Some(len) = len else {
+                    return Err(QuarbError::lex(
+                        "'{' after '|' opens the selector of the fold over the rows and \
+                         needs its '}': t |{:k} count",
+                    ));
+                };
+                let text: String = chars[i + 1..i + 1 + len].iter().collect();
+                let glued = i > 0 && matches!(chars[i - 1], '|' | '_');
                 tokens.push(Token::FoldSel { text, glued });
                 i += len + 2;
             }

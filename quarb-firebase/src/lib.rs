@@ -46,10 +46,12 @@
 //! (`::parent-->`), and `->` crosslinks enumerate: every declared
 //! field with a value becomes a labeled, probed edge, including
 //! one edge per element for array fields. An inline hint always
-//! overrides. Reverse resolution (`<--`) stays empty: it would
-//! require scanning the referrer container, which is exactly what
-//! opaque containers refuse (a server-side `.indexOn` query is
-//! the recorded v2 path).
+//! overrides. The step back (`<-`, `<--`) is refused where
+//! references are declared: nothing records what points at a node,
+//! and finding out would require scanning the referrer container,
+//! which is exactly what opaque containers refuse (a server-side
+//! `.indexOn` query is the recorded v2 path). With no reference
+//! declared the source has no links, and the step back is empty.
 //!
 //! The adapter only ever GETs; the language stays read-only.
 
@@ -203,6 +205,18 @@ impl FirebaseAdapter {
 
     /// A human-readable locator: the RTDB path.
     pub fn locator(&self, node: NodeId) -> String {
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
+    }
+
+    /// The names from the root down as the source writes them,
+    /// with no quotes: what `:::path` answers.
+    fn name_path(&self, node: NodeId) -> String {
         let path = &self.nodes.borrow()[node.0 as usize].path;
         if path.is_empty() {
             "/".to_string()
@@ -331,7 +345,7 @@ impl FirebaseAdapter {
 
     fn touched(&self, node: NodeId) {
         if let Err(e) = self.fetch(node) {
-            let path = self.locator(node);
+            let path = self.name_path(node);
             eprintln!("quarb-firebase: fetching {path}: {e}");
             *self.nodes.borrow()[node.0 as usize].kind.borrow_mut() =
                 Some(Kind::Container(Vec::new()));
@@ -461,7 +475,7 @@ impl AstAdapter for FirebaseAdapter {
     /// database).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
-            "path" => Some(Value::Str(self.locator(node))),
+            "path" => Some(Value::Str(self.name_path(node))),
             "type" => Some(Value::Str(self.traits(node).remove(0))),
             "length" => {
                 self.touched(node);

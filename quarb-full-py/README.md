@@ -1,46 +1,88 @@
 # quarb-full
 
-The **complete `qua` CLI, prebuilt** — every Quarb adapter, no
-Rust toolchain, no compile:
+The command line of [Quarb](https://quarb.org), one path language
+over everything tree-shaped: files, JSON, databases, git history,
+mail. This package is `qua` as a wheel, with every adapter, and no
+Rust toolchain is needed to have it.
 
 ```sh
 pip install quarb-full
-qua '/torvalds/linux::stars' github:
-qua '/gitlab-org//*<project>::name' gitlab:
-qua '/* | %(::species; ::bill_length_mm; ::flipper_length_mm) @| sklearn:cluster.KMeans.fit_predict(3)' penguins.csv
 ```
 
-The Python command libraries come along: `np:`, `pd:`, `sp:`,
-`sklearn:` and `morph:` (numpy, pandas, scipy, scikit-learn,
-pymorphy3) are linked in, and the packages they wrap are
-dependencies of this wheel, so one `pip install` gives a `qua`
-that runs them in a stateless call, no notebook, no script.
+## A first look
 
-`qua` is a console script, and the engine is an extension module
-of the Python the wheel is installed into. So the command runs
-wherever that Python runs (a virtual environment, uv, conda, a
-distribution's own Python), the libraries import the packages of
-that same installation, and one wheel per platform serves every
-Python from 3.9 on. The command is also `python -m quarb_full`.
+A query is a path, and a pipe after it works on what the path
+found. The file here is a table of books,
+<https://data.quarb.org/recipes/lib-books.csv>:
 
-Part of [Quarb](https://quarb.org), a query language for
-*arbors* — tree-spanned graphs. This package ships the full
-reference CLI prebuilt: PostgreSQL, MySQL, DuckDB,
-BigQuery, MongoDB, Neo4j, Firebase/Firestore/Datastore,
-Kubernetes, GitHub, GitLab, IMAP/Maildir, object stores, git,
-the filesystem, composition and mounts — the [full adapter
-list](https://quarb.org/adapters.html).
+```text
+$ qua '/row[::genre = "epic"]::title' lib-books.csv
+The Iliad
+The Odyssey
+The Epic of Gilgamesh
 
-The base [`quarb`](https://pypi.org/project/quarb/) package is
-the other half: Python bindings (`import quarb`, the Jupyter
-kernel) plus a lightweight text-format `qua`. Both packages
-install the same `qua` command — the last one installed wins,
-so after upgrading `quarb`, re-run `pip install
---force-reinstall quarb-full` if the full CLI should keep the
-name.
+$ qua '/row[::year < 1700] | %(::title; ::year)' lib-books.csv
+%(title = "La divina commedia"; year = "1320")
+%(title = "Hamlet"; year = "1603")
+%(title = "The Tempest"; year = "1611")
+%(title = "Tartuffe"; year = "1664")
+%(title = "Le Misanthrope"; year = "1666")
 
-See [quarb.org](https://quarb.org) for the language
-specification, the user guide, and the cookbooks.
+$ qua '/row @|{.::genre} %($.genre; n = count)' lib-books.csv
+%(genre = "epic"; n = 3)
+%(genre = "history"; n = 1)
+%(genre = "poem"; n = 1)
+%(genre = "tragedy"; n = 1)
+%(genre = "comedy"; n = 3)
+%(genre = "novel"; n = 4)
+```
+
+The same path reads a JSON document, a directory, a database or a
+repository: what changes is the source named after the query. Each
+source takes a name where there are several, and one query relates
+them.
+
+## What the wheel is
+
+It is the command and nothing else: the library to import is the
+package `quarb`. `qua` is a console script over an extension
+module, so it runs in the Python it is installed into, a virtual
+environment, pipx, uv or conda alike, and `python -m quarb_full`
+runs the same command. One wheel a platform serves every CPython
+from 3.9 on: Linux (x86_64 and aarch64), macOS (Intel and Apple
+silicon) and Windows (x86_64).
+
+Both this package and `quarb` install a command named `qua`, and
+the one installed last wins. Where both are wanted, install
+`quarb-full` second.
+
+## The Python command libraries
+
+Five libraries of commands come with the wheel: `np:`, `pd:`,
+`sp:`, `sklearn:` and `morph:`, over numpy, pandas, scipy,
+scikit-learn and pymorphy3. They use the packages of the same
+Python, which pip installs with the wheel:
+
+```text
+$ qua '/*::tip @| np:percentile(90)' tips.csv
+5.0
+```
+
+The file is at <https://data.quarb.org/recipes/sci/tips.csv>.
+
+## Where to read more
+
+- `qua man NAME` prints the page of a command, of a diagnostic's
+  code or of a glyph, from the command itself.
+- The [manual](https://quarb.org/manual.html) reads the language
+  through, and the [recipes](https://quarb.org/recipes.html) solve
+  one task each.
+- The [guides](https://quarb.org/guides.html) start from a tool
+  you know: XPath, jq, SQL, pandas, CSS selectors, git.
+- The [adapters](https://quarb.org/adapters.html) list every kind
+  of source and how it is mounted.
+- The [install page](https://quarb.org/install.html) has every
+  other route and what each weighs.
 
 ## License
 

@@ -26,6 +26,9 @@ pub struct LocalExecutor {
     /// The HTML a drawing the last run closed in left beside its
     /// text (`@| tree`, `@| histogram`), for the rich form.
     drawing: std::cell::RefCell<Option<String>>,
+    /// The provenance layer of the last run, one for each of its
+    /// cells, where the session asked for it (`session(--prov)`).
+    layers: std::cell::RefCell<Option<Vec<quarb::Layer>>>,
     /// The invocation instant `now()` denotes, bound once per session.
     now: (i64, u32),
     allow_shell: bool,
@@ -75,6 +78,7 @@ impl LocalExecutor {
             refs: Default::default(),
             diagnostics: Default::default(),
             drawing: Default::default(),
+            layers: Default::default(),
             now,
             allow_shell,
             environments: Vec::new(),
@@ -148,6 +152,7 @@ impl LocalExecutor {
             refs: Default::default(),
             diagnostics: Default::default(),
             drawing: Default::default(),
+            layers: Default::default(),
             now,
             allow_shell,
             environments: Vec::new(),
@@ -225,6 +230,11 @@ impl LocalExecutor {
             libraries: self.libraries.clone(),
             ref_targets: self.url_roots.clone(),
             session: Some(self.session.clone()),
+            // (a file at the apex answers its modification time as
+            // its nodes' instant, as one under a name does through
+            // the mount: read at each run, as the mount reads it)
+            #[cfg(feature = "native")]
+            apex_modified: self.apex_modified(),
             debug: self.session.borrow().diagnostics == quarb::Severity::Debug,
             // a browser's session has no command line and mounts
             // no environment
@@ -245,12 +255,45 @@ fn told_with(diagnostics: Vec<quarb::Diagnostic>) -> Vec<quarb::Diagnostic> {
 }
 
 impl LocalExecutor {
+    /// When the file of the apex mount was last modified: the
+    /// session's one source, where it has no name and is a file.
+    #[cfg(feature = "native")]
+    fn apex_modified(&self) -> Option<(i64, u32)> {
+        match self.respec.as_ref()?.0.as_slice() {
+            [one] if one.name.is_none() => quarb::source_modified(&one.path.display().to_string()),
+            _ => None,
+        }
+    }
+
+    /// Whether a run of `query` is asked for the provenance layer:
+    /// the session's setting as the line starts, unless the line is
+    /// headed by the statement that says otherwise.
+    fn layer_asked(&self, query: &str) -> bool {
+        quarb::layer_asked(query, self.session.borrow().prov)
+    }
+
     /// One line run over `doc`, the standing one or one read anew:
     /// through the model where the session has one, and what the run
     /// left (its unresolved references, its diagnostics, its
     /// drawing) kept as the line's own.
     fn run_on(&self, doc: &Doc, query: &str, arbor: u64) -> anyhow::Result<Vec<Cell>> {
         let run = self.run_opts_over(arbor);
+        *self.layers.borrow_mut() = None;
+        // The provenance layer, where the session asks for it as the
+        // line starts or the line is headed by the statement that
+        // does (spec: The Provenance Layer): the traced run, whose
+        // answer is the plain run's, with each result's layer kept
+        // beside the cells for the host to show.
+        if self.layer_asked(query) {
+            let ran = doc
+                .run_layered(query, &run, self.model.as_ref())
+                .map_err(anyhow::Error::new)?;
+            *self.refs.borrow_mut() = ran.refs;
+            *self.diagnostics.borrow_mut() = told_with(ran.diagnostics);
+            *self.drawing.borrow_mut() = None;
+            *self.layers.borrow_mut() = Some(ran.layers);
+            return Ok(ran.cells);
+        }
         let (cells, refs, diagnostics, drawing) = if let Some(model) = &self.model {
             run_doc_modeled(doc, query, &run, model)?
         } else {
@@ -267,6 +310,9 @@ impl Executor for LocalExecutor {
     fn session_memory(&self) -> Option<quarb::SessionMemory> {
         Some(self.session.clone())
     }
+    fn origins_at_stake(&self) -> bool {
+        self.session.borrow().holds_origins_of(self.arbor)
+    }
     fn run(&self, query: &str) -> anyhow::Result<Vec<Cell>> {
         self.run_on(&self.doc, query, self.arbor)
     }
@@ -275,8 +321,18 @@ impl Executor for LocalExecutor {
         self.drawing.borrow().clone()
     }
 
+    fn layers(&self) -> Option<Vec<quarb::Layer>> {
+        self.layers.borrow().clone()
+    }
+
     fn run_rich(&self, query: &str) -> anyhow::Result<(Vec<Cell>, Option<String>)> {
         let mode = self.session.borrow().pretty;
+        // Under the provenance layer the lines are the form: each
+        // result with where it was read under it, which a grid
+        // has no place for.
+        if self.layer_asked(query) {
+            return Ok((self.run(query)?, None));
+        }
         // a `@| pretty` closing: the record stream's grid, as before
         if quarb::closes_with_table(query) {
             let (cells, grid) = self.run_table(query)?;
@@ -328,9 +384,13 @@ impl Executor for LocalExecutor {
     }
 
     fn run_table(&self, query: &str) -> anyhow::Result<(Vec<Cell>, Option<String>)> {
-        if self.model.is_some() {
+        // (and under the provenance layer the run hands its results
+        // with their layer: the closing command's one text has one
+        // list, spec: The Provenance Layer)
+        if self.model.is_some() || self.layer_asked(query) {
             return Ok((self.run(query)?, None));
         }
+        *self.layers.borrow_mut() = None;
         let run = self.run_opts();
         let out = self
             .doc

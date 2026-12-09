@@ -283,6 +283,38 @@ impl Session {
         self.executor.session_memory()
     }
 
+    /// Whether the memory holds a value filed with origins of the
+    /// reading that stands ([`Executor::origins_at_stake`]): asked
+    /// before a line replaces the reading.
+    pub fn origins_at_stake(&self) -> bool {
+        self.executor.origins_at_stake()
+    }
+
+    /// The provenance layer of the line last run, where the session
+    /// asked for it ([`Executor::layers`]).
+    pub fn layers(&self) -> Option<Vec<quarb::Layer>> {
+        self.executor.layers()
+    }
+
+    /// The results of the line last run as a terminal's session
+    /// prints them, one text for each cell: under the session's
+    /// `pretty` setting, and with the lines of the provenance layer
+    /// under each where the session asked for it
+    /// ([`crate::printed_with`]). `cells` are that run's.
+    pub fn printed(&self, cells: &[Cell]) -> Vec<String> {
+        let memory = self.session_memory();
+        crate::printed_with(cells, self.layers().as_deref(), |c| {
+            c.display_in(memory.as_ref())
+        })
+    }
+
+    /// [`printed`](Self::printed) with each cell in its plain form:
+    /// the browser hosts' lines, which draw the `pretty` setting as a
+    /// grid beside them.
+    pub fn printed_plain(&self, cells: &[Cell]) -> Vec<String> {
+        crate::printed_with(cells, self.layers().as_deref(), Cell::display)
+    }
+
     /// Evaluate a line against a freshly re-materialized source — the
     /// `&N!` live reading, which sees current data.
     pub fn eval_fresh(&self, line: &str) -> Result<Vec<Cell>> {

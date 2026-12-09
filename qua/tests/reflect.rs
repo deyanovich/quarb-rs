@@ -278,8 +278,19 @@ fn scipy_and_sklearn_by_reflection_beside_the_declared_commands() {
     // An attribute of the fitted result.
     let out = run(r#"/rows/* | %(::book; ::x; ::y) @| sklearn:decomposition.PCA.fit.explained_variance_ratio_(--n-components=2) @| @ @| count"#)
         .unwrap();
+    // An attribute takes nothing, and the refusal says so in the
+    // language's words: operands and options, never arguments.
+    let why = refuse(
+        r#"/rows/* | %(::book; ::x; ::y) @| sklearn:decomposition.PCA.fit.explained_variance_ratio_(-n=2)"#,
+    );
+    assert!(
+        why.contains(
+            "'explained_variance_ratio_' is an attribute and takes neither operands nor options"
+        ),
+        "{why}"
+    );
     // A callable instance on the path is walked into, or called
-    // when given arguments: the frozen distribution.
+    // when given operands: the frozen distribution.
     assert_eq!(run("= 0 | sp:stats.norm(0; 1).cdf").is_err(), true);
     assert_eq!(
         run("= 1.96 | sp:stats.norm.cdf | round(3)").unwrap(),

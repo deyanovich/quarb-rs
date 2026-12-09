@@ -376,8 +376,7 @@ impl<X: Attachment> Thread<X> {
             group_count: KeptCount::NONE,
             local_ordinal: ord,
             seat: ord.or(ordinal),
-            captures: &self.captures,
-            named: &self.named,
+            captured: self.captured.as_ref(),
             ext: &self.ext,
             view: self.ext.view(),
             // the walk that ended here, for the one command after
@@ -439,10 +438,14 @@ pub(crate) struct Scope<'a, X: Attachment> {
     /// seats a random draw (spec: Random Values), so a draw keeps
     /// its seat whatever `$THREAD` reads.
     pub(crate) seat: Option<usize>,
-    /// Regex captures from the last matching filter (`$1` …).
-    pub(crate) captures: &'a [String],
-    /// The named groups of the last matching filter (`%+`).
-    pub(crate) named: &'a [(String, String)],
+    /// What the last matching filter left ([`Captured`]): the regex
+    /// captures (`$1` …), the named groups (`%+`) and the origins of
+    /// the text they were cut from; read through
+    /// [`captures`](Self::captures), [`named`](Self::named) and
+    /// [`captured_from`](Self::captured_from). One borrow of the
+    /// thread's shared pointer, since a scope is copied at every
+    /// call of the evaluator.
+    pub(crate) captured: Option<&'a std::sync::Arc<Captured>>,
     /// A group's members: the rows the thread stands
     /// for. A relative operand from a group reads every member's
     /// node, as `:field` reads every member's record; empty on an
@@ -495,6 +498,29 @@ impl<'a, X: Attachment> Clone for Scope<'a, X> {
 impl<'a, X: Attachment> Copy for Scope<'a, X> {}
 
 impl<'a, X: Attachment> Scope<'a, X> {
+    /// Regex captures from the last matching filter (`$1` …); empty
+    /// where none matched.
+    pub(crate) fn captures(&self) -> &'a [String] {
+        match self.captured {
+            Some(c) => &c.0,
+            None => &[],
+        }
+    }
+
+    /// The named groups of the last matching filter (`%+`).
+    pub(crate) fn named(&self) -> &'a [(String, String)] {
+        match self.captured {
+            Some(c) => &c.1,
+            None => &[],
+        }
+    }
+
+    /// The origins of the text those groups were cut from
+    /// ([`CapturedFrom`]).
+    pub(crate) fn captured_from(&self) -> Option<&'a std::sync::Arc<crate::thread::prov::Origins>> {
+        self.captured.and_then(|c| c.2.as_ref())
+    }
+
     /// The walks in scope, the nearest first: this scope's, then
     /// those of the scopes around it. A scope derived from another
     /// may hold a copy of its walk; the copy is one walk.
@@ -636,8 +662,7 @@ impl<'a, X: Attachment> Scope<'a, X> {
             group_count: KeptCount::NONE,
             local_ordinal: None,
             seat: None,
-            captures: &[],
-            named: &[],
+            captured: None,
             peers: None,
             outer: None,
             driver: None,
@@ -704,6 +729,10 @@ pub(crate) trait Host {
     /// Whether the thread stands somewhere: false after a reduction
     /// and at the calculator.
     fn placed(&self, ext: &Self::Ext) -> bool;
+    /// Whether the thread is the expression head's and has not
+    /// navigated: it stands on no node, by the head and by no
+    /// reduction (spec: Expression Head).
+    fn at_head(&self, ext: &Self::Ext) -> bool;
     /// A unit's scale, for quantities.
     fn scale_of(&self, expr: &str) -> Option<(f64, String)>;
     fn property_of(&self, ext: &Self::Ext, name: &str) -> Option<Value>;
@@ -1247,7 +1276,17 @@ pub(crate) fn position_of_number(v: &Value) -> Option<i64> {
     }
 }
 
-pub(crate) type Captured = (Vec<String>, Vec<(String, String)>);
+/// The origins of the text a match's groups were cut from, in a run
+/// that tracks its values' origins: a capture is a piece of that
+/// text and keeps what the text was read from (spec: Provenance of a
+/// Value, "what is computed from a value that has origins keeps
+/// them"; lang's finding P1 of 2026-12-07: `$1` answered no origin).
+/// None in a run that tracks none, and for a subject with no origin.
+pub(crate) type CapturedFrom = Option<std::sync::Arc<crate::thread::prov::Origins>>;
+
+/// The groups of a match: the numbered, the named, and the origins
+/// of the text they were cut from.
+pub(crate) type Captured = (Vec<String>, Vec<(String, String)>, CapturedFrom);
 
 /// Resolve an ordinal, possibly negative, against a list of
 /// `len` items. `None` when out of range (including 0).

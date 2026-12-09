@@ -157,14 +157,17 @@ fn a_value_read_on_the_threads() {
     }
     let e = refused("/rows/* @| first($THREAD) | ::n", f);
     assert!(e.contains("first: '$THREAD' is read on each thread"), "{e}");
-    // after the plain pipe: the first n of each row's list
+    // after the plain pipe: the first n of each row's list. The
+    // count read from the node is written dereferenced here, the
+    // projector read once on the thread. Written bare it is the
+    // same operand (its own tests are in projector_operand.rs)
     assert_eq!(
-        answer("/rows/* | ::v | first(::n)", f),
+        answer("/rows/* | ::v | first(&::n)", f),
         "@(10)\n@(60; 70)\n@(1; 2; 3)\n@(null)\n@(7)\n"
     );
     assert_eq!(
         answer("/rows/* | .k(::n) | ::v | first($.k)", f),
-        answer("/rows/* | ::v | first(::n)", f)
+        answer("/rows/* | ::v | first(&::n)", f)
     );
 }
 

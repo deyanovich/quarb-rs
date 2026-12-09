@@ -201,8 +201,24 @@ impl LdapAdapter {
         Ok(adapter)
     }
 
-    /// A human-readable locator: the DN.
+    /// A human-readable locator: the entry's path, a step for each
+    /// relative name under the base.
     pub fn locator(&self, node: NodeId) -> String {
+        // The entry's path, as a node prints on every mount (spec:
+        // Provenance of a Value, "No source prints a node otherwise:
+        // what a source knows of a node beside its path … is read by
+        // a key"). Until 0.78 an entry printed as its DN,
+        // `cn=engineers,ou=groups,dc=tesslab,dc=org`, where its
+        // provenance line and a reference say
+        // `/"ou=groups"/"cn=engineers"`, and under a mount's name the
+        // DN stood against the name with nothing between. The DN is
+        // read at `:::dn`.
+        quarb::locator_path(self, node)
+    }
+
+    /// The entry's distinguished name: what `:::dn` answers, and
+    /// what a search under the entry is based at.
+    fn dn(&self, node: NodeId) -> String {
         let entries = self.entries.borrow();
         let nodes = self.nodes.borrow();
         entries[nodes[node.0 as usize].entry].dn.clone()
@@ -304,7 +320,7 @@ impl AstAdapter for LdapAdapter {
         {
             return c.clone();
         }
-        let dn = self.locator(node);
+        let dn = self.dn(node);
         let found = {
             let mut conn = self.conn.borrow_mut();
             match conn
@@ -396,7 +412,7 @@ impl AstAdapter for LdapAdapter {
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
-            "dn" => Some(Value::Str(self.locator(node))),
+            "dn" => Some(Value::Str(self.dn(node))),
             "n-attrs" => {
                 let entries = self.entries.borrow();
                 Some(Value::Int(entries[self.entry_of(node)].attrs.len() as i64))
@@ -442,7 +458,7 @@ impl AstAdapter for LdapAdapter {
     /// the groups this entry belongs to (and likewise for the
     /// others), by a subtree search over the base.
     fn backlinks(&self, node: NodeId) -> Vec<(String, NodeId)> {
-        let dn = self.locator(node);
+        let dn = self.dn(node);
         // Escape the DN for an LDAP filter assertion value.
         let esc: String = dn
             .chars()

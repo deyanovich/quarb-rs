@@ -1,6 +1,6 @@
-//! The Uniform Office Format text-level adapter: `.uot` bytes in
-//! (GB/T 20916-2007, UOF 1.0 — one XML document; UOF 2.0 — the same
-//! vocabulary in a zip package), the reader's model out —
+//! The Uniform Office Format text-level adapter: `.uot` or `.uof`
+//! bytes in (GB/T 20916-2007, UOF 1.0 — one XML document; UOF 2.0 —
+//! the same vocabulary in a zip package), the reader's model out —
 //! `text:report.uot` beside `text:report.docx` and `text:report.odt`.
 //! The format's mark is its Chinese element names: a paragraph is
 //! `字:段落` in the word-processing namespace `字:`, and this reader

@@ -64,7 +64,7 @@ fn a_zip_is_counted_from_its_central_directory() {
         total += text.len() as u64;
     }
     z.finish().unwrap();
-    // Three members and the folder entry the zip lists.
+    // Three members and the directory entry the zip lists.
     let c = quarb_archive::catalog(&path, quarb::Cap::NONE).unwrap();
     assert_eq!(c.entries, (4, 4));
     assert_eq!(c.bytes, Some((total, total)));

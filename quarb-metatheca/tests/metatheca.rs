@@ -213,3 +213,34 @@ fn orphans_and_projection() {
         [format!("{{\"blob\":\"{hex}\",\"size\":3}}")]
     );
 }
+
+/// `:props` lists what a node answers and `| %` is the record of it
+/// (spec, Tables and Reshapes). A state lists its own facts, an entry
+/// its core facts' names, an event the fields of its fact, and a
+/// directory none. The listing named the children: the head's was
+/// `entries` and `paths`.
+#[test]
+fn a_node_lists_the_properties_it_answers() {
+    let (_dir, root) = fixture();
+    let a = MetathecaAdapter::open(&root).unwrap();
+    assert_eq!(values(&a, "/head:props"), ["at, hash, previous, n-facts"]);
+    // the first state has none before it
+    assert_eq!(values(&a, "/states/'~6':props"), ["at, hash, n-facts"]);
+    assert_eq!(values(&a, "/head | % | :n-facts"), ["1"]);
+    // an entry: its core facts' names (the file's times and mode
+    // follow, as the disk the vault was filled from has them)
+    let entry = values(&a, "/paths/docs/'a.md':props").remove(0);
+    assert!(
+        entry.starts_with("id, mime, blob, size, path, paths"),
+        "{entry}"
+    );
+    assert!(!entry.contains("docs"), "{entry}");
+    // an event of its history: the fields of the fact
+    assert_eq!(
+        values(&a, "/paths/docs/'a.md'/*[1]:props"),
+        ["kind, at, entry, blob, size"]
+    );
+    // a directory has none, where the listing named its children
+    assert_eq!(values(&a, "/paths | :props | count"), ["0"]);
+    assert_eq!(values(&a, "/paths/docs | :props | count"), ["0"]);
+}

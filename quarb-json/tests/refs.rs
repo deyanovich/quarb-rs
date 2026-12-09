@@ -84,8 +84,10 @@ fn what_a_value_points_at() {
         assert_eq!(at("/r3-->"), ["/"]);
         // (`~1` is `/` and `%7E` is `~` in the reference; the locator
         // printed here is Quarb's path, which escapes neither)
-        assert_eq!(at("/r6-->"), ["/definitions/a/b"]);
-        assert_eq!(at("/r7-->"), ["/definitions/~t"]);
+        // (a key with a slash is one step, in quotes: the printed
+        // locator reads as a query; until 0.78 `/definitions/a/b`)
+        assert_eq!(at("/r6-->"), [r#"/definitions/"a/b""#]);
+        assert_eq!(at("/r7-->"), [r#"/definitions/"~t""#]);
         // …and anything else is another resource, or nothing here
         assert_eq!(at("/r4-->"), nothing, "a path is another resource");
         assert_eq!(at("/r8-->"), nothing, "a named anchor is not read");

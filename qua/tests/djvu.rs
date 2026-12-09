@@ -84,3 +84,67 @@ fn the_text_layer_under_the_outline() {
 fn ok_(dir: &Path, args: &[&str]) -> String {
     ok(dir, args)
 }
+
+/// The corpus reading needs prose, and a DjVu has zones of a page:
+/// the refusal names the reading that works, as a PDF's and an OFD's
+/// do. It answered "not valid UTF-8 at byte 24 … say its encoding
+/// with ?encoding=LABEL", which names no way through.
+#[test]
+fn the_corpus_reading_points_at_the_text_reading() {
+    let dir = fixture("corpus");
+    let (out, err, ok) = qua(&dir, &["//sentence @| count", "corpus:onegin.djvu"]);
+    assert!(!ok && out.is_empty(), "{out}");
+    assert_eq!(
+        err,
+        "Error: corpus: needs a prose reading, and a DjVu's is the zones of its pages — \
+         text:onegin.djvu reads them"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The other files that the text model alone reads are refused at a
+/// plain mount as a DjVu is, with the reading that works. A `.doc`
+/// or an `.hwp` answered "not valid UTF-8 at byte 0 … say its
+/// encoding with ?encoding=LABEL" and an `.rtf` "parsing JSON".
+#[test]
+fn a_file_the_text_model_alone_reads_is_refused_at_a_plain_mount() {
+    let dir = fixture("text-only");
+    std::fs::write(
+        dir.join("notes.doc"),
+        "Plain text here.\n\nSecond paragraph.\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("letter.rtf"), "{\\rtf1\\ansi A letter.\\par}").unwrap();
+    std::fs::write(
+        dir.join("report.hwp"),
+        b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1 no real file",
+    )
+    .unwrap();
+    for (file, what) in [
+        ("notes.doc", "a .doc file"),
+        ("letter.rtf", "an .rtf file"),
+        ("report.hwp", "an .hwp file"),
+    ] {
+        let (out, err, ok) = qua(&dir, &["//* @| count", file]);
+        assert!(!ok && out.is_empty(), "{file}: {out}");
+        assert_eq!(
+            err,
+            format!("Error: {file}: {what} reads through the text model — text:{file}"),
+            "{file}"
+        );
+    }
+    // the reading it names reads, and so does the notation named
+    assert_eq!(ok(&dir, &["//paragraph @| count", "text:notes.doc"]), "2");
+    assert_eq!(
+        ok(&dir, &["//paragraph @| count", "notes.doc?format=text"]),
+        "2"
+    );
+    assert_eq!(ok(&dir, &["//paragraph::", "text:letter.rtf"]), "A letter.");
+    // a file that is not there is said to be not there
+    let (_, err, ok_) = qua(&dir, &["//* @| count", "nosuch.doc"]);
+    assert!(
+        !ok_ && err.starts_with("Error: reading nosuch.doc"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,84 +1,54 @@
 # quarb-metatheca
 
-A [metatheca](https://crates.io/crates/metatheca) vault as a quarb
-arbor, history first: the state chain is an ancestry axis, every
-state carries the full as-of tree, and every entry's children are
-its fact events in chain order.
+The metatheca adapter of [Quarb](https://quarb.org), one path
+language over everything tree-shaped. A vault of
+[metatheca](https://crates.io/crates/metatheca) keeps every state
+it has been in, as a chain. The adapter reads the vault as it is
+now and as it was at any state: the tree of paths, the entries
+behind them and the chain itself.
 
 ```text
-qua 'mt:/path/to/vault' '/paths/docs/a.md/*[::kind = "core/path"] | ::path'
+$ qua '/paths/book/*' mt:notesvault
+/paths/book/arbors.md
+/paths/book/index.md
+/paths/book/queries.md
+
+$ qua '/head | %(:::seq; ::at; :::short)' mt:notesvault
+%(seq = 9; at = 2026-07-15T20:45:00Z; short = "cb50f68beeb2")
+
+$ qua "/states/'~7'/paths//*<entry>" mt:notesvault
+/states/cd0ab33542b2/paths/assets/tree.png
+/states/cd0ab33542b2/paths/drafts/arbors.md
 ```
 
-## Shape
+The target is `mt:` before the vault's directory. The root holds
+four names. `paths` is the tree of paths at the head state, and
+`entries` holds every entry at that state, also one that no path
+leads to any more, which carries the trait `<orphan>`. `states` is
+the chain, newest first, and `head` is another name for its first
+state. A state holds `paths` and `entries` of its own, the vault
+as it was then, so the third command lists what the vault held
+seven states back.
 
-```text
-/
-├── head                     alias of the head state
-├── states/<hash>            the chain, newest first
-│   ├── entries/<uuid>       entries as of that state
-│   └── paths/...            the path tree as of that state
-├── entries/<uuid>           entries at the head
-└── paths/...                the path tree at the head
-```
+A state is named by its hash, by a prefix of the hash, by an
+instant, by `~N` for the Nth state before the head, or by
+`current`. The link `->previous` leads from a state to the one
+before it, so `/head(->previous)+` walks the chain. The content of
+an entry is its value, and its facts are its properties: `::mime`,
+`::size`, `::path` and `::paths` for the core ones, and a fact of
+any other kind under its quoted name, `::'note/status'`. The
+children of an entry are the events of its history, oldest first,
+each with the instant of its state at `::at`. The head is fixed
+when the vault is mounted, and the adapter never writes.
 
-- `/states/<name>` accepts any metatheca stateref without
-  enumerating: a full hash, a `>=8`-hex prefix, an ISO-8601
-  instant, `~N`, `current`. Quote step names the lexer can't take
-  bare (`/states/'~2'`, instants with `:`); hex prefixes and
-  date-only instants work unquoted.
-- An entry's children are its fact events (trait `<fact>`),
-  oldest first, each stamped `::at` with its introducing state's
-  instant. Path-tree leaves alias `/entries/<uuid>` — same
-  answers, own position.
-- Typed core projections on entries: `::mime`, `::size`,
-  `::blob`, `::path`, `::paths`, `::mtime`/`::ctime`/
-  `::birthtime`, `::mode`, `::source-path`, `::id`. Any fact
-  kind projects generically as `::'ns/name'` (quoted — kinds
-  contain `/`): a single-field body unwraps to a typed scalar,
-  a multi-field body reads as canonical JSON.
-- Crosslinks: state `->previous` / `<-previous` (successor) /
-  `::previous-->`; state `->added` (the fact events it
-  introduced); fact `->state` / `->entry`.
-- Traits: `<state>` `<genesis>` `<head>` `<dir>` `<entry>`
-  `<orphan>` (no live path at the coordinate) `<changed>` (a
-  fact was added in exactly that coordinate's state) `<fact>`.
-- Metadata: states `:::short` `:::n-facts` `:::seq`; entries
-  `:::blob` `:::size` `:::n-facts` `:::n-paths` `:::first-at`
-  `:::last-at`; facts `:::hash` `:::short` `:::state`
-  `:::state-short` `:::seq`.
+## Where it is used
 
-## Exploring the facts history
+`qua`, the command-line tool, mounts an `mt:` target through this
+crate: `cargo install qua`. In Rust the adapter is
+`quarb_metatheca::MetathecaAdapter`, on
+[docs.rs](https://docs.rs/quarb-metatheca).
 
-```text
-/states/* @| count                              the chain
-/head(->previous)+ @| count                     ancestry walk
-/states/'~1'/paths/docs/a.md::                  as-of content read
-/states/'2026-07-01T12:00:00Z':::short          instant stateref
-/head(->previous)+[/paths/img.png]? | :::short  proximal state where
-                                                the file existed
-/paths/docs/a.md/*[::kind = "core/path"] | ::path      the renames
-/paths/docs/a.md/*[::kind = "core/blob-ref"]::at       every content
-                                                       change, dated
-/entries/*/*<fact>[::at > '2026-07-01'] @| count       temporal cut
-/states/'~2'->added | ::kind                    what a state changed
-/states/'~2'/entries/*<changed>                 …as a diff surface
-/entries/*<orphan>::path                        the ghosts
-```
+## License
 
-## Performance
-
-Current-state questions answer from metatheca's persistent SQLite
-index. The first genuinely historical touch sweeps the chain —
-every fact blob, once, cached for the adapter's lifetime; that is
-the same cost as a single `Vault::facts_for` call. Two caveats:
-
-- `/states/*/paths//*` materializes every state's as-of tree —
-  O(chain × paths) nodes. For repeated heavy scans, `qua --save`
-  materializes the result.
-- The adapter raises the quantifier bound to the chain length so
-  `(->previous)*` reaches genesis; very long chains make open
-  state walks correspondingly long — that is the chain's real
-  length, not an adapter artifact.
-
-The head is pinned at open, so one invocation sees one consistent
-coordinate system. The adapter never writes.
+Dual-licensed under either of [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option.

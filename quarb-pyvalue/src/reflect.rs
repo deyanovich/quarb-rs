@@ -542,7 +542,8 @@ def _takes_data(s):
     first = _first_positional(s)
     return s.params is None or (first is not None and first.name in _DATA_NAMES)
 
-def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, pure=True, live=False):
+def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, pure=True, live=False,
+          first_slot=False):
     with contextlib.redirect_stdout(sys.stderr):
         key = (root, tuple(classes), path, pure)
         # A plan is kept with the object the name was bound to. In a
@@ -587,9 +588,17 @@ def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, 
                 # data (`pd:Series.rolling.mean(12)`, `np:ndarray`) is
                 # constructed from the input; an estimator's constructor
                 # (KMeans(n_clusters)) is not, and the input reaches its
-                # method.
+                # method. In an environment the input is the first
+                # positional parameter whatever its name (spec: The
+                # stdin slot), of a class as of a function:
+                # `b:complex` is `complex(x)` and `c:Counter` is
+                # `Counter(x)`. (The library's rule held there too, so
+                # a class whose first parameter is not named as data
+                # was built from nothing and the input was dropped
+                # without a word: `= 7 | b:complex` answered `0j`.)
                 first = _first_positional(calls[0])
-                if first is not None and first.name in _DATA_NAMES and first.default is not first.empty:
+                if (first is not None and first.default is not first.empty
+                        and (first_slot or first.name in _DATA_NAMES)):
                     pos[id(calls[0])].append(queue.pop(0))
                     taken(1)
         # An option fills the parameter so named on the first call
@@ -621,7 +630,7 @@ def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, 
             # (an estimator, built from its options alone) is not
             # handed to it: the instance is the result.
             if (input_at is not None and input_at < len(queue) and calls[0].kind == "class"
-                    and instance is None and not _takes_data(calls[0])):
+                    and instance is None and not first_slot and not _takes_data(calls[0])):
                 del queue[input_at]
             pos[id(calls[0])] += queue
         cur = receiver if start == "input" else importlib.import_module(root)
@@ -638,10 +647,10 @@ def _call(root, classes, path, construct, dynamic, args, kwargs, input_at=None, 
                     _guard(a, pos[id(s)], kw[id(s)], path)
                 cur = a(*pos[id(s)], **kw[id(s)])
             elif pos[id(s)] or kw[id(s)]:
-                # An attribute given arguments: a callable instance
-                # (`stats.norm(0; 1)` freezes a distribution).
+                # An attribute given operands or options: a callable
+                # instance (`stats.norm(0; 1)` freezes a distribution).
                 if not callable(a):
-                    raise TypeError(f"{path}: '{s.name}' is an attribute and takes no arguments")
+                    raise TypeError(f"{path}: '{s.name}' is an attribute and takes neither operands nor options")
                 if pure:
                     _guard(a, pos[id(s)], kw[id(s)], path)
                 cur = a(*pos[id(s)], **kw[id(s)])
@@ -916,6 +925,7 @@ impl Reflective {
                     input_at,
                     self.pure,
                     self.live,
+                    self.first_slot,
                 ))
                 .map_err(failed)?;
             let value = crate::py_to_value(&out).map_err(failed)?;

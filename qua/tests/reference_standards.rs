@@ -165,3 +165,71 @@ fn the_option_lowers_a_list_of_each_standard() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// An article in a serial, read whole (lang's findings R1 to R4 of
+/// 2026-12-08, each a defect against a sentence of the Readings):
+/// the serial's title is everything between the article's title and
+/// the numbering, the full stops inside it included; pages given as
+/// several spans are kept whole; a span of years in a journal's
+/// parenthesis gives its first; and a volume's designation that is
+/// an element of its own is the entry's volume. Until 0.78 the first
+/// entry answered the journal `Bartholomew's Hospital Journal` and
+/// the pages `46–49`, the second the journal `Phys`, the third the
+/// address `Vol. 1. Rome`, and the fourth a contribution to a book
+/// called `St`.
+#[test]
+fn a_serial_its_pages_and_a_volume_are_read_whole() {
+    let d = fixture("serial");
+    let read = |standard: &str, entry: &str, fields: &str| {
+        ok(
+            &d,
+            &[&format!(r#"= "{entry}" | bibref({standard}) | {fields}"#)],
+        )
+    };
+    assert_eq!(
+        read(
+            "iso690",
+            "JUNG, Carl Gustav. The Concept of the Collective Unconscious. \
+             St. Bartholomew's Hospital Journal. 1936, vol. 44, p. 46-49, 64-66.",
+            "%(:journal; :volume; :year; :pages; :genus)"
+        ),
+        r#"%(journal = "St. Bartholomew's Hospital Journal"; volume = "44"; year = "1936"; pages = "46–49, 64–66"; genus = "article")"#
+    );
+    assert_eq!(
+        read(
+            "iso690",
+            "EINSTEIN, Albert. Zur Elektrodynamik bewegter Körper. Ann. Phys. \
+             1905, vol. 17, no. 10, p. 891-921.",
+            "%(:journal; :volume; :number; :pages)"
+        ),
+        r#"%(journal = "Ann. Phys"; volume = "17"; number = "10"; pages = "891–921")"#
+    );
+    assert_eq!(
+        read(
+            "iso690",
+            "ALIGHIERI, Dante. La divina commedia. Vol. 1. Rome : Fulgoni, 1791.",
+            "%(:title; :volume; :address; :publisher; :year)"
+        ),
+        r#"%(title = "La divina commedia"; volume = "1"; address = "Rome"; publisher = "Fulgoni"; year = "1791")"#
+    );
+    assert_eq!(
+        read(
+            "din1505",
+            "Jung, Carl Gustav: The Concept of the Collective Unconscious. In: \
+             St. Bartholomew's Hospital Journal 44 (1936/37), S. 46-49, 64-66",
+            "%(:journal; :volume; :year; :pages; :genus)"
+        ),
+        r#"%(journal = "St. Bartholomew's Hospital Journal"; volume = "44"; year = "1936"; pages = "46–49, 64–66"; genus = "article")"#
+    );
+    // an entry with one span and one year reads as it did
+    assert_eq!(
+        read(
+            "din1505",
+            "Einstein, Albert: Zur Elektrodynamik bewegter Körper. In: \
+             Annalen der Physik 17 (1905), Nr. 10, S. 891-921",
+            "%(:journal; :volume; :number; :year; :pages; :genus)"
+        ),
+        r#"%(journal = "Annalen der Physik"; volume = "17"; number = "10"; year = "1905"; pages = "891–921"; genus = "article")"#
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

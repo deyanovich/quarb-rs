@@ -98,6 +98,38 @@ fn non_text_columns_decode() {
     assert_eq!(v("/events/1::big"), ["100000000000000000000"]);
 }
 
+/// A blob holds bytes (spec: Bytes; the user's ruling of 2026-12-05,
+/// AS102: bytes on every driver). The cell answered its hex digits as
+/// a text. A UUID is no blob and stays the text it is written as.
+#[test]
+fn a_blob_is_bytes_and_a_uuid_keeps_its_text() {
+    let dir = std::env::temp_dir().join("quarb-duckdb-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("blobs.duckdb");
+    let _ = std::fs::remove_file(&path);
+    let conn = duckdb::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE files (id INTEGER PRIMARY KEY, body BLOB, tag UUID);
+         INSERT INTO files VALUES
+           (1, '\\x01\\xFF'::BLOB, '0193a0c8-0000-7000-8000-000000000001'),
+           (2, NULL, NULL);",
+    )
+    .unwrap();
+    drop(conn);
+    let a = DuckdbAdapter::open(&path).unwrap();
+    let v = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
+    };
+    assert_eq!(v("/files/1::body | type"), ["bytes"]);
+    assert_eq!(v("/files/1::body | hex"), ["01ff"]);
+    assert_eq!(v("/files/1::tag | type"), ["text"]);
+    assert_eq!(v("/files/1::tag"), ["0193a0c8-0000-7000-8000-000000000001"]);
+    assert_eq!(v("/files/2::body | type"), ["null"]);
+    // bytes have no text: a substring test finds none of them
+    assert_eq!(v(r#"/files/*[::body *= "x"] @| count"#), ["0"]);
+}
+
 // A step reads the rows it lands on (`WHERE key IN (…)`), not the
 // table; the answers are those of a table read whole.
 #[test]

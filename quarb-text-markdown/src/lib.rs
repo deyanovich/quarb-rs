@@ -400,13 +400,22 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                         });
                         source(&mut out, t.began);
                         for (row, cell, mut met) in t.marks {
+                            // A header cell is no node: its marks
+                            // are the table's and have no place, and
+                            // its code no text to mark. A body
+                            // cell's reference answers its place in
+                            // the cell's prose, as under the HTML
+                            // reading (the user's ruling of
+                            // 2026-12-08, AS157: the place was taken
+                            // off every cell's reference here).
                             if row == 0 {
                                 for c in met.callouts.iter_mut() {
                                     c.1 = None;
                                 }
-                            }
-                            for r in met.refs.iter_mut() {
-                                r.3 = None;
+                                for r in met.refs.iter_mut() {
+                                    r.3 = None;
+                                }
+                                met.codes.clear();
                             }
                             out.push(Block::AtCell { row, cell });
                             met.drain(&mut out);
@@ -420,9 +429,25 @@ fn blocks_from(text: &str, base: Option<usize>) -> Vec<Block> {
                 }
                 _ => {}
             },
-            Event::Text(t) | Event::Code(t) => {
+            Event::Text(t) => {
                 if image == 0 {
                     sink(&mut cap, &mut run, &t);
+                }
+            }
+            // Inline code, what stands between backticks: its words
+            // flow in the block's text as before, and the stretch
+            // they fill is a mark of the block (the user's ruling of
+            // 2026-12-08, AS155: the Markdown reading keeps inline
+            // code, as the HTML reading keeps `code`).
+            Event::Code(t) => {
+                if image == 0 {
+                    let at = cap.as_ref().map_or(run.len(), String::len);
+                    sink(&mut cap, &mut run, &t);
+                    // (code that is white space alone marks no word
+                    // of the block)
+                    if !t.trim().is_empty() {
+                        marks.codes.push((at as u32, (at + t.len()) as u32));
+                    }
                 }
             }
             Event::SoftBreak | Event::HardBreak => sink(&mut cap, &mut run, " "),
@@ -480,17 +505,24 @@ struct Marks {
     callouts: Vec<(String, Option<u32>, Option<u32>)>,
     /// (target, text, in-document, its place in the block's text)
     refs: Vec<(String, String, bool, Option<u32>)>,
+    /// Inline code: where its words begin and end in the block's
+    /// text as read.
+    codes: Vec<(u32, u32)>,
     cites: Vec<(String, Option<String>)>,
 }
 
 impl Marks {
     fn is_empty(&self) -> bool {
-        self.callouts.is_empty() && self.refs.is_empty() && self.cites.is_empty()
+        self.callouts.is_empty()
+            && self.refs.is_empty()
+            && self.codes.is_empty()
+            && self.cites.is_empty()
     }
 
     fn drain(&mut self, out: &mut Vec<Block>) {
         drain_callouts(&mut self.callouts, out);
         drain_refs(&mut self.refs, out);
+        out.extend(self.codes.drain(..).map(|(lo, hi)| Block::Code { lo, hi }));
         drain_cites(&mut self.cites, out);
     }
 }

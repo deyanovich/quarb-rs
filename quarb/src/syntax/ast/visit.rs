@@ -155,7 +155,8 @@ pub fn walk_command<V: Visitor + ?Sized>(v: &mut V, s: &Command) {
         Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
-        | Command::Fold { command: inner, .. } => v.command(inner),
+        | Command::Fold { command: inner, .. }
+        | Command::RowFold { command: inner, .. } => v.command(inner),
         Command::Push(_)
         | Command::Recall(_)
         | Command::Splice(_)
@@ -387,6 +388,8 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         | Operand::Topic
         | Operand::Cursor
         | Operand::Seed
+        | Operand::MinusItem(_)
+        | Operand::WindowedRead { .. }
         | Operand::NamedCaptures
         | Operand::ThreadOrdinal
         | Operand::GroupOrdinal

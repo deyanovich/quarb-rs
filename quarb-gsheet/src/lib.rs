@@ -178,6 +178,8 @@ impl GsheetAdapter {
                     name: title,
                     columns,
                     pk: None,
+                    // (a sheet declares no key)
+                    key: Vec::new(),
                     fks: Vec::new(),
                     json_columns: Vec::new(),
                     column_types: Vec::new(),

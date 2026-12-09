@@ -1,10 +1,10 @@
 //! `?graft` in a mount string (the user's rulings of 2026-12-01): the
-//! key with no value turns the grafting of a folder's files on for
+//! key with no value turns the grafting of a directory's files on for
 //! that one mount, in every host and in a model file, where only the
 //! command line's `--graft` could ("it works everywhere (it's the
 //! mount-string)"). Naming the reading the grafts take,
 //! `?graft=json2`, asks for the grafts too (it was refused without
-//! the switch, in a sentence that called a folder one document).
+//! the switch, in a sentence that called a directory one document).
 //! `--no-graft` on the command line wins: the mount is refused, both
 //! named.
 
@@ -45,7 +45,7 @@ fn run(dir: &Path, args: &[&str]) -> (bool, String, String) {
 fn the_mount_string_turns_the_graft_on() {
     let d = dir("on");
     let query = "/part_2.json/items/* | ::k";
-    // a folder mounted plain lists its files and opens none
+    // a directory mounted plain lists its files and opens none
     let (ok, out, err) = run(&d, &[query, "docs"]);
     assert!(ok && out.is_empty(), "{out}\n{err}");
     // the mount string's own switch, as the command line's
@@ -75,7 +75,7 @@ fn the_mount_string_turns_the_graft_on() {
 }
 
 #[test]
-fn a_model_grafts_its_own_folder() {
+fn a_model_grafts_its_own_directory() {
     let d = dir("model");
     std::fs::write(d.join("m.model"), "mount docs=docs?graft;\n").unwrap();
     let (ok, out, err) = run(

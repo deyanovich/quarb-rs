@@ -11,8 +11,9 @@
 //! numeric fields (the first text field, the label, is dropped: an
 //! array has no names; `pd:` keeps them), instants `datetime64`,
 //! durations `timedelta64`, null NaN. An array coming back is a
-//! library value, kept as it is for the next command and read by
-//! `| @` as nested lists; a numpy scalar crosses as a number.
+//! library value, kept as it is for the next command, printed as a
+//! table and read by `| @` as a list (nested lists for a matrix); a
+//! numpy scalar crosses as a number.
 
 use quarb::Value;
 use quarb::library::{CommandLibrary, LibCall, LibFailure, Synopsis};

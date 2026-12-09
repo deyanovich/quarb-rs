@@ -297,3 +297,20 @@ fn qualified_callees_prefer_their_qualifier() {
     assert_eq!(targets("new").len(), 3);
     assert_eq!(targets("C::new").len(), 3);
 }
+
+/// `:props` lists what the node has of the uniform set, and `| %`
+/// is the record of it. A child is a construct and no property, and
+/// an annotation's alias under two colons stays out. The listing
+/// named the children.
+#[test]
+fn a_node_lists_the_properties_it_answers() {
+    let m = model("rs");
+    assert_eq!(v(&m, "//lex:props"), ["signature, doc"]);
+    assert_eq!(
+        v(&m, "//lex | %"),
+        [r#"%(signature = "pub fn lex(input: &str) -> Vec<char>"; doc = "Scan the input.")"#]
+    );
+    assert_eq!(v(&m, "//call[1]:props"), ["callee"]);
+    // the alias answers, and is no property
+    assert_eq!(v(&m, "//lex::start-line"), v(&m, "//lex:::start-line"));
+}

@@ -18,7 +18,7 @@ use quarb::Value;
 use std::collections::HashMap;
 use std::io::Write as _;
 
-/// A file to be written: its path under the archive or the folder,
+/// A file to be written: its path under the archive or the directory,
 /// its parts separated by `/`, and its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileOut {
@@ -68,7 +68,7 @@ fn kind(v: &Value) -> &'static str {
 /// The path as it is written: `./` dropped. Refused: an empty path,
 /// an absolute one, one with `..`, with a backslash, with an empty
 /// part, and one that ends in `/`. Every one of them either names
-/// no file or names a place outside the archive or the folder.
+/// no file or names a place outside the archive or the directory.
 fn clean_path(path: &str) -> Result<String, &'static str> {
     if path.is_empty() {
         return Err("is empty");
@@ -80,17 +80,17 @@ fn clean_path(path: &str) -> Result<String, &'static str> {
         return Err("holds a backslash: the parts of a path are separated by '/'");
     }
     if path.starts_with('/') {
-        return Err("is absolute: a file is written under the archive or the folder");
+        return Err("is absolute: a file is written under the archive or the directory");
     }
     if path.ends_with('/') {
-        return Err("ends in '/': it names a folder and no file");
+        return Err("ends in '/': it names a directory and no file");
     }
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
             "" => return Err("holds an empty part ('//')"),
             "." => {}
-            ".." => return Err("holds '..': a file is written under the archive or the folder"),
+            ".." => return Err("holds '..': a file is written under the archive or the directory"),
             part => parts.push(part),
         }
     }
@@ -106,7 +106,7 @@ fn clean_path(path: &str) -> Result<String, &'static str> {
 /// the file's bytes. Refused, naming the result by its ordinal and
 /// its path: a value that is no such record, a path [`clean_path`]
 /// refuses, the same path twice, and a path that is both a file and
-/// the folder of another.
+/// the directory of another.
 pub fn files(values: &[Value]) -> Result<Vec<FileOut>, String> {
     let mut out: Vec<FileOut> = Vec::with_capacity(values.len());
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -179,15 +179,15 @@ pub fn files(values: &[Value]) -> Result<Vec<FileOut>, String> {
         }
         out.push(FileOut { path, bytes });
     }
-    // a path that is a file and another file's folder
+    // a path that is a file and another file's directory
     for f in &out {
         let mut at = 0;
         while let Some(slash) = f.path[at..].find('/') {
-            let folder = &f.path[..at + slash];
-            if let Some(n) = seen.get(folder) {
+            let directory = &f.path[..at + slash];
+            if let Some(n) = seen.get(directory) {
                 return Err(format!(
-                    "result {n} names {folder:?} as a file, and {:?} is written under it as a \
-                     folder",
+                    "result {n} names {directory:?} as a file, and {:?} is written under it as a \
+                     directory",
                     f.path
                 ));
             }
@@ -403,7 +403,7 @@ mod tests {
         );
         assert_eq!(
             refused(&[file("a", "x"), file("a/b.md", "y")]),
-            "result 1 names \"a\" as a file, and \"a/b.md\" is written under it as a folder"
+            "result 1 names \"a\" as a file, and \"a/b.md\" is written under it as a directory"
         );
         assert!(
             refused(&[Value::record(vec![

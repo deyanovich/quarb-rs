@@ -137,7 +137,19 @@ pub fn read_mount_string_with(
     // (under SYNTAX until the inventory has a word for a mount
     // string that does not read)
     let refused = |why: String| {
-        QuarbError::parse(format!("the mount string '{written}': {why}")).with_site("mount")
+        // (the reason may write the target again, as the line to
+        // write in its place: every word of it is taken through the
+        // same masking as the string it quotes)
+        let why = why
+            .split(' ')
+            .map(crate::target::redact)
+            .collect::<Vec<_>>()
+            .join(" ");
+        QuarbError::parse(format!(
+            "the mount string '{}': {why}",
+            crate::target::redact(written)
+        ))
+        .with_site("mount")
     };
     if text.trim().is_empty() {
         return Err(refused("names no source".to_string()));
@@ -294,6 +306,64 @@ pub fn target_and_options(target: &str) -> (&str, Option<&str>) {
     (target, None)
 }
 
+/// What a mount's target names as the source of its nodes (spec:
+/// Data Provenance, `:source` is "the document, file, store or page
+/// that holds the node"): the file or the store, and nothing of how
+/// it is read.
+///
+/// - A file's path, with the readings written in front of it and
+///   the options written after it set aside:
+///   `text:notes.md?references=cmos` is the file `notes.md`.
+/// - A store's address WITHOUT its userinfo and without any option:
+///   `neo4j://ada:pw@db:7687/app?key=id` is `neo4j://db:7687/app`.
+///   A user and a password are how the store is read and no part of
+///   what it is, and an option may be a secret itself (a token, a
+///   signature). None is kept, so that no option has to be known for
+///   a secret to stay out: a source is written into every output
+///   that carries provenance.
+/// - The keyword form of a PostgreSQL connection (`host=db user=ada
+///   password=…`): the words that say where the store is, `host`,
+///   `hostaddr`, `port` and `dbname`, and no other.
+///
+/// The kaiv export declares a mount's target so in its header. On
+/// 0.77.0 it wrote the target as written, a store's user and
+/// password with it (lang's finding S26 of 2026-12-04).
+pub fn target_source(target: &str) -> String {
+    let target = target.trim();
+    // the keyword form has no path and no options of the mount's
+    if target.starts_with("host=") || target.starts_with("hostaddr=") {
+        return target
+            .split_whitespace()
+            .filter(|word| {
+                word.split_once('=')
+                    .is_some_and(|(key, _)| matches!(key, "host" | "hostaddr" | "port" | "dbname"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let (mut path, _) = target_and_options(target);
+    while let Some((word, rest)) = path.split_once(':') {
+        if !crate::source::READINGS.contains(&word) {
+            break;
+        }
+        path = rest;
+    }
+    let path = unquoted_target(path);
+    let Some((scheme, rest)) = path.split_once("://") else {
+        return path.into_owned();
+    };
+    // (a `#` opens a fragment, which names no store either)
+    let rest = rest.split('#').next().unwrap_or(rest);
+    // The userinfo ends at the last `@` before the first `/` (a
+    // password may hold `@`).
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let rest = match rest[..authority_end].rfind('@') {
+        Some(at) => &rest[at + 1..],
+        None => rest,
+    };
+    format!("{scheme}://{rest}")
+}
+
 /// A target's path as an opener takes it to the disk: the quotes a
 /// mount string keeps around a path that holds `?` taken off, `\"`
 /// and `\\` inside read back. Any other path is itself.
@@ -377,4 +447,52 @@ pub fn split_mount_strings(text: &str) -> Vec<&str> {
         out.push(&text[s..]);
     }
     out
+}
+
+#[cfg(test)]
+mod source_tests {
+    use super::target_source;
+
+    /// A source names the file or the store, never how it is read.
+    #[test]
+    fn a_source_holds_no_userinfo_and_no_option() {
+        for (target, source) in [
+            ("shelf.json", "shelf.json"),
+            ("shelf.json?format=json", "shelf.json"),
+            ("text:notes.md?references=cmos", "notes.md"),
+            ("corpus:text:a.txt", "a.txt"),
+            ("\"what?.csv\"?delimiter=semicolon", "what?.csv"),
+            ("git:repo", "git:repo"),
+            // a store: the userinfo whole, the options whole
+            ("neo4j://ada:pw@db:7687/app?key=id", "neo4j://db:7687/app"),
+            ("neo4j://ada@db/app", "neo4j://db/app"),
+            ("arango://ada:p@ss@host/db", "arango://host/db"),
+            (
+                "postgres://ada:pw@db.example.org/app?sslmode=require",
+                "postgres://db.example.org/app",
+            ),
+            (
+                "https://ada:pw@host/q?limit=5&access_token=abc#frag",
+                "https://host/q",
+            ),
+            (
+                "az://account/container?sas=sv%3D2024%26sig%3Dabc",
+                "az://account/container",
+            ),
+            ("firebase://db.example?auth=s3cret", "firebase://db.example"),
+            (
+                "kafka://ada:pw@a:9092,b:9092?sasl=plain&tls=1",
+                "kafka://a:9092,b:9092",
+            ),
+            // an `@` after the authority is the path's own
+            ("https://host/users/@ada", "https://host/users/@ada"),
+            // the keyword form of a PostgreSQL connection
+            (
+                "host=db.example.org port=5432 user=ada password=s3cret dbname=app sslmode=require",
+                "host=db.example.org port=5432 dbname=app",
+            ),
+        ] {
+            assert_eq!(target_source(target), source, "{target}");
+        }
+    }
 }

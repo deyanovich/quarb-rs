@@ -1,11 +1,11 @@
-//! `?include=PATTERN` on a folder mount (spec: Mounts; the user's
-//! ruling of 2026-11-28, "agreed, ?include= for 0.76"): the folder
-//! lists only the files the pattern names, under a plain folder,
+//! `?include=PATTERN` on a directory mount (spec: Mounts; the user's
+//! ruling of 2026-11-28, "agreed, ?include= for 0.76"): the directory
+//! lists only the files the pattern names, under a plain directory,
 //! `text:`, `corpus:`, `lit:` and `code:` alike. The pattern is
 //! anchored at the mount's root, in the dialect of the ignore files;
-//! it narrows what the walk lists and adds nothing to it; a folder
+//! it narrows what the walk lists and adds nothing to it; a directory
 //! left with nothing is dropped; a pattern that names no file is
-//! refused, and so is the option on a single file and on a folder
+//! refused, and so is the option on a single file and on a directory
 //! of treebank files; the plan counts the files the mount lists.
 //! Held on the `qua` program. (Through 0.75 `?include=` was an
 //! unknown option, and a shelf was narrowed in the query, where the
@@ -14,8 +14,8 @@
 use std::path::{Path, PathBuf};
 
 /// The shelf: two novels' openings beside a README, a draft an
-/// ignore file covers, a hidden file, a folder of letters, a folder
-/// of scripts and an empty folder.
+/// ignore file covers, a hidden file, a directory of letters, a directory
+/// of scripts and an empty directory.
 fn shelf(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("quarb-include-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -77,26 +77,26 @@ fn refused(dir: &Path, args: &[&str]) -> String {
 }
 
 #[test]
-fn a_plain_folder_lists_the_files_the_pattern_names() {
+fn a_plain_directory_lists_the_files_the_pattern_names() {
     let d = shelf("plain");
     let names = |target: &str| quiet(&d, &["//* | :name", target]);
-    // the whole folder, as before
+    // the whole directory, as before
     assert_eq!(
         names("."),
         "README.md empty karenina.txt letters kitty.txt notes.md scripts run.sh war.txt"
     );
     // anchored at the mount's root: the root's files
     assert_eq!(names(".?include=*.txt"), "karenina.txt war.txt");
-    // one folder's, and every folder's
+    // one directory's, and every directory's
     assert_eq!(names(".?include=letters/*.txt"), "letters kitty.txt");
     assert_eq!(
         names(".?include=**/*.txt"),
         "karenina.txt letters kitty.txt war.txt"
     );
-    // a folder named lists what is beneath it
+    // a directory named lists what is beneath it
     assert_eq!(names(".?include=letters"), "letters kitty.txt notes.md");
     // a class, and the one-character wildcard, which is the options'
-    // own mark: the options open at the first `?` after the folder
+    // own mark: the options open at the first `?` after the directory
     assert_eq!(names(".?include=[a-m]*.txt"), "karenina.txt");
     assert_eq!(names(".?include=?ar.txt"), "war.txt");
     // it narrows what the walk lists and adds nothing: the hidden
@@ -153,8 +153,8 @@ fn the_readings_list_the_same_files() {
         ),
         "5"
     );
-    // corpus: and lit:, where the folder's other options ride to
-    // every document and the pattern stays the folder's
+    // corpus: and lit:, where the directory's other options ride to
+    // every document and the pattern stays the directory's
     assert_eq!(
         quiet(&d, &["/* | :name", "corpus:.?include=*.txt"]),
         "karenina.txt war.txt"
@@ -167,7 +167,7 @@ fn the_readings_list_the_same_files() {
         quiet(&d, &["/* | :name", "lit:.?include=*.txt"]),
         "karenina.txt war.txt"
     );
-    // code: is a folder mount like the rest
+    // code: is a directory mount like the rest
     assert_eq!(
         quiet(&d, &["//* | :name", "code:.?include=scripts/*"]),
         "scripts run.sh"
@@ -184,13 +184,13 @@ fn a_pattern_that_names_no_file_is_refused() {
             "{target}: {e}"
         );
     }
-    // a folder alone is no file
+    // a directory alone is no file
     let e = refused(&d, &["/* | :name", ".?include=empty"]);
     assert!(e.contains("include=empty names no file under ."), "{e}");
     // an empty pattern, and the option written twice
     let e = refused(&d, &["/* | :name", ".?include="]);
     assert!(
-        e.contains("include=: the option names the files a folder mount lists"),
+        e.contains("include=: the option names the files a directory mount lists"),
         "{e}"
     );
     for target in [
@@ -204,7 +204,7 @@ fn a_pattern_that_names_no_file_is_refused() {
 }
 
 #[test]
-fn the_option_is_a_folder_s() {
+fn the_option_is_a_directory_s() {
     let d = shelf("file");
     // on a single file, plain or under a reading
     for target in [
@@ -217,15 +217,15 @@ fn the_option_is_a_folder_s() {
         assert_eq!(
             e,
             format!(
-                "Error: {target}: include= names the files a folder mount lists, as in \
-                 text:DIR?include=*.txt; this target is a single file, or a folder read as one \
+                "Error: {target}: include= names the files a directory mount lists, as in \
+                 text:DIR?include=*.txt; this target is a single file, or a directory read as one \
                  document (treebank files), and lists none"
             ),
             "{target}"
         );
     }
-    // on a folder of treebank files, which a reading reads as one
-    // document; the plain mount of that folder lists its files, and
+    // on a directory of treebank files, which a reading reads as one
+    // document; the plain mount of that directory lists its files, and
     // takes the pattern
     std::fs::create_dir_all(d.join("tb")).unwrap();
     let block = "# sent_id = 1\n# text = Tom ran.\n1\tTom\tTom\tPROPN\t_\t_\t2\tnsubj\t_\t_\n\
@@ -238,7 +238,7 @@ fn the_option_is_a_folder_s() {
         let e = refused(&d, &["//sentence @| count", target]);
         assert!(
             e.starts_with(&format!(
-                "Error: {target}: include= names the files a folder mount lists"
+                "Error: {target}: include= names the files a directory mount lists"
             )),
             "{target}: {e}"
         );
@@ -277,7 +277,7 @@ fn the_plan_counts_the_files_the_mount_lists() {
         plan(".?include=letters/*.txt"),
         ("2".to_string(), "23".to_string())
     );
-    // so a budget the whole folder exceeds admits the files named
+    // so a budget the whole directory exceeds admits the files named
     let e = refused(&d, &["--budget", "nodes=3", "//* @| count", "text:."]);
     assert!(
         e.contains("the plan reaches at least 4 nodes; the budget allows 3"),

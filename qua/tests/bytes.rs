@@ -1,6 +1,6 @@
 //! The bytes kind (spec: Bytes; the user's ruling of 2026-12-03,
 //! relayed by lang: "yes to bytes kind of value"). A blob cell of a
-//! database, a file of a folder and a member of an archive that are
+//! database, a file of a directory and a member of an archive that are
 //! no text answer a bytes value: a run of octets with a length and
 //! no textual form. Until 0.76.0 a blob answered the TEXT
 //! "<blob 16 bytes>", on whose letters `sha256` and `base64` worked,
@@ -205,7 +205,7 @@ fn bytes_compare_by_their_octets_and_take_no_part_in_text_tests() {
 /// the run warns once for the command, counting them and naming the
 /// remedy (NOT_TEXT; the user's ruling of 2026-12-03). A numeric
 /// command does the same under its own warning. A walk over a
-/// folder meets an image as a matter of course: it goes on.
+/// directory meets an image as a matter of course: it goes on.
 #[test]
 fn a_text_command_answers_null_for_bytes_and_names_decode() {
     let d = fixture("no-text");
@@ -345,7 +345,7 @@ fn decode_reads_bytes_and_answers_them() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A file of a folder and a member of an archive that are no text
+/// A file of a directory and a member of an archive that are no text
 /// answer their bytes, and a walk that tests every file's text
 /// passes over them.
 #[test]
@@ -384,17 +384,17 @@ fn a_file_and_a_member_that_are_no_text_answer_bytes() {
 }
 
 /// `file` takes bytes as it takes a text, and `--save` writes them
-/// as they are: into a folder, an archive and a blob column. In
+/// as they are: into a directory, an archive and a blob column. In
 /// JSON the content is base64 and the record says so, which is what
 /// reads it back.
 #[test]
 fn bytes_are_saved_as_they_are() {
     let d = fixture("save");
     assert_eq!(
-        ok(&d, &["/shelf/seal.bin | :: | file(:name)", "."]),
+        ok(&d, &["/shelf/seal.bin | :: | file(&:name)", "."]),
         r#"%(path = "seal.bin"; content = [bin 5_B])"#
     );
-    let copy = "/shelf/* | :: | file(:name)";
+    let copy = "/shelf/* | :: | file(&:name)";
     let (okay, _, err) = qua(&d, &["--save", "out/", copy, "."]);
     assert!(okay, "{err}");
     assert_eq!(err, "saved 3 file(s) to out/");
@@ -411,7 +411,7 @@ fn bytes_are_saved_as_they_are() {
     assert_eq!(ok(&d, &["/seal.bin | :: | hex", "out.zip"]), "000102fffe");
     // JSON: base64 and the word for it, and back into files
     assert_eq!(
-        ok(&d, &["--json", "/shelf/seal.bin | :: | file(:name)", "."]),
+        ok(&d, &["--json", "/shelf/seal.bin | :: | file(&:name)", "."]),
         r#"[{"path": "seal.bin", "content": "AAEC//4=", "encoding": "base64"}]"#
     );
     let (okay, _, err) = qua(&d, &["--save", "records.json", copy, "."]);

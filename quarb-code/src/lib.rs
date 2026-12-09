@@ -21,9 +21,9 @@
 //!   calls); bare `::` is the node's source text.
 //! - **Annotations**: `:::kind` (the raw backend kind — the only
 //!   place tree-sitter vocabulary survives), `:::construct`,
-//!   `:::start-line` / `:::end-line`, `:::lang`,
-//!   `:::n-children`, `:::n-params` — every one aliased to
-//!   `::` (the surface is closed).
+//!   `:::start-line` / `:::end-line`, `:::lang`, `:::n-params` —
+//!   every one aliased to `::` (the surface is closed). The
+//!   number of a node's children is the core `:n-children`.
 //! - **Crosslinks**: every `call` carries `->definition` edges to
 //!   the same-file declarations matching its callee;
 //!   `//lex<-definition` is find-references.
@@ -454,6 +454,20 @@ impl AstAdapter for CodeModel {
             "callee" => n.callee.clone().map(Value::Str),
             _ => None,
         }
+    }
+
+    /// The names `:props` lists and `| %` reads: those of the uniform
+    /// set the node has. A child is a construct of the program and no
+    /// property, and an annotation that also answers under two colons
+    /// (`::start-line`) is an alias of its metadata key and stays
+    /// out (the trait's default listed the children's names and none
+    /// of these).
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        ["signature", "doc", "callee"]
+            .into_iter()
+            .filter(|name| self.property(node, name).is_some())
+            .map(str::to_string)
+            .collect()
     }
 
     /// A node's source text.

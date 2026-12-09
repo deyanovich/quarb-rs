@@ -19,6 +19,12 @@
 //! writer), a heading that ends in a brace group lost the group to
 //! the reader's heading attributes, and a code block that prints a
 //! fence closed its own.
+//!
+//! Since 0.78 the readings keep what a page sets as code and the
+//! writers write it between backticks, where nothing is escaped
+//! (the user's rulings of 2026-12-08, AS152 and AS155): the page's
+//! `<code>` stretches, which were written as running text with a
+//! backslash before each mark, are written as code.
 
 use std::path::{Path, PathBuf};
 
@@ -52,6 +58,18 @@ and ```` four.</code></pre>
 <p>after the code</p>
 </body></html>
 "#;
+
+/// Two `code` elements with nothing between them, in a heading, a
+/// paragraph and a table's cell; a span right after a link's end;
+/// and a backtick of the prose beside a span.
+const TOUCH: &str = "<html><body>\
+<h3>Head <code>x</code><code>y</code></h3>\
+<p>Binding <code>[::a = $$0::a]</code><code>[::b &gt; $$0::b]</code> holds, and \
+<a href=\"https://example.org/l\"><code>in</code></a><code>out</code> after a link.</p>\
+<p>A tick `<code>a</code> and <code>b</code>` beside code.</p>\
+<table><tr><th>k</th><th>v</th></tr>\
+<tr><td>one</td><td><code>p</code><code>q|r</code></td></tr></table>\
+</body></html>\n";
 
 fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-mdesc-{}-{tag}", std::process::id()));
@@ -116,14 +134,16 @@ fn the_written_markdown_reads_back_as_the_text() {
     // and what is written, mark by mark
     for line in [
         r"# The push {\#x} and C\# \#",
-        // a heading's links, and a closing brace as its reference
-        r"## [Push](/reference/push.html) .name(…) and [more \#1](/x.html)",
-        "## Quantified push .name(…){N&#125;",
-        "## [Interpolated string ${word}](/z.html)",
+        // a heading's links and its code; a closing brace inside
+        // code is no heading attribute; code inside a link's words
+        r"## [Push](/reference/push.html) `.name(…)` and [more \#1](/x.html)",
+        "## Quantified push `.name(…){N}`",
+        "## [Interpolated string `${word}`](/z.html)",
         // a fence longer than the fences the block prints
         "`````markdown",
         "`````",
-        r"The windowed push, .near@\[-1..1\](body), feeds its body. A trait is \<word>, a wildcard /\* and stress is here, with [a \[bracketed\] link](/push.html).",
+        // code is written as it stands, between backticks
+        r"The windowed push, `.near@[-1..1](body)`, feeds its body. A trait is `<word>`, a wildcard `/*` and stress is here, with [a \[bracketed\] link](/push.html).",
         r"Stars \*a\* and \*\*b\*\*, under \_c\_ and \_\_d\_\_, snake_case, 120_km, {\*\_km}, a tick \`x\`, a back\\slash, \~\~gone\~\~ and \~one\~, an entity \&lt; and R&D here.",
         "A path ~/notes alone.",
         r"\# not a heading",
@@ -164,7 +184,7 @@ fn the_written_markdown_reads_back_as_the_text() {
     }
     assert!(
         html.contains(
-            "<h2><a href=\"/reference/push.html\">Push</a> .name(…) and <a \
+            "<h2><a href=\"/reference/push.html\">Push</a> <code>.name(…)</code> and <a \
              href=\"/x.html\">more #1</a></h2>"
         ),
         "{html}"
@@ -185,6 +205,59 @@ fn a_lone_text_is_written_as_it_stands() {
         )
         .trim(),
         "a *starred* [link](x) <b>"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Two `code` elements with nothing between them. Written each
+/// between its own backticks, `` `a``b` ``, they read back as one
+/// span that holds two backticks, so the text read back was not the
+/// text written (dev 4ca789bd, the first build to write code as
+/// code; 0.77.0 wrote the words escaped and read them back whole).
+/// The writer writes one code span over both: the same nodes, the
+/// same text of each and the same links at the same places read
+/// back, and the code as the spans Markdown can hold.
+#[test]
+fn touching_code_reads_back_as_the_text() {
+    let d = fixture("touching");
+    std::fs::write(d.join("touch.html"), TOUCH).unwrap();
+    let written = qua(&d, "^ | markdown", "text:touch.html");
+    assert!(
+        written.contains("Binding `[::a = $$0::a][::b > $$0::b]` holds"),
+        "{written}"
+    );
+    // (no two spans run together; the two backticks that do stand
+    // side by side are the prose's escaped one and a span's own)
+    assert!(!written.contains("]``["), "{written}");
+    assert!(
+        written.contains("A tick \\``a` and `b`\\` beside"),
+        "{written}"
+    );
+    std::fs::write(d.join("touch.md"), &written).unwrap();
+    for query in [
+        "//*",
+        "//*::",
+        "//ref | %(text = ::; target = ::target; at = :::at)",
+    ] {
+        assert_eq!(
+            qua(&d, query, "text:touch.md"),
+            qua(&d, query, "text:touch.html"),
+            "{query}\n{written}"
+        );
+    }
+    assert_eq!(
+        qua(&d, r"^\code | ::", "text:touch.md"),
+        "xy\n[::a = $$0::a][::b > $$0::b]\nin\nout\na\nb\npq|r\n"
+    );
+    // the HTML writer keeps the two elements, and they read back
+    // as the two spans
+    let html = qua(&d, "^ | html", "text:touch.html");
+    assert!(html.contains("<code>x</code><code>y</code>"), "{html}");
+    std::fs::write(d.join("touch-back.html"), &html).unwrap();
+    let codes = r"^\code | %(c = ::; s = :::start; e = :::end)";
+    assert_eq!(
+        qua(&d, codes, "text:touch-back.html"),
+        qua(&d, codes, "text:touch.html")
     );
     let _ = std::fs::remove_dir_all(&d);
 }

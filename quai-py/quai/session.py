@@ -75,9 +75,12 @@ class Session:
         """Add a ``def``/``macro`` line to the table (validated first)."""
         candidate = f"{self.defs_text}{line}\n"
         # Parse the whole table by running it with a trivial trailing
-        # query (``/`` — the root — always parses); a malformed
-        # definition raises here, before it can poison later lines.
-        self.doc.values(f"{candidate}/")
+        # query, the root alone (``^``), which always parses; a
+        # malformed definition raises here, before it can poison later
+        # lines. (The query was ``/``, which the engine refuses since
+        # the root alone is the anchor ``^``: no definition could be
+        # added, and every ``def`` line answered that parse error.)
+        self.doc.values(f"{candidate}^")
         self.defs_text = candidate
 
     def history(self) -> str:

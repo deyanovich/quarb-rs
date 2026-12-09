@@ -415,7 +415,7 @@ fn refusing_notation(name: &str) -> bool {
 }
 
 /// A text read as `notation`, or why it could not be: the parser's
-/// own sentence (a file of a grafted folder that does not parse is
+/// own sentence (a file of a grafted directory that does not parse is
 /// told of with it, READING).
 fn parse_told(
     notation: &str,
@@ -647,6 +647,11 @@ pub struct ComposeAdapter<A: AstAdapter> {
     /// (graft, inner id) → interned composite id, and the reverse.
     interned: RefCell<HashMap<(usize, NodeId), NodeId>>,
     reverse: RefCell<Vec<(usize, NodeId)>>,
+    /// What the layer has learnt of the names that repeat among a
+    /// parent's children, for the paths it answers: the outer
+    /// arbor's, and each graft's own.
+    outer_ordinals: quarb::SiblingOrdinals,
+    graft_ordinals: RefCell<HashMap<usize, std::rc::Rc<quarb::SiblingOrdinals>>>,
     /// Maps an outer leaf to a filesystem path, when the outer
     /// substrate has one. Enables archive grafts, which are
     /// binary and open by path rather than parsing from text.
@@ -727,6 +732,8 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             probed: RefCell::new(HashMap::new()),
             interned: RefCell::new(HashMap::new()),
             reverse: RefCell::new(Vec::new()),
+            outer_ordinals: quarb::SiblingOrdinals::default(),
+            graft_ordinals: RefCell::new(HashMap::new()),
             source_path: None,
             told_path: None,
             source_bytes: None,
@@ -1118,13 +1125,71 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     }
 
     /// The graft's fill for a node inside a grafted document: the
-    /// outer leaf's provenance (the file's path and mtime) with the
-    /// mtime re-labelled as the source rung, and the node's path
-    /// inside the document.
+    /// outer leaf's provenance (its path and its time) and the node's
+    /// path inside the document. The time keeps the rung the leaf
+    /// answers it on (the user's ruling of 2026-12-08, AS160): a
+    /// file's modification time is the source's, a commit's date the
+    /// datum's own, which a reproducible run prints. (Every leaf's
+    /// time was re-labelled as the source's, so a node grafted out
+    /// of a repository's file lost the commit's date under
+    /// `--reproducible`.)
     fn graft_fill(&self, outer_leaf: NodeId, inner_path: String) -> quarb::Provenance {
-        let mut fill = self.outer.provenance(outer_leaf).as_source_rung();
+        let mut fill = self.outer.provenance(outer_leaf);
         fill.path = Some(inner_path);
+        // (the leaf is the root of its document, and no node inside
+        // the document is)
+        fill.document = false;
         fill
+    }
+
+    /// A grafted node's entries over the layer's fill. A document
+    /// that records nothing of the node leaves the fill as its one
+    /// entry, whatever the fill holds: the path through the leaf is
+    /// the layer's to say, and a list drops an entry that is a path
+    /// and nothing else ([`quarb::ProvenanceList::single`]), so that
+    /// a layer above made the path anew from the names, with no `!`
+    /// where it enters the document.
+    fn layered(list: quarb::ProvenanceList, fill: quarb::Provenance) -> quarb::ProvenanceList {
+        if list.entries.is_empty() {
+            return quarb::ProvenanceList {
+                entries: vec![fill],
+                elided: list.elided,
+            };
+        }
+        list.or(fill)
+    }
+
+    /// A node of the outer arbor by its locator path, the file among
+    /// its steps (`/epic/iliad.txt`).
+    fn outer_path(&self, node: NodeId) -> String {
+        quarb::locator_path_held(&self.outer, node, &self.outer_ordinals)
+    }
+
+    /// A node of graft `g` by its path inside the grafted document:
+    /// what that document's own layer says (a graft inside the graft
+    /// marks its own crossing), else its locator path.
+    fn inner_path(&self, g: usize, said: Option<String>, inner: NodeId) -> String {
+        if let Some(path) = said {
+            return path;
+        }
+        let held = self
+            .graft_ordinals
+            .borrow_mut()
+            .entry(g)
+            .or_default()
+            .clone();
+        let grafts = self.grafts.borrow();
+        quarb::locator_path_held(grafts[g].inner.adapter(), inner, &held)
+    }
+
+    /// The path of a node inside a file that was grafted, under the
+    /// outer arbor (the user's ruling of 2026-12-05, D20): the file
+    /// is a part of the path and `!` stands at the graft's boundary,
+    /// `/notes.json!/rooms/1`, as the locator of such a node prints.
+    /// The path was the node's place inside the file alone, with the
+    /// file as the source.
+    fn crossed_path(&self, outer_leaf: NodeId, inner_path: &str) -> String {
+        format!("{}!{inner_path}", self.outer_path(outer_leaf))
     }
 
     /// The fill for a node of a graft made on demand: no outer leaf
@@ -1261,7 +1326,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
             }
             let name = self.outer.name(node)?;
             // An archive leaf: opened by its path where the substrate
-            // has one (a folder's file), else from its bytes where it
+            // has one (a directory's file), else from its bytes where it
             // holds them (a member of an archive: a zip inside a zip).
             // The grafted archive composes in turn, and hands its
             // own members' bytes on, so the nesting has no fixed
@@ -1456,7 +1521,7 @@ impl<A: AstAdapter> ComposeAdapter<A> {
     /// progress tells it with its own): the probe is remembered, so a
     /// file is told of once while the mount's reading stands.
     fn told(&self, node: NodeId, said: &str) {
-        // A file's alone (the ruling was given of a grafted folder's
+        // A file's alone (the ruling was given of a grafted directory's
         // files): a substrate that hands the layer neither paths nor
         // bytes holds no files. A table's cell whose column declares
         // a notation stays a leaf in silence, as it did, and as the
@@ -1837,7 +1902,7 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 // (to leave in 0.77) the names the kinds of the
                 // documents under this root bore: asked of the root
                 // after a run, and answered by any document the run
-                // opened (`lit:DIR`, a folder of editions)
+                // opened (`lit:DIR`, a directory of editions)
                 if key == quarb::adapter::KINDS_RENAMED && node == self.outer.root() {
                     return self.grafts.borrow().iter().find_map(|g| {
                         let a = g.inner.adapter();
@@ -1917,52 +1982,71 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
                 // Clone what we need out of the borrow before calling
                 // into `self.outer` (which may re-enter the graft
                 // tables).
-                let (inner_prov, outer_leaf, inner_path) = {
+                let (mut inner_prov, outer_leaf) = {
                     let grafts = self.grafts.borrow();
                     let a = grafts[g].inner.adapter();
-                    (
-                        a.provenance(inner),
-                        grafts[g].outer,
-                        quarb::name_path(a, inner),
-                    )
+                    (a.provenance(inner), grafts[g].outer)
                 };
+                let inner_path = self.inner_path(g, inner_prov.path.take(), inner);
                 if self.free.borrow().contains(&g) {
                     if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
-                        let mut fill = self.provenance(at).as_source_rung();
+                        let mut fill = self.provenance(at);
                         fill.path = Some(inner_path);
+                        fill.document = false;
                         return inner_prov.or(fill);
                     }
                     return inner_prov.or(Self::free_fill(inner_path));
                 }
-                inner_prov.or(self.graft_fill(outer_leaf, inner_path))
+                let path = self.crossed_path(outer_leaf, &inner_path);
+                inner_prov.or(self.graft_fill(outer_leaf, path))
             }
-            None => self.outer.provenance(node),
+            None => {
+                let mut said = self.outer.provenance(node);
+                if said.path.is_none() {
+                    said.path = Some(self.outer_path(node));
+                }
+                said
+            }
         }
     }
     /// The same layering, entry by entry.
     fn provenance_list(&self, node: NodeId) -> quarb::ProvenanceList {
         match self.split(node) {
             Some((g, inner)) => {
-                let (inner_list, outer_leaf, inner_path) = {
+                let (mut inner_list, outer_leaf) = {
                     let grafts = self.grafts.borrow();
                     let a = grafts[g].inner.adapter();
-                    (
-                        a.provenance_list(inner),
-                        grafts[g].outer,
-                        quarb::name_path(a, inner),
-                    )
+                    (a.provenance_list(inner), grafts[g].outer)
                 };
+                // (every entry of one node stands at one place: the
+                // path the first says, else the node's own)
+                let said = inner_list.entries.first().and_then(|e| e.path.clone());
+                for e in &mut inner_list.entries {
+                    e.path = None;
+                }
+                let inner_path = self.inner_path(g, said, inner);
                 if self.free.borrow().contains(&g) {
                     if let Some((at, _)) = self.property_origin.borrow().get(&g).cloned() {
-                        let mut fill = self.provenance(at).as_source_rung();
+                        let mut fill = self.provenance(at);
                         fill.path = Some(inner_path);
-                        return inner_list.or(fill);
+                        fill.document = false;
+                        return Self::layered(inner_list, fill);
                     }
-                    return inner_list.or(Self::free_fill(inner_path));
+                    return Self::layered(inner_list, Self::free_fill(inner_path));
                 }
-                inner_list.or(self.graft_fill(outer_leaf, inner_path))
+                let path = self.crossed_path(outer_leaf, &inner_path);
+                Self::layered(inner_list, self.graft_fill(outer_leaf, path))
             }
-            None => self.outer.provenance_list(node),
+            None => {
+                let mut said = self.outer.provenance_list(node);
+                if said.entries.iter().any(|e| e.path.is_none()) {
+                    let path = self.outer_path(node);
+                    for e in &mut said.entries {
+                        e.path.get_or_insert_with(|| path.clone());
+                    }
+                }
+                said
+            }
         }
     }
 
@@ -2531,7 +2615,9 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
     /// The outer source looks again; a grafted document was read
     /// off a leaf and stays that leaf's.
     fn refresh(&self) {
-        self.outer.refresh()
+        self.outer.refresh();
+        self.outer_ordinals.clear();
+        self.graft_ordinals.borrow_mut().clear();
     }
 
     fn prefetch_links(&self, nodes: &[NodeId], dir: quarb::LinkDir) {

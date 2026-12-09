@@ -598,6 +598,22 @@ codes! {
     /// a boolean, the spelling of a negation in a group. Quiet for a
     /// null, an integer no node carries and a negative one.
     NOT_AN_ID,
+    /// Warning: a capture, `$1` or a named group read off `%+`, was
+    /// read on threads that hold no match, where it reads null
+    /// (spec: Match Captures; the user's ruling AS146 of 2026-12-07:
+    /// "ok"). It was most likely matched where a match binds
+    /// nothing, the condition of a value's bracket or a field of a
+    /// record. The answer is unchanged. One line for a capture as
+    /// written when the run ends, with the count of those reads.
+    UNBOUND_CAPTURE,
+    /// Warning: an arrow step inside an expression was evaluated
+    /// where the thread stands on no node, where it matches nothing
+    /// (spec: A value where a step is taken; the user's ruling AS149
+    /// of 2026-12-07: "ok"). The answer is unchanged. One line for a
+    /// step when the run ends, with the count; for the incoming
+    /// arrow written by its alias, `-:name`, the spelling of the
+    /// negation the glued minus most likely meant.
+    NOT_A_NODE,
     /// Warning: a budget met no edge that carries a weight of its
     /// dimension, so its walk crossed none (spec: the budget
     /// quantifier; the user's ruling of 2026-11-28: "Agreed, warning,
@@ -653,7 +669,7 @@ codes! {
     LENIENT_TRANSLATION,
     /// Info: an external reference the run left unresolved (qua).
     UNRESOLVED,
-    /// Info: a file under a folder or an archive that a reading
+    /// Info: a file under a directory or an archive that a reading
     /// could not read; its fields answer null (qua).
     READING,
     /// Info or warning: what `--copy` put on the clipboard (qua).
@@ -864,6 +880,11 @@ codes! {
     /// Warning: a path's first step names no mounted source, under
     /// named mounts.
     UNKNOWN_SOURCE,
+    /// Info: a provenance layer was written to a descriptor and no
+    /// file was named for its table of mounts, which was not written
+    /// (`--prov-fd=N` without `--prov-meta=FILE`; the user's rulings
+    /// of 2026-12-07, AS130 and AS131).
+    MOUNTS_NOT_WRITTEN,
 }
 
 /// The one wording of [`OMITTED`], error and warning, naming no

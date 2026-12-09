@@ -437,7 +437,7 @@ impl CwlAdapter {
             match &n.kind {
                 Kind::Root => {}
                 Kind::Event { idx, .. } => parts.push(format!("entry[{}]", idx + 1)),
-                _ => parts.push(n.name.clone().unwrap_or_default()),
+                _ => parts.push(quarb::step_name(n.name.as_deref().unwrap_or_default())),
             }
             cur = n.parent;
         }
@@ -619,6 +619,21 @@ impl AstAdapter for CwlAdapter {
                 .collect(),
             applied: Vec::new(),
         })
+    }
+
+    /// An entry's path has the ordinal its print has (spec: Provenance
+    /// of a Value, the path "with its ordinal among the siblings of
+    /// that name wherever the name repeats"). Every entry is named
+    /// `entry`, and the engine lists a node's siblings for a walked
+    /// document only: until 0.78 the provenance line and a reference
+    /// of the third entry said `/entry`, where it prints `/entry[3]`.
+    /// The place is the entry's among those this reading fetched,
+    /// which another reading may give to another entry.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        quarb::Provenance {
+            path: Some(self.locator(node)),
+            ..Default::default()
+        }
     }
 
     fn name(&self, node: NodeId) -> Option<String> {

@@ -147,22 +147,24 @@ fn mount_forwards_link_property() {
     );
 }
 
-/// The mount layer fills a missing `:source` — target where one
-/// was recorded, mount name otherwise — and an inner adapter's own
-/// components always win.
+/// The mount answers `:source` for every node beneath it: its NAME,
+/// whatever its target (the user's ruling of 2026-12-05, D19; until
+/// 0.78 the target where one was recorded). An inner adapter's own
+/// instant and identifier win, and its path is filled here.
 #[test]
 fn mount_fills_provenance_source() {
-    // Target recorded → the real-world address, not the alias.
-    assert_eq!(values("/people/row[1]:source"), vec!["data/people.csv"]);
-    // No target → the mount name stands in.
+    // The name, with a target recorded and with none.
+    assert_eq!(values("/people/row[1]:source"), vec!["people"]);
     assert_eq!(values("/cities:source"), vec!["cities"]);
-    // No inner instant/dpid to inherit, so the composite is source-only.
-    assert_eq!(
-        values("/people/row[1]:provenance"),
-        vec!["?data/people.csv"]
-    );
+    // The path is the node's under the mount, with the ordinal where
+    // a name repeats, and the line is the locator: the two together.
+    assert_eq!(values("/people/row[1]:path"), vec!["/row[1]"]);
+    assert_eq!(values("/people/row[1]:provenance"), vec!["?/people/row[1]"]);
+    assert_eq!(values("/cities:provenance"), vec!["?/cities"]);
 
-    // Inner wins: an adapter that answers its own source keeps it.
+    // The mount's name stands whatever source an adapter names: the
+    // source has one meaning, and what an adapter says is the data's
+    // own claim.
     struct Sourced;
     impl AstAdapter for Sourced {
         fn root(&self) -> NodeId {
@@ -193,13 +195,71 @@ fn mount_fills_provenance_source() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
         _ => panic!("expected values"),
     };
-    assert_eq!(got, vec!["sensor://23"]);
-    // The mount root itself has no inner source — the target fills.
+    assert_eq!(got, vec!["s"]);
+    let claim = match quarb::run("/s/leaf:claim", &adapter).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        _ => panic!("expected values"),
+    };
+    assert_eq!(claim, vec!["sensor://23"]);
+    // The mount's root answers the name as well.
     let got = match quarb::run("/s:source", &adapter).unwrap() {
         quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
         _ => panic!("expected values"),
     };
-    assert_eq!(got, vec!["bundle.tar"]);
+    assert_eq!(got, vec!["s"]);
+}
+
+/// A path the adapter says of a node is the node's path under the
+/// mount, where the adapter records nothing else of it: a log's
+/// entries are all named `entry`, and the adapter knows the place of
+/// each among those it fetched. Until 0.78 the list form made the
+/// path of the names, and the third entry's line said `/s/entry`.
+#[test]
+fn a_path_the_adapter_says_is_kept_under_the_mount() {
+    struct Placed;
+    impl AstAdapter for Placed {
+        fn root(&self) -> NodeId {
+            NodeId(0)
+        }
+        fn children(&self, node: NodeId) -> Vec<NodeId> {
+            if node.0 == 0 {
+                vec![NodeId(1), NodeId(2), NodeId(3)]
+            } else {
+                vec![]
+            }
+        }
+        fn name(&self, node: NodeId) -> Option<String> {
+            (node.0 != 0).then(|| "entry".to_string())
+        }
+        fn parent(&self, node: NodeId) -> Option<NodeId> {
+            (node.0 != 0).then_some(NodeId(0))
+        }
+        fn provenance(&self, node: NodeId) -> quarb::Provenance {
+            quarb::Provenance {
+                path: (node.0 != 0).then(|| format!("/entry[{}]", node.0)),
+                ..Default::default()
+            }
+        }
+    }
+    let adapter = MountAdapter::new(vec![Mount {
+        name: "s".into(),
+        target: None,
+        adapter: Box::new(Placed),
+    }]);
+    let values = |q: &str| match quarb::run(q, &adapter).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        _ => panic!("expected values"),
+    };
+    assert_eq!(
+        values("/s/entry:path"),
+        vec!["/entry[1]", "/entry[2]", "/entry[3]"]
+    );
+    assert_eq!(
+        values("/s/entry:provenance"),
+        vec!["?/s/entry[1]", "?/s/entry[2]", "?/s/entry[3]"]
+    );
+    // the source is the mount's all the same
+    assert_eq!(values("/s/entry[3]:source"), vec!["s"]);
 }
 
 /// Finding 19: the mount index rides the id's high byte, so more

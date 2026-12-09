@@ -117,13 +117,13 @@ fn what_the_head_keeps_and_what_reads_after_it() {
     }
     // a path as an operand is a subquery from the root
     assert_eq!(ok(&d, &["= sum(/books/*::stock)", "books.json"]), "6");
-    // the root's own property is read from the root, and the printed
-    // form of that query is read back as it was: the refusal is a
-    // run's judgment of what was written, not of what is printed
+    // the root's own property is read from the root, and that query
+    // prints as it was written (the tree tells a head from the root
+    // since 0.78: it printed `= ::store`, a text the parser refuses)
     assert_eq!(ok(&d, &["^ | ::store", "books.json"]), "Corner");
     assert_eq!(
         ok(&d, &["--expand", "^ | ::store", "books.json"]),
-        "= ::store"
+        "^ | ::store"
     );
 }
 

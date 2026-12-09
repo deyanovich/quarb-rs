@@ -730,6 +730,22 @@ pub const SPECS: &[FnSpec] = &[
     // refused in its own arm.)
     with_check(with_null(scalar("shift"), OnNull::Keep), Check::Command),
     with_check(context("zscore"), Check::Command),
+    // `rank` is row-aligned after `@|` and a command of one value on
+    // the plain pipe: a list's ranks, or the topic's rank in the
+    // list its operand names. Null answers null in its own arm.
+    with_check(
+        kind(
+            with_null(
+                FnSpec {
+                    scalar: true,
+                    ..context("rank")
+                },
+                OnNull::Null,
+            ),
+            Kind::Both,
+        ),
+        Check::Command,
+    ),
     with_check(context("outline"), Check::Command),
     with_check(context("timeline"), Check::Command),
     with_check(on_node(context("edges")), Check::Command),

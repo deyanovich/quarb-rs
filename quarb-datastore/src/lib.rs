@@ -105,6 +105,23 @@ fn decode_key(k: &Json) -> Option<(String, String)> {
     Some((kind, key))
 }
 
+/// A timestamp of the store, RFC 3339, as an instant (the user's
+/// ruling of 2026-12-05, AS101: as MongoDB's dates and the log
+/// adapters' timestamps are; the cell was the text of it, so it
+/// compared as a text and no date arithmetic read it). A text that
+/// does not read as one stays a text.
+fn timestamp(s: &str) -> Value {
+    match quarb::temporal::parse_iso(s) {
+        Some((secs, nanos, offset_min)) => Value::Instant {
+            secs,
+            nanos,
+            offset_min,
+            calendar: Default::default(),
+        },
+        None => Value::Str(s.to_string()),
+    }
+}
+
 fn decode(v: &Json) -> Prop {
     let get = |k: &str| v.pointer(&format!("/{k}"));
     if let Some(s) = get("stringValue").and_then(|v| v.as_str()) {
@@ -120,7 +137,7 @@ fn decode(v: &Json) -> Prop {
         return Prop::Scalar(Value::Bool(b));
     }
     if let Some(s) = get("timestampValue").and_then(|v| v.as_str()) {
-        return Prop::Scalar(Value::Str(s.to_string()));
+        return Prop::Scalar(timestamp(s));
     }
     if let Some(k) = get("keyValue")
         && let Some((kind, name)) = decode_key(k)
@@ -220,6 +237,18 @@ impl DatastoreAdapter {
 
     /// A human-readable locator: `/kind/key`.
     pub fn locator(&self, node: NodeId) -> String {
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
+    }
+
+    /// The names from the root down as the source writes them,
+    /// with no quotes: what `:::path` answers.
+    fn name_path(&self, node: NodeId) -> String {
         let nodes = self.nodes.borrow();
         let mut parts = Vec::new();
         let mut cur = Some(node);
@@ -474,6 +503,7 @@ impl AstAdapter for DatastoreAdapter {
                 Prop::Scalar(Value::Str(_)) => "string",
                 Prop::Scalar(Value::Int(_) | Value::Float(_)) => "number",
                 Prop::Scalar(Value::Bool(_)) => "boolean",
+                Prop::Scalar(Value::Instant { .. }) => "instant",
                 Prop::Scalar(_) => "null",
             },
         };
@@ -516,7 +546,7 @@ impl AstAdapter for DatastoreAdapter {
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         match key {
-            "path" => Some(Value::Str(self.locator(node))),
+            "path" => Some(Value::Str(self.name_path(node))),
             "n-entities" => match &self.nodes.borrow()[node.0 as usize].kind {
                 Kind::KindDir { .. } => Some(Value::Int(self.children(node).len() as i64)),
                 _ => None,
@@ -569,6 +599,33 @@ impl AstAdapter for DatastoreAdapter {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A timestamp is an instant (ruling 2026-12-05, AS101), and a
+    /// text that reads as no timestamp stays a text.
+    #[test]
+    fn a_timestamp_is_an_instant() {
+        let at = |v: Json| match decode(&v) {
+            Prop::Scalar(value) => value.to_string(),
+            _ => panic!("no scalar"),
+        };
+        assert_eq!(
+            at(json!({"timestampValue": "2026-01-05T09:00:00.250Z"})),
+            "2026-01-05T09:00:00.25Z"
+        );
+        assert_eq!(at(json!({"timestampValue": "soon"})), "soon");
+        assert_eq!(
+            at(json!({"stringValue": "2026-01-05T09:00:00Z"})),
+            "2026-01-05T09:00:00Z"
+        );
+        assert!(matches!(
+            decode(&json!({"timestampValue": "2026-01-05T09:00:00Z"})),
+            Prop::Scalar(Value::Instant { .. })
+        ));
+        assert!(matches!(
+            decode(&json!({"stringValue": "2026-01-05T09:00:00Z"})),
+            Prop::Scalar(Value::Str(_))
+        ));
+    }
 
     #[test]
     fn decode_key_root_entity_is_bare_name() {

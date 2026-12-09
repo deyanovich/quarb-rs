@@ -146,8 +146,25 @@ fn cell(row: &duckdb::Row<'_>, i: usize) -> Value {
                 total.rem_euclid(1_000_000_000) as u32,
             )
         }
-        // BLOB (and UUID, handed over as its 16 bytes) as lowercase hex.
-        Ok(ValueRef::Blob(b)) => Value::Str(b.iter().map(|byte| format!("{byte:02x}")).collect()),
+        // A blob holds bytes (spec: Bytes; the user's ruling of
+        // 2026-12-05, AS102: bytes on every driver, where this one
+        // answered their hex digits as a text). A binary of a fixed
+        // size is no blob (the driver has handed a UUID over so,
+        // where the one locked here hands its text): it keeps the
+        // hex text it had. The result's own column type says which,
+        // so a row read by the scan and one a pushed statement
+        // answers read alike.
+        Ok(ValueRef::Blob(b)) => {
+            let fixed = matches!(
+                row.as_ref().column_type(i),
+                duckdb::arrow::datatypes::DataType::FixedSizeBinary(_)
+            );
+            if fixed {
+                Value::Str(b.iter().map(|byte| format!("{byte:02x}")).collect())
+            } else {
+                Value::bin(b.to_vec())
+            }
+        }
         // Nested / enum types have no scalar shape here.
         Ok(_) => Value::Null,
         Err(_) => Value::Null,
@@ -186,6 +203,12 @@ impl DuckdbAdapter {
     /// falls back to the scan instead of answering empty.
     pub fn prefetch(&self, table: &str) -> Result<(), String> {
         self.model.prefetch(table)
+    }
+
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
     }
 
     fn open_impl(
@@ -302,6 +325,8 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
             }
         };
         let mut pk = None;
+        // (the declared primary key's columns, in the key's order)
+        let mut key: Vec<usize> = Vec::new();
         let mut fks = Vec::new();
         {
             let mut stmt = conn.prepare(
@@ -319,6 +344,17 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
                     if let Some(c) = one_name(&cols) {
                         pk = columns.iter().position(|x| *x == c);
                     }
+                    if let duckdb::types::Value::List(names) = &cols {
+                        key = names
+                            .iter()
+                            .filter_map(|n| match n {
+                                duckdb::types::Value::Text(s) => {
+                                    columns.iter().position(|x| x == s)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                    }
                 } else {
                     let target: String = r.get(2)?;
                     let rcols: duckdb::types::Value = r.get(3)?;
@@ -334,6 +370,7 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
             name,
             columns,
             pk,
+            key,
             fks,
             json_columns,
             column_types,
@@ -440,8 +477,11 @@ fn column_catalog_on(
                     | "DECIMAL"
             );
             // text compares by bytes (a column declared under a
-            // collation is not looked for)
-            catalog.push((name, numeric, d == "JSON", true));
+            // collation is not looked for). A blob holds bytes, which
+            // to the engine have no text (spec: Bytes), so no text
+            // comparison of such a column is the scan's and none is
+            // taken to compare exactly, as on SQLite.
+            catalog.push((name, numeric, d == "JSON", d != "BLOB"));
         }
     }
     Ok(catalog)

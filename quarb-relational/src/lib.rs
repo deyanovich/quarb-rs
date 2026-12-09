@@ -106,6 +106,16 @@ pub struct TableSpec {
     /// The single-column primary key's index, if any — it names the
     /// rows. `None` (absent or composite) falls back to the row id.
     pub pk: Option<usize>,
+    /// The columns of the primary key the table DECLARES, in the
+    /// key's order: one for a key of one column, several for a key
+    /// of several, none where the table declares no primary key (a
+    /// view, a table without one). A row's data-point identifier is
+    /// made of them (spec: Data Provenance: "the key with the
+    /// table's name, the parts of a key of several columns in the
+    /// key's order"; the user's ruling of 2026-12-05, D22). `pk` is
+    /// the column that NAMES the rows: this key where it is one
+    /// column, and a view's one column where nothing is declared.
+    pub key: Vec<usize>,
     /// Declared foreign keys of one column: (column index, target
     /// table, target column; an empty target column means the
     /// target's key). A key of several columns is not among them
@@ -656,6 +666,7 @@ impl RelationalModel {
                         name: spec.name.clone(),
                         columns: spec.columns.clone(),
                         pk: spec.pk,
+                        key: spec.key.clone(),
                         fks: spec.fks.clone(),
                         // the columns the schema types json keep
                         // their declaration: an eager load (a
@@ -999,6 +1010,21 @@ impl RelationalModel {
         let rows = (self.fetcher)(t, &self.tables[t].spec)?;
         self.absorb_whole(t, rows);
         Ok(())
+    }
+
+    /// Whether the filter set for `table`'s listing is declined, and
+    /// where it is, the number of columns of the key the table
+    /// declares (none, or several). Such a table's rows are named by
+    /// their place in the whole table, which a filtered listing does
+    /// not give, so the table is read whole ([`Self::prefetch`], the
+    /// listing itself). The tool asks before its account says a
+    /// filter was sent ahead: until 0.78 it said "partial pushdown:
+    /// WHERE …; the rest scans the filtered set" of a table that was
+    /// read whole.
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        let t = self.table_index(table)?;
+        let set = self.listing.as_ref().is_some_and(|(lt, _)| *lt == t);
+        (set && self.tables[t].spec.pk.is_none()).then(|| self.tables[t].spec.key.len())
     }
 
     /// The table's rows in its own order, reading it whole on first
@@ -1350,24 +1376,32 @@ impl RelationalModel {
         Some(row.values[i].clone())
     }
 
-    /// A human-readable locator: `/table/key` for rows.
+    /// A human-readable locator: `/table/key` for rows, each name
+    /// as a path step writes it (a key with a space or a slash in
+    /// quotes), so the locator reads as a query.
     pub fn locator(&self, node: NodeId) -> String {
+        let step = |name: &str| quarb::step_name(name);
         if let Some((t, r, c)) = self.cell(node) {
             let table = &self.tables[t];
             let col = table.spec.columns.get(c).cloned().unwrap_or_default();
             return match self.row_at(t, r) {
-                Some(row) => format!("/{}/{}/{}", table.spec.name, row.key, col),
-                None => format!("/{}/{}", table.spec.name, col),
+                Some(row) => format!(
+                    "/{}/{}/{}",
+                    step(&table.spec.name),
+                    step(&row.key),
+                    step(&col)
+                ),
+                None => format!("/{}/{}", step(&table.spec.name), step(&col)),
             };
         }
         match self.entry(node) {
             None => "/".to_string(),
-            Some((t, None)) => format!("/{}", self.tables[t].spec.name),
+            Some((t, None)) => format!("/{}", step(&self.tables[t].spec.name)),
             Some((t, Some(r))) => {
                 let table = &self.tables[t];
                 match self.row_at(t, r) {
-                    Some(row) => format!("/{}/{}", table.spec.name, row.key),
-                    None => format!("/{}", table.spec.name),
+                    Some(row) => format!("/{}/{}", step(&table.spec.name), step(&row.key)),
+                    None => format!("/{}", step(&table.spec.name)),
                 }
             }
         }
@@ -1377,6 +1411,38 @@ impl RelationalModel {
 impl AstAdapter for RelationalModel {
     fn whole_listings(&self) {
         self.listing_off.set(true);
+    }
+    /// A row's data-point identifier, and its cells': the identifier
+    /// the source itself gives the datum, which for a row of a table
+    /// that declares a primary key is the key with the table's name,
+    /// written as steps: `books/2`, and `seats/A/2` for a key of two
+    /// columns, in the key's order (spec: Data Provenance; the
+    /// user's rulings of 2026-12-05, D22 and AS109). A row of a
+    /// table that declares no key has none: its place in the path is
+    /// an ordinal, which another reading may give to another row.
+    /// The source and the path are the mount's to answer.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let at = match (self.cell(node), self.entry(node)) {
+            (Some((t, r, _)), _) => Some((t, r)),
+            (None, Some((t, Some(r)))) => Some((t, r)),
+            _ => None,
+        };
+        let dpid = at.and_then(|(t, r)| {
+            let spec = &self.tables[t].spec;
+            if spec.key.is_empty() {
+                return None;
+            }
+            let row = self.row_at(t, r)?;
+            let mut steps = vec![quarb::step_name(&spec.name)];
+            for &column in &spec.key {
+                steps.push(quarb::step_name(&row.values.get(column)?.to_string()));
+            }
+            Some(steps.join("/"))
+        });
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
     /// The kind first (spec: Traits): `database`, `table`, `row`,
     /// `cell`; a cell then carries its column's declared type and
@@ -2360,6 +2426,7 @@ mod tests {
             name: "orders".into(),
             columns: vec!["id".into(), "data".into()],
             pk: Some(0),
+            key: vec![0],
             fks: vec![],
             json_columns: Vec::new(),
             column_types: Vec::new(),

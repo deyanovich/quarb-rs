@@ -1,6 +1,6 @@
-//! `text:DIR` over a folder of documents (lang/TODO.md): the folder
+//! `text:DIR` over a directory of documents (lang/TODO.md): the directory
 //! tree, each document leaf read at the text level — sections and
-//! paragraphs under every file, subfolders walked. A folder that
+//! paragraphs under every file, subdirectories walked. A directory that
 //! holds a treebank still reads as the treebank
 //! (corpus_conllu.rs covers that).
 
@@ -20,7 +20,7 @@ fn qua(args: &[&str]) -> String {
 }
 
 #[test]
-fn a_folder_of_documents_reads_at_the_text_level() {
+fn a_directory_of_documents_reads_at_the_text_level() {
     let dir = std::env::temp_dir().join(format!("quarb-manuscript-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("part2")).unwrap();
@@ -41,9 +41,9 @@ fn a_folder_of_documents_reads_at_the_text_level() {
     .unwrap();
     let text = format!("text:{}", dir.display());
 
-    // the files and the subfolder, by name
+    // the files and the subdirectory, by name
     assert_eq!(qua(&["/* | :name", &text]), "01-one.md\n02-two.md\npart2\n");
-    // sections across the whole folder, the subfolder included
+    // sections across the whole directory, the subdirectory included
     assert_eq!(
         qua(&["//section::lemma", &text]),
         "One\nAside\nTwo\nThree\n"
@@ -56,7 +56,7 @@ fn a_folder_of_documents_reads_at_the_text_level() {
         ]),
         "01-one.md 6\n02-two.md 8\n03-three.md 3\n"
     );
-    // the same folder as a named mount beside another
+    // the same directory as a named mount beside another
     assert_eq!(
         qua(&[
             "/ms//section @| count",
@@ -65,7 +65,7 @@ fn a_folder_of_documents_reads_at_the_text_level() {
         ]),
         "4\n"
     );
-    // the corpus reading over the same folder: tokens and sentences
+    // the corpus reading over the same directory: tokens and sentences
     // under every chapter, counted across the whole manuscript
     let corpus = format!("corpus:{}", dir.display());
     // five of prose, four headings: headings are sentences
@@ -86,7 +86,7 @@ fn a_folder_of_documents_reads_at_the_text_level() {
 }
 
 #[test]
-fn a_folder_of_editions_reads_at_the_literary_level() {
+fn a_directory_of_editions_reads_at_the_literary_level() {
     let dir = std::env::temp_dir().join(format!("quarb-editions-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -136,7 +136,7 @@ fn a_step_that_asks_for_dialogue_is_told_the_speech() {
         assert!(ok, "{query} {sources:?}: {err}");
         (out.trim().to_string(), err.trim().to_string())
     };
-    // every text reading of the edition, and a folder of editions,
+    // every text reading of the edition, and a directory of editions,
     // whose root is none of them: the answer as it is, and the note
     for source in [
         format!("lit:{}", file.display()),
@@ -305,7 +305,7 @@ fn a_step_that_asks_for_verse_strophe_or_stichos_is_told_the_names_they_bear() {
         assert_eq!(told, [LINE, STANZA], "{source}");
     }
     // a step named `verse` that REACHES a node is told nothing: a
-    // folder of that name under a text reading, a key of that name in
+    // directory of that name under a text reading, a key of that name in
     // a file mounted beside one (the note was told on both, and
     // `--fail-on-warning` failed a query that was right)
     std::fs::create_dir_all(dir.join("shelf/verse")).unwrap();
@@ -611,7 +611,7 @@ fn notes_mount_in_the_tree_by_the_option() {
 /// tools"). The reader's place is the file's where the file is UTF-8
 /// as read; past a byte-order mark it counts the mark; where the file
 /// was decoded from another encoding it answers null, as it does
-/// where the reader knows no place (HTML, plain text). A folder's
+/// where the reader knows no place (HTML, plain text). A directory's
 /// leaf answers as the file alone does.
 #[test]
 fn an_offset_counts_the_bytes_of_the_file() {
@@ -710,7 +710,7 @@ fn an_offset_counts_the_bytes_of_the_file() {
         said_of(PLACES, "text", "gnev-1251.md?encoding=windows-1251"),
         r#"%(name = "section"; o = null) %(name = "paragraph"; o = null)"#
     );
-    // a folder's leaves, each as its file alone
+    // a directory's leaves, each as its file alone
     assert_eq!(
         said_of(
             "/* | %(:name; o = (//paragraph[1]:::offset))",
@@ -722,8 +722,8 @@ fn an_offset_counts_the_bytes_of_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A folder's leaves and an office file take the mount's options, as
-/// a file read alone does ("every document of a folder mount alike").
+/// A directory's leaves and an office file take the mount's options, as
+/// a file read alone does ("every document of a directory mount alike").
 /// Under `text:DIR` the Markdown, HTML and plain leaves were read by
 /// the composing layer itself and took none: `?notes=mounted` and
 /// `?references=` passed them by. An office file is read from its
@@ -731,7 +731,7 @@ fn an_offset_counts_the_bytes_of_the_file() {
 /// ?references=...`, the Readings' own example of the option with a
 /// .docx, lowered no reference. Both on 0.74.0 too.
 #[test]
-fn a_folders_leaves_and_an_office_file_take_the_mounts_options() {
+fn a_directorys_leaves_and_an_office_file_take_the_mounts_options() {
     let dir = std::env::temp_dir().join(format!("quarb-leaves-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("shelf")).unwrap();
@@ -769,7 +769,7 @@ fn a_folders_leaves_and_an_office_file_take_the_mounts_options() {
         r#"%(name = "refs.md"; notes = 0) %(name = "wrath.html"; notes = 0) %(name = "wrath.md"; notes = 0) %(name = "wrath.tex"; notes = 0)"#
     );
     // mounted: each document that has notes carries its own
-    // `footnotes`, the folder none
+    // `footnotes`, the directory none
     assert_eq!(
         said(
             "/* | %(:name; notes = (/footnotes/footnote @| count))",
@@ -903,9 +903,9 @@ fn an_unreadable_leaf_answers_null_with_the_reason_in_explain() {
 }
 
 #[test]
-fn the_plan_prices_the_files_the_folder_exposes() {
+fn the_plan_prices_the_files_the_directory_exposes() {
     // The reader honours an ignore file and skips hidden entries;
-    // the plan and the budget count the same files, so a folder's
+    // the plan and the budget count the same files, so a directory's
     // bound does not depend on what its ignored caches hold.
     let dir = std::env::temp_dir().join(format!("quarb-planned-shelf-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

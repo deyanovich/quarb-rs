@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crate::graph::adapter::{AstAdapter, Provenance, ProvenanceList, Selection, StepPlan};
+use crate::graph::identity::locator_path;
 use crate::{NodeId, Value};
 
 /// The adapter `inner` re-rooted at one of its nodes. Node ids are
@@ -61,7 +62,8 @@ impl<A: AstAdapter> Rooted<A> {
             .provenance(cur)
             .path
             .filter(|p| p != "/")
-            .or_else(|| (cur != inner.root()).then(|| name_path(&inner, cur)));
+            // (as an entry's path is written: the locator path)
+            .or_else(|| (cur != inner.root()).then(|| locator_path(&inner, cur)));
         Ok(Rooted {
             inner,
             root: cur,

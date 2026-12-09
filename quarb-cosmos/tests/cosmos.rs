@@ -59,7 +59,8 @@ fn serve(listener: TcpListener) {
         } else if first.starts_with("GET /dbs/shop/colls/customers/docs") {
             r#"{"Documents":[
                 {"id":"ada","name":"Ada","tier":"gold","_rid":"r1","_ts":1753380000},
-                {"id":"bo","name":"Bo","tier":"basic","_rid":"r2","_ts":1753380001}]}"#
+                {"id":"bo","name":"Bo","tier":"basic","home town":"Kotor",
+                 "_rid":"r2","_ts":1753380001}]}"#
                 .to_string()
         } else if first.starts_with("GET /dbs/shop/colls/orders/docs") && !continued {
             extra_header = "x-ms-continuation: page-2\r\n".to_string();
@@ -131,6 +132,25 @@ fn bottled_cosmos() {
         ["gold"]
     );
     assert_eq!(values(&a, "/orders/o-1::customer_id-->::name"), ["Ada"]);
+    // A node prints as its path: a name that a bare step does not
+    // spell stands in quotes, and typed again the print finds the
+    // node (spec: Provenance of a Value). Until 0.78 the print was
+    // made of the raw names, `/customers/bo/home town`, which reads
+    // as no query and is not what the node's `:path` says.
+    let printed = values(&a, "/customers/bo/*");
+    assert_eq!(
+        printed.last().map(String::as_str),
+        Some(r#"/customers/bo/"home town""#),
+        "{printed:?}"
+    );
+    assert_eq!(
+        values(&a, r#"/customers/bo/"home town""#),
+        [r#"/customers/bo/"home town""#]
+    );
+    assert_eq!(
+        values(&a, r#"/customers/bo/"home town":path"#),
+        [r#"/customers/bo/"home town""#]
+    );
     drop(a);
     drop(handle);
 }

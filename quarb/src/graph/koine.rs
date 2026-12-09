@@ -157,7 +157,24 @@ const MAX_DEPTH: usize = 128;
 /// blank-line-separated paragraphs for Markdown, escaped `<p>`
 /// lines for HTML.
 pub fn render_values(values: &[Value], kind: Render) -> String {
-    let lines: Vec<String> = values.iter().map(|v| v.to_string()).collect();
+    // A table value is drawn as a table of a document is, by the
+    // same writer (the user's ruling of 2026-12-08, AS168): the pipe
+    // table under Markdown, the `<table>` under HTML, so that the
+    // Markdown reading reads back the table `| markdown` wrote. It
+    // was written in its Quarb form, as a record and a list of
+    // records still are.
+    let lines: Vec<String> = values
+        .iter()
+        .map(|v| match (v, kind) {
+            (Value::Table(t), Render::Markdown) => {
+                pipe_table(&value_grid(t), &|_, _, c| escape_markdown(c, false))
+            }
+            (Value::Table(t), Render::Html) => {
+                html_table(&value_grid(t), None, &|_, _, c| escape_html(c))
+            }
+            _ => v.to_string(),
+        })
+        .collect();
     let mut out = match kind {
         Render::Plain | Render::Conllu => lines.join("\n"),
         Render::Markdown => lines.join("\n\n"),
@@ -169,9 +186,13 @@ pub fn render_values(values: &[Value], kind: Render) -> String {
                 format!("@@@!litogramma\n\n{body}")
             }
         }
-        Render::Html => lines
+        Render::Html => values
             .iter()
-            .map(|l| format!("<p>{}</p>", escape_html(l)))
+            .zip(&lines)
+            .map(|(v, l)| match v {
+                Value::Table(_) => l.clone(),
+                _ => format!("<p>{}</p>", escape_html(l)),
+            })
             .collect::<Vec<_>>()
             .join("\n"),
     };
@@ -247,7 +268,7 @@ fn int_meta(a: &dyn AstAdapter, node: NodeId, key: &str) -> Option<i64> {
 fn prose(a: &dyn AstAdapter, node: NodeId) -> String {
     match a.default_value(node) {
         Some(Value::Str(s)) => s,
-        // bytes are no prose: an image of a folder writes nothing
+        // bytes are no prose: an image of a directory writes nothing
         Some(Value::Bytes(_)) => String::new(),
         Some(v) => v.to_string(),
         None => String::new(),
@@ -294,11 +315,23 @@ fn own_text(a: &dyn AstAdapter, node: NodeId) -> String {
     s.trim_end().to_string()
 }
 
-/// A lowered table as its writer needs it: the header, where the
-/// table has one, and the rows, every cell the text as written.
+/// A table as its writer needs it: the header, where the table has
+/// one, and the rows, every cell the text as written; and for a
+/// table of a document the node each cell is, where it is one, from
+/// which the writer reads the cell's links and its code. A table
+/// value has no nodes.
 struct Grid {
     header: Option<Vec<String>>,
     rows: Vec<Vec<String>>,
+    nodes: Vec<Vec<Option<NodeId>>>,
+}
+
+/// Where a cell stands in its table, for the function that writes
+/// it: a body row by its number from zero, or the header row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GridRow {
+    Header,
+    Body(usize),
 }
 
 impl Grid {
@@ -310,6 +343,100 @@ impl Grid {
             .max()
             .unwrap_or(0)
     }
+}
+
+/// A table value as its writer needs it (spec: The node
+/// serializers; the user's ruling of 2026-12-08, AS168): the header
+/// where the table has one, the index column first as a column like
+/// the others, and each cell as `csv` writes it before any quoting,
+/// a null an empty cell.
+fn value_grid(t: &crate::Table) -> Grid {
+    Grid {
+        nodes: Vec::new(),
+        header: t.header.clone(),
+        rows: t
+            .rows()
+            .map(|r| {
+                r.iter()
+                    .map(|v| match v {
+                        Value::Null => String::new(),
+                        Value::Str(s) => s,
+                        other => other.display_form(),
+                    })
+                    .collect()
+            })
+            .collect(),
+    }
+}
+
+/// A table as Markdown's pipe table: the header row, the delimiter
+/// row and a row per row, a `|` of a cell written `\|`. A table
+/// without headers gets an empty header row, which a pipe table
+/// cannot do without; a table without rows is the header and the
+/// delimiter row. No alignment is written. `cell` writes one cell's
+/// text in the markup, its place and its text in hand: the plain
+/// escape for a table value, the prose writer for a document's
+/// cell, with its links and its code.
+fn pipe_table(grid: &Grid, cell: &dyn Fn(GridRow, usize, &str) -> String) -> String {
+    let width = grid.width();
+    let line = |row: GridRow, cells: &[String]| -> String {
+        let mut texts = cells.to_vec();
+        texts.resize(width, String::new());
+        let cells: Vec<String> = texts
+            .iter()
+            .enumerate()
+            .map(|(j, c)| cell(row, j, c).replace('|', "\\|"))
+            .collect();
+        format!("| {} |", cells.join(" | "))
+    };
+    let mut lines = vec![
+        line(GridRow::Header, grid.header.as_deref().unwrap_or(&[])),
+        format!("|{}", "---|".repeat(width)),
+    ];
+    lines.extend(
+        grid.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| line(GridRow::Body(i), r)),
+    );
+    lines.join("\n")
+}
+
+/// A table as HTML: `<table>` with its `<caption>` where it has one,
+/// a `<thead>` where there are headers, and the rows in `<tbody>`,
+/// which is empty for a table without rows. `cell` writes one
+/// cell's text, as for [`pipe_table`].
+fn html_table(
+    grid: &Grid,
+    caption: Option<&str>,
+    cell: &dyn Fn(GridRow, usize, &str) -> String,
+) -> String {
+    let width = grid.width();
+    let tr = |row: GridRow, cells: &[String], tag: &str| -> String {
+        let mut texts = cells.to_vec();
+        texts.resize(width, String::new());
+        let cells: String = texts
+            .iter()
+            .enumerate()
+            .map(|(j, c)| format!("<{tag}>{}</{tag}>", cell(row, j, c)))
+            .collect();
+        format!("<tr>{cells}</tr>\n")
+    };
+    let mut out = String::from("<table>\n");
+    if let Some(c) = caption {
+        out.push_str(&format!("<caption>{}</caption>\n", escape_html(c)));
+    }
+    if let Some(header) = &grid.header {
+        out.push_str("<thead>\n");
+        out.push_str(&tr(GridRow::Header, header, "th"));
+        out.push_str("</thead>\n");
+    }
+    out.push_str("<tbody>\n");
+    for (i, row) in grid.rows.iter().enumerate() {
+        out.push_str(&tr(GridRow::Body(i), row, "td"));
+    }
+    out.push_str("</tbody>\n</table>");
+    out
 }
 
 /// The table a `<tabula>` node of the text-level vocabulary holds:
@@ -342,15 +469,33 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
         if rows.is_empty() {
             return None;
         }
+        // each cell's node, where the reading says which it is
+        let nodes: Vec<Vec<Option<NodeId>>> = match grid.get("nodes") {
+            Some(Value::List(rows)) => rows
+                .iter()
+                .map(|r| match r {
+                    Value::List(cells) => cells
+                        .iter()
+                        .map(|c| match c {
+                            Value::Int(id) => Some(NodeId(*id as u64)),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         return Some(Grid {
             header: match grid.get("header") {
                 Some(h @ Value::List(_)) => Some(texts(h)),
                 _ => None,
             },
             rows,
+            nodes,
         });
     }
-    let cell = |c: NodeId| -> (Option<String>, String) {
+    let cell = |c: NodeId| -> (Option<String>, String, NodeId) {
         let lemma = str_prop(a, c, "lemma");
         let mut text = a
             .property(c, "body")
@@ -365,9 +510,9 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
             }
         }
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        (lemma, text)
+        (lemma, text, c)
     };
-    let rows: Vec<Vec<(Option<String>, String)>> = a
+    let rows: Vec<Vec<(Option<String>, String, NodeId)>> = a
         .children(node)
         .into_iter()
         .filter(|&r| a.has_trait(r, "row"))
@@ -382,39 +527,46 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
         return None;
     }
     let keyed =
-        rows.iter().flatten().all(|(l, _)| l.is_some()) && rows.iter().any(|r| !r.is_empty());
+        rows.iter().flatten().all(|(l, ..)| l.is_some()) && rows.iter().any(|r| !r.is_empty());
     if !keyed {
         return Some(Grid {
             header: None,
+            nodes: rows
+                .iter()
+                .map(|r| r.iter().map(|(_, _, c)| Some(*c)).collect())
+                .collect(),
             rows: rows
                 .into_iter()
-                .map(|r| r.into_iter().map(|(_, t)| t).collect())
+                .map(|r| r.into_iter().map(|(_, t, _)| t).collect())
                 .collect(),
         });
     }
     let mut header: Vec<String> = Vec::new();
-    for (l, _) in rows.iter().flatten() {
+    for (l, ..) in rows.iter().flatten() {
         let l = l.as_deref().unwrap_or_default();
         if !header.iter().any(|h| h == l) {
             header.push(l.to_string());
         }
     }
-    let rows = rows
+    let (rows, nodes): (Vec<Vec<String>>, Vec<Vec<Option<NodeId>>>) = rows
         .into_iter()
         .map(|r| {
             let mut out = vec![String::new(); header.len()];
-            for (l, text) in r {
+            let mut of = vec![None; header.len()];
+            for (l, text, c) in r {
                 let l = l.unwrap_or_default();
                 if let Some(j) = header.iter().position(|h| *h == l) {
                     out[j] = text;
+                    of[j] = Some(c);
                 }
             }
-            out
+            (out, of)
         })
-        .collect();
+        .unzip();
     Some(Grid {
         header: Some(header),
         rows,
+        nodes,
     })
 }
 
@@ -422,6 +574,7 @@ fn table_grid(a: &dyn AstAdapter, node: NodeId) -> Option<Grid> {
 /// its target as written, and its place, the number of characters
 /// of the block's prose that stand before its words (`:::at`),
 /// where the reading knows it.
+#[derive(Clone)]
 struct Link {
     text: String,
     target: String,
@@ -445,6 +598,71 @@ fn links(a: &dyn AstAdapter, node: NodeId) -> Vec<Link> {
             })
         })
         .collect()
+}
+
+/// The inline code of a block: where each `code` span begins and
+/// ends in the block's prose, in characters (`:::start`, `:::end`),
+/// in the order of the text. A span stands outside the tree and is
+/// joined to its block by its two ends, so the block's are found by
+/// what leads to it as a `start`: to the block itself, and under a
+/// reading that holds tokens to the token the span begins at (spec:
+/// the Readings, The Vocabulary, "Inline code is kept as a span").
+fn code_spans(a: &dyn AstAdapter, block: NodeId) -> Vec<(usize, usize)> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut take = |at: NodeId| {
+        for (label, span) in a.backlinks(at) {
+            if label == "start"
+                && a.name(span).as_deref() == Some("code")
+                && let (Some(from), Some(to)) =
+                    (int_meta(a, span, "start"), int_meta(a, span, "end"))
+                && from >= 0
+                && to > from
+            {
+                spans.push((from as usize, to as usize));
+            }
+        }
+    };
+    take(block);
+    for child in a.children(block) {
+        match a.name(child).as_deref() {
+            Some("token") => take(child),
+            Some("sentence") => {
+                take(child);
+                for token in a.children(child) {
+                    if a.name(token).as_deref() == Some("token") {
+                        take(token);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    spans.sort_unstable();
+    spans.dedup();
+    spans
+}
+
+/// A stretch of code as Markdown writes it: between backticks, more
+/// of them than the longest run the code holds, with a space inside
+/// each end where the code begins or ends with a backtick (and,
+/// since a writer's space is taken off again on reading, where it
+/// begins and ends with a space of its own). Nothing inside is
+/// escaped: a code span is read as it stands.
+fn markdown_code(code: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for c in code.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat(longest + 1);
+    let pad = code.starts_with('`')
+        || code.ends_with('`')
+        || (code.starts_with(' ') && code.ends_with(' ') && !code.trim().is_empty());
+    match pad {
+        true => format!("{fence} {code} {fence}"),
+        false => format!("{fence}{code}{fence}"),
+    }
 }
 
 /// Where each link's words stand in `text`, as byte ranges in the
@@ -667,37 +885,44 @@ fn prefix_lines(body: &str, first: &str, rest: &str) -> String {
 
 impl Ctx<'_> {
     /// The text of a flow block in the output markup, its references
-    /// written as links where the markup has them: `[text](target)`
-    /// in Markdown, an `a` element in HTML (whose text is escaped
-    /// here, links and all). Plain text and litogramma keep the
-    /// words. `text` is the node's own text, wherever in its prose
-    /// it starts.
+    /// written as links and its inline code as code where the markup
+    /// has them: `[text](target)` and backticks in Markdown, an `a`
+    /// and a `code` element in HTML (whose text is escaped here,
+    /// links and all). Plain text and litogramma keep the words.
+    /// `text` is the node's own text, wherever in its prose it
+    /// starts.
     fn flow(&self, node: NodeId, text: &str) -> String {
         if !matches!(self.kind, Render::Markdown | Render::Html) {
             return text.to_string();
         }
         let links = links(self.a, node);
+        let codes = code_spans(self.a, node);
         // the characters of the node's prose before its own text
-        let lead = if links.is_empty() {
+        let lead = if links.is_empty() && codes.is_empty() {
             0
         } else {
             prose(self.a, node)
                 .find(text)
                 .map_or(0, |b| prose(self.a, node)[..b].chars().count())
         };
-        self.linked(text, lead, &links, false)
+        self.linked(text, lead, &links, &codes, false)
     }
 
     /// A heading's words in the output markup, its references
     /// written as links at their places (spec, The node serializers:
     /// "Each writes a reference with its target … at the place the
-    /// reference answers as `:::at`"). A section's own `ref`
-    /// children are its heading's, placed in the lemma. Until 0.77
-    /// a heading was written as its words alone, so a hub page of
-    /// linked headings came out without one link (475 references on
-    /// 7 pages of the site, lang's round trip of 2026-12-04).
+    /// reference answers as `:::at`") and its inline code as code. A
+    /// section's own `ref` children are its heading's, placed in the
+    /// lemma, and so are the `code` spans that lead to it. Until
+    /// 0.77 a heading was written as its words alone, so a hub page
+    /// of linked headings came out without one link (475 references
+    /// on 7 pages of the site, lang's round trip of 2026-12-04).
     fn heading(&self, node: NodeId, lemma: &str) -> String {
-        let written = self.linked(lemma, 0, &links(self.a, node), true);
+        let codes = match self.kind {
+            Render::Markdown | Render::Html => code_spans(self.a, node),
+            _ => Vec::new(),
+        };
+        let written = self.linked(lemma, 0, &links(self.a, node), &codes, true);
         match self.kind {
             Render::Markdown => close_heading(written),
             _ => written,
@@ -705,10 +930,38 @@ impl Ctx<'_> {
     }
 
     /// `text` in the output markup, `links` written at their places
-    /// in it (`lead` characters of the block's prose stand before
-    /// it). `heading` says the text is a heading line's, which opens
-    /// no line of its own and reads a `#` as its end.
-    fn linked(&self, text: &str, lead: usize, links: &[Link], heading: bool) -> String {
+    /// in it and `codes` as inline code at theirs (`lead` characters
+    /// of the block's prose stand before it). `heading` says the
+    /// text is a heading line's, which opens no line of its own and
+    /// reads a `#` as its end.
+    ///
+    /// A stretch of code inside a link's words is written inside the
+    /// link, `[run `qua`](target)`, and so is one of the link's own
+    /// extent. One that holds a link beside other words is written
+    /// around the link in HTML, `<code>qua <a …>man</a> sort</code>`,
+    /// and in parts in Markdown, whose code span holds no markup of
+    /// its own: `` `qua` [`man`](target) `sort` ``, the white space
+    /// at a cut outside the marks. One that a link's end cuts is
+    /// written in parts in both. As first written (dev 4ca789bd)
+    /// such a span was written as its words and the link kept
+    /// (lang's finding of 2026-12-08, against the Readings'
+    /// Serialization Commands: "a `code` span as inline code … at
+    /// its place in its block's prose").
+    ///
+    /// Two spans with nothing between them are one code span in
+    /// Markdown, `<code>a</code><code>b</code>` written `` `ab` ``:
+    /// written each between its own backticks they read back as one
+    /// span holding two backticks, so the text read back was not the
+    /// text written (dev 4ca789bd; five places in the spec's and the
+    /// Readings' own pages). HTML writes the two elements.
+    fn linked(
+        &self,
+        text: &str,
+        lead: usize,
+        links: &[Link],
+        codes: &[(usize, usize)],
+        heading: bool,
+    ) -> String {
         // (a stretch of the text opens a line where the text does
         // and nothing was written before it; the tildes pair across
         // the whole text, a link between them or not)
@@ -721,33 +974,162 @@ impl Ctx<'_> {
             Render::Markdown => escape_markdown_in(s, opens, tildes),
             _ => s.to_string(),
         };
-        if links.is_empty() {
+        if links.is_empty() && codes.is_empty() {
             return escape(text, true);
         }
-        let mut out = String::new();
-        let mut done = 0usize;
-        for (start, end, link) in link_places(text, lead, links) {
-            out.push_str(&escape(&text[done..start], done == 0));
-            match self.kind {
-                Render::Html => out.push_str(&format!(
-                    "<a href=\"{}\">{}</a>",
-                    escape_html(&link.target).replace('"', "&quot;"),
-                    escape_html(&link.text)
-                )),
-                _ => {
-                    // a target with a space or a parenthesis stands
-                    // in angle brackets, as CommonMark has it
-                    let target = if link.target.contains([' ', '(', ')']) {
-                        format!("<{}>", link.target)
-                    } else {
-                        link.target.clone()
-                    };
-                    out.push_str(&format!("[{}]({target})", escape(&link.text, false)));
-                }
+        // the byte each character starts at, and the end: a span's
+        // ends are counted in characters of the block's prose
+        let starts: Vec<usize> = text
+            .char_indices()
+            .map(|(b, _)| b)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        let coded: Vec<(usize, usize)> = match self.kind {
+            Render::Markdown | Render::Html => codes
+                .iter()
+                .filter_map(|&(from, to)| {
+                    let from = starts.get(from.checked_sub(lead)?).copied()?;
+                    let to = starts.get(to.checked_sub(lead)?).copied()?;
+                    (from < to).then_some((from, to))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Spans that overlap are one stretch of code. In Markdown so
+        // are two that touch, `<code>a</code><code>b</code>`: their
+        // backticks would run together, `` `a``b` ``, which reads
+        // back as one span that holds two backticks more than the
+        // page did.
+        let touching = self.kind != Render::Html;
+        let mut codes: Vec<(usize, usize)> = Vec::with_capacity(coded.len());
+        for (lo, hi) in coded {
+            match codes.last_mut() {
+                Some(last) if lo < last.1 || (touching && lo == last.1) => last.1 = last.1.max(hi),
+                _ => codes.push((lo, hi)),
             }
-            done = end;
         }
-        out.push_str(&escape(&text[done..], done == 0));
+        let placed = link_places(text, lead, links);
+        // The text in stretches, cut at every place a link or a
+        // stretch of code begins or ends: each lies whole inside a
+        // link or outside every one, and whole inside code or
+        // outside it.
+        let mut cuts: Vec<usize> = Vec::with_capacity(2 + 2 * (placed.len() + codes.len()));
+        cuts.extend([0, text.len()]);
+        cuts.extend(placed.iter().flat_map(|&(start, end, _)| [start, end]));
+        cuts.extend(codes.iter().flat_map(|&(lo, hi)| [lo, hi]));
+        cuts.sort_unstable();
+        cuts.dedup();
+        // (a target with a space or a parenthesis stands in angle
+        // brackets, as CommonMark has it)
+        let closed = |link: &Link| match link.target.contains([' ', '(', ')']) {
+            true => format!("](<{}>)", link.target),
+            false => format!("]({})", link.target),
+        };
+        #[derive(Clone, Copy, PartialEq)]
+        enum Inline {
+            Link(usize),
+            Code(usize),
+        }
+        let mut out = String::new();
+        // HTML: the elements open around the stretch, the outer first
+        let mut open: Vec<Inline> = Vec::with_capacity(2);
+        // Markdown: the link whose words are being written
+        let mut within: Option<usize> = None;
+        let (mut l, mut c) = (0usize, 0usize);
+        for cut in cuts.windows(2) {
+            let (a, b) = (cut[0], cut[1]);
+            while placed.get(l).is_some_and(|&(_, end, _)| end <= a) {
+                l += 1;
+            }
+            while codes.get(c).is_some_and(|&(_, hi)| hi <= a) {
+                c += 1;
+            }
+            let link = placed
+                .get(l)
+                .is_some_and(|&(start, ..)| start <= a)
+                .then_some(l);
+            let code = codes.get(c).is_some_and(|&(lo, _)| lo <= a).then_some(c);
+            let piece = &text[a..b];
+            if self.kind == Render::Html {
+                // The code stands around a link it holds beside
+                // other words, and inside a link that holds it or
+                // has its extent. Where a link's end cuts it, it
+                // closes there and opens again on the other side.
+                let around = |l: usize, c: usize| {
+                    let (start, end, _) = placed[l];
+                    let (lo, hi) = codes[c];
+                    lo <= start && end <= hi && (lo, hi) != (start, end)
+                };
+                let want: Vec<Inline> = match (link, code) {
+                    (Some(l), Some(c)) if around(l, c) => vec![Inline::Code(c), Inline::Link(l)],
+                    (Some(l), Some(c)) => vec![Inline::Link(l), Inline::Code(c)],
+                    (Some(l), None) => vec![Inline::Link(l)],
+                    (None, Some(c)) => vec![Inline::Code(c)],
+                    (None, None) => Vec::new(),
+                };
+                let kept = open.iter().zip(&want).take_while(|(x, y)| x == y).count();
+                while open.len() > kept {
+                    out.push_str(match open.pop() {
+                        Some(Inline::Link(_)) => "</a>",
+                        _ => "</code>",
+                    });
+                }
+                for &inline in &want[kept..] {
+                    match inline {
+                        Inline::Link(l) => out.push_str(&format!(
+                            "<a href=\"{}\">",
+                            escape_html(&placed[l].2.target).replace('"', "&quot;")
+                        )),
+                        Inline::Code(_) => out.push_str("<code>"),
+                    }
+                    open.push(inline);
+                }
+                out.push_str(&escape_html(piece));
+                continue;
+            }
+            if within != link {
+                if let Some(before) = within {
+                    out.push_str(&closed(placed[before].2));
+                }
+                if link.is_some() {
+                    out.push('[');
+                }
+                within = link;
+            }
+            match code {
+                Some(c) => {
+                    // a part of a span that a link's end cuts: the
+                    // white space at the cut stands outside the marks
+                    let (lo, hi) = codes[c];
+                    let marked = match (a > lo, b < hi) {
+                        (true, true) => piece.trim(),
+                        (true, false) => piece.trim_start(),
+                        (false, true) => piece.trim_end(),
+                        (false, false) => piece,
+                    };
+                    match marked.is_empty() {
+                        true => out.push_str(piece),
+                        false => {
+                            let before = piece.len() - piece.trim_start().len();
+                            let before = if a > lo { before } else { 0 };
+                            out.push_str(&piece[..before]);
+                            out.push_str(&markdown_code(marked));
+                            out.push_str(&piece[before + marked.len()..]);
+                        }
+                    }
+                }
+                None => out.push_str(&escape(piece, link.is_none() && a == 0)),
+            }
+        }
+        while let Some(inline) = open.pop() {
+            out.push_str(match inline {
+                Inline::Link(_) => "</a>",
+                Inline::Code(_) => "</code>",
+            });
+        }
+        if let Some(before) = within {
+            out.push_str(&closed(placed[before].2));
+        }
         out
     }
 
@@ -817,7 +1199,7 @@ impl Ctx<'_> {
             Some("ref") => vec![],
             // Outside the vocabulary and holding blocks of it: the
             // node is a document's holder (a web page's row, a file
-            // of a mounted folder), and its blocks are rendered as
+            // of a mounted directory), and its blocks are rendered as
             // the document's root renders them. Until 0.76.0 such a
             // node was one paragraph of its prose: `//page |
             // markdown` wrote a page's headings, lists and code as
@@ -852,58 +1234,57 @@ impl Ctx<'_> {
         }
     }
 
-    /// A lowered table in the output markup. Markdown: a pipe table,
-    /// the header row, the delimiter row and a row per row, a `|`
-    /// of a cell written `\|`, and the caption the paragraph before
-    /// it (a pipe table has no caption of its own). A table without
-    /// headers gets an empty header row, which a pipe table cannot
-    /// do without. HTML: `<table>` with its `<caption>`, a `<thead>`
-    /// where there are headers, and the rows in `<tbody>`.
+    /// A lowered table in the output markup, with its caption: the
+    /// paragraph before a pipe table, which has none of its own, and
+    /// the `<caption>` of a `<table>`. The table itself is written
+    /// by [`pipe_table`] and [`html_table`], as a table value is,
+    /// and each cell by the prose writer: a body cell that is a node
+    /// with its links and its code at their places (spec, The node
+    /// serializers: "A ref is written as a link wherever it stands,
+    /// a table's cell included"; the user's ruling of 2026-12-08,
+    /// AS152). A header cell is no node, and the references met in
+    /// one are the table's own, with no place: each is written in
+    /// the first header cell that holds its words. Until 0.78 a cell
+    /// was written as its words alone.
     fn table(&self, node: NodeId, grid: &Grid) -> Vec<String> {
         let caption = str_prop(self.a, node, "lemma");
-        let width = grid.width();
-        let padded = |cells: &[String]| -> Vec<String> {
-            let mut row = cells.to_vec();
-            row.resize(width, String::new());
-            row
+        let own: Vec<Link> = links(self.a, node)
+            .into_iter()
+            .filter(|l| l.at.is_none())
+            .collect();
+        let written = std::cell::RefCell::new(vec![false; own.len()]);
+        let plain = |c: &str| match self.kind {
+            Render::Html => escape_html(c),
+            _ => escape_markdown(c, false),
+        };
+        let cell = |row: GridRow, j: usize, c: &str| -> String {
+            match row {
+                GridRow::Body(i) => {
+                    match grid.nodes.get(i).and_then(|r| r.get(j)).copied().flatten() {
+                        Some(of) => self.flow(of, c),
+                        None => plain(c),
+                    }
+                }
+                GridRow::Header => {
+                    let mut written = written.borrow_mut();
+                    let mut here: Vec<Link> = Vec::new();
+                    for (k, link) in own.iter().enumerate() {
+                        if !written[k] && c.contains(link.text.as_str()) {
+                            written[k] = true;
+                            here.push(link.clone());
+                        }
+                    }
+                    match here.is_empty() {
+                        true => plain(c),
+                        false => self.linked(c, 0, &here, &[], false),
+                    }
+                }
+            }
         };
         if self.kind == Render::Html {
-            let tr = |cells: &[String], tag: &str| -> String {
-                let cells: String = padded(cells)
-                    .iter()
-                    .map(|c| format!("<{tag}>{}</{tag}>", escape_html(c)))
-                    .collect();
-                format!("<tr>{cells}</tr>\n")
-            };
-            let mut out = String::from("<table>\n");
-            if let Some(c) = &caption {
-                out.push_str(&format!("<caption>{}</caption>\n", escape_html(c)));
-            }
-            if let Some(header) = &grid.header {
-                out.push_str("<thead>\n");
-                out.push_str(&tr(header, "th"));
-                out.push_str("</thead>\n");
-            }
-            out.push_str("<tbody>\n");
-            for row in &grid.rows {
-                out.push_str(&tr(row, "td"));
-            }
-            out.push_str("</tbody>\n</table>");
-            return vec![out];
+            return vec![html_table(grid, caption.as_deref(), &cell)];
         }
-        let line = |cells: &[String]| -> String {
-            let cells: Vec<String> = padded(cells)
-                .iter()
-                .map(|c| escape_markdown(c, false).replace('|', "\\|"))
-                .collect();
-            format!("| {} |", cells.join(" | "))
-        };
-        let mut lines = vec![
-            line(grid.header.as_deref().unwrap_or(&[])),
-            format!("|{}", "---|".repeat(width)),
-        ];
-        lines.extend(grid.rows.iter().map(|r| line(r)));
-        let table = lines.join("\n");
+        let table = pipe_table(grid, &cell);
         match caption {
             Some(c) => vec![self.para(&c), table],
             None => vec![table],

@@ -155,6 +155,66 @@ struct Cli {
     #[arg(long)]
     kaiv: bool,
 
+    /// The provenance layer of the run beside its answer: where each
+    /// value of each result was read. Under each result a line a
+    /// field with the locators it was read from; with --json, one
+    /// document of four members, `results` (the answer as --json
+    /// prints it), `provenance` (the lists of entries in the
+    /// answer's shape), `mounts` (what each source's name stands
+    /// for) and `diagnostics`. The answer itself is the same with
+    /// the switch and without it.
+    ///
+    /// With a file, `--prov=FILE`, the answer is printed as without
+    /// the switch, in whatever output form is asked, and the layer is
+    /// written to FILE in the answer's own format and shape, each
+    /// value replaced by its provenance: the list of its entries
+    /// where the format holds structure, its line where a cell is a
+    /// text (`--csv`, `--pretty`). A query that reads a datum in the
+    /// answer reads its provenance in FILE. FILE may be a
+    /// descriptor's path: `--prov=/dev/fd/3 … 3> prov.csv`.
+    ///
+    /// Beside `--save` the layer is saved beside the answer, in the
+    /// form the answer is saved in, under the saved file's name with
+    /// `.prov` before its extension: `--save out.json --prov` writes
+    /// `out.prov.json` beside `out.json`. `--prov=FILE` names the
+    /// layer's file there.
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        require_equals = true,
+        conflicts_with = "kaiv"
+    )]
+    prov: Option<Option<PathBuf>>,
+
+    /// Where the table of mounts and the run's settings are written
+    /// for a layer written apart (the user's rulings of 2026-12-07,
+    /// AS131 and AS134): a small JSON file of what the layer stands
+    /// on, `mounts` (what each source's name stands for), `query`,
+    /// `engine`, `instant`, `origins`, `reproducible`, and `model`
+    /// and `seed` where one is set. Beside `--prov=FILE` it is
+    /// written as FILE.meta.json without being asked; this switch
+    /// names it elsewhere, and is the only way to have it where the
+    /// layer goes to a descriptor (`--prov=/dev/fd/3`).
+    #[arg(long, value_name = "FILE")]
+    prov_meta: Option<PathBuf>,
+
+    /// The provenance layer written to a descriptor that the caller
+    /// opened, in the answer's own format and shape: the third
+    /// channel of a run, beside its answer and its diagnostics (the
+    /// user's ruling of 2026-12-07, AS130).
+    /// `qua --csv --prov-fd=3 QUERY … > data.csv 3> prov.csv`. It is
+    /// `--prov=FILE` with a descriptor for the file: the answer is
+    /// printed as without the switch. A descriptor has no name for a
+    /// second file to stand beside, so the table of mounts is written
+    /// where `--prov-meta=FILE` names a file for it.
+    #[arg(
+        long,
+        value_name = "N",
+        conflicts_with_all = ["prov", "kaiv", "save", "resident"]
+    )]
+    prov_fd: Option<u32>,
+
     /// The notation of the document on standard input, which is
     /// read as JSON by default and never sniffed: one of json jsonl
     /// yaml toml xml html markdown text csv tsv fb2 conllu kaiv quarb,
@@ -191,6 +251,14 @@ struct Cli {
     /// source gives the same output run after run.
     #[arg(long)]
     reproducible: bool,
+
+    /// How many origins a value keeps by name: a number, or `all`.
+    /// Eight where the switch is not given. Past the bound a value
+    /// keeps, for each source it was read from, the count of its
+    /// data points there, and its provenance names the source and
+    /// the count (`?/big×10000`).
+    #[arg(long, value_name = "N|all", value_parser = parse_origins)]
+    origins: Option<usize>,
 
     /// Print the results as one JSON document — an array of the
     /// values, records as objects. (The default prints the Quarb
@@ -507,6 +575,23 @@ struct OutputCtx {
     expand_1: bool,
     /// --kaiv-origins: the bound on named origins per kaiv leaf.
     kaiv_origins: usize,
+    /// --kaiv: the run's answer is the kaiv export.
+    kaiv: bool,
+    /// --prov=FILE: the layer is written apart, to this file, in the
+    /// answer's own format and shape, and the answer is printed as
+    /// without the switch.
+    prov_file: Option<PathBuf>,
+    /// --prov-meta=FILE: the sidecar's own place.
+    prov_meta: Option<PathBuf>,
+    /// --prov-fd=N: the layer goes to this descriptor (`prov_file` is
+    /// then its path, `/dev/fd/N`).
+    prov_fd: Option<u32>,
+    /// The descriptor the layer is written to, taken when the command
+    /// line was read (`--prov-fd=N`, or `--prov` with a descriptor's
+    /// path): written through as it is.
+    prov_out: Option<std::sync::Arc<std::fs::File>>,
+    /// --model, as the switch names the file: the sidecar says it.
+    model_name: Option<String>,
     /// --save: (file, table name).
     save: Option<(PathBuf, String)>,
     /// --quantifier-bound.
@@ -526,9 +611,13 @@ struct OutputCtx {
     /// the Python modules mounted as environments, bound as
     /// libraries under their aliases.
     libraries: Vec<std::sync::Arc<dyn quarb::CommandLibrary>>,
-    /// --reproducible: provenance without the machine-dependent
-    /// instant rungs.
-    reproducible: bool,
+    /// --origins: the bound of the origins a value keeps by name
+    /// (`usize::MAX` for all), `None` for the default.
+    origins: Option<usize>,
+    /// When the file of the apex mount was last modified: the run's
+    /// one source where it is a file and has no name
+    /// (`quarb::Run::apex_modified`).
+    apex_modified: Option<(i64, u32)>,
     /// The invocation instant now() denotes: --now, or the clock
     /// read once at startup (per query in an unpinned resident
     /// session), so evaluation never reads a clock.
@@ -744,7 +833,7 @@ pub struct ModelInput {
     /// The name the model states, where it states one.
     pub name: Option<String>,
     /// The target, a relative one resolved against the model file's
-    /// folder.
+    /// directory.
     pub target: String,
 }
 
@@ -1321,6 +1410,18 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
     // after them, so `--color=always` did not paint those refusals
     // and `--color=never` at a terminal did not unpaint them.
     set_color(cli.color);
+    // The descriptor a provenance layer goes to is taken here, before
+    // the tool opens a file of its own (see `adopt_descriptor`).
+    let prov_out = match cli.prov_fd {
+        Some(n) => Some(adopt_descriptor(n, &format!("--prov-fd={n}"))?),
+        None => match cli.prov.as_ref().and_then(|file| file.as_deref()) {
+            Some(file) => match descriptor_of(file) {
+                Some(n) => Some(adopt_descriptor(n, &format!("--prov={}", file.display()))?),
+                None => None,
+            },
+            None => None,
+        },
+    };
     cli.written_query = cli.query.clone();
     // Environment mounts (`ALIAS=SCHEME:TARGET` with an environment
     // scheme) are taken off the inputs here, from the command line
@@ -1634,11 +1735,39 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
         anyhow::bail!("--resident needs Unix domain sockets (unavailable on this platform)");
     }
     #[cfg_attr(not(feature = "adapters"), allow(unused_mut))]
+    // A descriptor is the caller's own. A resident session runs the
+    // query in a process of its own, whose descriptors are its own:
+    // a descriptor's path there would name one of those (its socket,
+    // its log). `--prov-fd` is refused beside `--resident` by the
+    // switch itself.
+    if cli.resident
+        && cli
+            .prov
+            .as_ref()
+            .and_then(|file| file.as_deref())
+            .is_some_and(names_a_descriptor)
+    {
+        anyhow::bail!(
+            "--prov with a descriptor's path beside --resident: a resident session runs \
+             the query in a process of its own, where that path names another descriptor; \
+             give the layer a file's name"
+        );
+    }
     let mut oc = OutputCtx {
         output,
         expand: cli.expand,
         expand_1: cli.expand_1,
         kaiv_origins: cli.kaiv_origins,
+        kaiv: cli.kaiv,
+        prov_file: cli
+            .prov
+            .clone()
+            .flatten()
+            .or_else(|| cli.prov_fd.map(|n| PathBuf::from(format!("/dev/fd/{n}")))),
+        prov_meta: cli.prov_meta.clone(),
+        prov_fd: cli.prov_fd,
+        prov_out,
+        model_name: cli.model.as_ref().map(|m| m.display().to_string()),
         save: cli.save.as_ref().map(|p| (p.clone(), cli.save_as.clone())),
         quant_bound: cli.quantifier_bound,
         front_bound: cli.frontier_bound,
@@ -1653,6 +1782,23 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
             // --seed pins the seed of the session's random values;
             // `session(--seed=n)` in a query may move it
             memory.borrow_mut().seed = cli.seed;
+            // --prov (with its file or its descriptor), --origins and
+            // --reproducible give the settings of the same names as
+            // the session opens (spec: Session Settings, "the switch
+            // gives the setting as the session opens. The command
+            // sets it from there on, and the record answers what
+            // stands when it is read"), as --diagnostics and --seed
+            // do above. Until 0.78's candidate the three stood
+            // beside the session: `qua --prov 'session'` answered a
+            // record with no `prov`, and `session(--prov=off)` after
+            // the switch could not stop it (lang's findings of
+            // 2026-12-07).
+            {
+                let mut opening = memory.borrow_mut();
+                opening.prov = layer_switch(&cli);
+                opening.origins = cli.origins;
+                opening.reproducible = cli.reproducible;
+            }
             // the debug licence: debug notes are raised only when
             // the level asks for them
             DEBUG_NOTES.with(|d| d.set(level == quarb::Severity::Debug));
@@ -1664,7 +1810,11 @@ fn cli_main_with(profile: Profile) -> anyhow::Result<()> {
             libraries.extend(mounted.iter().cloned());
             libraries
         },
-        reproducible: cli.reproducible,
+        origins: cli.origins,
+        // (one source with no name is the apex mount: several, or one
+        // under a name, are named mounts, and the mount layer
+        // supplies each its own file's time)
+        apex_modified: apex_modified(&cli),
         now,
         plan: cli.plan,
         calc: profile == Profile::Calc,
@@ -1850,7 +2000,7 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
                 query,
                 &enriched,
                 |n| enriched.locator(n, |o| adapter.locator(o, |_| String::new())),
-                kaiv.then_some("stdin"),
+                kaiv.then_some(NOTHING_READ),
                 oc,
             );
         }
@@ -1858,7 +2008,7 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
             query,
             &adapter,
             |n| adapter.locator(n, |_| String::new()),
-            kaiv.then_some("stdin"),
+            kaiv.then_some(NOTHING_READ),
             oc,
         );
     }
@@ -1875,7 +2025,7 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
                 query,
                 &enriched,
                 |n| enriched.locator(n, |_| String::new()),
-                kaiv.then_some("stdin"),
+                kaiv.then_some(NOTHING_READ),
                 oc,
             );
         }
@@ -1883,7 +2033,7 @@ fn calc_execute(query: &str, kaiv: bool, oc: &OutputCtx) -> anyhow::Result<()> {
             query,
             &adapter,
             |_| String::new(),
-            kaiv.then_some("stdin"),
+            kaiv.then_some(NOTHING_READ),
             oc,
         )
     }
@@ -1926,6 +2076,15 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         // session has none), or run without a session
         lines: _,
         kaiv_origins: _,
+        // the layer is asked of the run before it starts: a
+        // session's client that asks is not answered by one that
+        // does not
+        prov,
+        // (and where its sidecar goes is the run's own)
+        prov_meta,
+        // refused beside `--resident`: a descriptor is the client's,
+        // and the session that runs the query has its own
+        prov_fd: _,
         stdin_format: _,
         in_yaml: _,
         in_toml: _,
@@ -1979,6 +2138,7 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
         plan,
         budget,
         reproducible,
+        origins,
         diagnostics,
         info,
         debug,
@@ -2016,7 +2176,9 @@ fn resident_socket(cli: &Cli, oc: &OutputCtx) -> anyhow::Result<PathBuf> {
     // the plan was given rows, and one that set a budget, its guard
     // against a costly run, was answered past it. `--reproducible`
     // is how its provenance reads.
-    (seed, plan, budget, reproducible).hash(&mut h);
+    // `--origins` is how much of a value's provenance it keeps by
+    // name.
+    (seed, plan, budget, reproducible, origins, prov, prov_meta).hash(&mut h);
     // What a session tells beside its rows: the level of its
     // diagnostics is decided where the session runs, so a client
     // that asked for `--debug` was answered at the level of whoever
@@ -2841,7 +3003,7 @@ impl Cli {
 fn preflight(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<bool> {
     let split_alias = |p: &Path| cli.alias(p);
     let cap = oc.budget.as_ref().map_or(quarb::Cap::NONE, |b| b.cap());
-    // A folder is priced as the run will walk it: the same hidden
+    // A directory is priced as the run will walk it: the same hidden
     // and ignore rules, so the plan counts the files the mount
     // exposes and no others.
     let seen = quarb_fs::FsOptions {
@@ -3247,12 +3409,14 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             });
             renders.push(render);
         }
+        // (one mount string a line: the export declares each as
+        // the source it names)
         let sources = cli
             .paths
             .iter()
             .map(|p| p.display().to_string())
             .collect::<Vec<_>>()
-            .join(", ");
+            .join("\n");
         let adapter = MountAdapter::try_new(mounts).map_err(|e| anyhow::anyhow!("mount: {e}"))?;
         return run(
             query,
@@ -3263,7 +3427,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
                     quarb_mount::mounted_locator(adapter.mount_name(m), &renders[m](inner))
                 }
             },
-            cli.kaiv.then_some(sources.as_str()),
+            told_sources(cli, query, sources.as_str()),
             ctx,
             oc,
         );
@@ -3281,7 +3445,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             query,
             &m.adapter,
             |n| (m.render)(n),
-            cli.kaiv.then_some(src.as_str()),
+            told_sources(cli, query, src.as_str()),
             ctx,
             oc,
         );
@@ -3305,7 +3469,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             query,
             &m.adapter,
             |n| (m.render)(n),
-            cli.kaiv.then_some(src.as_str()),
+            told_sources(cli, query, src.as_str()),
             ctx,
             oc,
         );
@@ -3324,7 +3488,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
                 query,
                 &adapter,
                 |n| adapter.locator(n),
-                cli.kaiv.then_some(src.as_str()),
+                told_sources(cli, query, src.as_str()),
                 ctx,
                 oc,
             ),
@@ -3420,7 +3584,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             query,
             &m.adapter,
             |n| (m.render)(n),
-            cli.kaiv.then_some(src.as_str()),
+            told_sources(cli, query, src.as_str()),
             ctx,
             oc,
         );
@@ -3456,7 +3620,7 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
         Some(rest) => rest.to_owned(),
         None => text,
     };
-    let kaiv = cli.kaiv.then_some("stdin");
+    let kaiv = told_sources(cli, query, "stdin");
     // An empty pipe is no input: an expression head runs as the
     // calculator against the bare root, anything that navigates is
     // refused as with no input at all.
@@ -3615,27 +3779,23 @@ fn stdin_dispatch(
     }
 }
 
-/// Whether pushdown applies: enabled, not emitting kaiv (which
-/// needs node provenance), not in --expand mode, not saving, and
-/// not resident. A resident daemon must reach the serve loop with
-/// the unfiltered adapter: a first-query full pushdown would answer
-/// and exit before binding the socket, and a partial pushdown would
-/// bake its WHERE into the standing arbor every later query reuses.
-#[cfg(feature = "adapters")]
-fn pushdown_applies(cli: &Cli) -> bool {
-    // A planned or budgeted run goes through the engine, whose run
-    // prices the query against the store's estimator and prints or
-    // refuses before anything is read; a pushdown would execute the
-    // SQL outright and drop both flags.
-    // A model enriches the arbor (derived containers, references,
-    // edges, weights) and is checked at load; the SQL plan sees the
-    // bare source, so a modelled run goes through the engine.
-    pushdown_off(cli).is_none()
-}
-
 /// What keeps the run from pushing anything to its source, as the
 /// user wrote it: the option a refusal names (`OPTION_NOT_PUSHED`).
 /// `None` where pushdown applies.
+///
+/// A planned or budgeted run goes through the engine, whose run
+/// prices the query against the store's estimator and prints or
+/// refuses before anything is read: a pushdown would execute the SQL
+/// outright and drop both flags. A model enriches the arbor (derived
+/// containers, references, edges, weights) and is checked at load:
+/// the SQL plan sees the bare source. A run that hands provenance
+/// (`--kaiv`, `--prov`) needs the node behind each value, which a
+/// whole plan's rows do not have (the prefilter keeps them:
+/// `partial_plan_with`). A resident daemon must reach the serve loop
+/// with the unfiltered adapter: a first-query full pushdown would
+/// answer and exit before binding the socket, and a partial pushdown
+/// would bake its WHERE into the standing arbor every later query
+/// reuses.
 #[cfg(feature = "adapters")]
 fn pushdown_off(cli: &Cli) -> Option<&'static str> {
     if cli.no_pushdown {
@@ -3648,6 +3808,8 @@ fn pushdown_off(cli: &Cli) -> Option<&'static str> {
         Some("--budget")
     } else if cli.kaiv {
         Some("--kaiv")
+    } else if layer_switch(cli) {
+        Some("--prov")
     } else if cli.expand || cli.expand_1 {
         Some("--expand")
     } else if cli.save.is_some() {
@@ -3890,7 +4052,28 @@ fn partial_plan_with(
     dialect: Option<quarb_sql::Dialect>,
     keyed_steps: bool,
 ) -> Option<quarb_sql::Partial> {
-    if !pushdown_applies(cli) {
+    // Where provenance is asked (`--kaiv`, `--prov`) the whole plan
+    // does not run: its rows come back with no node behind them. The
+    // prefilter does, on every store: its rows come back as nodes,
+    // and every value read from them keeps its origin (the user's
+    // ruling D17: "a pushed filter needs no sentence"). An entry
+    // names a row as the plain run names it. On a store that reads
+    // steps by key that is the scan's name: SQLite names a row by
+    // its own row id, and the stores built on
+    // `RelationalModel::lazy_where` (DuckDB, PostgreSQL, MySQL, SQL
+    // Server, Oracle) filter the listing of a table whose rows a
+    // single-column key names and read any other table whole
+    // (`note_read_whole`). On BigQuery and Athena, whose one fetch
+    // of a table is the filtered one, a row of a table with no
+    // single key column is named by its place among the rows the
+    // filter kept, under the layer as in the plain run (the user's
+    // rulings AS120 (a) and AS137: the layer keeps the plan and
+    // prints the name the plain run prints, and nothing is read
+    // that the plain run does not read). Until 0.78 `--kaiv` turned
+    // the prefilter off with the plan, and the export read the
+    // whole table; the two warehouses read the whole table under
+    // the layer until AS137.
+    if !matches!(pushdown_off(cli), None | Some("--kaiv" | "--prov")) {
         return None;
     }
     let plan = if keyed_steps {
@@ -3915,6 +4098,42 @@ fn partial_plan_with(
             None
         }
     }
+}
+
+/// The account of a prefilter the adapter declined: a table whose
+/// rows are named by their place in the whole table (it declares no
+/// key, or a key of several columns) is read whole on a store whose
+/// filtered listing would number the rows it kept, so that a row has
+/// one name whichever way it was fetched. The note that told of the
+/// prefilter is taken back, and the reason stands under the code of
+/// a condition whose filtering what follows would see, in a plain
+/// run and where provenance is asked alike. Until 0.78 the account
+/// said "partial pushdown: WHERE …; the rest scans the filtered set"
+/// of such a table.
+#[cfg(feature = "adapters")]
+fn note_read_whole(table: &str, key_columns: usize) {
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        if let Some(i) = n
+            .iter()
+            .rposition(|d| d.code == PUSHED && d.site == "prefilter")
+        {
+            n.remove(i);
+        }
+    });
+    let key = if key_columns == 0 {
+        format!("{table} has no key")
+    } else {
+        format!("the key of {table} has {key_columns} columns")
+    };
+    note_info(
+        quarb::diagnostic::CONDITION_NOT_PUSHED,
+        "prefilter",
+        format!(
+            "the condition on {table} is not sent ahead: {key}, so its rows are named by \
+             their place in the whole table; scanning"
+        ),
+    );
 }
 
 /// The planner's account of a part it did not hand to the source:
@@ -4008,7 +4227,6 @@ trait SqlSource {
     /// The adapter reads steps by key, so crosslinks and resolutions
     /// are safe beside a prefilter (`partial_plan_with`'s `keyed`).
     const KEYED: bool;
-
     /// The source as a message names it: "the database", or a file's
     /// path.
     fn shown(&self) -> String;
@@ -4024,6 +4242,10 @@ trait SqlSource {
     fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter>;
     fn hold_crosslinks(adapter: &mut Self::Adapter, labels: &[String]) -> Result<(), String>;
     fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String>;
+    /// Whether the adapter declines the filter set for `table` and
+    /// reads the table whole, with the number of columns of the
+    /// table's declared key (`RelationalModel::declines_filter`).
+    fn declines_filter(adapter: &Self::Adapter, table: &str) -> Option<usize>;
     fn locator(adapter: &Self::Adapter, node: NodeId) -> String;
 
     /// Open the connection a plan's questions go over.
@@ -4481,7 +4703,12 @@ fn run_sql_source<S: SqlSource>(
         Some(pl) => {
             let a = source.connect_filtered(&pl.table, &pl.where_sql)?;
             match S::prefetch(&a, &pl.table) {
-                Ok(()) => a,
+                Ok(()) => {
+                    if let Some(key_columns) = S::declines_filter(&a, &pl.table) {
+                        note_read_whole(&pl.table, key_columns);
+                    }
+                    a
+                }
                 Err(e) => {
                     note_info(
                         quarb::diagnostic::STATEMENT_NOT_PUSHED,
@@ -4505,7 +4732,7 @@ fn run_sql_source<S: SqlSource>(
         cli.no_graft,
         query,
         |a, n| S::locator(a, n),
-        cli.kaiv.then_some(target.as_str()),
+        told_sources(cli, query, target.as_str()),
         ctx,
         oc,
     )
@@ -4521,6 +4748,9 @@ macro_rules! sql_adapter_methods {
         }
         fn prefetch(adapter: &Self::Adapter, table: &str) -> Result<(), String> {
             adapter.prefetch(table)
+        }
+        fn declines_filter(adapter: &Self::Adapter, table: &str) -> Option<usize> {
+            adapter.declines_filter(table)
         }
         fn locator(adapter: &Self::Adapter, node: NodeId) -> String {
             adapter.locator(node)
@@ -4943,11 +5173,17 @@ fn pushdown_plan(
     door: Door,
 ) -> Option<quarb_sql::Pushdown> {
     if let Some(option) = pushdown_off(cli) {
-        note_info(
-            quarb::diagnostic::OPTION_NOT_PUSHED,
-            "query",
-            format!("nothing is pushed under {option}; scanning"),
-        );
+        // Where provenance is asked the query is not pushed WHOLE,
+        // and the store's filter may stay on (`partial_plan_with`,
+        // which tells of it where it does): the line said "nothing
+        // is pushed … scanning" in front of the filter's own.
+        let told = match option {
+            "--kaiv" | "--prov" => format!(
+                "the query is not pushed whole under {option}: its rows would have no node behind them. A filter of the store may still be pushed"
+            ),
+            _ => format!("nothing is pushed under {option}; scanning"),
+        };
+        note_info(quarb::diagnostic::OPTION_NOT_PUSHED, "query", told);
         return None;
     }
     match quarb_sql::pushdown_explained(query, dialect) {
@@ -5437,7 +5673,7 @@ fn run_web_store<S: quarb_web::db::SqlStore + 'static>(
                 query,
                 &adapter,
                 |n| adapter.locator(n),
-                cli.kaiv.then_some(src),
+                told_sources(cli, query, src),
                 ctx,
                 oc,
             )
@@ -5448,7 +5684,7 @@ fn run_web_store<S: quarb_web::db::SqlStore + 'static>(
                 query,
                 &adapter,
                 |n| adapter.locator(n),
-                cli.kaiv.then_some(src),
+                told_sources(cli, query, src),
                 ctx,
                 oc,
             )
@@ -5667,7 +5903,12 @@ impl OutputCtx {
             frontier_bound: self.front_bound,
             graph_bound: self.graph_bound,
             debug: self.session.borrow().diagnostics == quarb::Severity::Debug,
-            reproducible: self.reproducible,
+            // (the session's setting, which --reproducible gave as
+            // the session opened and a statement may have set since:
+            // the engine reads it where a provenance is resolved)
+            reproducible: false,
+            apex_modified: self.apex_modified,
+            origins: self.origins,
             collation: self.locale.map(|(l, _)| l.tag.to_string()),
             budget: self.budget.clone(),
             plan: self.plan,
@@ -5733,7 +5974,7 @@ impl OutputCtx {
         self.report_diagnostics(&[]);
     }
 
-    /// The unresolved references a run left, and the folder leaves
+    /// The unresolved references a run left, and the directory leaves
     /// a reading refused (they answer null): infos, reported with
     /// the run's diagnostics.
     fn explain_refs(&self, refs: &[String]) {
@@ -5751,6 +5992,37 @@ impl OutputCtx {
         for n in notes {
             note_info(READING, "mount", n);
         }
+    }
+}
+
+/// When the file of the apex mount was last modified: the run's one
+/// source, where it has no name and is a file
+/// (`quarb::Run::apex_modified`). Several sources, or one under a
+/// name, are named mounts, and the mount layer supplies each its own
+/// file's time. A build with no adapter mounts nothing.
+#[cfg(feature = "adapters")]
+fn apex_modified(cli: &Cli) -> Option<(i64, u32)> {
+    match cli.paths.as_slice() {
+        [one] if split_alias(one).is_none() => quarb::source_modified(&one.display().to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "adapters"))]
+fn apex_modified(_: &Cli) -> Option<(i64, u32)> {
+    None
+}
+
+/// `--origins N|all`: the bound of the origins a value keeps by
+/// name, every origin for `all`.
+fn parse_origins(text: &str) -> Result<usize, String> {
+    match text {
+        "all" => Ok(usize::MAX),
+        n => n
+            .parse::<usize>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| format!("'{text}' is no bound: a number from one up, or `all`")),
     }
 }
 
@@ -5805,7 +6077,96 @@ fn run_wrapped<A: AstAdapter>(
             q.run(adapter, &run)?
         })
     };
-    if let Some(source) = kaiv_source {
+    // The layer is asked by the session's setting as the run starts,
+    // which the switch gave as the session opened, and by the session
+    // statement that heads the query (`session(--prov) | …`, and
+    // `--prov=off` stops asking): a one-shot run is its own session.
+    // The export is a form of its own and holds its provenance
+    // already.
+    let layer = !oc.kaiv && parsed.asks_layer(oc.session.borrow().prov);
+    if layer {
+        // The provenance layer (spec: The Provenance Layer): the
+        // traced run hands each value with its provenance, and the
+        // tool shows the layer beside the answer, which is the same
+        // with the switch and without it.
+        //
+        // Where the layer is written apart (`--prov=FILE`) the answer
+        // is printed as a plain run prints it: under the plain form a
+        // closing `@| csv` or `@| pretty` is then the tool's to draw,
+        // as there.
+        let mirror = oc.prov_file.as_deref();
+        if mirror.is_none() && oc.save.is_none() && oc.prov_meta.is_some() {
+            anyhow::bail!(
+                "--prov-meta names the file of the table of mounts and the run's settings, \
+                 which are written beside a layer written apart: give the layer its file or \
+                 its descriptor too, --prov=FILE or --prov-fd=N (the --json document of the \
+                 bare --prov holds the table of mounts itself)"
+            );
+        }
+        let parsed = match mirror {
+            Some(_) if oc.output == Output::Quarb => parsed.for_rendering(),
+            _ => parsed,
+        };
+        let (rows, refs, diagnostics) = if oc.calc {
+            let (rows, diagnostics) = if oc.model.is_some() {
+                quarb::with_units_of(adapter, || parsed.run_traced_told_calc(&run))?
+            } else {
+                parsed.run_traced_told_calc(&run)?
+            };
+            (rows, Vec::new(), diagnostics)
+        } else {
+            parsed.run_traced_told(adapter, &run)?
+        };
+        let layers: Vec<quarb::Layer> = rows
+            .iter()
+            .map(|row| quarb::provenance_layer(adapter, row))
+            .collect();
+        // `--save` under the layer: the answer saved as a plain run
+        // saves it, and the layer beside it (the user's ruling of
+        // 2026-12-07, AS133)
+        if let Some((path, table)) = oc.save.clone() {
+            oc.explain_refs(&refs);
+            oc.report_diagnostics(&diagnostics);
+            return save_with_layer(
+                rows,
+                layers,
+                &path,
+                &table,
+                query,
+                kaiv_source.unwrap_or(NOTHING_READ),
+                &diagnostics,
+                &render,
+                oc,
+            );
+        }
+        let printed = match mirror {
+            Some(file) => {
+                emit_mirror(rows, layers, parsed.closing(), file, &render, oc).and_then(|()| {
+                    write_sidecar(
+                        file,
+                        query,
+                        kaiv_source.unwrap_or(NOTHING_READ),
+                        &diagnostics,
+                        oc,
+                    )
+                })
+            }
+            None => emit_prov(
+                rows,
+                layers,
+                kaiv_source.unwrap_or(NOTHING_READ),
+                &render,
+                &diagnostics,
+                oc,
+            ),
+        };
+        oc.explain_refs(&refs);
+        oc.report_diagnostics(&diagnostics);
+        return printed;
+    }
+    if oc.kaiv
+        && let Some(source) = kaiv_source
+    {
         // what the run left beside its rows is told as a plain
         // run's is: under `--kaiv` every warning was lost
         let (rows, refs, diagnostics) = if oc.calc {
@@ -5844,7 +6205,7 @@ fn run_wrapped<A: AstAdapter>(
         let n = values.len();
         // files are stamped with the run's instant, and with the
         // epoch under a reproducible run
-        let stamp = if oc.reproducible {
+        let stamp = if oc.session.borrow().reproducible {
             0
         } else {
             u64::try_from(oc.now.0).unwrap_or(0)
@@ -5862,7 +6223,7 @@ fn run_wrapped<A: AstAdapter>(
     // locale the engine drew the table, and could name a bare node
     // only by its reference's own text, `/row` for the tool's
     // `/row[1]`: the command and the flag then differed on a CSV and
-    // on a folder. One drawing for both, in every case.)
+    // on a directory. One drawing for both, in every case.)
     let outcome = if mode == Output::Quarb {
         run_query(&parsed.for_rendering())?
     } else {
@@ -5883,6 +6244,26 @@ fn run_wrapped<A: AstAdapter>(
     printed
 }
 
+/// The table a closing `@| csv` or `@| pretty` draws of `rows`, in the
+/// tool's locale: the answer's, and the same drawing of its mirror.
+fn closing_text(rows: &[Value], t: &quarb::ClosingTable, oc: &OutputCtx) -> String {
+    let locale = oc.locale.map(|(l, _)| l);
+    let cell: Box<dyn Fn(&Value) -> String + '_> = match &locale {
+        Some(l) => Box::new(|v: &Value| l.cell(v)),
+        None => Box::new(plain_cell),
+    };
+    let delimiter = t
+        .delimiter
+        .unwrap_or(locale.as_ref().map_or(b',', |l| l.csv_delimiter));
+    let columns = (!t.columns.is_empty()).then_some(t.columns.as_slice());
+    match t.pretty {
+        // `@| pretty`: floats to the digits, numeric columns
+        // right-aligned (spec: Output Commands, draft 166)
+        Some(precision) => quarb::tabulate_pretty(rows, columns, delimiter, &*cell, precision),
+        None => quarb::tabulate_in(rows, columns, t.csv, delimiter, &*cell),
+    }
+}
+
 fn print_result(
     mut out: OutSink,
     result: QueryResult,
@@ -5893,14 +6274,6 @@ fn print_result(
     use std::io::Write as _;
     let mode = oc.output;
     if let Some(t) = &closing {
-        let locale = oc.locale.map(|(l, _)| l);
-        let cell: Box<dyn Fn(&Value) -> String + '_> = match &locale {
-            Some(l) => Box::new(|v: &Value| l.cell(v)),
-            None => Box::new(plain_cell),
-        };
-        let delimiter = t
-            .delimiter
-            .unwrap_or(locale.as_ref().map_or(b',', |l| l.csv_delimiter));
         let rows: Vec<Value> = match result {
             // (a bare node under the closing command is its locator,
             // as a node among the plain values is)
@@ -5913,14 +6286,7 @@ fn print_result(
                 .collect(),
             QueryResult::Nodes(nodes) => nodes.into_iter().map(|n| Value::Str(render(n))).collect(),
         };
-        let columns = (!t.columns.is_empty()).then_some(t.columns.as_slice());
-        let text = match t.pretty {
-            // `@| pretty`: floats to the digits, numeric columns
-            // right-aligned (spec: Output Commands, draft 166)
-            Some(precision) => quarb::tabulate_pretty(&rows, columns, delimiter, &*cell, precision),
-            None => quarb::tabulate_in(&rows, columns, t.csv, delimiter, &*cell),
-        };
-        writeln!(out, "{text}")?;
+        writeln!(out, "{}", closing_text(&rows, t, oc))?;
         return out.finish();
     }
     let values = match result {
@@ -5954,6 +6320,14 @@ fn emit_values(
     mode: Output,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
+    // A result that is one table prints under the table's own
+    // columns in the grid and in CSV: with no rows there is nothing
+    // else to take them from, and the one column `value` was printed
+    // (lang's finding T1 of 2026-12-08, 0.77.0 too).
+    let own_columns: Option<Vec<String>> = match (mode, values.as_slice()) {
+        (Output::Table | Output::Csv, [Value::Table(t)]) => quarb::table_keys(t),
+        _ => None,
+    };
     // A library value prints as its own text; every other output
     // form serializes its rows, each a value of the output.
     let values = match mode {
@@ -6013,8 +6387,8 @@ fn emit_values(
             }
         }
         // An aligned table, or CSV: records as columns.
-        Output::Table => write_table(out, &values, false, oc)?,
-        Output::Csv => write_table(out, &values, true, oc)?,
+        Output::Table => write_table(out, &values, own_columns.as_deref(), false, oc)?,
+        Output::Csv => write_table(out, &values, own_columns.as_deref(), true, oc)?,
     }
     Ok(())
 }
@@ -6035,6 +6409,7 @@ fn plain_cell(v: &Value) -> String {
 fn write_table(
     out: &mut impl std::io::Write,
     values: &[Value],
+    named: Option<&[String]>,
     csv: bool,
     oc: &OutputCtx,
 ) -> anyhow::Result<()> {
@@ -6047,12 +6422,12 @@ fn write_table(
     let precision = oc.session.borrow().precision;
     let plain = plain_cell;
     let text = match (oc.locale.map(|(l, _)| l), csv) {
-        (Some(l), true) => quarb::tabulate_in(values, None, true, l.csv_delimiter, &|v| l.cell(v)),
+        (Some(l), true) => quarb::tabulate_in(values, named, true, l.csv_delimiter, &|v| l.cell(v)),
         (Some(l), false) => {
-            quarb::tabulate_pretty(values, None, l.csv_delimiter, &|v| l.cell(v), precision)
+            quarb::tabulate_pretty(values, named, l.csv_delimiter, &|v| l.cell(v), precision)
         }
-        (None, true) => quarb::tabulate(values, None, true),
-        (None, false) => quarb::tabulate_pretty(values, None, b',', &plain, precision),
+        (None, true) => quarb::tabulate(values, named, true),
+        (None, false) => quarb::tabulate_pretty(values, named, b',', &plain, precision),
     };
     writeln!(out, "{text}")?;
     Ok(())
@@ -6128,7 +6503,7 @@ fn config_output(key: &str) -> Option<toml::Value> {
 }
 
 /// Whether `--save`'s name asks for files: an archive by its
-/// extension (`.tar.gz`, `.tgz`, `.tar`, `.zip`), or a folder by the
+/// extension (`.tar.gz`, `.tgz`, `.tar`, `.zip`), or a directory by the
 /// `/` it ends in.
 fn names_files(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -6142,9 +6517,9 @@ fn names_files(name: &str) -> bool {
 /// Write a result's files (the user's ruling of 2026-12-03): one
 /// file for each record with the fields `path` and `content`, into
 /// the archive the name asks for by its extension, or under the
-/// folder a name ending in `/` names. The records are checked
+/// directory a name ending in `/` names. The records are checked
 /// before anything is written, and neither the archive nor the
-/// folder may exist. Until 0.76.0 `--save site.tar.gz` wrote a
+/// directory may exist. Until 0.76.0 `--save site.tar.gz` wrote a
 /// SQLite database under that name.
 #[cfg(feature = "adapters")]
 fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::Result<()> {
@@ -6152,7 +6527,7 @@ fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::
     use std::io::Write as _;
     let files = files(values).map_err(|why| anyhow::anyhow!("--save {name}: {why}"))?;
     let Some(packing) = Packing::of_name(name) else {
-        // a folder: made here, so nothing in it is another's
+        // a directory: made here, so nothing in it is another's
         if path.exists() {
             anyhow::bail!("{} already exists (refusing to overwrite)", path.display());
         }
@@ -6194,17 +6569,17 @@ fn save_files(path: &Path, name: &str, values: &[Value], stamp: u64) -> anyhow::
 #[cfg(not(feature = "adapters"))]
 fn save_files(_: &Path, name: &str, _: &[Value], _: u64) -> anyhow::Result<()> {
     anyhow::bail!(
-        "--save {name}: an archive or a folder of files is written by qua; this build writes \
+        "--save {name}: an archive or a directory of files is written by qua; this build writes \
          .json and SQLite"
     )
 }
 
 /// Materialize a result: `.json` writes a JSON array (records as
 /// objects — the shape the JSON adapter reads back); an archive's
-/// name or a folder's writes the result's files ([`save_files`]);
+/// name or a directory's writes the result's files ([`save_files`]);
 /// anything else writes a SQLite table (each record a row, its
 /// fields the columns, scalars a `value` column). Refuses to
-/// overwrite: an existing .json file, archive or folder, or an
+/// overwrite: an existing .json file, archive or directory, or an
 /// existing table in a .db. Answers what it saved, "row(s)" or
 /// "file(s)", for the tool's line.
 fn save_result(
@@ -6340,6 +6715,715 @@ fn sqlite_value(v: &Value) -> rusqlite::types::Value {
     }
 }
 
+/// The export's source for a run that reads nothing (an expression
+/// head with no input): none is declared.
+const NOTHING_READ: &str = "";
+
+/// The sources a run was given, as the export's header declares
+/// them (`.?q`): each as the source it names, the file or the store
+/// and nothing of how it is read ([`quarb::target_source`]), under
+/// its mount's name where it was given one. `sources` holds one
+/// mount string a line. Until 0.78 the header held them as written,
+/// a store's user and password with them (lang's finding S26 of
+/// 2026-12-04).
+fn declared_sources(sources: &str) -> String {
+    sources
+        .lines()
+        .map(|one| match written_mount(one) {
+            (Some(name), target) => format!("{name}={}", quarb::target_source(&target)),
+            (None, target) => quarb::target_source(&target),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// A mount string of the run as its name, where it has one, and its
+/// target as written.
+fn written_mount(one: &str) -> (Option<String>, String) {
+    #[cfg(feature = "adapters")]
+    if let Some((name, target)) = quarb_open::split_alias(Path::new(one)) {
+        return (Some(name), target.display().to_string());
+    }
+    (None, one.to_string())
+}
+
+/// A source as the export declares it (`.?srcN`). A mount answers
+/// its NAME for its nodes (the user's ruling of 2026-12-05, D19),
+/// and the export declares what that name stands for in this run:
+/// the store or the file the mount's target names, with no userinfo
+/// and no option. A source that is no mount's name of this run (a
+/// derivation, `model:/books`) is declared as it stands.
+fn declared_source(sources: &str, source: &str) -> String {
+    sources
+        .lines()
+        .enumerate()
+        .map(|(i, one)| (i, written_mount(one)))
+        .find(|(i, (name, target))| match name {
+            Some(name) => name == source,
+            None => default_name(target, *i).as_deref() == Some(source),
+        })
+        .map_or_else(
+            || source.to_string(),
+            |(_, (_, target))| quarb::target_source(&target),
+        )
+}
+
+/// The name the run gave a mount string with none, the `i`th of its
+/// sources, beside the others ([`input_name`]).
+fn default_name(target: &str, i: usize) -> Option<String> {
+    #[cfg(feature = "adapters")]
+    return Some(input_name(Path::new(target), i));
+    #[cfg(not(feature = "adapters"))]
+    {
+        let _ = (target, i);
+        None
+    }
+}
+
+/// The sources' text for a run that may tell where its values were
+/// read: the export (`--kaiv`), the layer by the switch (`--prov`),
+/// and a query that names the session's setting (`session(--prov)`,
+/// which the parsed query decides: [`quarb::Query::asks_layer`]).
+/// Any other run is handed none.
+fn told_sources<'a>(cli: &Cli, query: &str, sources: &'a str) -> Option<&'a str> {
+    (cli.kaiv || layer_switch(cli) || query.contains("--prov")).then_some(sources)
+}
+
+/// Whether the command line asks for the provenance layer: `--prov`,
+/// alone or with its file, or `--prov-fd`.
+fn layer_switch(cli: &Cli) -> bool {
+    cli.prov.is_some() || cli.prov_fd.is_some()
+}
+
+/// The table of mounts of a run (spec: The Provenance Layer): for
+/// each name a source is mounted under, its mount string without the
+/// credentials a target carries, an apex mount under the empty name.
+/// An entry names its source by the mount's name, which is the run's
+/// own word, and the table is what lets the layer be read apart from
+/// the run. `sources` holds one mount string a line.
+fn mounts_table(sources: &str) -> Vec<(String, String)> {
+    let written: Vec<&str> = sources.lines().collect();
+    let apex = matches!(written.as_slice(), [one] if written_mount(one).0.is_none());
+    written
+        .iter()
+        .enumerate()
+        .map(|(i, one)| {
+            let (name, target) = written_mount(one);
+            let name = match name {
+                Some(name) => name,
+                None if apex => String::new(),
+                None => default_name(&target, i).unwrap_or_default(),
+            };
+            (name, quarb::target::without_credentials(&target))
+        })
+        .collect()
+}
+
+/// The name of the layer saved beside a saved answer (spec: The
+/// Provenance Layer; the user's ruling of 2026-12-07, AS133): the
+/// file's name with `.prov` before its extension, `out.prov.json`
+/// beside `out.json`. The extension is what follows the last dot of
+/// the name, and a name with none takes `.prov` at its end. (A dot
+/// that opens the name opens a hidden file's and is no extension's.)
+fn prov_beside(path: &Path) -> anyhow::Result<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        anyhow::bail!(
+            "--save {}: the provenance is saved beside the file under its name with '.prov' \
+             before the extension, and this name is not one to build it from: name the \
+             layer's file, --prov=FILE",
+            path.display()
+        );
+    };
+    let beside = match name.rfind('.') {
+        Some(at) if at > 0 => format!("{}.prov{}", &name[..at], &name[at..]),
+        _ => format!("{name}.prov"),
+    };
+    Ok(path.with_file_name(beside))
+}
+
+/// Why a save to `path` is refused for what stands there, as
+/// [`save_result`] refuses it: a `.json` file that exists, or the
+/// table in a SQLite file that exists. Asked ahead where a run saves
+/// two files, so that neither is written where one is refused.
+fn save_taken(path: &Path, table: &str) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    let json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if json {
+        return Some(format!(
+            "{} already exists (refusing to overwrite)",
+            path.display()
+        ));
+    }
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .ok()?;
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name = ?1",
+            [table],
+            |r| r.get(0),
+        )
+        .ok()?;
+    (exists > 0).then(|| {
+        format!(
+            "table '{table}' already exists in {} (refusing to overwrite)",
+            path.display()
+        )
+    })
+}
+
+/// `--save FILE` under the layer (spec: The Provenance Layer; the
+/// user's ruling of 2026-12-07, AS133): the answer saved as a plain
+/// run saves it, and the layer saved beside it in the form the
+/// answer is saved in, each value replaced by its provenance: the
+/// list of its entry records in a `.json` file, and its line in a
+/// cell of a SQLite table, which is a text, under the answer's table
+/// name and columns. The layer's file is the saved file's name with
+/// `.prov` before its extension, or the file `--prov=FILE` names,
+/// whose own name then says its form as a saved file's does. The
+/// table of mounts and the run's settings are written beside the
+/// layer, as beside one written apart.
+///
+/// A save of files, an archive or a directory, has no layer yet (the
+/// question AS151 is open) and is refused before anything is
+/// written.
+#[allow(clippy::too_many_arguments)]
+fn save_with_layer(
+    rows: Vec<quarb::Traced>,
+    layers: Vec<quarb::Layer>,
+    path: &Path,
+    table: &str,
+    query: &str,
+    sources: &str,
+    diagnostics: &[quarb::Diagnostic],
+    render: impl Fn(NodeId) -> String,
+    oc: &OutputCtx,
+) -> anyhow::Result<()> {
+    let name = path.as_os_str().to_string_lossy();
+    let beside = match &oc.prov_file {
+        Some(named) => named.clone(),
+        None => prov_beside(path)?,
+    };
+    let beside_name = beside.as_os_str().to_string_lossy();
+    if names_files(&name) {
+        anyhow::bail!(
+            "--save {name}: the provenance of a save of files is not written yet: save the \
+             files without --prov, or the answer as a .json file or a SQLite table"
+        );
+    }
+    if names_files(&beside_name) {
+        anyhow::bail!(
+            "--prov={beside_name}: beside a saved answer the layer is saved as the answer is, \
+             in a .json file or a SQLite table, and this name is an archive's or a directory's"
+        );
+    }
+    if beside == path {
+        anyhow::bail!(
+            "--prov={name}: the layer's file is the saved file itself: name another, or leave \
+             the name to the save (--prov alone)"
+        );
+    }
+    let is_json = |p: &Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    };
+    // What stands in the way of either file is told before anything
+    // is written, the answer's first, so a refusal leaves nothing
+    // half written.
+    for target in [path, beside.as_path()] {
+        if let Some(why) = save_taken(target, table) {
+            anyhow::bail!("{why}");
+        }
+    }
+    // The answer, as the plain door hands it to a save: nodes as
+    // their locators where no thread holds a value, else the values.
+    let all_nodes = rows.iter().all(|r| r.topic.is_none());
+    let values: Vec<Value> = rows
+        .iter()
+        .map(|r| match &r.topic {
+            Some(v) if !all_nodes => v.clone(),
+            _ => Value::Str(render(r.node)),
+        })
+        .collect();
+    // The layer: at each place of each result the provenance of the
+    // value there, the list of entry records where the form holds
+    // structure and the line where a cell is a text.
+    let lines = !is_json(&beside);
+    let mirror: Vec<Value> = values
+        .iter()
+        .zip(&layers)
+        .map(|(value, layer)| {
+            if lines {
+                layer.lines_in_shape_of(value)
+            } else {
+                layer.in_shape_of(value)
+            }
+        })
+        .collect();
+    let n = values.len();
+    // files are stamped with the run's instant, and with the epoch
+    // under a reproducible run
+    let stamp = if oc.session.borrow().reproducible {
+        0
+    } else {
+        u64::try_from(oc.now.0).unwrap_or(0)
+    };
+    let what = save_result(path, table, values, stamp)?;
+    save_result(&beside, table, mirror, stamp)
+        .with_context(|| format!("--prov: saving the provenance beside {name}"))?;
+    write_sidecar(&beside, query, sources, diagnostics, oc)?;
+    eprintln!("saved {n} {what} to {}", path.display());
+    eprintln!("saved the provenance to {}", beside.display());
+    Ok(())
+}
+
+/// The answer as a plain run prints it, and the provenance layer
+/// written apart (`--prov=FILE`; the user's rulings of 2026-12-07,
+/// AS122, AS127 and AS129). FILE holds the layer in the answer's own
+/// format and shape, each value replaced by its provenance: the list
+/// of its entry records where the format holds structure (the plain
+/// form, `--json`, `--jsonl`), and its line where a cell is a text
+/// (`--csv`, `--pretty`, a closing `@| csv` or `@| pretty`). The two
+/// are written by one printer from one list of results, so they have
+/// a row for a row and, where there is one, the same header: the
+/// query that reads a datum in the answer reads its provenance in
+/// FILE. FILE may be a descriptor's path, `/dev/fd/3`.
+///
+/// FILE is plain UTF-8: an `@| encoding(…)` and `| copy` are the
+/// answer's alone. The table of mounts has no place in the data's
+/// shape and is not in FILE.
+fn emit_mirror(
+    rows: Vec<quarb::Traced>,
+    layers: Vec<quarb::Layer>,
+    closing: Option<quarb::ClosingTable>,
+    file: &Path,
+    render: impl Fn(NodeId) -> String,
+    oc: &OutputCtx,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mode = oc.output;
+    // The answer, as the plain door hands it: nodes where no thread
+    // holds a value, else values, with a thread that still stands on
+    // a node among them as that node.
+    let result = if rows.iter().all(|r| r.topic.is_none()) {
+        QueryResult::Nodes(rows.iter().map(|r| r.node).collect())
+    } else {
+        QueryResult::Values(
+            rows.iter()
+                .map(|r| match &r.topic {
+                    Some(v) => v.clone(),
+                    None => Value::Str(render(r.node)),
+                })
+                .collect(),
+        )
+    };
+    print_result(
+        OutSink::new(oc.encoding.clone(), oc.copy),
+        result,
+        closing.clone(),
+        &render,
+        oc,
+    )?;
+    // The mirror: at each place of each result the provenance of the
+    // value there. A cell of a drawn table and of a CSV file is a
+    // text and holds the line; a place of a structured form holds the
+    // list of entry records.
+    let lines = closing.is_some() || matches!(mode, Output::Csv | Output::Table);
+    let place = |layer: &quarb::Layer, value: &Value| {
+        if lines {
+            layer.lines_in_shape_of(value)
+        } else {
+            layer.in_shape_of(value)
+        }
+    };
+    // (every form but the plain one prints the rows of a table and of
+    // a library value as results each: the mirror's rows keep step)
+    let expands = mode != Output::Quarb;
+    let mut mirror: Vec<Value> = Vec::with_capacity(rows.len());
+    for (row, layer) in rows.iter().zip(&layers) {
+        let value = match &row.topic {
+            None => Value::Str(render(row.node)),
+            Some(Value::Node(n)) => Value::Str(render(NodeId(n.id))),
+            Some(v) => v.clone(),
+        };
+        let its_rows = match &value {
+            Value::Table(t) if expands => Some(t.rows_value()),
+            Value::Foreign(f) if expands => f.rows().ok(),
+            _ => None,
+        };
+        match its_rows {
+            Some(its) => match (&its, place(layer, &its)) {
+                (Value::List(items), Value::List(shaped)) if items.len() == shaped.len() => {
+                    mirror.extend(shaped.iter().cloned())
+                }
+                (_, shaped) => mirror.push(shaped),
+            },
+            None => mirror.push(place(layer, &value)),
+        }
+    }
+    let written = || -> anyhow::Result<()> {
+        let mut out: Box<dyn std::io::Write + '_> = match &oc.prov_out {
+            // (the caller's descriptor, written through as it is: at
+            // the place it has reached, in the mode it was opened in)
+            Some(taken) => Box::new(std::io::BufWriter::new(&**taken)),
+            None => Box::new(std::io::BufWriter::new(std::fs::File::create(file)?)),
+        };
+        match &closing {
+            Some(t) => writeln!(out, "{}", closing_text(&mirror, t, oc))?,
+            None => emit_values(&mut out, mirror.clone(), mode, oc)?,
+        }
+        out.flush()?;
+        Ok(())
+    };
+    written().with_context(|| match oc.prov_fd {
+        Some(n) => format!("--prov-fd={n}: writing the provenance to descriptor {n}"),
+        None => format!("--prov={}: writing the provenance", file.display()),
+    })
+}
+
+/// The number of the descriptor a file's name stands for: `/dev/fd/3`
+/// and `/proc/self/fd/3` are descriptor 3, and `/dev/stdin`,
+/// `/dev/stdout` and `/dev/stderr` the run's own three. (Such a name
+/// opened as a file is a second opening: with the answer redirected
+/// to a file, `--prov=/dev/stdout` emptied that file under the
+/// answer already written to it.)
+fn descriptor_of(file: &Path) -> Option<u32> {
+    let text = file.to_str()?;
+    match text {
+        "/dev/stdin" => return Some(0),
+        "/dev/stdout" => return Some(1),
+        "/dev/stderr" => return Some(2),
+        _ => {}
+    }
+    let number = text
+        .strip_prefix("/dev/fd/")
+        .or_else(|| text.strip_prefix("/proc/self/fd/"))?;
+    number.parse().ok()
+}
+
+/// The descriptor a provenance layer is written to (`--prov-fd=N`,
+/// or `--prov` with a descriptor's path), taken when the command line
+/// is read, before the tool opens a file of its own. `typed` is the
+/// switch as it was written, for a refusal.
+///
+/// A descriptor is written through as it is: the caller's own open
+/// file, at the place it has reached and in the mode it was opened
+/// in, so `3>> prov.csv` appends and a line the caller wrote first
+/// stays. Opening its path again is another thing on Linux, a second
+/// opening of the file at its start: it would write over what the
+/// caller wrote, and would empty a file the caller had opened for
+/// reading. And a number that the caller did NOT open is free for the
+/// tool's own next file: with descriptor 3 closed, the layer would
+/// have been written into the source the tool had just opened. So
+/// the descriptor is checked and taken first, and refused where it is
+/// not open for writing.
+#[cfg(unix)]
+fn adopt_descriptor(n: u32, typed: &str) -> anyhow::Result<std::sync::Arc<std::fs::File>> {
+    use std::os::fd::FromRawFd as _;
+    if n < 3 {
+        anyhow::bail!(
+            "{typed}: descriptors 0, 1 and 2 are the run's input, its answer and its \
+             diagnostics; the provenance takes one from 3 up, as in `3> prov.csv`"
+        );
+    }
+    let fd = i32::try_from(n).map_err(|_| anyhow::anyhow!("{typed}: {n} is no descriptor"))?;
+    // SAFETY: `fcntl` with `F_GETFL` reads the status flags of a
+    // descriptor and fails, changing nothing, where it is not open.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 {
+        anyhow::bail!(
+            "{typed}: descriptor {n} is not open; open it where the command is run, as in \
+             `{n}> prov.csv`"
+        );
+    }
+    if flags & libc::O_ACCMODE == libc::O_RDONLY {
+        anyhow::bail!(
+            "{typed}: descriptor {n} is open for reading, and the provenance is written to \
+             it; open it for writing, as in `{n}> prov.csv`"
+        );
+    }
+    // SAFETY: the descriptor is open (checked above) and was handed to
+    // this process by its caller. Nothing in this process holds it:
+    // this runs once, as the command line is read, before any file
+    // is opened.
+    Ok(std::sync::Arc::new(unsafe {
+        std::fs::File::from_raw_fd(fd)
+    }))
+}
+
+/// A system that hands a program no descriptor by number.
+#[cfg(not(unix))]
+fn adopt_descriptor(n: u32, typed: &str) -> anyhow::Result<std::sync::Arc<std::fs::File>> {
+    let _ = n;
+    anyhow::bail!(
+        "{typed}: this system hands a program no descriptor by number; write the provenance \
+         to a file, --prov=FILE"
+    )
+}
+
+/// Whether a file's name is a descriptor's or a device's, which has
+/// no place for another file beside it: `/dev/fd/3`, `/dev/stdout`,
+/// `/proc/self/fd/3`. (The file behind a descriptor cannot be asked:
+/// under `3> prov.csv` it is a regular file whose name the tool does
+/// not learn.)
+fn names_a_descriptor(file: &Path) -> bool {
+    file.starts_with("/dev") || file.starts_with("/proc")
+}
+
+/// The sidecar of a layer written apart (the user's ruling of
+/// 2026-12-07, AS127 and AS131): one small JSON document of what the
+/// layer stands on, which has no place in the data's shape. An entry
+/// names its source by the mount's name, the run's own word, and
+/// `mounts` says what each name stood for. Its members, in order:
+/// `mounts`, `query` (the text the run was given), `engine` (the
+/// version, and a dev build's commit), `instant` (the run's, left out
+/// where instants are held back), `origins` (the bound: a number, or
+/// `"all"`), `reproducible`, `model` where one is set, and `seed`
+/// where the run used one, given or drawn.
+///
+/// Beside a mirror with a name it is `FILE.meta.json`; `--prov-meta`
+/// names it elsewhere. A mirror written to a descriptor has no name
+/// to stand beside, and has a sidecar only where the switch names
+/// one.
+fn write_sidecar(
+    mirror: &Path,
+    query: &str,
+    sources: &str,
+    diagnostics: &[quarb::Diagnostic],
+    oc: &OutputCtx,
+) -> anyhow::Result<()> {
+    let target = match (&oc.prov_meta, names_a_descriptor(mirror)) {
+        (Some(named), _) => named.clone(),
+        (None, false) => {
+            let mut name = mirror.as_os_str().to_owned();
+            name.push(".meta.json");
+            PathBuf::from(name)
+        }
+        (None, true) => {
+            note_info(
+                quarb::diagnostic::MOUNTS_NOT_WRITTEN,
+                if oc.prov_fd.is_some() {
+                    "--prov-fd"
+                } else {
+                    "--prov"
+                },
+                "the provenance went to a descriptor, which has no name for a second file \
+                 to stand beside: the table of mounts was not written (--prov-meta=FILE \
+                 names a file for it)",
+            );
+            return Ok(());
+        }
+    };
+    // The seed the run used: the one it was given, else the one it
+    // drew, which the run tells in its RANDOM_SEED line (the sidecar
+    // is the record a reader keeps, and that line is gone with the
+    // terminal).
+    let drawn = diagnostics
+        .iter()
+        .find(|d| d.code == quarb::diagnostic::RANDOM_SEED)
+        .and_then(|d| d.message.split("--seed=").nth(1))
+        .and_then(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        });
+    let (origins, reproducible, seed) = {
+        let session = oc.session.borrow();
+        (
+            session.origins.or(oc.origins),
+            session.reproducible,
+            session.seed.or(drawn),
+        )
+    };
+    let engine = match BUILD_COMMIT {
+        Some(commit) => format!("{} commit {commit}", env!("CARGO_PKG_VERSION")),
+        None => env!("CARGO_PKG_VERSION").to_string(),
+    };
+    let mut members: Vec<(String, Value)> = vec![
+        (
+            "mounts".to_string(),
+            Value::record(
+                mounts_table(sources)
+                    .into_iter()
+                    .map(|(name, mount)| (name, Value::Str(mount)))
+                    .collect(),
+            ),
+        ),
+        ("query".to_string(), Value::Str(query.to_string())),
+        ("engine".to_string(), Value::Str(engine.trim().to_string())),
+    ];
+    if !reproducible {
+        members.push((
+            "instant".to_string(),
+            Value::Instant {
+                secs: oc.now.0,
+                nanos: 0,
+                offset_min: Some(0),
+                calendar: Default::default(),
+            },
+        ));
+    }
+    members.push((
+        "origins".to_string(),
+        match origins {
+            Some(usize::MAX) => Value::Str("all".to_string()),
+            Some(n) => Value::Int(n as i64),
+            None => Value::Int(quarb::ORIGIN_CAP as i64),
+        },
+    ));
+    members.push(("reproducible".to_string(), Value::Bool(reproducible)));
+    if let Some(model) = &oc.model_name {
+        members.push(("model".to_string(), Value::Str(model.clone())));
+    }
+    if let Some(seed) = seed {
+        members.push(("seed".to_string(), Value::Int(seed as i64)));
+    }
+    std::fs::write(&target, format!("{}\n", Value::record(members).to_json())).with_context(|| {
+        format!(
+            "{}: writing the table of mounts and the run's settings",
+            target.display()
+        )
+    })
+}
+
+/// The provenance layer beside the answer (`--prov`). In the plain
+/// form, under each result a line for each list of entries, with
+/// where in the result it stands and the locators it was read from.
+/// With `--json`, one document of four members: `results`, the
+/// answer as `--json` prints it, `provenance`, the lists of entries
+/// in the answer's shape, `mounts`, the table of mounts, and
+/// `diagnostics`.
+fn emit_prov(
+    rows: Vec<quarb::Traced>,
+    layers: Vec<quarb::Layer>,
+    sources: &str,
+    render: impl Fn(NodeId) -> String,
+    diagnostics: &[quarb::Diagnostic],
+    oc: &OutputCtx,
+) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    let mut out = OutSink::new(oc.encoding.clone(), oc.copy);
+    // each result as the answer prints it: a node by its locator
+    // (a reference is the node it names, which may be another than
+    // the one its thread stands on)
+    let value_of = |row: &quarb::Traced| match &row.topic {
+        None => Value::Str(render(row.node)),
+        Some(Value::Node(n)) => Value::Str(render(NodeId(n.id))),
+        Some(v) => v.clone(),
+    };
+    match oc.output {
+        Output::Quarb => {
+            let locale = oc.locale.map(|(l, _)| l);
+            let (mode, precision) = {
+                let s = oc.session.borrow();
+                (s.pretty, s.precision)
+            };
+            for (row, layer) in rows.iter().zip(&layers) {
+                let value = value_of(row);
+                if mode.applies(&value) {
+                    writeln!(out, "{}", quarb::pretty_value(&value, precision))?;
+                } else {
+                    match &locale {
+                        Some(l) => writeln!(out, "{}", l.display(&value))?,
+                        None => writeln!(out, "{}", value.display_form())?,
+                    }
+                }
+                // (a line a list of entries, the places in the result
+                // set to one width; a value with no origin has its
+                // place and nothing after it)
+                for line in layer.printed() {
+                    writeln!(out, "{line}")?;
+                }
+            }
+        }
+        Output::Json => {
+            // The answer as `--json` prints it: a table and a library
+            // value are their rows, each a result. The layer stands
+            // in the answer's shape (ruling AS129): every place holds
+            // the list of the value at that place, and a row of a
+            // table that a command computed as a whole has the
+            // table's list under each of its fields, as a cell read
+            // back in a query answers it.
+            let mut results: Vec<String> = Vec::new();
+            let mut provenance: Vec<String> = Vec::new();
+            for (row, layer) in rows.iter().zip(&layers) {
+                let value = value_of(row);
+                let its_rows = match &value {
+                    Value::Table(t) => Some(t.rows_value()),
+                    Value::Foreign(f) => f.rows().ok(),
+                    _ => None,
+                };
+                match its_rows {
+                    Some(rows) => match (&rows, layer.in_shape_of(&rows)) {
+                        (Value::List(items), Value::List(shaped))
+                            if items.len() == shaped.len() =>
+                        {
+                            for (item, shape) in items.iter().zip(shaped.iter()) {
+                                results.push(item.to_json());
+                                provenance.push(shape.to_json());
+                            }
+                        }
+                        (other, shaped) => {
+                            results.push(other.to_json());
+                            provenance.push(shaped.to_json());
+                        }
+                    },
+                    None => {
+                        results.push(value.to_json());
+                        provenance.push(layer.in_shape_of(&value).to_json());
+                    }
+                }
+            }
+            let mounts: Vec<String> = mounts_table(sources)
+                .into_iter()
+                .map(|(name, mount)| {
+                    format!(
+                        "{}: {}",
+                        Value::Str(name).to_json(),
+                        Value::Str(mount).to_json()
+                    )
+                })
+                .collect();
+            let told: Vec<String> = diagnostics
+                .iter()
+                .map(|d| {
+                    Value::record(vec![
+                        (
+                            "severity".to_string(),
+                            Value::Str(d.severity.word().to_string()),
+                        ),
+                        ("code".to_string(), Value::Str(d.code.clone())),
+                        ("site".to_string(), Value::Str(d.site.clone())),
+                        ("message".to_string(), Value::Str(d.message.clone())),
+                    ])
+                    .to_json()
+                })
+                .collect();
+            writeln!(
+                out,
+                "{{\"results\": [{}], \"provenance\": [{}], \"mounts\": {{{}}}, \"diagnostics\": [{}]}}",
+                results.join(", "),
+                provenance.join(", "),
+                mounts.join(", "),
+                told.join(", ")
+            )?;
+        }
+        Output::Jsonl | Output::Table | Output::Csv => {
+            anyhow::bail!(
+                "--prov shows the layer under each result of the plain form, or as one \
+                 document with --json. Beside --jsonl, --csv or --pretty it is written to a \
+                 file of its own, in the answer's format: --prov=FILE"
+            );
+        }
+    }
+    out.finish()
+}
+
 /// The `--kaiv` document: every result under `/@results/N` — a
 /// record spreading as its namespace's fields, a node as `::node`
 /// (its locator), anything else as `::value` — with each leaf line
@@ -6348,8 +7432,9 @@ fn sqlite_value(v: &Value) -> rusqlite::types::Value {
 /// a list), resolved through the adapter's layers into kaiv
 /// entries, `;`-separated, deduplicated by (source, dpid) with the
 /// newest instant kept, at most `cap` named before the elision
-/// marker `;+N` counts the rest. A value with no recorded origin
-/// (a literal, a count) is attributed to its row's node. Sources
+/// marker `;+N` counts the rest. A value with no origin (a literal,
+/// an expression over literals alone) is written with no provenance,
+/// and a node result with its node's. Sources
 /// are declared once each, `.?srcN uri`, in first-appearance
 /// order; `q` names the query's own source (the fallback). Lists of
 /// records place their fields under `/@results/N/@tags/M` (records
@@ -6367,7 +7452,24 @@ fn emit_kaiv(
     use quarb::Prov;
     use quarb::kaiv_out::{ProvCtx, ident_of, kaiv_put};
     let mut b = KaivBuilder::new();
-    b.declare_source("q", source).map_err(kaiv_err)?;
+    // A query that reads nothing, `= 42`, has no source to declare:
+    // until 0.78 its export opened `.?q stdin` (lang's finding S17).
+    // An expression head that grafts a text and reads its nodes has
+    // leaves that name `q`, and keeps the declaration it had.
+    let reads = source != NOTHING_READ
+        || rows.iter().any(|r| {
+            let mut read = Vec::new();
+            origin_nodes(&r.prov, &mut read);
+            r.topic.is_none() || !read.is_empty()
+        });
+    if reads {
+        let named = if source == NOTHING_READ {
+            "stdin".to_string()
+        } else {
+            declared_sources(source)
+        };
+        b.declare_source("q", &named).map_err(kaiv_err)?;
+    }
     // Every node a leaf may be attributed to, in first-appearance
     // order: the row's own, then its value's origins, tree-walked.
     fn origin_nodes(p: &Prov, out: &mut Vec<NodeId>) {
@@ -6384,11 +7486,24 @@ fn emit_kaiv(
     // Declare each distinct source once under a short id — the
     // point of the declaration is that the URI is written once, up
     // top. A source the builder refuses maps to the fallback.
+    //
+    // What an entry's source is in kaiv: the data's own claim where
+    // its record makes one (a kaiv line's source, a stored page's
+    // address), declared as it stands, else what the name of its
+    // mount stands for in this run. An entry of the apex mount has
+    // neither and is the query's own source, `q`.
+    let exported = |p: &quarb::Provenance| -> Option<String> {
+        match (&p.claim, &p.source) {
+            (Some(claim), _) => Some(claim.clone()),
+            (None, Some(mount)) => Some(declared_source(source, mount)),
+            (None, None) => None,
+        }
+    };
     let mut source_ids: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for n in &nodes {
         for p in prov_of(*n).entries {
-            let Some(src) = p.source else { continue };
+            let Some(src) = exported(&p) else { continue };
             if source_ids.contains_key(&src) {
                 continue;
             }
@@ -6406,14 +7521,12 @@ fn emit_kaiv(
     // is dropped rather than emitted invalid), and the dpid — the
     // source's own, else the node's path within the source (the
     // rule for a source without keys), else the sanitized locator;
-    // never one that only repeats the source (a filesystem node's
-    // source is its path, and a document's root is `/`).
+    // never one that only repeats the source (a mount's root: its
+    // source is the mount's name, and its path `/`).
     let entry_of = |n: NodeId, p: &quarb::Provenance| -> ProvEntry {
         ProvEntry {
-            source: p
-                .source
-                .as_ref()
-                .and_then(|s| source_ids.get(s).cloned())
+            source: exported(p)
+                .and_then(|s| source_ids.get(&s).cloned())
                 .unwrap_or_else(|| "q".to_string()),
             timestamp: p
                 .instant
@@ -6435,16 +7548,10 @@ fn emit_kaiv(
         // A leaf's prefix from its origin set: the entries in
         // first-read order, deduplicated by (source, dpid) keeping
         // the newest instant, bounded by `cap`; what the bound and
-        // the origins' own records elide is counted. No origin at
-        // all attributes the value to the row's node.
-        let resolve = |o: &quarb::Origins| -> Option<Provenance> {
+        // the origins' own records elide is counted.
+        let entries_of = |ns: Vec<NodeId>, more: u32| -> Option<Provenance> {
             let mut entries: Vec<ProvEntry> = Vec::new();
-            let mut elided = o.more;
-            let ns: Vec<NodeId> = if o.is_empty() {
-                vec![row.node]
-            } else {
-                o.positions().map(quarb::NodeId::from).collect()
-            };
+            let mut elided = more;
             for n in ns {
                 let list = prov_of(n);
                 elided = elided.saturating_add(list.elided);
@@ -6472,6 +7579,20 @@ fn emit_kaiv(
             }
             Some(Provenance { entries, elided })
         };
+        // A value's leaf is written with its origins. A value
+        // computed from nothing that was read has none (spec:
+        // Provenance of a Value: a literal, an expression over
+        // literals alone), and its line carries no provenance. Until
+        // 0.78 such a value was given the node its thread stood on,
+        // so a constant read as the data's (lang's finding S6).
+        let resolve = |o: &quarb::Origins| -> Option<Provenance> {
+            if o.is_empty() {
+                return None;
+            }
+            entries_of(o.positions().map(quarb::NodeId::from).collect(), o.more)
+        };
+        // A node result is the node itself.
+        let own = |_: &quarb::Origins| entries_of(vec![row.node], 0);
         let ctx = ProvCtx {
             prov: Some(&row.prov),
             resolve: &resolve,
@@ -6481,7 +7602,11 @@ fn emit_kaiv(
         match &row.topic {
             None => {
                 let loc = render(row.node);
-                kaiv_put(&mut b, &base, "node", &Value::Str(loc), &ctx, &mut used)
+                let at_node = ProvCtx {
+                    prov: Some(&row.prov),
+                    resolve: &own,
+                };
+                kaiv_put(&mut b, &base, "node", &Value::Str(loc), &at_node, &mut used)
                     .map_err(anyhow::Error::msg)?;
             }
             Some(Value::Record(fields)) => {
@@ -6579,19 +7704,24 @@ mod tests {
         assert_eq!(split_scheme_query("/a/b::c"), None);
     }
 
+    /// A result of the thread at node `n`: a value read there has
+    /// that node as its origin, as a read records it.
     fn row(n: u64, topic: Option<quarb::Value>) -> quarb::Traced {
+        let mut origins = quarb::Origins::default();
+        if topic.is_some() {
+            origins.insert(quarb::Origin::at(quarb::NodeId(n).into(), 1));
+        }
         quarb::Traced {
             node: quarb::NodeId(n),
             topic,
-            prov: quarb::Prov::default(),
+            prov: quarb::Prov::leaf(origins),
         }
     }
 
     #[test]
     fn emit_kaiv_provenance_per_row() {
         use quarb::{NodeId, Provenance, ProvenanceList, Value};
-        // Values with no recorded origin are attributed to their
-        // row's node.
+        // Each value was read on its row's node.
         let rows = vec![
             row(1, Some(Value::Int(7))),
             row(2, Some(Value::Int(9))),
@@ -6603,13 +7733,13 @@ mod tests {
         let (secs, _, _) = quarb::temporal::parse_iso("2026-07-17T12:00:00Z").unwrap();
         let prov_of = move |n: NodeId| match n.0 {
             1 => Provenance {
-                source: Some("https://sensors.example.com/1".into()),
+                claim: Some("https://sensors.example.com/1".into()),
                 instant: Some((secs, 0, Some(0))),
                 dpid: Some("req-42".into()),
                 ..Default::default()
             },
             2 => Provenance {
-                source: Some("https://sensors.example.com/1".into()),
+                claim: Some("https://sensors.example.com/1".into()),
                 ..Default::default()
             },
             _ => Provenance::default(),
@@ -6637,23 +7767,26 @@ mod tests {
         assert!(out.contains("!int?src1#row-2\nvalue=9"));
         assert!(out.contains("!int?q#row-3\nvalue=11"));
 
-        // A locator that only repeats the source (a filesystem node's
-        // source is its own path) adds no dpid.
-        let fs = super::emit_kaiv(
+        // A locator that only repeats the source (a mount's root:
+        // its source is the mount's name and its path `/`) adds no
+        // dpid.
+        let root = super::emit_kaiv(
             &[row(1, Some(Value::Int(1)))],
-            ".",
-            |_| "/a/b.txt".to_string(),
+            "lib=books.csv",
+            |_| "/lib".to_string(),
             |_| {
                 ProvenanceList::single(Provenance {
-                    source: Some("/a/b.txt".into()),
+                    source: Some("lib".into()),
+                    path: Some("/".into()),
                     ..Default::default()
                 })
             },
             8,
         )
         .unwrap();
-        assert!(fs.contains("!int?src1\nvalue=1"), "{fs}");
-        assert!(!fs.contains('#'), "{fs}");
+        assert!(root.contains(".?src1 books.csv\n"), "{root}");
+        assert!(root.contains("!int?src1\nvalue=1"), "{root}");
+        assert!(!root.contains('#'), "{root}");
 
         // A record field opens a namespace; a list an array; a
         // quantity keeps its unit.
@@ -6715,14 +7848,41 @@ mod tests {
         }
     }
 
+    /// The export's header declares each source as what it names:
+    /// no userinfo, no option, no reading (lang's finding S26).
+    #[test]
+    fn the_exports_header_declares_sources_without_credentials() {
+        assert_eq!(
+            super::declared_sources(
+                "s=neo4j://ada:s3cret@db:7687/app?key=id\nshelf.json?format=json\nt=text:notes.md"
+            ),
+            "s=neo4j://db:7687/app, shelf.json, t=notes.md"
+        );
+        assert_eq!(
+            super::declared_sources("postgres://ada:s3cret@db.example.org/app"),
+            "postgres://db.example.org/app"
+        );
+        assert_eq!(super::declared_sources("a.daiv, b.csv"), "a.daiv, b.csv");
+        // a `.?srcN` line: a mount's NAME is declared as the source
+        // its target names (a source with no written name is named by
+        // its file, as the run names it), and a source that is no
+        // mount's name as it stands
+        let run = "s=neo4j://ada:s3cret@db:7687/app?key=id\nshelf.json";
+        assert_eq!(super::declared_source(run, "s"), "neo4j://db:7687/app");
+        assert_eq!(super::declared_source(run, "shelf"), "shelf.json");
+        assert_eq!(super::declared_source(run, "model:/books"), "model:/books");
+    }
+
     #[test]
     fn emit_kaiv_per_field_and_plural() {
         use quarb::{NodeId, Origin, Origins, Prov, Provenance, ProvenanceList, Value};
         let (t1, _, _) = quarb::temporal::parse_iso("2026-07-17T12:00:00Z").unwrap();
         let (t2, _, _) = quarb::temporal::parse_iso("2026-07-18T12:00:00Z").unwrap();
+        // (each node's record names a source of its own: the data's
+        // claim, which the export declares as it stands)
         let prov_of = move |n: NodeId| {
             ProvenanceList::single(Provenance {
-                source: Some(format!("https://s.example.com/{}", n.0)),
+                claim: Some(format!("https://s.example.com/{}", n.0)),
                 instant: Some((if n.0 == 2 { t2 } else { t1 }, 0, Some(0))),
                 dpid: Some(format!("row-{}", n.0)),
                 ..Default::default()
@@ -6731,10 +7891,7 @@ mod tests {
         let at = |ns: &[u64]| {
             let mut o = Origins::default();
             for &n in ns {
-                o.insert(Origin {
-                    position: (NodeId(n)).into(),
-                    command: 1,
-                });
+                o.insert(Origin::at((NodeId(n)).into(), 1));
             }
             Prov::leaf(o)
         };
@@ -6747,9 +7904,10 @@ mod tests {
             ("k".into(), Value::Int(3)),
         ]);
         let mut prov = Prov::record(vec![("v".into(), at(&[1])), ("n".into(), at(&[1, 2]))]);
-        // A field with no origin of its own (a literal) rides the
-        // row's node.
-        std::sync::Arc::make_mut(&mut prov.parts).push(("k".into(), Prov::default()));
+        // A field with no origin (a literal) is written with no
+        // provenance (spec: Provenance of a Value). Until 0.78 it
+        // was given the row's node.
+        prov.parts.push("k".into(), Prov::default());
         let rows = vec![quarb::Traced {
             node: NodeId(3),
             topic: Some(rec),
@@ -6769,26 +7927,32 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(
-            out.contains("!int?src1@2026-07-17T12:00:00Z#row-3\nk=3\n"),
-            "{out}"
-        );
-        // The round trip: the emitted document re-mounts, and the
-        // list-carrying field answers the same two entries — the
-        // declared ids resolved back to their URIs.
+        assert!(out.contains("\n!int\nk=3\n"), "{out}");
+        // The round trip: the emitted document mounts again. The
+        // field that lists two sources is one datum still (spec:
+        // Data Provenance): its node has one entry, its own, with
+        // the newest instant the line declares and the first
+        // identifier, and the two sources are the data's claim, which
+        // the adapter's own keys read. Until 0.78 the node's line
+        // listed them, `?URI@ts#x;URI@ts#y`.
         let back = quarb_kaiv::KaivAdapter::parse_kaiv(&out).unwrap();
         let prov = |q: &str| match quarb::run(q, &back).unwrap() {
             quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
             other => panic!("{other:?}"),
         };
+        // (in the line a name that holds one of the line's marks is
+        // in quotes, ruling AS125: the table's `@` is the name's)
         assert_eq!(
             prov("/@results/0/n:provenance"),
-            [
-                "?https://s.example.com/1@2026-07-17T12:00:00Z#row-1;https://s.example.com/2@2026-07-18T12:00:00Z#row-2"
-            ]
+            ["?/\"@results\"/0/n@2026-07-18T12:00:00Z#row-1"]
         );
         assert_eq!(prov("/@results/0/n:instant"), ["2026-07-18T12:00:00Z"]);
-        assert_eq!(prov("/@results/0/n:@provenance | count"), ["2"]);
+        assert_eq!(prov("/@results/0/n:@provenance | count"), ["1"]);
+        assert_eq!(prov("/@results/0/n:::sources | count"), ["2"]);
+        assert_eq!(
+            prov("/@results/0/n:::source-uri"),
+            ["https://s.example.com/1"]
+        );
         assert_eq!(prov("/@results/0/v:elided"), ["0"]);
 
         // The bound: a value read from twelve nodes names `cap` of
@@ -6796,10 +7960,7 @@ mod tests {
         // the count.
         let mut o = Origins::default();
         for n in 1..=12 {
-            o.insert(Origin {
-                position: (NodeId(n)).into(),
-                command: 1,
-            });
+            o.insert(Origin::at((NodeId(n)).into(), 1));
         }
         assert_eq!(o.more, 12 - quarb::ORIGIN_CAP as u32);
         let rows = vec![quarb::Traced {
@@ -6815,6 +7976,10 @@ mod tests {
         assert_eq!(prov_back(&back, "/@results/0/value:elided"), ["9"]);
         assert_eq!(
             prov_back(&back, "/@results/0/value:@provenance | count"),
+            ["1"]
+        );
+        assert_eq!(
+            prov_back(&back, "/@results/0/value:::sources | count"),
             ["3"]
         );
 
@@ -6822,7 +7987,7 @@ mod tests {
         // the newest instant.
         let same = move |_: NodeId| {
             ProvenanceList::single(Provenance {
-                source: Some("https://s.example.com/x".into()),
+                claim: Some("https://s.example.com/x".into()),
                 instant: None,
                 dpid: Some("row-x".into()),
                 ..Default::default()

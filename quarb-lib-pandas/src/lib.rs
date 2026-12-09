@@ -12,9 +12,9 @@
 //! columns, text included; a list of numbers as a Series, a list of
 //! lists as a frame of positions. A frame or series coming back is a
 //! library value, kept as it is for the next command (`| pd:corr |
-//! pd:round(2)`), printed as pandas prints it, read by `| @` as
-//! records with the index as the first field and by `| %` as a record
-//! of columns. The intermediate objects (`groupby`, `rolling`,
+//! pd:round(2)`), printed as the table literal with the index as its
+//! first column, read by `| @` as records with the index as the first
+//! field and by `| %` as a record of columns. The intermediate objects (`groupby`, `rolling`,
 //! `expanding`, `ewm`, `resample`) take their method on the path:
 //! `pd:groupby.mean(author)`, `pd:rolling.mean(3)`.
 

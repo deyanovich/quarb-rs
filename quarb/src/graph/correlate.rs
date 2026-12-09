@@ -198,15 +198,29 @@ fn streamed_count(
     let projection = query.branches.first().and_then(|b| b.projection.as_ref());
     let mut named = projection.map(NameAsked::of);
     let command = command_now();
+    // The count's origins are its inputs' (spec: Provenance of a
+    // Value, "an aggregate takes the union of its inputs'", and "the
+    // count is always kept, so no source of a value goes unnamed"):
+    // the node counted, or the read of its projection with the
+    // property's name, as the thread the collecting path makes of it
+    // has. They are kept in a run that tracks and in no other. Until
+    // 0.78 a counted walk with no projection kept none, so under
+    // `--prov` `/t/row @| count` answered 891 from nowhere while
+    // `/t/row[..9] @| count`, which collects, named its nine (lang's
+    // finding of 2026-12-07).
+    let tracking = crate::thread::prov::tracking();
     let mut count = 0usize;
     let mut origins = Origins::default();
     streamed_nodes(query, adapter, start, trace, outer, &mut |n| {
         count += 1;
-        if let Some(named) = &mut named {
+        if tracking {
             origins.insert(Origin {
                 position: n.into(),
                 command,
+                field: crate::pipeline::field_read(projection),
             });
+        }
+        if let Some(named) = &mut named {
             named.at(adapter, n);
         }
     })?;
@@ -300,7 +314,7 @@ fn streamed_table(
     start: NodeId,
     trace: &Trace,
     outer: Option<&Scope<'_, GraphExt>>,
-) -> Option<(Value, Origins)> {
+) -> Option<(Value, Prov)> {
     if query
         .branches
         .first()
@@ -336,6 +350,9 @@ fn streamed_table(
     };
     let command = command_now();
     let mut origins = Origins::default();
+    // (the node of each row, in the rows' order: the table's parts,
+    // held as the nodes alone)
+    let mut rows: Vec<Position> = Vec::new();
     let mut scalar = false;
     // the store: a record per node pushed as it is read, no row held
     // in row form at any point, the typing pass once at the end
@@ -360,10 +377,8 @@ fn streamed_table(
         if matches!(shape, Some(Some(_)))
             && adapter.row_text(n, &mut |cells| builder.push_text_row(cells))
         {
-            origins.insert(Origin {
-                position: n.into(),
-                command,
-            });
+            origins.insert(Origin::at(n.into(), command));
+            rows.push(n.into());
             return;
         }
         match crate::graph::serialize::node_to_json(adapter, n) {
@@ -375,10 +390,8 @@ fn streamed_table(
             }
             Value::Record(fields) => {
                 builder.push_record(fields.into_iter());
-                origins.insert(Origin {
-                    position: n.into(),
-                    command,
-                });
+                origins.insert(Origin::at(n.into(), command));
+                rows.push(n.into());
             }
             _ => scalar = true,
         }
@@ -392,12 +405,24 @@ fn streamed_table(
             .unwrap_or_else(|_| unreachable!("no column is declared")),
     );
     if call.args.is_empty() {
-        return Some((table, origins));
+        // The bare `@| #` lays the nodes out as rows in their order:
+        // the table has a part for each row, the row read whole at
+        // its node, as the thread path's table has (the user's ruling
+        // of 2026-12-05, AS111). An answer must not depend on which
+        // of the two paths built the table.
+        return Some((
+            table,
+            Prov {
+                origins,
+                parts: crate::Parts::rows(rows, command),
+            },
+        ));
     }
     // a refused option (an index column the table lacks) takes the
-    // thread path, which refuses the same way
+    // thread path, which refuses the same way: with an option the
+    // table may pick, order or label, and answers the union
     let table = crate::stdlib::table_command(call, table).ok()?;
-    Some((table, origins))
+    Some((table, Prov::leaf(origins)))
 }
 
 /// The nodes a plain path's last step keeps, visited as the walk
@@ -772,8 +797,12 @@ fn run_query_caps(
     }
     // `/name @| count` and `//name @| count` over one bare step: an
     // adapter that counts (a table's `COUNT(*)`, an index bucket)
-    // answers without the nodes being made.
-    if let Some(n) = counted(query, adapter, start) {
+    // answers without the nodes being made. A run that tracks its
+    // values' origins needs the nodes, which are the count's origins:
+    // it goes on to the counted walk below.
+    if !crate::thread::prov::tracking()
+        && let Some(n) = counted(query, adapter, start)
+    {
         return (
             vec![GraphThread::bare(
                 GraphExt::continuing(adapter.root()),
@@ -791,18 +820,26 @@ fn run_query_caps(
         );
         if !origins.is_empty() {
             c.prov = Prov::leaf(origins);
+            // (the count is the aggregate that heads the pipeline:
+            // the query before it is its path)
+            c.prov
+                .stamp_query(&mut || crate::value::ambient::query_before(0).map(Into::into));
         }
         return (vec![c], true);
     }
     // `@| #` over a plain path: the table built as the walk goes, the
-    // rest of the pipeline over it (ruling 2026-11-06).
+    // rest of the pipeline over it (ruling 2026-11-06). The thread
+    // has no position, as the table command's own thread has none
+    // (spec: Aggregating Pipe): it was held at the root here, so an
+    // arrow step in a field after it walked from the root where the
+    // same query over a path with a predicate stood on no node.
     if outer.is_none()
         && base.contexts.is_empty()
-        && let Some((table, origins)) = streamed_table(query, adapter, start, base, outer)
+        && let Some((table, prov)) = streamed_table(query, adapter, start, base, outer)
     {
-        let mut c = GraphThread::bare(GraphExt::continuing(adapter.root()), Some(table));
-        if !origins.is_empty() {
-            c.prov = Prov::leaf(origins);
+        let mut c = GraphThread::bare(GraphExt::unplaced(adapter.root()), Some(table));
+        if !prov.origins.is_empty() {
+            c.prov = prov;
         }
         let mode = crate::syntax::parser::command_mode_out(
             &query.pipeline[0],
@@ -883,6 +920,19 @@ fn run_query_caps(
         _ => false,
     };
     let mut caps = union_branches(&query.branches, adapter, start, &trace, outer, node_level);
+    // The expression head's thread stands on no node until the query
+    // navigates (spec: Expression Head; the user's ruling of
+    // 2026-12-08, IM13): `$$_` is null there, a read of the thread's
+    // node is null and told, and a path goes on from the root, which
+    // the attachment keeps as its placeholder. The head is the
+    // tree's own mark (`Query::head`). It was known by its shape,
+    // which `^ | expr` shares, and its thread was held at the root.
+    if query.head {
+        for c in &mut caps {
+            c.ext.unplaced = true;
+            c.ext.head = true;
+        }
+    }
     // The expression head's thread opens with the topic the run was
     // given (`qc` reading its pipe): the top-level query only, and
     // only the head's shape — one row from the root anchor with no
@@ -911,7 +961,9 @@ fn run_query_caps(
     // the mode the pipeline enters in is static (spec: Execution
     // Modes): a projected branch in value mode, plain navigation in
     // navigation mode; the join's tail continues where the head left
-    let start = if query.branches.iter().any(|b| b.projection.is_some()) {
+    // (a branch with a chain of its own holds a value as a projected
+    // one does)
+    let start = if query.branches.iter().any(|b| b.yields_values()) {
         crate::syntax::parser::PipeMode::Value
     } else {
         crate::syntax::parser::PipeMode::Nav
@@ -1167,8 +1219,7 @@ pub(crate) fn correlate_gate(
                 group_count: crate::pipeline::KeptCount::of(Some(among)),
                 local_ordinal: None,
                 seat: None,
-                captures: &c.captures,
-                named: &c.named,
+                captured: c.captured.as_ref(),
                 peers: None,
                 outer,
                 driver: None,
@@ -1360,8 +1411,7 @@ fn candidate_scope<'a>(driver: &'a Scope<'a, GraphExt>) -> Scope<'a, GraphExt> {
         prov: None,
         register: driver.register,
         topic: driver.topic,
-        captures: driver.captures,
-        named: driver.named,
+        captured: driver.captured,
         driver: Some(driver),
         group_ordinal: driver.group_ordinal,
         thread_ordinal: driver.thread_ordinal,
@@ -1748,20 +1798,20 @@ pub(crate) fn union_branches(
                 };
                 own.push(GraphThread {
                     prov: if branch.projection.is_some() {
-                        Prov::at(ext.node.into(), command_now())
+                        Prov::read(
+                            ext.node.into(),
+                            command_now(),
+                            crate::pipeline::field_read(branch.projection.as_ref()),
+                        )
                     } else {
                         Prov::default()
                     },
                     register,
                     topic,
                     members: crate::thread::Members::None,
-                    captures: match &walked {
-                        Some((numbered, _)) => numbered.clone(),
-                        None => outer.map(|s| s.captures.to_vec()).unwrap_or_default(),
-                    },
-                    named: match &walked {
-                        Some((_, named)) => named.clone(),
-                        None => outer.map(|s| s.named.to_vec()).unwrap_or_default(),
+                    captured: match &walked {
+                        Some(walked) => Some(std::sync::Arc::new(walked.clone())),
+                        None => outer.and_then(|s| s.captured.cloned()),
                     },
                     ext: GraphExt {
                         bindings: trace
@@ -1781,10 +1831,15 @@ pub(crate) fn union_branches(
         // brackets: read on this branch's threads as over a pipe
         // (`| :year`, `| $_[1]`), before the union is made, so the
         // threads of another branch keep what they projected.
+        // (a projector glued to a branch with no projection is read
+        // on node threads, as its pipe form is after a path: AS177)
         if !branch.fields.is_empty() {
             own = apply_commands(
                 &branch.fields,
-                crate::syntax::parser::PipeMode::Value,
+                match branch.projection {
+                    Some(_) => crate::syntax::parser::PipeMode::Value,
+                    None => crate::syntax::parser::PipeMode::Nav,
+                },
                 0,
                 false,
                 own,

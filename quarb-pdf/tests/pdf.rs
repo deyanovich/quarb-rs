@@ -90,3 +90,24 @@ fn direct_structure_is_children() {
 fn not_a_pdf_refuses() {
     assert!(PdfAdapter::load(b"nope").is_err());
 }
+
+/// `:props` lists the scalar entries a `::name` answers, and `| %`
+/// is the record of them (spec, Tables and Reshapes: "On a node,
+/// `| %` is the record of its properties ... whose names `:props`
+/// lists"). A dictionary or an array written in place is a child
+/// and no property. The listing named `MediaBox` and nothing else.
+#[test]
+fn an_object_lists_the_properties_it_answers() {
+    let a = doc();
+    assert_eq!(values(&a, "/objects/page[1]:props"), ["id, Type"]);
+    assert_eq!(
+        values(&a, "/objects/page[2] | %"),
+        [r#"%(id = "4 0"; Type = "Page"; Rotate = 90)"#]
+    );
+    assert_eq!(
+        values(&a, "/objects/pages | %"),
+        [r#"%(id = "2 0"; Type = "Pages"; Count = 2)"#]
+    );
+    // a child that holds a container is no field of the record
+    assert_eq!(values(&a, "/objects/page[1]/MediaBox @| count"), ["1"]);
+}

@@ -93,3 +93,25 @@ fn a_source_file_decodes_under_the_mounts_rule() {
     let a = TreeSitterAdapter::open_with_decoding(&p, &d).unwrap();
     assert!(a.source().contains("Привет"));
 }
+
+/// `:props` lists the fields the grammar declares on a node, and
+/// `| %` is the record of them. A child's kind is no property. The
+/// listing named the kinds (`identifier`, `parameters`, `block`).
+#[test]
+fn a_node_lists_its_fields_as_its_properties() {
+    let src = "fn main() { greet(\"hi\"); }\nfn greet(s: &str) {}\n";
+    let a = TreeSitterAdapter::parse(src, "rs").unwrap();
+    let v = |q: &str| match quarb::run(q, &a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
+    };
+    assert_eq!(v("/function_item[2]:props"), ["name, parameters, body"]);
+    assert_eq!(
+        v("/function_item[2] | %"),
+        [r#"%(name = "greet"; parameters = "(s: &str)"; body = "{}")"#]
+    );
+    assert_eq!(
+        v("//call_expression | %"),
+        [r#"%(function = "greet"; arguments = "(\"hi\")")"#]
+    );
+}

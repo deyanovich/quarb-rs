@@ -9,6 +9,7 @@ pub(crate) mod edges;
 pub(crate) mod host;
 pub(crate) mod identity;
 pub mod koine;
+pub(crate) mod layer;
 pub mod library;
 pub(crate) mod memo;
 pub mod mount_string;
@@ -30,6 +31,7 @@ pub mod target;
 mod tests;
 pub(crate) mod threads;
 pub mod trace;
+pub(crate) mod track;
 pub(crate) mod tree;
 
 // The graph's namespace: the pipeline's, and every module of its own,

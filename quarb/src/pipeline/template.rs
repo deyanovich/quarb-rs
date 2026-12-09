@@ -286,7 +286,8 @@ impl Filler {
             Command::MapPipe(inner)
             | Command::Repeat { command: inner, .. }
             | Command::Attach { command: inner, .. }
-            | Command::Fold { command: inner, .. } => self.command(inner),
+            | Command::Fold { command: inner, .. }
+            | Command::RowFold { command: inner, .. } => self.command(inner),
             // Nothing in these to fill (a hole in command position
             // was filled by `commands`). Every variant is named: one
             // added to the tree does not compile until it is placed
@@ -818,6 +819,8 @@ impl Filler {
             | Operand::Recall(_)
             | Operand::Topic
             | Operand::Cursor
+            | Operand::MinusItem(_)
+            | Operand::WindowedRead { .. }
             | Operand::NamedCaptures
             | Operand::ThreadOrdinal
             | Operand::GroupOrdinal

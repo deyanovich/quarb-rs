@@ -925,6 +925,16 @@ impl AstAdapter for CsvStream {
                 "n-rows" => Some(Value::Int(self.offsets.len() as i64)),
                 "path" => Some(Value::Str(self.path.display().to_string())),
                 "size" => Some(Value::Int(self.size as i64)),
+                // The stream reads UTF-8 and refuses another byte
+                // where it opens, so the encoding its read took is
+                // known and nothing was replaced: what the root of a
+                // mount answers after any other read (the source
+                // boundary's record). A CSV file is streamed at any
+                // size and the record was never made, so the root
+                // answered null where a JSON, an XML or a Markdown
+                // file answers `UTF-8`.
+                "encoding" => Some(Value::Str("UTF-8".into())),
+                "replaced" => Some(Value::Int(0)),
                 _ => None,
             };
         }
@@ -948,6 +958,21 @@ mod stream_tests {
     }
 
     const TEXT: &str = "Name,Age,Note\nBraund,22,\"a, b\"\nCumings,38,\"line one\nline two\"\nHeikkinen,26,\nFutrelle,35,x\n";
+
+    /// The stream reads UTF-8 and nothing else, so its root says so,
+    /// as the root of a mount says the encoding any other read took.
+    #[test]
+    fn the_root_says_the_encoding_the_stream_reads() {
+        let p = file("enc.csv", TEXT);
+        let s = CsvStream::open(&p, b',', CsvOptions::default()).unwrap();
+        assert_eq!(
+            s.metadata(NodeId(0), "encoding"),
+            Some(Value::Str("UTF-8".into()))
+        );
+        assert_eq!(s.metadata(NodeId(0), "replaced"), Some(Value::Int(0)));
+        // a row has neither
+        assert_eq!(s.metadata(NodeId(1), "encoding"), None);
+    }
 
     /// The streamed reading answers what the whole reading answers:
     /// the ids, the cells (a quoted newline, an empty cell missing),

@@ -47,7 +47,7 @@ fn a_question_mark_in_quotes_is_the_paths_own() {
         ("/x/n::", r#"x="what?.json""#, "1"),
         // the options follow the closing quote
         ("/row | ::v", r#""what?.csv"?null=NA"#, "null"),
-        // a folder, its files grafted by the mount string
+        // a directory, its files grafted by the mount string
         ("/in.json/n::", r#""q?dir"?graft"#, "2"),
         // behind a reading, with its options or without
         ("^::n", r#"json2:"what?.json""#, "1"),

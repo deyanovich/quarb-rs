@@ -9,9 +9,10 @@
 //! - A node's *name* is its tag (`html`, `body`, `div`, `h1`, `a`),
 //!   so `/html/body//p` navigates by element type. The document root
 //!   is unnamed; the `<html>` element is its single child.
-//! - A node's *traits* are structural classes: `<block>` or
-//!   `<inline>`, plus `<heading>` for `h1`–`h6` and `<link>` for an
-//!   anchor with an `href`.
+//! - A node's *traits* are its tag and its structural classes:
+//!   `<block>` or `<inline>`, plus `<heading>` for `h1`–`h6`,
+//!   `<link>` for an anchor with an `href` and `<tabula>` for a
+//!   `table`.
 //! - Attributes are properties: `::href`, `::class`, `::id`. The
 //!   default projection (`::`) is the element's text content;
 //!   `:::tag`, `:::classes`, `:::attrs`, and `:::n-attrs`

@@ -83,6 +83,16 @@ pub enum Doc {
     Boxed(Dyn, Box<dyn Fn(NodeId) -> String>, &'static str),
 }
 
+/// What a layered run hands ([`Doc::run_layered`]): the results as
+/// cells, the provenance layer of each in the results' order, and
+/// what the run left beside them.
+pub struct Layered {
+    pub cells: Vec<crate::Cell>,
+    pub layers: Vec<quarb::Layer>,
+    pub refs: Vec<String>,
+    pub diagnostics: Vec<quarb::Diagnostic>,
+}
+
 /// A boxed adapter as an adapter — plain delegation, every method
 /// forwarded.
 pub struct Dyn(pub Box<dyn quarb::AstAdapter>);
@@ -152,14 +162,11 @@ impl Doc {
             // offline resolver — a browser mount has no filesystem
             // or registry, so `.!units`/`.!types` imports beyond the
             // embedded core fail with kaiv's own pointed error.
-            "kaiv" => {
-                let a = quarb_kaiv::KaivAdapter::parse_kaiv(input)
-                    .map_err(|e| anyhow::anyhow!("parsing kaiv: {e}"))?;
-                return Ok(Self::boxed_kaiv(a));
-            }
-            "daiv" => {
-                let a = quarb_kaiv::KaivAdapter::parse_daiv(input)
-                    .map_err(|e| anyhow::anyhow!("parsing daiv: {e}"))?;
+            // (the form is the one the text's first line declares,
+            // whatever the word says: the user's ruling of 2026-12-05)
+            "kaiv" | "daiv" => {
+                let a = quarb_kaiv::KaivAdapter::parse_declared(input, format)
+                    .map_err(|e| anyhow::anyhow!(e))?;
                 return Ok(Self::boxed_kaiv(a));
             }
             "json" => quarb_json::JsonAdapter::parse(input)
@@ -348,6 +355,63 @@ impl Doc {
             .run(&enriched, run)
     }
 
+    /// Run `query` through the traced door, for a session that asks
+    /// for the provenance layer (spec: The Provenance Layer): each
+    /// result as a cell with the layer of its provenance beside it,
+    /// through the model where the session has one. The answer is
+    /// the plain run's.
+    pub fn run_layered(
+        &self,
+        query: &str,
+        run: &Run,
+        model: Option<&quarb_model::Model>,
+    ) -> quarb::Result<Layered> {
+        self.base_dyn().refresh();
+        let base = quarb_model::Borrowed(self.base_dyn());
+        let cell = |row: quarb::Traced, render: &dyn Fn(NodeId) -> String| match row.topic {
+            None => crate::Cell::Node(render(row.node)),
+            Some(value) => crate::Cell::Value(value),
+        };
+        match model {
+            Some(model) => {
+                let enriched = quarb_model::ModelAdapter::new(base, model.clone());
+                enriched.check().map_err(|e| {
+                    e.map_message(|m| format!("reading the model: {m}"))
+                        .into_error()
+                })?;
+                let parsed =
+                    quarb::Query::parse_with(query, &quarb::Defs::default(), &enriched, run)?;
+                let (rows, refs, diagnostics) = parsed.run_traced_told(&enriched, run)?;
+                let layers = rows
+                    .iter()
+                    .map(|row| quarb::provenance_layer(&enriched, row))
+                    .collect();
+                let render = |n: NodeId| enriched.locator(n, |bn| self.render(bn));
+                Ok(Layered {
+                    cells: rows.into_iter().map(|row| cell(row, &render)).collect(),
+                    layers,
+                    refs,
+                    diagnostics,
+                })
+            }
+            None => {
+                let parsed = quarb::Query::parse_with(query, &quarb::Defs::default(), &base, run)?;
+                let (rows, refs, diagnostics) = parsed.run_traced_told(&base, run)?;
+                let layers = rows
+                    .iter()
+                    .map(|row| quarb::provenance_layer(&base, row))
+                    .collect();
+                let render = |n: NodeId| self.render(n);
+                Ok(Layered {
+                    cells: rows.into_iter().map(|row| cell(row, &render)).collect(),
+                    layers,
+                    refs,
+                    diagnostics,
+                })
+            }
+        }
+    }
+
     /// Hold a model against this source, as every run under it does
     /// first ([`Doc::run_modeled`]): what only the source can tell of
     /// a declaration (a `ref` whose target is not there, a query that
@@ -532,9 +596,26 @@ impl Doc {
     /// the general wasm-safe mount, for callers that assembled their
     /// `Doc`s from text or bytes rather than paths.
     pub fn mount_docs(parts: Vec<(String, Doc)>) -> Result<Doc> {
+        // Assembled from text/bytes: no real-world address to record.
+        Doc::mount_docs_at(
+            parts
+                .into_iter()
+                .map(|(name, doc)| (name, None, doc))
+                .collect(),
+        )
+    }
+
+    /// [`Doc::mount_docs`] with each document's target where it was
+    /// opened from one: the mount layer answers a file's modification
+    /// time as the instant of the nodes beneath it, the ladder's
+    /// second rung (spec: Data Provenance). A session over files
+    /// mounted them with no target, so every instant it answered was
+    /// the moment of reading, where the reference tool answers the
+    /// file's time.
+    pub fn mount_docs_at(parts: Vec<(String, Option<String>, Doc)>) -> Result<Doc> {
         let mut mounts: Vec<quarb_mount::Mount> = Vec::new();
         let mut renders = Vec::new();
-        for (name, doc) in parts {
+        for (name, target, doc) in parts {
             if mounts.iter().any(|m| m.name == name) {
                 bail!("two sources mount as '{name}'; give each a distinct name");
             }
@@ -542,9 +623,7 @@ impl Doc {
             renders.push(render);
             mounts.push(quarb_mount::Mount {
                 name,
-                // Assembled from text/bytes: no real-world address to
-                // record — the mount name stands in for :source.
-                target: None,
+                target,
                 adapter,
             });
         }

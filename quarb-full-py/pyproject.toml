@@ -16,7 +16,7 @@ build-backend = "maturin"
 name = "quarb-full"
 dynamic = ["version"]
 requires-python = ">=3.9"
-description = "The complete qua CLI, prebuilt — every Quarb adapter (databases, MongoDB, Neo4j, Kubernetes, GitHub, GitLab, mail, object stores, DuckDB, …) and the Python command libraries (numpy, pandas, scipy, scikit-learn, pymorphy3) with no Rust toolchain and no compile"
+description = "qua, the command line of Quarb, as a wheel: one path language over files, JSON, databases, graph stores, git history, mail and cloud services, with every adapter and the Python command libraries"
 # The Python command libraries ride in the wheel (the python-libs
 # feature below) and the packages they wrap come with it: one pip
 # install, then one qua call.

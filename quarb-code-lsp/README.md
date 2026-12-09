@@ -1,46 +1,47 @@
 # quarb-code-lsp
 
-The [code level](https://quarb.org/articles/the-ide-that-isnt-running.html)
-as a language server — a *reading* tool: outline, go-to-definition,
-find-references, hover, and workspace symbols over Rust, Python,
-JavaScript, and C source, with no resident index. Every answer is
-a code-level query; the lowering tables' LSP SymbolKind column is
-the outline's kind mapping, definition and references resolve by
-declared identifier (fan-out on homonyms — every candidate), and
-hover is `::signature` + `::doc`.
+The language server of the code level of
+[Quarb](https://quarb.org), one path language over everything
+tree-shaped. It answers an editor's questions about source code:
+the outline of a file, the definition of a name, its references,
+the hover text and the symbols of a workspace. Every answer is a
+query of the code level, run when it is asked, and the server
+keeps no index.
 
-One core, two codecs:
+It is a reading tool. Rename, completion and diagnostics while
+typing are the work of a language's own server, and this one
+stands beside that server and does not replace it. It reads Rust,
+Python, JavaScript and C.
 
-```text
-quarb-code-lsp                      # LSP JSON-RPC on stdio (editors)
-quarb-code-lsp --kaivrpc <socket>   # kaivrpc on a Unix socket
+The server speaks two protocols over one core:
+
+```sh
+quarb-code-lsp                    # LSP JSON-RPC on standard input and output
+quarb-code-lsp --kaivrpc SOCKET   # kaivrpc on a Unix socket
 ```
 
-The kaivrpc door (`quarb-code-lsp/symbols`, `/definition`,
-`/references`, `/hover`, `/query` — word-based, one request per
-connection) is what kaiv-native editor extensions speak; the
-JSON-RPC door is standard LSP for everything else — plus the
-same query door as the vendor method `quarb/query` (params
-`query`, optional `scope: "file"`, optional `textDocument`;
-result rows of `{value}` or `{file, line, locator, location}`;
-a refusal is a `RequestFailed` error carrying the engine's
-message verbatim). Both codecs, one story: any client picks by
-transport taste, not by capability. The syntax
-level's AST cache is on by default, so workspace answers warm to
-roughly what `qua --cache` pays.
+Over JSON-RPC it is a standard language server for any editor.
+Over kaivrpc its methods are `quarb-code-lsp/symbols`,
+`quarb-code-lsp/definition`, `quarb-code-lsp/references`,
+`quarb-code-lsp/hover` and `quarb-code-lsp/query`, one request a
+connection. The last runs any query of the code level and answers
+its rows, and JSON-RPC has the same method under the name
+`quarb/query`. A definition and a reference are found by the
+declared name, and where several declarations bear one name every
+one of them is answered. The hover text is a declaration's
+`::signature` and its `::doc`. Parsed files are kept in the cache
+of the syntax level, so a second question over a workspace is
+answered faster than the first.
 
-Deliberately not provided: rename, completion,
-diagnostics-as-you-type — the write-side gestures where resident
-state is the entire product. Pair with `quarb-lsp` (the Quarb
-language's own server) rather than replacing your language's
-classic LSP.
+## Where it is used
 
-Part of [Quarb](https://quarb.org), a query language for *arbors*
-— tree-spanned graphs (a hierarchical backbone enriched with
-non-hierarchical "crosslink" relations).
+`cargo install quarb-code-lsp` builds the server. The editor
+extensions for Vim and for VS Code start it and speak kaivrpc to
+it. It is built on `quarb-code`, the code level, and on
+`quarb-lsp` for the framing of both protocols.
 
-See [quarb.org](https://quarb.org) for the language specification,
-the user guide, and the full list of adapters.
+More in the article
+[The IDE that isn't running](https://quarb.org/articles/the-ide-that-isnt-running.html).
 
 ## License
 

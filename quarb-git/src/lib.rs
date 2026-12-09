@@ -329,25 +329,17 @@ impl GitAdapter {
         self.tips_ahead.set(1);
     }
 
-    /// A human-readable locator: `/commits/<short>/path`,
-    /// `/branches/<name>/path`, ...
+    /// A human-readable locator: the node's path as every mount
+    /// prints one, `/commits/<short>/path`, `/branches/<name>/path`,
+    /// each name as a path step writes it (the user's ruling of
+    /// 2026-12-05, AS110: a node prints as its source and its path,
+    /// a repository's too). It is the path the node's provenance
+    /// answers, and it reads as a query. The names were joined as
+    /// they are, so a ref named with a slash printed as more steps
+    /// than it is: `/branches/topic/epic` for the one node
+    /// `/branches/"topic/epic"`.
     pub fn locator(&self, node: NodeId) -> String {
-        let nodes = self.nodes.borrow();
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(n) = cur {
-            let nd = &nodes[n.0 as usize];
-            match &nd.kind {
-                Kind::Root => {}
-                Kind::Dir(d) => parts.push(d.to_string()),
-                Kind::Ref { name, .. } => parts.push(name.clone()),
-                Kind::Commit(h) => parts.push(h[..7.min(h.len())].to_string()),
-                Kind::Entry { name, .. } => parts.push(name.clone()),
-            }
-            cur = nd.parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        quarb::locator_path(self, node)
     }
 
     /// Run git for structured output (headers, trees, refs): paths
@@ -1117,23 +1109,53 @@ impl AstAdapter for GitAdapter {
         })
     }
 
-    /// Data provenance: the repository path as the source; the
-    /// nearest commit-backed ancestor's author date as the instant
-    /// (a tree entry answers "this repo, as of that commit" — the
-    /// same instant `::date` mints). The structural dirs and the
-    /// root have no commit ancestor and answer source only. No
-    /// dpid — the commit hash stays on `::hash` / `:::short`.
+    /// The names `:props` lists and `| %` reads: a commit's header,
+    /// on a commit and on a ref that names one. `parent` is there
+    /// where the commit has one. A tree entry, a structural
+    /// directory and the root have none: the files under a commit
+    /// are its children and no properties of it (the trait's default
+    /// listed their names and none of the header's).
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        let Some(info) = self.commit_of(node).and_then(|h| self.commit_info(&h)) else {
+            return Vec::new();
+        };
+        let mut names = vec![
+            "hash",
+            "author",
+            "email",
+            "date",
+            "committer",
+            "subject",
+            "message",
+            "tree",
+        ];
+        if !info.parents.is_empty() {
+            names.push("parent");
+        }
+        names.push("changed");
+        names.into_iter().map(str::to_string).collect()
+    }
+
+    /// Data provenance: the nearest commit-backed ancestor's author
+    /// date as the instant (a tree entry answers "this repository,
+    /// as of that commit", the same instant `::date` mints). The
+    /// structural dirs and the root have no commit ancestor and
+    /// answer nothing. No dpid: the commit hash stays on `::hash` /
+    /// `:::short`.
+    ///
+    /// No source of its own (the user's ruling of 2026-12-05, D19
+    /// and D20): the source is the name of the mount the repository
+    /// stands under, none at the apex. Until 0.78 it was the
+    /// repository's path as the target wrote it.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let instant = self
             .commit_ancestor(node)
             .and_then(|h| self.commit_info(&h))
             .map(|info| (info.date, 0, info.date_offset));
         quarb::Provenance {
-            source: Some(self.repo.display().to_string()),
-            path: None,
             instant_from: instant.map(|_| quarb::InstantFrom::Node),
             instant,
-            dpid: None,
+            ..quarb::Provenance::default()
         }
     }
 

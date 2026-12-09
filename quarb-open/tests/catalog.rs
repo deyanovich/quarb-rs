@@ -194,7 +194,7 @@ fn a_listing_counts_what_the_mount_exposes() {
     assert_eq!(c.entries, (1, 1));
     assert_eq!(c.bytes, Some((size("karenina.txt"), size("karenina.txt"))));
     assert_eq!(c.confidence, Confidence::Exact);
-    // The reading prefix changes nothing: the folder is the same.
+    // The reading prefix changes nothing: the directory is the same.
     let c = quarb_open::catalog(&format!("text:{}", shelf.display()), Cap::NONE).unwrap();
     assert_eq!(c.entries, (1, 1));
     // Listed as `--hidden --no-ignore` mounts it: every entry.

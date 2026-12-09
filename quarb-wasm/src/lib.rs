@@ -472,7 +472,7 @@ impl Site {
     }
 
     /// The files a query over the site names, as one archive's
-    /// bytes ([`archive`]): `//page | markdown | file(::path)` and
+    /// bytes ([`archive`]): `//page | markdown | file(&::path)` and
     /// `site.zip` is the site as Markdown files.
     pub fn archive(&self, query: &str, name: &str, now_millis: f64) -> Result<Vec<u8>, JsError> {
         packed(|| self.query(query, now_millis), name, now_millis).map_err(|why| JsError::new(&why))

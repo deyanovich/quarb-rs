@@ -195,7 +195,7 @@ fn a_leaf_grafts_only_as_declared() {
 
 /// `?graft=json2` on a mount (ruling 2026-11-17): the grafts the
 /// mount makes of its own leaves and cells read under the property
-/// reading, the step's `<json>` among them; a folder's JSON leaves
+/// reading, the step's `<json>` among them; a directory's JSON leaves
 /// alike.
 #[test]
 fn mount_graft_option_selects_the_property_reading() {
@@ -231,7 +231,7 @@ fn mount_graft_option_selects_the_property_reading() {
         Vec::<String>::new()
     );
 
-    // a folder: its JSON leaves, the YAML ones as before
+    // a directory: its JSON leaves, the YAML ones as before
     std::fs::write(dir.join("a.json"), r#"{"k":"named","in":{"n":1}}"#).unwrap();
     std::fs::write(dir.join("b.yaml"), "k: named\nin:\n  n: 1\n").unwrap();
     let opts = OpenOpts {

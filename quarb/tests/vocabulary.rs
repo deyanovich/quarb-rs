@@ -226,6 +226,21 @@ const CORPUS: &[&str] = &[
     "= @(1..3; 9)",
     "= #(%(1; 2); %(3; 4))",
     "/a | .r(::owner) | $.r::name",
+    // v6 additive growth (2026-12-07, the table work of 0.78). The
+    // fold over the rows, `t |{:k} cmd`: the node of the command it
+    // folds carries the selector as written under `group`, as the
+    // fold by a regula does, `@|{.g} cmd` (emitted since 2026-11-04
+    // and never in this corpus). The windowed read,
+    // `:c@{:k}[span]`: a `field` with its selector under `group`
+    // and its span a `span` child. The item the star leaves out,
+    // `-:c`: the kind `minus-item`.
+    "/row | .g(::a) @|{.g} count",
+    "/row | .g(::a) @|{.g} %($.g; n = count)",
+    "/row | .g(::a) @|{.g} (count) @|{.g} $.g",
+    "/row @| # |{:a; :b} count | #(:*; -:count; p = :count@{:a}[-1]; w = (:count@[..0] | sum))",
+    "/row @| # |{:a} %(n = count) | $_[:n > :n@[-1]] | map(:n - :n@{:a}[-1]; --to=:d)",
+    "/row @| # |{:a} $_[:b > 1] |{:a} #(:b; :c)",
+    "= %(a = 1; b = 2) | %(:*; -:b)",
 ];
 
 /// kind → sorted property keys, as locked: every kind the reflector
@@ -233,13 +248,17 @@ const CORPUS: &[&str] = &[
 /// coalesce, default, desc, index, pairs, pattern, project, range,
 /// star, strict, table and through, emitted before and never locked).
 const VOCABULARY: &[(&str, &[&str])] = &[
-    ("agg", &["form", "lib", "name"]),
-    ("agg-expr", &["form"]),
+    // v6 additive growth: `group` on the command a fold folds
+    // (2026-12-07; the fold by a regula emitted it before),
+    // whatever its kind: `agg`, `agg-expr`, `agg-recall` and
+    // `agg-record` after `@|{.g}`, `cmd` and `expr` after `|{:k}`.
+    ("agg", &["form", "group", "lib", "name"]),
+    ("agg-expr", &["form", "group"]),
     // v6 additive growth: `group` and `private` were emitted
     // before the windowed push and are locked with it
     ("agg-push", &["form", "group", "name", "private"]),
-    ("agg-recall", &["form", "ref"]),
-    ("agg-record", &["enriched", "form"]),
+    ("agg-recall", &["form", "group", "ref"]),
+    ("agg-record", &["enriched", "form", "group"]),
     // v1 additive growth: alt, group (2026-07-08, path patterns).
     ("alt", &["form"]),
     ("and", &["form"]),
@@ -272,7 +291,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // v1 additive growth: captures, field (2026-08-27, rulings #47/#48).
     ("captures", &["form"]),
     ("chain", &["form", "ops"]),
-    ("cmd", &["form", "lib", "name"]),
+    ("cmd", &["form", "group", "lib", "name"]),
     ("coalesce", &["form"]),
     ("compare", &["form", "op"]),
     // v1 additive growth: cond (2026-07-11, the conditional).
@@ -292,7 +311,7 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // v1 additive growth: edges (2026-07-11, the @- plural).
     ("edges", &["form"]),
     ("expansion", &["form"]),
-    ("expr", &["form"]),
+    ("expr", &["form", "group"]),
     ("expr-push", &["form", "name", "private"]),
     // v4 additive growth: fact (2026-11-21, `$iter`, `$steps`,
     // `$total`: a fact of a quantifier around the read, by its
@@ -301,7 +320,9 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // beside `topic`).
     ("fact", &["form", "level", "name"]),
     ("facts", &["form", "level", "name"]),
-    ("field", &["form", "name"]),
+    // v6 additive growth: `group`, the selector of a windowed
+    // read (2026-12-07).
+    ("field", &["form", "group", "name"]),
     ("fields-push", &["form"]),
     ("filter", &["form"]),
     // v1 additive growth: group (2026-07-08, path patterns). `cost`
@@ -347,6 +368,9 @@ const VOCABULARY: &[(&str, &[&str])] = &[
     // regulae, `#.*` every one; the context table `#_` a matrix of
     // the side `context`).
     ("matrix", &["form", "side", "view"]),
+    // v6 additive growth: minus-item (2026-12-07, the item a
+    // projector's star leaves out, `-:name`).
+    ("minus-item", &["form", "name"]),
     ("nav", &["form"]),
     ("neg", &["form"]),
     ("not", &["form"]),

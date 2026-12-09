@@ -5,7 +5,7 @@
 //! children, as it did, and the run says so with the file, the
 //! notation and the reason, once a file. It was silent: a path into a
 //! broken file read as an empty answer. A file whose notation nothing
-//! declares is not read, a name the folder does not hold is a missing
+//! declares is not read, a name the directory does not hold is a missing
 //! node, and of neither is anything said.
 
 use std::path::{Path, PathBuf};
@@ -85,7 +85,7 @@ fn what_is_not_read_is_not_told_of() {
     for query in [
         // a file that reads
         "/good.json/items/* @| count",
-        // a name the folder does not hold: a missing node
+        // a name the directory does not hold: a missing node
         "/nosuch.json/x @| count",
         // a file whose notation nothing declares; plain text reads
         "/image.png/* @| count",
@@ -94,7 +94,7 @@ fn what_is_not_read_is_not_told_of() {
         let (_, err) = run(&d, &[query, "docs?graft"]);
         assert!(err.is_empty(), "{query}: {err:?}");
     }
-    // a folder mounted plain opens no file
+    // a directory mounted plain opens no file
     let (out, err) = run(&d, &["/broken.json/* @| count", "docs"]);
     assert_eq!(out, "0");
     assert!(err.is_empty(), "{err:?}");
@@ -174,7 +174,7 @@ fn a_symbolic_link_to_nothing_is_told_of_in_its_own_words() {
     let (out, err) = run(&d, &["/fine.json/items/* @| count", "docs?graft"]);
     assert_eq!(out, "1");
     assert!(err.is_empty(), "{err:?}");
-    // a folder mounted plain opens no file, and says nothing of a link
+    // a directory mounted plain opens no file, and says nothing of a link
     let (_, err) = run(&d, &["/gone.json/* @| count", "docs"]);
     assert!(err.is_empty(), "{err:?}");
     let _ = std::fs::remove_dir_all(&d);

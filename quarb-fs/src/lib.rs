@@ -68,7 +68,7 @@ pub struct FsAdapter {
 /// ones `.gitignore` / `.ignore` files cover are left out unless
 /// `opts` says otherwise, whether or not the tree is a git
 /// repository; symlinks are not followed. An estimator that prices
-/// a folder before it opens walks this, so it counts the files the
+/// a directory before it opens walks this, so it counts the files the
 /// mount will expose and no others.
 pub fn walk(root: &Path, opts: FsOptions) -> ignore::Walk {
     let mut builder = WalkBuilder::new(root);
@@ -86,22 +86,22 @@ pub fn walk(root: &Path, opts: FsOptions) -> ignore::Walk {
 }
 
 /// The entries a mount over `mount` lists beneath `at` (the mount's
-/// root, or a folder inside it): [`walk`]'s, narrowed by the mount's
+/// root, or a directory inside it): [`walk`]'s, narrowed by the mount's
 /// `?include=PATTERN` where it has one (spec: Mounts; the user's
-/// ruling of 2026-11-28, "agreed, ?include= for 0.76"). The folder
-/// then lists only the files the pattern names, and a folder left
+/// ruling of 2026-11-28, "agreed, ?include= for 0.76"). The directory
+/// then lists only the files the pattern names, and a directory left
 /// with nothing is dropped from the list.
 ///
 /// The pattern is anchored at the mount's root, `*.txt` the root's
-/// files and `letters/*.txt` one folder's, in the dialect of the
-/// ignore files: `*`, `?`, `**`, a class; a folder named lists what
+/// files and `letters/*.txt` one directory's, in the dialect of the
+/// ignore files: `*`, `?`, `**`, a class; a directory named lists what
 /// is beneath it. It narrows what the walk lists and adds nothing
 /// to it: a hidden file and one an ignore file covers stay out
 /// unless `opts` lets them in. (The walker's own include globs
 /// override the ignore files, so the pattern is applied here, after
 /// the walk.)
 ///
-/// An estimator that prices a folder before it opens walks this, so
+/// An estimator that prices a directory before it opens walks this, so
 /// it counts the files the mount will list and no others. An empty
 /// pattern is refused.
 pub fn listing(
@@ -121,7 +121,7 @@ pub fn listing(
             };
             if pattern.is_empty() {
                 return Err(refuse(
-                    "the option names the files a folder mount lists, as in ?include=*.txt"
+                    "the option names the files a directory mount lists, as in ?include=*.txt"
                         .to_string(),
                 ));
             }
@@ -155,11 +155,11 @@ pub struct Listing {
     walk: ignore::Walk,
     /// The include pattern and the mount's root it is anchored at.
     include: Option<(ignore::gitignore::Gitignore, PathBuf)>,
-    /// The folders met and not yet listed, outermost first: each is
+    /// The directories met and not yet listed, outermost first: each is
     /// listed when a file beneath it is, and dropped when the walk
     /// leaves it with none.
     pending: Vec<ignore::DirEntry>,
-    /// The entries to hand out next: a file's folders before it.
+    /// The entries to hand out next: a file's directories before it.
     ready: std::collections::VecDeque<ignore::DirEntry>,
 }
 
@@ -179,11 +179,11 @@ impl Iterator for Listing {
                 Err(e) => return Some(Err(e)),
             };
             let depth = entry.depth();
-            // the walk has left every folder at this depth or below
+            // the walk has left every directory at this depth or below
             while self.pending.last().is_some_and(|d| d.depth() >= depth) {
                 self.pending.pop();
             }
-            // the folder walked from is listed whatever it holds
+            // the directory walked from is listed whatever it holds
             if depth == 0 {
                 return Some(Ok(entry));
             }
@@ -221,7 +221,7 @@ impl FsAdapter {
     /// Build an adapter rooted at `root` that lists only the files
     /// `include` names ([`listing`]), every file where it is `None`.
     /// A pattern that names no file is refused: the mount would be
-    /// an empty folder.
+    /// an empty directory.
     pub fn with_include(
         root: impl AsRef<Path>,
         opts: FsOptions,
@@ -264,8 +264,8 @@ impl FsAdapter {
                 std::io::ErrorKind::NotFound,
                 format!(
                     "include={pattern} names no file under {} (the pattern is anchored at the \
-                     mount's root: '*.txt' the root's files, 'letters/*.txt' one folder's, \
-                     '**/*.txt' every folder's)",
+                     mount's root: '*.txt' the root's files, 'letters/*.txt' one directory's, \
+                     '**/*.txt' every directory's)",
                     root.as_ref().display()
                 ),
             ));
@@ -289,6 +289,17 @@ impl FsAdapter {
     /// The filesystem path a `NodeId` stands for.
     pub fn path(&self, node: NodeId) -> PathBuf {
         self.paths[node.0 as usize].clone()
+    }
+
+    /// The locator a node prints: its path under the mount's root,
+    /// `/epic/iliad.txt`, the root itself `/`. It is the path the
+    /// node's provenance answers, so the printed locator and the
+    /// provenance address are one thing, and nothing of the machine's
+    /// directories is in either (the user's ruling of 2026-12-05,
+    /// AS110). Until 0.78 a node printed as its absolute path on the
+    /// machine.
+    pub fn locator(&self, node: NodeId) -> String {
+        quarb::locator_path(self, node)
     }
 
     /// The path of a node as the mount's target wrote it: the root as
@@ -513,14 +524,28 @@ impl AstAdapter for FsAdapter {
             "extension",
             "mode",
             "permissions",
+            "fspath",
         ]
     }
 
     /// Filesystem metadata (`:::key`): `size`, `modified`,
-    /// `extension`, `is-dir`, `is-file`, and (on Unix) `mode` and
-    /// `permissions`.
+    /// `extension`, `is-dir`, `is-file`, (on Unix) `mode` and
+    /// `permissions`, and `fspath`.
+    ///
+    /// `:::fspath` is the node's path on the disk as the mount's
+    /// target wrote it (the user's rulings of 2026-12-07, AS112 and
+    /// AS126): `east-room/catalogue.md` for a mount of `east-room`,
+    /// `./src/main.rs` for a mount of `.`, absolute only where the
+    /// target was written absolute. A directory answers its own.
+    /// Since 0.78 a node prints, and its provenance answers, its path
+    /// under the mount alone, and this is the one key that says where
+    /// the file is. (The key was `:::file` for a day: a directory is
+    /// no file in the engine's own words, `:::is-file`, `<file>`.)
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
         let path = &self.paths[node.0 as usize];
+        if key == "fspath" {
+            return Some(Value::Str(self.written_path(node).display().to_string()));
+        }
         let md = std::fs::metadata(path).ok()?;
         match key {
             "size" => Some(Value::bytes(md.len() as i64)),
@@ -581,21 +606,38 @@ impl AstAdapter for FsAdapter {
 
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         let path = &self.paths[node.0 as usize];
-        // The file is its own source; its mtime is the node's own
-        // timestamp (a graft inside it re-labels that as the
-        // source rung), and it is the root of itself. An epoch, so
-        // `Z` (ruling 2026-11-10), as `:::modified` spells it.
+        // The file's mtime is the SOURCE's modification time, for
+        // the file's own node as for every node a graft reads inside
+        // it (the user's rulings of 2026-12-08, AS160 and AS161):
+        // it is the disk's word, which varies with the machine, and
+        // a reproducible run holds it back. Until 0.78 the file's
+        // node answered it as its own timestamp, the rung a commit's
+        // date and a record's `@ts` stand on, and a graft re-labelled
+        // it. An epoch, so `Z` (ruling 2026-11-10), as `:::modified`
+        // spells it.
+        //
+        // The file answers no source and no path of its own (the
+        // user's ruling of 2026-12-05, D19 and D20): the source is
+        // the name of the mount the directory stands under, none at the
+        // apex, and the file is a part of the path, which the layer
+        // above fills, `/epic/iliad.txt`. Until 0.78 the file was its
+        // own source, by its path on this machine as the walk met it,
+        // and the root of itself.
+        //
+        // The root of a document of its own it still is, and says so
+        // apart from the path (`Provenance::document`): a reference
+        // written in a file is relative to that file, whatever directory
+        // of the mount it lies in.
         let instant = std::fs::metadata(path)
             .ok()
             .and_then(|md| md.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| (d.as_secs() as i64, d.subsec_nanos(), Some(0)));
         quarb::Provenance {
-            source: Some(path.display().to_string()),
-            path: Some("/".to_string()),
-            instant_from: instant.map(|_| quarb::InstantFrom::Node),
+            instant_from: instant.map(|_| quarb::InstantFrom::Source),
             instant,
-            dpid: None,
+            document: true,
+            ..quarb::Provenance::default()
         }
     }
 

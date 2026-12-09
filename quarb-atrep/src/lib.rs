@@ -1112,6 +1112,39 @@ impl AstAdapter for AtrepAdapter {
         }
     }
 
+    /// The names `:props` lists and `| %` reads: each property the
+    /// node has, under its own name. A friendly alias answers and is
+    /// not listed (`title` beside `lemma`, `ord` beside `taxis`,
+    /// `attribution`, `body`), and neither is what repeats the node:
+    /// `text` and `grammata`, which the bare `::` reads, and `sim`,
+    /// which is its name. A child is a construct of the document and
+    /// no property. (The trait's default listed the children's names
+    /// with `lemma`, so a section's `:props` had no `taxis` and no
+    /// `onym` where both answered.)
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        [
+            "onym",
+            "taxis",
+            "lemma",
+            "hypograph",
+            "symbol",
+            "param",
+            "target",
+            "genoses",
+            "dialect",
+            "scheme",
+            "value",
+        ]
+        .into_iter()
+        .filter(|name| match self.property(node, name) {
+            None | Some(Value::Null) => false,
+            Some(Value::List(items)) => !items.is_empty(),
+            Some(_) => true,
+        })
+        .map(str::to_string)
+        .collect()
+    }
+
     /// A resolved reference projects its rendered form — the
     /// target's lemma, falling back to the target's text — and a
     /// dangling one its raw onym. Everything else projects its
@@ -1278,6 +1311,33 @@ The onym query language.
         assert_eq!(values(&a, "/section[::onym = \"intro\"]::sim"), ["section"]);
         // The raw symbol stays addressable.
         assert_eq!(values(&a, "//section[1]::symbol"), ["#"]);
+    }
+
+    /// `:props` lists what a node answers under its own names, and
+    /// `| %` is the record of it (spec, Tables and Reshapes). An alias
+    /// answers and is not listed, and neither is what repeats the
+    /// node's text or its name. The listing named the children.
+    #[test]
+    fn a_node_lists_the_properties_it_answers() {
+        let a = mount();
+        assert_eq!(
+            values(&a, "//section[1]:props"),
+            ["onym, taxis, lemma, symbol"]
+        );
+        assert_eq!(
+            values(&a, "//section[1] | %"),
+            [r##"%(onym = "intro"; taxis = 1; lemma = "Introduction"; symbol = "#")"##]
+        );
+        assert_eq!(
+            values(&a, "//ref[1] | %"),
+            [r#"%(symbol = ">"; param = "methods"; target = "methods")"#]
+        );
+        assert_eq!(values(&a, "^ | %"), [r#"%(dialect = "koine")"#]);
+        assert_eq!(values(&a, "//paragraph[1] | :props | count"), ["0"]);
+        // the alias, the text and the sim's name answer all the same
+        assert_eq!(values(&a, "//section[1]::title"), ["Introduction"]);
+        assert_eq!(values(&a, "//section[1]::sim"), ["section"]);
+        assert_eq!(values(&a, "//emphasis::text"), ["OQL"]);
     }
 
     #[test]

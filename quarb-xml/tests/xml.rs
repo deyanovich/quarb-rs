@@ -82,16 +82,24 @@ fn attributes_as_properties() {
 
 #[test]
 fn namespaced_names() {
-    // a prefixed tag navigates as a quoted name segment
+    // a prefixed tag navigates as a quoted name segment, and is
+    // printed as one: the locator reads as a query (until 0.78 it
+    // printed `/library/book[1]/dc:title`)
     assert_eq!(
         nodes("//'dc:title'"),
-        vec!["/library/book[1]/dc:title", "/library/book[2]/dc:title"]
+        vec![
+            r#"/library/book[1]/"dc:title""#,
+            r#"/library/book[2]/"dc:title""#
+        ]
     );
     assert_eq!(values("/library/book/'dc:title':::tag").len(), 2);
     // prefix-agnostic filtering via :::local-name
     assert_eq!(
         nodes(r#"//*[:::local-name = "title"]"#),
-        vec!["/library/book[1]/dc:title", "/library/book[2]/dc:title"]
+        vec![
+            r#"/library/book[1]/"dc:title""#,
+            r#"/library/book[2]/"dc:title""#
+        ]
     );
     assert_eq!(values("//'dc:title':::ns-prefix"), vec!["dc", "dc"]);
     assert_eq!(values("//'dc:title':::local-name"), vec!["title", "title"]);

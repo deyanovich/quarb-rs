@@ -383,32 +383,26 @@ impl<S: WebStore> WebAdapter<S> {
         }
     }
 
-    /// A human-readable locator: `/sites/<host>/pages/<path>`, with
-    /// the text-level path after `!` inside a page.
+    /// The locator a node prints as and its provenance answers (spec:
+    /// Provenance of a Value, "a node prints as this locator on every
+    /// mount"): its path from the root, `/sites/<host>/pages/<path>`,
+    /// and inside a page the page's, `!`, and the node's path in the
+    /// page's own text. A name that a bare step does not spell stands
+    /// in quotes, as in every path: a mirror's page is named by its
+    /// address, and `/sites/localhost/pages/https://docs.example.org/`
+    /// was printed where the path is
+    /// `/sites/localhost/pages/"https://docs.example.org/"` (found by
+    /// the three-way check of 2026-12-07).
     pub fn locator(&self, id: NodeId) -> String {
         match self.decode(id) {
-            Node::Root => "/".to_string(),
-            Node::Sites => "/sites".to_string(),
-            Node::Site(s) => format!("/sites/{}", self.host(s)),
-            Node::Container(s, c) => format!("/sites/{}/{}", self.host(s), c.name()),
-            Node::Row(k, inner) => {
-                let Some(r) = self.row(k) else {
-                    return format!("/?{}", k.0);
-                };
-                let base = format!(
-                    "/sites/{}/{}/{}",
-                    self.host(r.site),
-                    r.container.name(),
-                    r.path
-                );
-                if inner == 0 {
-                    return base;
-                }
+            Node::Row(k, inner) if inner != 0 => {
+                let page = quarb::locator_path(self, self.page_node(k));
                 match self.graft(k) {
-                    Some(g) => format!("{base}!{}", g.locator(NodeId(inner as u64 - 1))),
-                    None => base,
+                    Some(g) => format!("{page}!{}", g.locator(NodeId(inner as u64 - 1))),
+                    None => page,
                 }
             }
+            _ => quarb::locator_path(self, id),
         }
     }
 
@@ -908,6 +902,85 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
                 let (_, g, n) = self.graft_node(id)?;
                 g.property(n, name)
             }
+        }
+    }
+
+    /// The names `:props` lists and `| %` reads. A site and a page
+    /// list their own stored facts, each under the name the pages
+    /// use and once: `href` and no `url`, `in-degree` and no
+    /// `in_degree`. What a page answers through its document (the
+    /// document's `head`, its `author`) is the document's, read
+    /// through the page, and is not listed: a listing of pages reads
+    /// no page. `link`, a record of three of the facts, repeats them
+    /// and stays out. A node inside a page's document lists as the
+    /// text level lists it. (The trait's default listed the
+    /// children's names: a page's `:props` was `section`, with no
+    /// `path` and no `title`.)
+    fn property_names(&self, id: NodeId) -> Vec<String> {
+        let answered = |names: &[&str]| -> Vec<String> {
+            names
+                .iter()
+                .filter(|name| match self.property(id, name) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::List(items)) => !items.is_empty(),
+                    Some(_) => true,
+                })
+                .map(|name| name.to_string())
+                .collect()
+        };
+        match self.decode(id) {
+            Node::Root | Node::Sites | Node::Container(..) => Vec::new(),
+            Node::Site(_) => answered(&["host", "href", "snapshot", "pages", "links"]),
+            Node::Row(k, 0) => {
+                // (the row's own facts, never the document's: a name
+                // the row does not answer goes on to the page's graft
+                // in `property`, which this listing must not open)
+                let Some(r) = self.row(k) else {
+                    return Vec::new();
+                };
+                let mut names: Vec<&str> = Vec::new();
+                if r.title.is_some() {
+                    names.push("title");
+                }
+                if r.url.is_some() {
+                    names.push("href");
+                }
+                names.push("path");
+                if r.kind == PageKind::Dir {
+                    names.push("name");
+                }
+                if r.category.is_some() {
+                    names.push("category");
+                }
+                if !r.categories.is_empty() {
+                    names.push("categories");
+                }
+                if !r.tags.is_empty() {
+                    names.push("tags");
+                }
+                if r.description.is_some() {
+                    names.push("description");
+                }
+                if r.published.is_some() {
+                    names.push("published");
+                }
+                if r.modified.is_some() {
+                    names.push("modified");
+                }
+                names.extend([
+                    "depth",
+                    "in-degree",
+                    "out-degree",
+                    "mutual-degree",
+                    "pagerank",
+                    "redlinks",
+                ]);
+                names.into_iter().map(str::to_string).collect()
+            }
+            Node::Row(..) => match self.graft_node(id) {
+                Some((_, g, n)) => g.property_names(n),
+                None => Vec::new(),
+            },
         }
     }
 
@@ -1488,23 +1561,63 @@ impl<S: WebStore> AstAdapter for WebAdapter<S> {
 
     fn provenance(&self, id: NodeId) -> Provenance {
         match self.decode(id) {
+            // (the address a stored site and a stored page were read
+            // from is the data's own claim, kept apart from the
+            // source, which is the mount's name: the user's ruling of
+            // 2026-12-05, D21. Until 0.78 the address answered
+            // `:source` and a page was the root of itself. The page's
+            // path in the store is its identifier, as before.)
             Node::Site(s) => Provenance {
-                source: self.site_row(s).map(|r| r.base_url.clone()),
+                claim: self.site_row(s).map(|r| r.base_url.clone()),
                 ..Default::default()
             },
-            Node::Row(k, _) => match self.row(k) {
-                Some(r) if r.kind == PageKind::Page => {
-                    let instant = Self::instant_of(&r.modified);
-                    Provenance {
-                        source: r.url.clone(),
-                        path: Some("/".to_string()),
-                        instant_from: instant.map(|_| quarb::InstantFrom::Node),
-                        instant,
-                        dpid: Some(r.path.clone()),
+            Node::Row(k, inner) => {
+                // A node inside a page answers the path it prints as
+                // (spec: Provenance of a Value, the address; "a node
+                // prints as this locator on every mount"): the page,
+                // `!`, and the node's path in the page's own text,
+                // with the ordinal where a name repeats. The engine
+                // fills a path from the names where an adapter says
+                // none, and for a store it lists no siblings: the
+                // line and a reference of the second paragraph of a
+                // page said `…/capsa.html/section/paragraph`, with no
+                // `!` and no ordinal, so every paragraph of a section
+                // answered one address (found by the three-way check
+                // of 2026-12-07).
+                let path = (inner != 0).then(|| self.locator(id));
+                match self.row(k) {
+                    Some(r) if r.kind == PageKind::Page => {
+                        let instant = Self::instant_of(&r.modified);
+                        // The page's identifier holds every level
+                        // between the mount and the page: its site's
+                        // host, then its path inside the site,
+                        // `quarb.org/guides/jq.html` (spec: Data
+                        // Provenance, "it holds every level of the
+                        // source between the mount and the datum …
+                        // no level between the two is left out"; the
+                        // user's ruling AS138 of 2026-12-07). Until
+                        // 0.78 it was the path alone, and two pages
+                        // of one path in two sites of one store
+                        // answered one identifier.
+                        let dpid = match self.site_row(r.site) {
+                            Some(site) => format!("{}/{}", site.host, r.path),
+                            None => r.path.clone(),
+                        };
+                        Provenance {
+                            claim: r.url.clone(),
+                            instant_from: instant.map(|_| quarb::InstantFrom::Node),
+                            instant,
+                            dpid: Some(dpid),
+                            path,
+                            ..Default::default()
+                        }
                     }
+                    _ => Provenance {
+                        path,
+                        ..Default::default()
+                    },
                 }
-                _ => Provenance::default(),
-            },
+            }
             _ => Provenance::default(),
         }
     }

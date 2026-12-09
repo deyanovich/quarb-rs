@@ -233,7 +233,7 @@ fn the_options_open_at_the_first_question_mark() {
         target_and_options("semi.csv?delimiter=semicolon&null=NA"),
         ("semi.csv", Some("delimiter=semicolon&null=NA"))
     );
-    // a `?` in an option's value is the value's: the folder's
+    // a `?` in an option's value is the value's: the directory's
     // wildcard needs no rule of its own
     assert_eq!(
         target_and_options("docs?include=?ar.txt"),

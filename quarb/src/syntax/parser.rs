@@ -583,7 +583,8 @@ fn lp_in_command(c: &Command) -> Option<String> {
         Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
-        | Command::Fold { command: inner, .. } => lp_in_command(inner),
+        | Command::Fold { command: inner, .. }
+        | Command::RowFold { command: inner, .. } => lp_in_command(inner),
         Command::Nav(b) => lp_in_branch(b),
         Command::Select(p) => lp_in_predicate(p),
         Command::Filter(e) => lp_in_pred(e),
@@ -747,6 +748,8 @@ fn lp_in_operand(o: &Operand) -> Option<String> {
         | Operand::Recall(_)
         | Operand::Topic
         | Operand::Cursor
+        | Operand::MinusItem(_)
+        | Operand::WindowedRead { .. }
         | Operand::NamedCaptures
         | Operand::ThreadOrdinal
         | Operand::GroupOrdinal
@@ -924,9 +927,9 @@ fn rename_in_command(c: &mut Command, f: &mut dyn FnMut(&str) -> String) {
         // `@| [$.k]`
         Command::Select(Predicate::Computed(o)) => rename_in_operand(o, f),
         Command::Nav(b) => rename_in_branch(b, f),
-        Command::MapPipe(inner) | Command::Repeat { command: inner, .. } => {
-            rename_in_command(inner, f)
-        }
+        Command::MapPipe(inner)
+        | Command::Repeat { command: inner, .. }
+        | Command::RowFold { command: inner, .. } => rename_in_command(inner, f),
         Command::Fold { regs, command } => {
             for r in regs {
                 rename_reg(r, f);
@@ -1291,6 +1294,10 @@ struct Parser<'a> {
     /// probe spuriously succeed with a root anchor where the value
     /// reading (anchored at the current node) is the meaning.
     subquery_depth: usize,
+    /// The union element just read was an expression head: set where
+    /// the head's arm ends and taken by `parse_query` in its next
+    /// statement, into the query's own mark (`Query::head`).
+    head_opened: bool,
     /// How many command parentheses (operand lists) enclose the current
     /// position. A command's parentheses hold its operands and options, and a
     /// bare word there is the short spelling of a quoted string
@@ -1485,7 +1492,9 @@ fn splices_as_path(q: &Query) -> bool {
     q.correlations.is_empty()
         && q.pipeline.is_empty()
         && q.branches.iter().all(|b| b.anchor == Anchor::Current)
-        && (q.branches.len() == 1 || q.branches.iter().all(|b| b.projection.is_none()))
+        // (a chain of a branch's own, `/a:%(::x)` in a union, is a
+        // projection to this test: a group carries neither)
+        && (q.branches.len() == 1 || q.branches.iter().all(|b| !b.yields_values()))
 }
 
 /// Wrap spliced elements in a path-pattern group carrying the
@@ -1570,7 +1579,9 @@ pub(crate) enum PipeMode {
 /// value; the static test, never data-dependent).
 pub(crate) fn body_ends_in_navigation(body: &Query) -> bool {
     let start = match body.branches.last() {
-        Some(b) if b.projection.is_some() => PipeMode::Value,
+        // (a projection, or in a union a chain of the branch's own:
+        // `.x(/b::y || /a:%(::t))` ends in a value)
+        Some(b) if b.yields_values() => PipeMode::Value,
         Some(_) => PipeMode::Nav,
         // no branch: an expression head, a value
         None => PipeMode::Value,
@@ -1588,6 +1599,39 @@ pub(crate) fn body_ends_in_navigation(body: &Query) -> bool {
         .iter()
         .fold(start, |cur, c| command_mode_out(c, cur));
     matches!(mode, PipeMode::Nav)
+}
+
+/// The thread command a push body ends on, where the threads it
+/// keeps stand on nodes and hold no value: the body's last command
+/// is an aggregate that reorders or selects its threads, one with a
+/// key (`sort_by`, `unique_by`, `min_by`, `max_by`, `top`, `bottom`)
+/// or one keyed by the topic (`sort`, `unique`, `reverse`, `first`,
+/// `last`), folded or not, and nothing before it gave the threads a
+/// value (the user's ruling of 2026-12-08, IM14; spec: Subcontext
+/// Bodies, "a thread command at the body's end keeps nodes as a path
+/// does"). Such a body filed the number of the nodes left,
+/// 1 for `.last(/deploys/row @| max_by(::ts))`, where a body that
+/// ends in a plain step is refused by [`body_ends_in_navigation`]:
+/// the mode calls every aggregate a value. The typing asked here is
+/// the run's own ([`crate::pipeline::pipeline_projected`]), by which
+/// the run files that number, so the refusal stands exactly where
+/// the number would be filed. `collapse` and the selections in
+/// brackets are navigation to the mode and are refused as such.
+/// Static, as that test is. The answer is the command as written,
+/// for the refusal.
+pub(crate) fn body_ends_on_a_selection(body: &Query) -> Option<String> {
+    let last = body.pipeline.last()?;
+    let inner = match last {
+        Command::Fold { command, .. } => command.as_ref(),
+        other => other,
+    };
+    let Command::Agg(call) = inner else {
+        return None;
+    };
+    if call.name == "collapse" || crate::pipeline::command_projects(inner) {
+        return None;
+    }
+    (!crate::pipeline::pipeline_projected(body)).then(|| crate::syntax::unparse::command(last))
 }
 
 pub(crate) fn command_mode_out(command: &Command, cur: PipeMode) -> PipeMode {
@@ -1636,7 +1680,8 @@ pub(crate) fn command_mode_out(command: &Command, cur: PipeMode) -> PipeMode {
         | Command::Recall(_)
         | Command::RecordWith(_)
         | Command::Spread { .. }
-        | Command::MapPipe(_) => PipeMode::Value,
+        | Command::MapPipe(_)
+        | Command::RowFold { .. } => PipeMode::Value,
         Command::Repeat { command, .. }
         | Command::Attach { command, .. }
         | Command::Fold { command, .. } => command_mode_out(command, cur),
@@ -1706,6 +1751,7 @@ impl<'a> Parser<'a> {
             nest_depth: 0,
             arm_depth: 0,
             subquery_depth: 0,
+            head_opened: false,
             arg_depth: 0,
             in_option_value: false,
             option_value_from: 0,
@@ -1946,6 +1992,10 @@ impl Parser<'_> {
             &mut join_at,
             &mut chains,
         )?;
+        // The element was an expression head: the query's own mark,
+        // taken here, before the pipeline's items are read (a body
+        // among them is a query of its own and takes none).
+        let opens_with_head = std::mem::take(&mut self.head_opened);
         chains.resize(branches.len(), Vec::new());
         // `||` or its word (`.or.`, the family's spellings): the
         // rounding follows the glyph, not the position.
@@ -2025,8 +2075,10 @@ impl Parser<'_> {
         // Pipeline over the whole union. The entering mode is
         // static: a projected branch enters in value mode, plain
         // navigation in navigation mode; commands spliced from a
-        // fragment have already advanced it.
-        let mut mode = if branches.iter().any(|b| b.projection.is_some()) {
+        // fragment have already advanced it. A branch that keeps a
+        // chain of its own holds a value too, a projection before
+        // it or not (`/a:%(::x) || /b`).
+        let mut mode = if branches.iter().any(Branch::yields_values) {
             PipeMode::Value
         } else {
             PipeMode::Nav
@@ -2052,6 +2104,7 @@ impl Parser<'_> {
             branches,
             pipeline,
             join_at,
+            head: opens_with_head,
         })
     }
 
@@ -2176,6 +2229,16 @@ impl Parser<'_> {
                 if self.command_head_ahead() {
                     let command = self.pipe_item(PipeMode::Nav)?;
                     let command = self.quantified_push(command)?;
+                    // A word that opens with a dot is read here, and
+                    // one of them is an expression, the negation by
+                    // its word (`= .not. true`): the head then has
+                    // its expression and is marked as every head is
+                    // (`Query::head`). A head whose expression is
+                    // left out, `= .f(0) | …`, opens the root's
+                    // thread as before.
+                    if matches!(command, Command::Expr(_)) {
+                        self.head_opened = true;
+                    }
                     branches.push(Branch {
                         steps: Vec::new(),
                         projection: None,
@@ -2268,6 +2331,10 @@ impl Parser<'_> {
                      union — pipe from it instead: '= expr | …'",
                 ));
             }
+            // The head is written into the tree (`Query::head`): its
+            // thread stands on no node until the query navigates
+            // (the user's ruling of 2026-12-08, IM13).
+            self.head_opened = true;
             return Ok(());
         }
         if matches!(self.peek(), Some(Token::Amp)) {
@@ -2308,6 +2375,13 @@ impl Parser<'_> {
                      stand alone, not in a union",
                 ));
             }
+            // A fragment whose body opens with an expression head is
+            // that head where it stands alone, and the query it makes
+            // opens with one (`def &t: = 1; &t | ::title`): the mark
+            // goes with the body, as its branch and its commands do.
+            if q.head {
+                self.head_opened = true;
+            }
             branches.extend(q.branches);
             if !q.correlations.is_empty() {
                 *join_at = pipeline.len() + q.join_at;
@@ -2340,35 +2414,6 @@ impl Parser<'_> {
             }
         } else {
             let b = self.branch()?;
-            // `//x:%(:props...)`, `//x:$.cols` — the projection
-            // operator on a path at the query head: the path is the
-            // operand, the query an expression head on each node.
-            if branches.is_empty()
-                && (matches!(self.peek(), Some(Token::ProjectColon)) || self.held_key_ahead())
-            {
-                let shape = if self.held_key_ahead() {
-                    self.held_key_shape()?
-                } else {
-                    self.pos += 1;
-                    self.project_shape()?
-                };
-                let base = Operand::Rel {
-                    steps: b.steps,
-                    projection: b.projection,
-                    anchor: b.anchor,
-                };
-                branches.push(Branch {
-                    steps: Vec::new(),
-                    projection: None,
-                    anchor: Anchor::Root,
-                    fields: Vec::new(),
-                });
-                pipeline.push(Command::Expr(Operand::Projected {
-                    base: Box::new(base),
-                    shape,
-                }));
-                return Ok(());
-            }
             // the fields and brackets read after the branch's
             // projection (`/x::head:year`, `/x::tags[1]`): gathered
             // here, read by the query (see `parse_query`)
@@ -2377,6 +2422,43 @@ impl Parser<'_> {
                 None => Vec::new(),
             };
             site_of_trait_read(&mut fields, b.projection.as_ref());
+            // `//x:%(:name; :kind)`, `//x:@(…)`, `//x:#(…)`,
+            // `//x:$.cols`, `/row::("title")` — a projector glued to
+            // the path closes the branch's chain: it is the command
+            // it spells after the pipe, read on each of the branch's
+            // threads, which keep their position (the user's ruling
+            // of 2026-12-08, AS177; spec: Projection by the Glued
+            // Colon). A branch alone has it as the pipeline's first
+            // command, `/row:%(::title)` is `/row | %(::title)`, and
+            // in a union whose branches differ each keeps its own
+            // (see `parse_query`), so a shape stands on any element
+            // of a union.
+            //
+            // Until then the path was made the operand of an
+            // expression on the ROOT's thread, a thread a node, each
+            // standing at the root: `/row:%(::title) | ::year` read
+            // the root's `year`, and a union was refused.
+            if matches!(self.peek(), Some(Token::ProjectColon)) || self.held_key_ahead() {
+                let shape = if self.held_key_ahead() {
+                    self.held_key_shape()?
+                } else {
+                    self.pos += 1;
+                    // A record glued to the path is the record after
+                    // the pipe item for item, so a typed item of it is
+                    // the typed read it is there (`| %(::Age<float>)`):
+                    // the record's build reads it, casts it and keeps
+                    // what the field was read from. Folded to the
+                    // typed projector, as a shape read on a value is
+                    // (`t:%(:A<int>)` casts a column), it was read
+                    // after the build, and under `--prov` the field
+                    // had no origin (`/row:%(::Age<float>)` beside
+                    // `/row | %(::Age<float>)`, dev 4ca789bd).
+                    let record = matches!(self.peek(), Some(Token::Percent))
+                        && matches!(self.toks.get(self.pos + 1), Some(Token::LParen));
+                    self.project_shape_folding(!record)?
+                };
+                fields.push(Command::Expr(glued_projector(shape)));
+            }
             chains.resize(branches.len(), Vec::new());
             chains.push(fields);
             branches.push(b);
@@ -2445,6 +2527,12 @@ impl Parser<'_> {
             match self.peek() {
                 Some(Token::Pipe) => {
                     self.pos += 1;
+                    // `|{:k} command` — the fold over the rows
+                    if let Some(command) = self.row_fold()? {
+                        mode = command_mode_out(&command, mode);
+                        pipeline.push(command);
+                        continue;
+                    }
                     if matches!(self.peek(), Some(Token::Amp)) {
                         let before = pipeline.len();
                         self.invoke_pipeline_fragment("|", pipeline)?;
@@ -2669,7 +2757,12 @@ impl Parser<'_> {
                     }
                     let command = match self.agg_sigil_command()? {
                         Some(command) => command,
-                        None => agg_command(self.func_call()?)?,
+                        None => {
+                            if let Some(refusal) = self.projector_after_agg_pipe() {
+                                return Err(refusal);
+                            }
+                            agg_command(self.func_call()?)?
+                        }
                     };
                     // `@| #[..3]`, `@| count[1]`: the brackets of a
                     // command that answers one value read inside it;
@@ -3042,6 +3135,18 @@ impl Parser<'_> {
                          project it ('.{shown}(/manager::name)'), reduce it over the pipe \
                          ('.{shown}(/members/* @| count)'), or mark the node itself \
                          ('/manager | .{shown}')"
+                    )));
+                }
+                // ... and one that ends on the nodes a selecting
+                // command keeps is refused the same way (the user's
+                // ruling of 2026-12-08, IM14): it filed their number.
+                if self.def_params.is_empty()
+                    && let Some(command) = body_ends_on_a_selection(&body)
+                {
+                    return Err(QuarbError::parse(format!(
+                        "a push body ends in a value, and this one ends on the nodes that \
+                         '{command}' keeps: read a value on them after it ('{command} | \
+                         ::name'), or keep the nodes themselves ('{command} | $$_')"
                     )));
                 }
                 return Ok(Command::Subcontext {
@@ -4621,6 +4726,7 @@ impl Parser<'_> {
             join_at: 0,
             outer: false,
             every: false,
+            head: false,
         };
         let mut steps: Vec<PathElem> = Vec::new();
         let mut projection: Option<Projection> = None;
@@ -4680,6 +4786,11 @@ impl Parser<'_> {
                     whole += 1;
                     if !q.correlations.is_empty() {
                         out.join_at = out.pipeline.len() + q.join_at;
+                    }
+                    // (a query that opens with an expression head,
+                    // grafted first, is the head of what it makes)
+                    if q.head && out.branches.is_empty() && out.pipeline.is_empty() {
+                        out.head = true;
                     }
                     out.correlations.extend(q.correlations);
                     out.branches.extend(q.branches);
@@ -4899,6 +5010,7 @@ impl Parser<'_> {
             join_at: 0,
             outer: false,
             every: false,
+            head: false,
         };
         let op = match form {
             Form::Operand(op) | Form::Arg(Arg::Expr(op)) => op,
@@ -7649,6 +7761,11 @@ impl Parser<'_> {
                     }
                     (None, op) => op,
                 }));
+            } else if let Some(k) = self.minus_item_ahead() {
+                // `-:Cabin` — the column the star leaves out (ruling
+                // AS144)
+                self.pos += 2;
+                items.push((None, Operand::MinusItem(k)));
             } else {
                 let name = match (self.peek(), self.toks.get(self.pos + 1)) {
                     (Some(Token::Name { text, .. }), Some(Token::Eq)) => {
@@ -7658,7 +7775,41 @@ impl Parser<'_> {
                     }
                     _ => None,
                 };
-                let mut item = self.additive()?;
+                let mut item = match &name {
+                    // a named item's value is written as a record
+                    // field's is (spec: Projection by the Glued Colon,
+                    // draft 285): it runs to its semicolon or to the
+                    // closing parenthesis, `over35 = :Age > 35`,
+                    // `c = :b ?? "none"`, `x = :a > 1 ? "y" : "n"`.
+                    // What ends at the arithmetic level is read there
+                    // as before, so nothing that parsed reads anew.
+                    Some(_) => {
+                        let save = self.checkpoint();
+                        match self.additive() {
+                            Ok(item)
+                                if matches!(
+                                    self.peek(),
+                                    Some(Token::Comma | Token::Semi | Token::RParen)
+                                ) =>
+                            {
+                                item
+                            }
+                            _ => {
+                                self.rewind(&save);
+                                match self.field_arg()? {
+                                    Arg::Expr(e) => e,
+                                    Arg::Lit(v) => Operand::Lit(v),
+                                    _ => {
+                                        return Err(QuarbError::parse(
+                                            "a named item of the table shape takes a value on the right of '=': t:#(:Age; over35 = :Age > 35)",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => self.additive()?,
+                };
                 if name.is_none()
                     && let Some(Token::Name {
                         text,
@@ -7681,6 +7832,17 @@ impl Parser<'_> {
                     ));
                 }
             }
+        }
+        // a minus item narrows the star and is refused where none
+        // stands (spec: Projection by the Glued Colon)
+        if let Some(k) = items.iter().find_map(|(_, o)| match o {
+            Operand::MinusItem(k) => Some(k),
+            _ => None,
+        }) && !items.iter().any(|(n, o)| n.is_none() && is_rest_item(o))
+        {
+            return Err(QuarbError::parse(format!(
+                "'-:{k}' leaves a column out of ':*', and this table shape has no ':*': t:#(:*; -:{k})"
+            )));
         }
         Ok(ProjShape::Columns {
             items,
@@ -7773,10 +7935,11 @@ impl Parser<'_> {
         ) || (matches!(self.peek(), Some(Token::Amp))
             && matches!(
                 self.toks.get(self.pos + 1),
-                Some(Token::ColonColon | Token::ColonColonColon)
+                Some(Token::Field | Token::ColonColon | Token::ColonColonColon)
             ));
         // (`&::n` is read where an ordinal stands: in this reading
-        // of the brackets, and in no bracket written inside it)
+        // of the brackets, and in no bracket written inside it; the
+        // single colon with it since the ampersand takes it, `v[&:n]`)
         let deref_stood = std::mem::replace(&mut self.deref_stands, true);
         let open = self.open_start_range();
         self.deref_stands = deref_stood;
@@ -7895,12 +8058,37 @@ impl Parser<'_> {
         Ok(IndexSpec::Cond(Box::new(expr)))
     }
 
+    /// `-:Cabin` where an item of a projector starts (spec:
+    /// Projection by the Glued Colon; the user's ruling AS144 of
+    /// 2026-12-07): the name, where the reverse arrow's colon
+    /// spelling stands before a name that ends the item. The
+    /// cursor stays where it was.
+    fn minus_item_ahead(&self) -> Option<String> {
+        let Some(Token::ArrowIn { rounded: true }) = self.peek() else {
+            return None;
+        };
+        let Some(Token::Name { text, .. }) = self.toks.get(self.pos + 1) else {
+            return None;
+        };
+        matches!(
+            self.toks.get(self.pos + 2),
+            Some(Token::Comma | Token::Semi | Token::RParen)
+        )
+        .then(|| text.clone())
+    }
+
     fn record_args(&mut self) -> Result<FnCall> {
         self.expect(Token::LParen, "'(' after '%'")?;
         let mut args = Vec::new();
         if !matches!(self.peek(), Some(Token::RParen)) {
             loop {
-                self.record_item(&mut args, true)?;
+                // `-:b` — the field the star leaves out (ruling AS144)
+                if let Some(k) = self.minus_item_ahead() {
+                    self.pos += 2;
+                    args.push(Arg::Expr(Operand::MinusItem(k)));
+                } else {
+                    self.record_item(&mut args, true)?;
+                }
                 if matches!(self.peek(), Some(Token::Comma | Token::Semi)) {
                     self.pos += 1;
                     // the trailing separator: the empty last field
@@ -7913,6 +8101,19 @@ impl Parser<'_> {
             }
         }
         self.expect(Token::RParen, "')' to close the record")?;
+        // a minus item narrows the star and is refused where none
+        // stands (spec: Projection by the Glued Colon)
+        if let Some(k) = args.iter().find_map(|a| match a {
+            Arg::Expr(Operand::MinusItem(k)) => Some(k),
+            _ => None,
+        }) && !args
+            .iter()
+            .any(|a| matches!(a, Arg::Expr(o) if is_rest_item(o)))
+        {
+            return Err(QuarbError::parse(format!(
+                "'-:{k}' leaves a field out of ':*', and this record has no ':*' (r:%(:*; -:{k})); the reverse arrow as an item is written '<-{k}'"
+            )));
+        }
         Ok(FnCall {
             headless: false,
             name: "rec".to_string(),
@@ -8025,7 +8226,15 @@ impl Parser<'_> {
             self.keyed_args = crate::syntax::registry::known_keyed(&name);
             let saved_range = self.range_operands;
             self.range_operands = crate::syntax::registry::range_operand(&name);
+            // `round(&::places)`: the dereferenced projection stands
+            // among a call's operands, a value read once on the thread
+            // (the user's ruling of 2026-12-08, AS171: "round(&::precision)
+            // would dereference the projector to make it an operand").
+            // A constructor's items are fields and take none.
+            let stands = self.deref_stands || !convention;
+            let deref_stood = std::mem::replace(&mut self.deref_stands, stands);
             let parsed = self.func_args(&name, convention, &mut args);
+            self.deref_stands = deref_stood;
             self.range_operands = saved_range;
             self.keyed_args = saved_keyed;
             self.arg_depth = saved_depth;
@@ -8139,6 +8348,7 @@ impl Parser<'_> {
                                 labels: Vec::new(),
                                 traits,
                                 predicates,
+                                rounded: false,
                             })],
                             projection: None,
                             anchor: Anchor::Current,
@@ -9398,6 +9608,9 @@ impl Parser<'_> {
                 }
             };
         }
+        // (the incoming arrow by its alias, `-:name`: kept for the
+        // run's word where the step is evaluated on no node)
+        let rounded = matches!(self.peek(), Some(Token::ArrowIn { rounded: true }));
         let axis = self.axis()?;
         if matches!(self.peek(), Some(Token::LParen)) {
             // `/(*.rs && !test_*)`, `->(a && !b)`: the name algebra
@@ -9465,6 +9678,7 @@ impl Parser<'_> {
                 labels: Vec::new(),
                 traits: Vec::new(),
                 predicates: Vec::new(),
+                rounded,
             };
             let braced = matches!(
                 self.peek(),
@@ -9486,7 +9700,8 @@ impl Parser<'_> {
             }));
         }
         let matcher = self.matcher_after(&axis)?;
-        let step = self.finish_step(axis, matcher)?;
+        let mut step = self.finish_step(axis, matcher)?;
+        step.rounded = rounded;
         // A brace quantifier after a named step wraps it
         // (`/div{2}` ≡ `(/div){2}`); `+`/`*` are name characters, so
         // those two spellings need the parentheses.
@@ -10017,6 +10232,9 @@ impl Parser<'_> {
             labels: Vec::new(),
             traits,
             predicates,
+            // (the alias of the incoming arrow is known to the step
+            // reader, which sets it on the step it gets back)
+            rounded: false,
         };
         // A definition's parameter glued to the step, outside a
         // template: the body is run, the parameter is a value there
@@ -11647,6 +11865,10 @@ impl Parser<'_> {
                         name,
                         bare,
                     };
+                    // `:Fare@{:Pclass}[-1]` — the windowed read
+                    if matches!(self.peek(), Some(Token::PushAt)) {
+                        o = self.windowed_read(o)?;
+                    }
                 }
                 // `value[i]`, `value[a..b]`, `table[i; j]`, `t[[label]]`
                 // — brackets after a value expression read inside it
@@ -11718,7 +11940,18 @@ impl Parser<'_> {
             // 2026-11-29)
             let field = matches!(
                 key.as_str(),
-                "source" | "path" | "instant" | "instant-from" | "dpid" | "elided" | "text"
+                "source"
+                    | "path"
+                    | "field"
+                    | "instant"
+                    | "instant-from"
+                    | "dpid"
+                    | "claim"
+                    | "count"
+                    | "at-most"
+                    | "query"
+                    | "elided"
+                    | "text"
             );
             return Err(QuarbError::parse(if field {
                 format!(
@@ -12594,6 +12827,13 @@ impl Parser<'_> {
                 }
                 Some(Token::Pipe) => {
                     self.pos += 1;
+                    // `(t |{:k} command)` — the fold over the rows,
+                    // as after a top-level pipe
+                    if let Some(command) = self.row_fold()? {
+                        mode = command_mode_out(&command, mode);
+                        commands.push(command);
+                        continue;
+                    }
                     self.before_pipe = commands.last().and_then(bracket_base);
                     let command = self.inline_command_in(mode);
                     self.before_pipe = None;
@@ -12942,8 +13182,36 @@ impl Parser<'_> {
             Some(command) => return Ok(command),
             None => {}
         }
+        if let Some(refusal) = self.projector_after_agg_pipe() {
+            return Err(refusal);
+        }
         let call = self.func_call()?;
         agg_command(call)
+    }
+
+    /// A projector standing as the command after `@|`: it reads one
+    /// node at a time, as a command of one value does, and is refused
+    /// with that command's words (`@| upper`: "'upper' takes one value
+    /// at a time: write '| upper'"). It met the general line,
+    /// "expected a command name after '|'", which named no remedy
+    /// (lang's question of 2026-12-08). Inside a structure after `@|`
+    /// a projector is the list of its reads, one a thread, so the
+    /// refusal names the pipeline that answers that list.
+    fn projector_after_agg_pipe(&mut self) -> Option<QuarbError> {
+        if !matches!(
+            self.peek(),
+            Some(Token::Field | Token::ColonColon | Token::ColonColonColon)
+        ) {
+            return None;
+        }
+        let save = self.checkpoint();
+        let read = self.projection();
+        self.rewind(&save);
+        let text = crate::syntax::unparse::projection(&read.ok()??);
+        Some(QuarbError::parse(format!(
+            "'{text}' reads one node at a time: write '| {text}', and '| {text} @| @' for the list of \
+             the reads"
+        )))
     }
 
     /// The sigil forms after `@|`: the aggregate push `.name(body)`,
@@ -13635,7 +13903,7 @@ impl Parser<'_> {
                 let projection = self.projection()?;
                 if steps.is_empty() && projection.is_none() {
                     return Err(QuarbError::parse(
-                        "'^' in operand position starts a root-anchored path;                          follow it with steps or a projection",
+                        "'^' in operand position starts a root-anchored path; follow it with steps or a projection",
                     ));
                 }
                 Ok(Operand::Rel {
@@ -14009,6 +14277,25 @@ impl Parser<'_> {
                         )));
                     }
                 };
+                // `%(r = round(&::p))`: the ampersand marks a VALUE
+                // among a call's operands, and here the first item is
+                // the call's input. 0.78 would read it nested, `::p`
+                // rounded, and 0.79 reads a call that begins a field
+                // after a pipe with its topic for the input and
+                // `&::p` for the places (AS171, T3): one spelling,
+                // born in 0.78, moving in silence. Refused for this
+                // release (lang's proposal of 2026-12-08), naming the
+                // read written bare.
+                if let Operand::Deref(inner) = &first {
+                    let read = crate::syntax::unparse::operand_text(inner);
+                    return Err(QuarbError::parse(format!(
+                        "'{0}(&{read})': the ampersand marks a value among a call's operands, \
+                         and the first item of a call in a value position is its input, which \
+                         is written bare: '{0}({read})'. After a pipe the input is the pipe's \
+                         and the value stands, '| {0}(&{read})'",
+                        call.name
+                    )));
+                }
                 // The duality must hold at parse time too: validate
                 // the command half exactly as `| f(rest)` would be —
                 // otherwise `foo(::x)` parses here and its unparse
@@ -14843,6 +15130,130 @@ impl Parser<'_> {
         })
     }
 
+    /// `:Fare@{:Pclass}[-1]` — the windowed read (spec: Table
+    /// Construction, "Windowed reads"), read after the column read
+    /// its `@` is glued to: a selector, a span or both. It stands on
+    /// the bare read of the row's cell alone: on a column read from
+    /// a table as a value (`t:Fare@[..]`) it is refused, naming the
+    /// places. The push's condition has no counterpart, so a bracket
+    /// after the span is refused, and a bracket glued after the
+    /// selector is the span.
+    fn windowed_read(&mut self, read: Operand) -> Result<Operand> {
+        self.pos += 1;
+        let keys = match self.peek() {
+            Some(Token::FoldSel { text, .. }) => {
+                let keys = selector_columns(text, true)?;
+                self.pos += 1;
+                keys
+            }
+            _ => Vec::new(),
+        };
+        let span = match self.peek() {
+            Some(Token::PushSpan(text)) => {
+                let span = crate::syntax::ast::Span::parse(text).map_err(|_| {
+                    QuarbError::parse(format!(
+                        "'[{text}]' is no span: a windowed read takes the offsets from the row, \
+                         one ('[-1]', a cell) or a range with either end open ('[-1..1]', \
+                         '[..0]', '[0..]', '[..]', a list); 0 is the row itself"
+                    ))
+                })?;
+                self.pos += 1;
+                Some(span)
+            }
+            _ => None,
+        };
+        let column = match read {
+            Operand::Field {
+                base,
+                name,
+                bare: true,
+            } if matches!(*base, Operand::Topic) => name,
+            other => {
+                return Err(QuarbError::parse(format!(
+                    "{}: '{}' reads a value's field or a table's column as a value",
+                    crate::syntax::lexer::WINDOWED_READ_PLACES,
+                    crate::syntax::unparse::operand_text(&other)
+                )));
+            }
+        };
+        let read = Operand::WindowedRead { column, keys, span };
+        if matches!(self.peek(), Some(Token::LBracket)) {
+            let written = crate::syntax::unparse::operand_text(&read);
+            return Err(QuarbError::parse(format!(
+                "a windowed read takes a selector and a span and no condition: a bracket after \
+                 '{written}' is refused, and an item of the list it reads is read through \
+                 parentheses, '({written})[1]'"
+            )));
+        }
+        Ok(read)
+    }
+
+    /// `|{:k} command` — the fold over the rows (spec: Table
+    /// Construction, "The fold over the rows"), read after its pipe:
+    /// the selector's columns and the one command that runs over
+    /// each partition, wrapped. The command is the plain pipe's over
+    /// a table, a value, so a step is refused as after any value; a
+    /// push has no answer to bind into the table, and a bracket is
+    /// no command. `None` where no selector stands after the pipe.
+    fn row_fold(&mut self) -> Result<Option<Command>> {
+        let Some(Token::FoldSel { text, glued }) = self.peek() else {
+            return Ok(None);
+        };
+        let (text, glued) = (text.clone(), *glued);
+        let keys = selector_columns(&text, false)?;
+        if !glued {
+            return Err(QuarbError::parse(format!(
+                "the selector of the fold over the rows is glued to the pipe: write '|{{{}}}'",
+                text.trim()
+            )));
+        }
+        self.pos += 1;
+        if matches!(self.peek(), Some(Token::Amp | Token::Expansion(_)))
+            || self.lone_param_ahead().is_some()
+        {
+            return Err(QuarbError::parse(
+                "the fold's selector takes a command written out (|{:k} count); a fragment, \
+                 an expansion or a parameter stands after a bare '|'",
+            ));
+        }
+        if matches!(
+            self.peek(),
+            None | Some(Token::Pipe | Token::RParen | Token::LBracket)
+        ) || (matches!(self.peek(), Some(Token::At | Token::Dollar))
+            && matches!(self.toks.get(self.pos + 1), Some(Token::Pipe)))
+        {
+            return Err(QuarbError::parse(format!(
+                "after the selector of the fold over the rows stands the command that runs \
+                 over each partition: 't |{{{}}} count'",
+                text.trim()
+            )));
+        }
+        self.before_pipe = None;
+        let command = self.pipe_item(PipeMode::Value)?;
+        if matches!(
+            command,
+            Command::Push(_)
+                | Command::ExprPush { .. }
+                | Command::RecordPush { .. }
+                | Command::FieldsPush
+                | Command::Subcontext { .. }
+                | Command::AggPush { .. }
+                | Command::Attach { .. }
+                | Command::SessionPush(_)
+        ) {
+            return Err(QuarbError::parse(format!(
+                "the fold over the rows binds its command's answers into one table, and a \
+                 push answers nothing: push the table after the fold, 't |{{{}}} count | .n'",
+                text.trim()
+            )));
+        }
+        let command = self.command_brackets(command)?;
+        Ok(Some(Command::RowFold {
+            keys,
+            command: Box::new(command),
+        }))
+    }
+
     /// Expand a fragment invocation in operand position.
     /// The register after `&`: `&$.p` splices the quarq it holds.
     /// The fold's selector glued to the aggregation pipe (spec: The
@@ -15089,19 +15500,31 @@ impl Parser<'_> {
     }
 
     fn fragment_operand(&mut self) -> Result<Operand> {
-        // `&::n` — the dereferenced projection, in a value's brackets
-        // where an ordinal stands: `v[&::n]`, `v[&::n + 1]`,
-        // `v[..(&::n)]`
+        // `&::n` — the dereferenced projection: the projector read
+        // once on the thread for a value. In a value's brackets where
+        // an ordinal stands, `v[&::n]`, `v[&::n + 1]`, `v[..(&::n)]`,
+        // and among a call's operands, `round(&::places)` (AS171, T1:
+        // there the bare projector is what 0.79 reads as the call's
+        // input, and the ampersand says "this one is a value"). It
+        // takes the three colons: the property's and the adapter
+        // key's as in the brackets, and the single colon, which
+        // follows the topic (`| file(&:name)`, the idiom of `file`,
+        // needs a spelling that stands; lang agreed 2026-12-08). A
+        // typed read and a held key take it in 0.79 with the rest.
         if matches!(
             self.toks.get(self.pos + 1),
-            Some(Token::ColonColon | Token::ColonColonColon)
+            Some(Token::Field | Token::ColonColon | Token::ColonColonColon)
         ) {
             let at = self.pos;
             self.pos += 1;
-            let inner = self.operand()?;
+            // (a leading single colon is read by the function that
+            // reads a field of the topic)
+            let inner = match self.peek() {
+                Some(Token::Field) => self.unary()?,
+                _ => self.operand()?,
+            };
             let written = crate::syntax::unparse::operand_text(&inner);
-            if !matches!(&inner, Operand::Rel { steps, projection: Some(_), anchor: Anchor::Current } if steps.is_empty())
-            {
+            if !projector_alone(&inner) {
                 self.pos = at;
                 return Err(QuarbError::parse(format!(
                     "'&{written}': the ampersand dereferences one projection of the thread's \
@@ -15112,7 +15535,8 @@ impl Parser<'_> {
                 self.pos = at;
                 return Err(QuarbError::parse(format!(
                     "'&{written}' is read once for a value's brackets, where an ordinal \
-                     stands: 'v[&{written}]', 'v[&{written} + 1]', 'v[..(&{written})]'. In a \
+                     stands: 'v[&{written}]', 'v[&{written} + 1]', 'v[..(&{written})]', and \
+                     for an operand of a call, 'round(&{written})'. In a \
                      condition of such brackets the projection written bare reads the \
                      thread's node already, 'v[$_ = {written}]'. At a step and after a pipe \
                      the form is not read: push the value first, '| .n({written})', and \
@@ -15336,6 +15760,14 @@ impl Parser<'_> {
     /// expr`), else a constructor, a parenthesised expression or a
     /// register, read as an operand.
     fn project_shape(&mut self) -> Result<ProjShape> {
+        self.project_shape_folding(true)
+    }
+
+    /// [`Self::project_shape`], the typed items of the shape folded to
+    /// typed projectors or left the typed reads they are written as
+    /// (a record glued to a path, which is the record after the
+    /// pipe).
+    fn project_shape_folding(&mut self, fold: bool) -> Result<ProjShape> {
         let saved_depth = self.arg_depth;
         self.arg_depth = 0;
         let shape = if matches!(self.peek(), Some(Token::Hash))
@@ -15347,7 +15779,9 @@ impl Parser<'_> {
             // a typed projector in the shape is the typed value, so
             // the shape applied casts the column it reads (`t:@(:A<int>)`)
             self.unary().and_then(|mut v| {
-                fold_typed(&mut v);
+                if fold {
+                    fold_typed(&mut v);
+                }
                 // the colon projects and takes no suffix: the recalls
                 // are the sigil's (spec: Quarqs, the held quarq's
                 // recalls)
@@ -16378,6 +16812,12 @@ fn unit_operand_refusal(command: &str, operand: &str, names: &[String]) -> Optio
 /// the value cast and the key undeclared, where it was refused. A
 /// star or a level declares a column and is refused there still,
 /// with the pointer at the declared key.
+/// Whether an item is `:*`, the rest of a projector's columns or
+/// fields.
+fn is_rest_item(o: &Operand) -> bool {
+    matches!(o, Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) && name == "*")
+}
+
 fn value_in_unit(key: &str, arg: Arg) -> Result<Arg> {
     match arg {
         Arg::Expr(Operand::Typed { inner, typing }) => match typing.unit() {
@@ -16470,6 +16910,74 @@ fn site_of_trait_read(reads: &mut [Command], projection: Option<&Projection>) {
             crate::syntax::unparse::projection(p),
             ty.trait_word()
         ));
+    }
+}
+
+/// A projector alone: one read of the thread's own node with
+/// nothing combined. `::name`, `:name`, `:::name` and `::`; the
+/// same under a type, a unit or an offset, `::n<int>`; a key held
+/// after two or three colons, `::("k")`, `::$.k`; and any of them
+/// with a chain of its own value's fields and brackets, `::a:b`,
+/// `::tags[1]`. A structure, a path that walks, the topic, a
+/// regula, an expression and a literal are none.
+///
+/// It is what the ampersand dereferences (`&::name`), and what a
+/// call after a pipe will read its input through from 0.79 (the
+/// user's ruling of 2026-12-08, AS171 (C); the list is lang's
+/// AS182, which he discusses with lang: the node's regula `:.name`
+/// is left out here).
+fn projector_alone(o: &Operand) -> bool {
+    match o {
+        Operand::Rel {
+            steps,
+            projection: Some(_),
+            anchor: Anchor::Current,
+        } => steps.is_empty(),
+        Operand::InType { inner, .. }
+        | Operand::InUnit { inner, .. }
+        | Operand::InOffset { inner, .. }
+        | Operand::Typed { inner, .. } => projector_alone(inner),
+        Operand::Projected {
+            base,
+            shape: ProjShape::Key { .. },
+        } => matches!(
+            &**base,
+            Operand::Rel {
+                steps,
+                projection: None,
+                anchor: Anchor::Current,
+            } if steps.is_empty()
+        ),
+        // `:name` written bare, the single colon, which follows the
+        // topic (`$_:name` writes the topic out and is a field read)
+        Operand::Field {
+            base, bare: true, ..
+        } if matches!(**base, Operand::Topic) => true,
+        Operand::Field { base, .. } | Operand::Index { base, .. } => projector_alone(base),
+        _ => false,
+    }
+}
+
+/// The command a projector glued to a path is after the pipe (the
+/// user's ruling of 2026-12-08, AS177). A structured shape, a
+/// computed core key and a held list of keys are the projector on
+/// the topic, the tree `| %(:a; :b)` and `| #(:a; :b)` parse to
+/// (ruling 2026-11-01): on a thread that stands at a node and holds
+/// no value the node is read. A key held after two or three colons
+/// is read on the node the thread stands on, the tree `| ::("k")`
+/// parses to: its own text has no topic before the colons.
+fn glued_projector(shape: ProjShape) -> Operand {
+    let base = match shape {
+        ProjShape::Key { .. } => Operand::Rel {
+            steps: Vec::new(),
+            projection: None,
+            anchor: Anchor::Current,
+        },
+        _ => Operand::Topic,
+    };
+    Operand::Projected {
+        base: Box::new(base),
+        shape,
     }
 }
 
@@ -16892,6 +17400,11 @@ fn validate_record_convention(call: &FnCall, what: &str) -> Result<()> {
             Arg::Expr(Operand::Param(_)) => {
                 i += 1;
             }
+            // `-:b` — the field the star leaves out (ruling AS144):
+            // it names a field of the topic and makes none
+            Arg::Expr(Operand::MinusItem(_)) => {
+                i += 1;
+            }
             // a node as an item (ruling 2026-11-18): all of its
             // property projections, each naming itself. The names
             // are the node's, known when the record is built, where a
@@ -17252,6 +17765,22 @@ fn validate_window_shift(call: &FnCall) -> Result<()> {
         _ => false,
     };
     match call.name.as_str() {
+        // `rank`, `rank(--desc)`, `x | rank(v)`: at most one
+        // operand, the list the topic is ranked in
+        "rank" => {
+            let operands: Vec<&Arg> = call
+                .args
+                .iter()
+                .filter(|a| !matches!(a, Arg::Opt { .. }))
+                .collect();
+            match operands.as_slice() {
+                [] | [Arg::Expr(_)] | [Arg::Lit(Value::List(_))] => Ok(()),
+                _ => Err(QuarbError::parse(
+                    "rank takes at most one operand, the list the topic is ranked in: \
+                     'v | rank', '@| rank', 'x | rank(v)'; '--desc' counts the greater",
+                )),
+            }
+        }
         // (a distance written as an expression is read where the
         // command runs: ruling 2026-11-24, here and below)
         // (the partition key was `@| shift`'s, retired at 0.76)
@@ -18159,6 +18688,104 @@ fn bracket_text(read: &Operand) -> String {
     text.strip_prefix("$_").unwrap_or(&text).to_string()
 }
 
+/// The columns a row fold's selector names (spec: Table
+/// Construction, "The fold over the rows"), and a windowed read's
+/// (`read`), which names them as the fold's does: `:k`, several
+/// separated by `;`, each as a read names a column, a name that is
+/// no word quoted and an ordinal on a headerless table. It names
+/// columns and nothing more: a regula is refused naming the form
+/// that partitions threads, and an expression naming the column it
+/// is made first.
+fn selector_columns(text: &str, read: bool) -> Result<Vec<String>> {
+    let no_column = |item: &str| {
+        QuarbError::parse(match read {
+            true => format!(
+                "'{item}' is no column: a windowed read's selector names columns, \
+                 ':c@{{:a; :b}}', and a key that is computed is made a column first, \
+                 't:#(:*; k = (…))'"
+            ),
+            false => format!(
+                "'{item}' is no column: the selector of the fold over the rows names columns, \
+                 '|{{:a; :b}}', and a key that is computed is made a column first, \
+                 't:#(:*; k = (…)) |{{:k}} count'"
+            ),
+        })
+    };
+    // the items, split at the semicolons outside a quoted name
+    let mut items: Vec<String> = vec![String::new()];
+    let (mut quoted, mut escaped) = (false, false);
+    for c in text.chars() {
+        let last = items.last_mut().expect("one item at least");
+        match c {
+            _ if escaped => {
+                escaped = false;
+                last.push(c);
+            }
+            '\\' if quoted => {
+                escaped = true;
+                last.push(c);
+            }
+            '"' => {
+                quoted = !quoted;
+                last.push(c);
+            }
+            ';' if !quoted => items.push(String::new()),
+            _ => last.push(c),
+        }
+    }
+    let mut keys: Vec<String> = Vec::new();
+    for item in &items {
+        let item = item.trim();
+        if item.starts_with('.') {
+            return Err(QuarbError::parse(match read {
+                true => format!(
+                    "'{item}' is a regula, and a regula partitions the threads of the context, \
+                     in a windowed push ('.n@{{{}}}(body)'): a windowed read partitions the \
+                     rows of its table by a column, ':c@{{:k}}'",
+                    text.trim()
+                ),
+                false => format!(
+                    "'{item}' is a regula, and a regula partitions the threads of the context: \
+                     '@|{{{}}}' (the plain pipe's braces partition the rows of a table by a \
+                     column, '|{{:k}}')",
+                    text.trim()
+                ),
+            }));
+        }
+        let Some(name) = item.strip_prefix(':') else {
+            return Err(no_column(item));
+        };
+        let key = match name.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+            Some(inner) if !inner.is_empty() => {
+                let mut out = String::new();
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\\' => out.extend(chars.next()),
+                        '"' => return Err(no_column(item)),
+                        _ => out.push(c),
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(no_column(item)),
+            None if !name.is_empty()
+                && name != "*"
+                && !name.starts_with(':')
+                && name.chars().all(crate::syntax::lexer::is_name_char) =>
+            {
+                name.to_string()
+            }
+            None => return Err(no_column(item)),
+        };
+        // a column named twice is the key once
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    Ok(keys)
+}
+
 /// The command a fold selector heads, wrapped: the one command the
 /// `@|` branch pushed after the selector was read.
 fn wrap_fold(pipeline: &mut Vec<Command>, before: usize, fold: Option<Vec<RegRef>>) {
@@ -18257,7 +18884,8 @@ fn subst_command(command: &mut Command, map: &Subst<'_>) {
         Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
         | Command::Attach { command: inner, .. }
-        | Command::Fold { command: inner, .. } => subst_command(inner, map),
+        | Command::Fold { command: inner, .. }
+        | Command::RowFold { command: inner, .. } => subst_command(inner, map),
         Command::Select(_)
         | Command::Push(_)
         | Command::FieldsPush
@@ -18418,7 +19046,8 @@ fn resolve_range_forms_command(
         }
         Command::MapPipe(inner)
         | Command::Repeat { command: inner, .. }
-        | Command::Attach { command: inner, .. } => resolve_range_forms_command(inner, name, map),
+        | Command::Attach { command: inner, .. }
+        | Command::RowFold { command: inner, .. } => resolve_range_forms_command(inner, name, map),
         _ => Ok(()),
     }
 }
@@ -18795,7 +19424,7 @@ fn subst_operand(o: &mut Operand, map: &Subst<'_>) {
                 }
             }
         }
-        Operand::NamedCaptures => {}
+        Operand::NamedCaptures | Operand::MinusItem(_) | Operand::WindowedRead { .. } => {}
         Operand::Group(e) => subst_pred_expr(e, map),
         Operand::Invoking(inner) | Operand::Position(inner) | Operand::Driver(inner) => {
             subst_operand(inner, map)

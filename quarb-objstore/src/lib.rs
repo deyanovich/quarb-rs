@@ -183,13 +183,12 @@ impl ObjstoreAdapter {
             };
             Backend::Gcs { token }
         } else if backend == "az" {
+            let sas = param("sas").map(|s| s.trim_start_matches('?').to_string());
+            let key = azure_key(sas.is_some(), std::env::var("AZURE_STORAGE_KEY").ok());
             Backend::Azure {
                 account: azure_account.expect("parsed above"),
-                sas: param("sas").map(|s| s.trim_start_matches('?').to_string()),
-                key: std::env::var("AZURE_STORAGE_KEY")
-                    .ok()
-                    .filter(|k| !k.trim().is_empty())
-                    .and_then(|k| quarb::base64_decode(k.trim())),
+                sas,
+                key,
                 endpoint: param("endpoint").map(|e| e.trim_end_matches('/').to_string()),
             }
         } else {
@@ -226,9 +225,13 @@ impl ObjstoreAdapter {
 
     /// A human-readable locator: the object key below the base.
     pub fn locator(&self, node: NodeId) -> String {
-        let key = &self.nodes.borrow()[node.0 as usize].key;
-        let rel = key.strip_prefix(&self.base).unwrap_or(key);
-        format!("/{}", rel.trim_start_matches('/'))
+        // The node's path, a name that a bare step does not spell in
+        // quotes (spec: Provenance of a Value, "a node prints as this
+        // locator on every mount"). Until 0.78 the print was made of
+        // the names as the source has them, `/shelf name/a b`, where
+        // the node's path, its provenance line and a reference to it
+        // say `/"shelf name"/"a b"`.
+        quarb::locator_path(self, node)
     }
 
     fn get(&self, url: &str) -> Result<String, String> {
@@ -641,6 +644,20 @@ fn rfc1123_now() -> String {
     format!("{weekday}, {d:02} {month} {y} {h:02}:{mi:02}:{sec:02} GMT")
 }
 
+/// The account key a mount signs with: the one `AZURE_STORAGE_KEY`
+/// holds, and none where the target carries a `sas=` token. The
+/// token is the grant the target names, and it rides every request
+/// alone: the crate's text has said "otherwise" of the key from the
+/// start, and the code signed with the key beside the token where
+/// both were set (lang's review of the READMEs, 2026-12-05).
+fn azure_key(has_sas: bool, env: Option<String>) -> Option<Vec<u8>> {
+    if has_sas {
+        return None;
+    }
+    env.filter(|k| !k.trim().is_empty())
+        .and_then(|k| quarb::base64_decode(k.trim()))
+}
+
 /// The SharedKey authorization headers for a GET of `url` (2020
 /// service version; empty body). Returns
 /// (`x-ms-date`, `x-ms-version`, `authorization`) values paired
@@ -796,4 +813,20 @@ fn parse_azure_listing(
         }
     }
     Ok((prefixes, objects, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A SAS token rides alone: the account key signs only where the
+    /// target carries no token.
+    #[test]
+    fn a_sas_token_rides_alone() {
+        let key = Some("c2VjcmV0".to_string());
+        assert_eq!(azure_key(false, key.clone()), Some(b"secret".to_vec()));
+        assert_eq!(azure_key(true, key), None);
+        assert_eq!(azure_key(false, Some("  ".into())), None);
+        assert_eq!(azure_key(false, None), None);
+    }
 }

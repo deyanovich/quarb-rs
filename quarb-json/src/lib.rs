@@ -4,9 +4,9 @@
 //! specification's recommended mapping:
 //!
 //! - Objects, arrays, and primitives are all nodes.
-//! - A node's *name* is the object key or array index that leads to
-//!   it, so `/users/0/name` navigates by key and index just like a
-//!   file path. The root is unnamed.
+//! - A node's *name* is the object key or the ordinal that leads to
+//!   it, counted from one, so `/users/1/name` navigates by key and
+//!   ordinal just like a file path. The root is unnamed.
 //! - A node's *trait* is its JSON type (`<object>`, `<array>`,
 //!   `<string>`, `<number>`, `<boolean>`, `<null>`), so the value
 //!   type is available for filtering alongside the key.
@@ -790,7 +790,9 @@ impl JsonAdapter {
         while let Some(id) = cur {
             let n = &self.nodes[id.0 as usize];
             if let Some(name) = n.name {
-                parts.push(self.name_text(name));
+                // (a key as a path step writes it: in quotes where a
+                // bare step would not spell it)
+                parts.push(quarb::step_name(&self.name_text(name)));
             }
             cur = n.parent;
         }

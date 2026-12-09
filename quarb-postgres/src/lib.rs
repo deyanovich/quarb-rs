@@ -5,21 +5,22 @@
 //! internal current-thread runtime, so the public surface stays
 //! synchronous), introspects the `public` schema through the
 //! system catalogs (tables, columns, primary keys, foreign
-//! keys), streams every table, and hands the result to
-//! [`RelationalModel`].
+//! keys), supplies rows lazily (a table whole only when a query
+//! asks for all of it, else the rows a step lands on, by key), and
+//! hands the result to [`RelationalModel`].
 //!
 //! Type mapping: booleans, the integer family, and the float
-//! family arrive natively; text arrives as itself; every other
-//! type (numeric, dates, timestamps, uuid, json, arrays, …) is
-//! selected with a `::text` cast, where Quarb's numeric reading
-//! and comparisons take over — the same posture as the CSV
-//! adapter. `NULL` is null.
+//! family arrive natively; text arrives as itself, a `bytea` as
+//! bytes; every other type (numeric, dates, timestamps, uuid,
+//! json, arrays, …) is selected with a `::text` cast, where
+//! Quarb's numeric reading and comparisons take over — the same
+//! posture as the CSV adapter. `NULL` is null.
 //!
 //! The arbor mapping and the foreign-key reference machinery (`-->`
 //! chains, `->`/`<-` crosslinks, `<--` reverse resolution, the
 //! table-naming hint) are documented on the shared model. The
-//! database is materialized eagerly at connect and opened
-//! read-only in spirit (the adapter only ever issues SELECTs).
+//! catalog is read at connect and the rows as queries ask for
+//! them. The adapter only ever issues SELECTs.
 
 use quarb::{AstAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
@@ -275,6 +276,15 @@ impl PostgresAdapter {
                 columns.iter().position(|c| *c == col)
             });
             let pk = pk.flatten();
+            // (the declared primary key's columns, in the key's
+            // order: the rows come by ordinal position)
+            let key: Vec<usize> = pk_rows
+                .iter()
+                .filter_map(|r| {
+                    let col: String = r.get(0);
+                    columns.iter().position(|c| *c == col)
+                })
+                .collect();
 
             // Declared foreign keys. Read straight from `pg_catalog`:
             // `conkey`/`confkey` are parallel column-number arrays, so
@@ -320,6 +330,7 @@ impl PostgresAdapter {
                 name,
                 columns,
                 pk,
+                key,
                 fks,
                 json_columns,
                 column_types,
@@ -399,6 +410,12 @@ impl PostgresAdapter {
     /// falls back to the scan instead of answering empty.
     pub fn prefetch(&self, table: &str) -> Result<(), String> {
         self.model.prefetch(table)
+    }
+
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
     }
 
     pub fn locator(&self, node: NodeId) -> String {

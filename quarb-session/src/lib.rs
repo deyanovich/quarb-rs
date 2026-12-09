@@ -23,7 +23,7 @@ mod session;
 mod source;
 mod store;
 
-pub use doc::{Doc, Options};
+pub use doc::{Doc, Layered, Options};
 
 /// One mount source: a path, optionally under an explicit mount name
 /// (the `NAME=TARGET` spelling); unnamed sources mount under their
@@ -143,6 +143,33 @@ impl Cell {
     }
 }
 
+/// A line's results as a session prints them, one text for each
+/// cell: the cell as `show` prints it and, where the session asked
+/// for the provenance layer (`session(--prov)`; spec: The Provenance
+/// Layer), under it a line for each list of the cell's layer, as the
+/// reference tool prints them under `--prov`
+/// ([`quarb::Layer::printed`]). `layers` is the run's
+/// ([`Executor::layers`]), one for each cell in their order.
+pub fn printed_with(
+    cells: &[Cell],
+    layers: Option<&[quarb::Layer]>,
+    show: impl Fn(&Cell) -> String,
+) -> Vec<String> {
+    let layers = layers.filter(|layers| layers.len() == cells.len());
+    cells
+        .iter()
+        .enumerate()
+        .map(|(i, cell)| {
+            let mut text = show(cell);
+            for line in layers.map(|l| l[i].printed()).unwrap_or_default() {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            text
+        })
+        .collect()
+}
+
 /// The materialization + query substrate. Implementations run a query
 /// against a standing arbor and return rendered [`Cell`]s.
 ///
@@ -158,6 +185,14 @@ pub trait Executor {
         None
     }
 
+    /// Whether the memory holds a value filed with origins of the
+    /// reading this executor stands over: such a value answers none
+    /// once a host replaces the executor, and the host says so
+    /// (spec: Diagnostics, SOURCES_REMOUNTED).
+    fn origins_at_stake(&self) -> bool {
+        false
+    }
+
     /// The unresolved external references the last `run` recorded:
     /// identifiers (URLs, for html) of documents queries referenced
     /// (`::href-->`) but could not reach. The engine performs no IO
@@ -165,6 +200,15 @@ pub trait Executor {
     /// Empty by default.
     fn refs(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// The provenance layer of the last `run`, one for each of its
+    /// cells in their order, where the session asked for it
+    /// (`session(--prov)`; spec: The Provenance Layer). `None` where
+    /// it did not, and by default: a host shows it under each result
+    /// ([`layer_lines`]).
+    fn layers(&self) -> Option<Vec<quarb::Layer>> {
+        None
     }
 
     /// The warnings and infos the last `run` raised beside its

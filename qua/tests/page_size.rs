@@ -2,7 +2,7 @@
 //! 2026-12-03, relayed by lang as AS57: "Yes, web readings should
 //! provide :::size on a page"): the length in bytes of the page's
 //! source as the reading received it, a quantity as a file's and an
-//! archive member's is. The file in the folder and the member of the
+//! archive member's is. The file in the directory and the member of the
 //! archive answer their own length, not the length of their text: a
 //! page stored in another encoding is shorter than its text in
 //! UTF-8. The name is `:::size` alone: a page's properties are its

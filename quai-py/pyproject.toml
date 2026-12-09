@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "quai"
-version = "0.77.0"  # LOCKSTEP: bumped by scripts/bump-version.sh with the workspace version
-description = "Interactive Quarb — a session REPL where every line becomes a reusable query (&1, &2, …)"
+version = "0.78.0"  # LOCKSTEP: bumped by scripts/bump-version.sh with the workspace version
+description = "quai, the interactive session of Quarb: a prompt over files and databases where every line takes a label, &1, &2, and a later line continues it"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT OR Apache-2.0" }
@@ -25,8 +25,8 @@ quai = "quai.cli:main"
 
 [project.urls]
 Homepage = "https://quarb.org/"
-Playground = "https://demo.quarb.org/quai/"
-Cookbook = "https://quarb.org/cookbooks/quai.html"
+Playground = "https://demo.quarb.org/quai.html"
+Guide = "https://quarb.org/guides/quai.html"
 Repository = "https://gitlab.com/quarb/engine"
 
 [tool.hatch.build.targets.wheel]

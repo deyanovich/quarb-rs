@@ -2444,6 +2444,48 @@ impl Table {
         }
     }
 
+    /// The part of the table a fold over its rows hands its command
+    /// (spec: Table Construction, "The fold over the rows"): the rows
+    /// at `rows`, in that order, under the columns at `columns`, in
+    /// that order, the first `index` of those the index. A gather
+    /// per column: every column keeps its type and its declaration,
+    /// as a selection of rows keeps them.
+    pub(crate) fn take_part(&self, rows: &[usize], columns: &[usize], index: usize) -> Table {
+        let declared: Vec<Option<ColumnType>> =
+            columns.iter().map(|&j| self.declaration(j)).collect();
+        let declared = match declared.iter().any(Option::is_some) {
+            true => declared,
+            false => Vec::new(),
+        };
+        let header: Option<Vec<String>> = self
+            .header
+            .as_ref()
+            .map(|h| columns.iter().map(|&j| h[j].clone()).collect());
+        let index = index.min(columns.len());
+        // (a header wider than the cells held: the part is built
+        // from the cells as they are read, null where there is none)
+        if columns.iter().any(|&j| j >= self.columns.len()) {
+            let body: Vec<Vec<Value>> = rows
+                .iter()
+                .map(|&i| columns.iter().map(|&j| self.cell(i, j)).collect())
+                .collect();
+            return Table::assemble(header, body, declared, index, self.name.clone())
+                .with_levels(self.levels);
+        }
+        Table {
+            header,
+            columns: columns
+                .iter()
+                .map(|&j| self.columns[j].take(rows))
+                .collect(),
+            n: rows.len(),
+            declared,
+            index,
+            name: self.name.clone(),
+            levels: self.levels,
+        }
+    }
+
     /// Rows kept from this table, in row form, under the same header,
     /// declarations, index and name, the columns' types kept (ruling
     /// 2026-11-06): the row-selecting commands' rebuild.
@@ -2593,7 +2635,7 @@ impl Table {
     /// one width; the one routine every builder of a table calls.
     /// Every column is undeclared.
     pub fn new(header: Option<Vec<String>>, rows: Vec<Vec<Value>>) -> Table {
-        Table::typed(header, rows, Vec::new())
+        Table::built(header, rows, Vec::new())
             .unwrap_or_else(|_| unreachable!("no column is declared"))
     }
 
@@ -2619,7 +2661,33 @@ impl Table {
     /// that does not cast refusing by column and row; an undeclared
     /// column takes the least type its cells coerce to. Rows
     /// shorter than the width are null-padded.
+    ///
+    /// A table is flat (spec: The Table): a cell that is a
+    /// structure refuses the build by its row and column, as the
+    /// constructors refuse it. Until 0.78 the typing pass wrote such
+    /// a cell as the structure's text and said nothing, wherever the
+    /// cells were computed: a table projector's expression item,
+    /// `map` over a table, a scalar command that answers a list, a
+    /// default that is one (lang's finding of 2026-12-07).
     pub fn typed(
+        header: Option<Vec<String>>,
+        rows: Vec<Vec<Value>>,
+        declared: Vec<Option<ColumnType>>,
+    ) -> Result<Table, String> {
+        if let Some(why) =
+            crate::stdlib::unflat_cell_refusal(header.as_deref().unwrap_or(&[]), &rows, |j| {
+                matches!(declared.get(j), Some(Some(ColumnType::Tuple(_))))
+            })
+        {
+            return Err(why);
+        }
+        Table::built(header, rows, declared)
+    }
+
+    /// The build behind [`Table::typed`], its cells not looked at:
+    /// for [`Table::new`], whose callers make their own cells and
+    /// cannot refuse.
+    fn built(
         header: Option<Vec<String>>,
         rows: Vec<Vec<Value>>,
         mut declared: Vec<Option<ColumnType>>,

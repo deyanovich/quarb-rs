@@ -30,7 +30,7 @@
 //! obvious. Half the world's document formats are zip archives —
 //! `.jar`, `.docx`, `.xlsx`, `.odt`, `.epub` — and composed with
 //! [`quarb-compose`], their inner XML/JSON is directly queryable:
-//! `qua '/word/document.xml!//w:t::text' report.docx`.
+//! `qua "/word/document.xml//'w:t'::" report.docx`.
 //!
 //! The index (entry list) loads at open; contents load lazily per
 //! entry for zip, and in one pass for tar (the format is a
@@ -457,7 +457,7 @@ fn placing(member: &str, scope: &[&str]) -> Placing {
 
 /// [`catalog`] narrowed to the literal path `scope` names inside
 /// the archive: a member (its size, exact) or the members under a
-/// folder. `None` when nothing in the archive answers to the path,
+/// directory. `None` when nothing in the archive answers to the path,
 /// and for the formats whose table is not walked (xz, 7z, chm,
 /// rar) at any path but the root.
 pub fn catalog_at(path: &Path, scope: &[&str], cap: quarb::Cap) -> Option<quarb::Catalog> {
@@ -1330,19 +1330,40 @@ impl ArchiveAdapter {
         })
     }
 
-    /// A human-readable locator: the entry path.
+    /// A human-readable locator: the entry path, each name as a path
+    /// step writes it (`"[Content_Types].xml"` in quotes), so the
+    /// locator reads as a query. For printing: the path an entry is
+    /// stored under is [`entry_path`](Self::entry_path).
     pub fn locator(&self, node: NodeId) -> String {
+        format!("/{}", self.steps(node, quarb::step_name).join("/"))
+    }
+
+    /// An entry's path as the archive holds it: its names as they
+    /// are, joined by `/`, with no leading one. What a store over
+    /// the archive keys its files by. It was read off the locator,
+    /// and when the locator took to writing a name in quotes where a
+    /// bare step would not spell it, a store was handed
+    /// `wiki/"Emma_(Austen).html"` for the page
+    /// `wiki/Emma_(Austen).html`: the page was no page, its directory's
+    /// name held the quote marks, and every link into it was dead.
+    pub fn entry_path(&self, node: NodeId) -> String {
+        self.steps(node, str::to_string).join("/")
+    }
+
+    /// The names from the archive's root down to `node`, each as
+    /// `written` writes it.
+    fn steps(&self, node: NodeId, written: impl Fn(&str) -> String) -> Vec<String> {
         let mut parts = Vec::new();
         let mut cur = Some(node);
         while let Some(n) = cur {
             let nd = &self.nodes[n.0 as usize];
             if !nd.name.is_empty() {
-                parts.push(nd.name.clone());
+                parts.push(written(&nd.name));
             }
             cur = nd.parent;
         }
         parts.reverse();
-        format!("/{}", parts.join("/"))
+        parts
     }
 
     /// Every file entry as `(path, text)`, in archive order —
@@ -1363,9 +1384,7 @@ impl ArchiveAdapter {
             let Some(entry) = n.entry else { continue };
             if let Some(text) = self.content(entry) {
                 out.push((
-                    self.locator(NodeId(i as u64))
-                        .trim_start_matches('/')
-                        .to_string(),
+                    self.entry_path(NodeId(i as u64)),
                     text,
                     n.size.and_then(|s| u64::try_from(s).ok()),
                 ));
@@ -1382,11 +1401,7 @@ impl ArchiveAdapter {
         for (i, n) in self.nodes.iter().enumerate() {
             let Some(entry) = n.entry else { continue };
             if self.content(entry).is_none() {
-                out.push(
-                    self.locator(NodeId(i as u64))
-                        .trim_start_matches('/')
-                        .to_string(),
-                );
+                out.push(self.entry_path(NodeId(i as u64)));
             }
         }
         out

@@ -10,11 +10,11 @@
 //! table on first touch.
 //!
 //! Type mapping: the integer family arrives as integers, floats
-//! and doubles as floats, the character family as text; every
-//! other type (decimal, dates, times, json, blobs, …) is selected
-//! with a `CAST(... AS CHAR)`, where Quarb's numeric reading and
-//! comparisons take over — the same posture as the PostgreSQL and
-//! CSV adapters. SQL `NULL` is null.
+//! and doubles as floats, the character family as text, a blob or
+//! a binary string as bytes; every other type (decimal, dates,
+//! times, json, …) is selected with a `CAST(... AS CHAR)`, where
+//! Quarb's numeric reading and comparisons take over — the same
+//! posture as the PostgreSQL and CSV adapters. SQL `NULL` is null.
 //!
 //! The arbor mapping, the loading model (catalog eager, rows
 //! lazy), and the foreign-key reference machinery are documented
@@ -248,6 +248,12 @@ impl MysqlAdapter {
         self.model.prefetch(table)
     }
 
+    /// Whether the filter set for `table` is declined, the table
+    /// being read whole (see `RelationalModel::declines_filter`).
+    pub fn declines_filter(&self, table: &str) -> Option<usize> {
+        self.model.declines_filter(table)
+    }
+
     pub fn locator(&self, node: NodeId) -> String {
         self.model.locator(node)
     }
@@ -321,6 +327,15 @@ async fn introspect(
                 columns.iter().position(|c| *c == col)
             })
             .flatten();
+        // (the declared primary key's columns, in the key's order:
+        // the rows come by ordinal position)
+        let key: Vec<usize> = pk_rows
+            .iter()
+            .filter_map(|r| {
+                let col: String = r.get(0);
+                columns.iter().position(|c| *c == col)
+            })
+            .collect();
 
         // Declared foreign keys, straight off key_column_usage: a
         // row a column of a key. A key of several columns declares
@@ -355,6 +370,7 @@ async fn introspect(
             name,
             columns,
             pk,
+            key,
             fks,
             json_columns,
             column_types,

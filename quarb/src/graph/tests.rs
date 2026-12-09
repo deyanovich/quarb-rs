@@ -2541,25 +2541,33 @@ fn provenance_core_metadata() {
         vals("/a/x.rs:dpid", &t),
         vec![Value::Str("request-42".into())]
     );
-    // The composite follows kaiv's optionality grammar.
+    // The composite: `?` and the node's locator (the source and the
+    // path), then the instant and the identifier, a component the
+    // node cannot answer absent from it (spec: Data Provenance;
+    // until 0.78 the source alone stood after the `?`, in kaiv's
+    // grammar).
     assert_eq!(
         vals("/a/x.rs:provenance", &t),
         vec![Value::Str(
-            "?api-gateway@2026-04-07T02:00:01Z#request-42".into()
+            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
         )]
     );
     assert_eq!(
         vals("/a/y.txt:provenance", &t),
-        vec![Value::Str("?api-gateway".into())]
+        vec![Value::Str("?/api-gateway/a/y.txt".into())]
     );
     assert_eq!(
         vals("/b/z.rs:provenance", &t),
-        vec![Value::Str("?#row-7".into())]
+        vec![Value::Str("?/b/z.rs#row-7".into())]
     );
-    // Nulls where nothing is recorded.
+    // Nulls where nothing is recorded, and the line is the locator
+    // alone: a node always has its place.
     assert_eq!(vals("/b/deep:source", &t), vec![Value::Null]);
     assert_eq!(vals("/b/deep:instant", &t), vec![Value::Null]);
-    assert_eq!(vals("/b/deep:provenance", &t), vec![Value::Null]);
+    assert_eq!(
+        vals("/b/deep:provenance", &t),
+        vec![Value::Str("?/b/deep".into())]
+    );
     // Typed temporal comparison in a criterion.
     assert_eq!(run("//*[:instant > 2020-01-01]", &t), vec![2]);
     assert_eq!(run("//*[:instant > 2030-01-01]", &t), Vec::<u64>::new());
@@ -3271,13 +3279,9 @@ fn origins(known: &[(u64, u32)]) -> Origins {
     Origins {
         known: known
             .iter()
-            .map(|&(n, s)| Origin {
-                position: (NodeId(n)).into(),
-                command: s,
-            })
+            .map(|&(n, s)| Origin::at((NodeId(n)).into(), s))
             .collect(),
-        more: 0,
-        omitted: false,
+        ..Origins::default()
     }
 }
 
@@ -3499,11 +3503,11 @@ fn piped_operand_reads_its_path() {
 #[test]
 fn value_side_provenance_projection() {
     let t = provenanced();
-    // One origin: the node's own canonical text.
+    // One origin: the node's own line.
     assert_eq!(
         vals("/a/x.rs | .n(:index) | $.n:%provenance:text", &t),
         vec![Value::Str(
-            "?api-gateway@2026-04-07T02:00:01Z#request-42".into()
+            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into()
         )]
     );
     assert_eq!(
@@ -3517,7 +3521,9 @@ fn value_side_provenance_projection() {
     assert_eq!(
         vals(&format!("{q} | $_:%provenance:text"), &t),
         vec![Value::Str(
-            "?api-gateway@2026-04-07T02:00:01Z#request-42;crm@2026-05-01T00:00:00Z#row-7".into()
+            "?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42;\
+             /crm/b/deep/w.rs@2026-05-01T00:00:00Z#row-7"
+                .into()
         )]
     );
     assert_eq!(
@@ -3540,13 +3546,17 @@ fn value_side_provenance_projection() {
     );
     // The shaped keys: the entries as records, the coordinates.
     let (s2, n2, o2) = crate::temporal::parse_iso("2026-04-07T02:00:01Z").unwrap();
-    // The record: source, the node's path within it, the
-    // instant and the rung it came from (the mock records
-    // instants without a rung), the dpid.
+    // The record, in the one shape an entry has (spec: Data
+    // Provenance, draft 281): source, the node's path under it, the
+    // property read (none here: a core field was), the instant and
+    // the rung it came from (the mock records instants without a
+    // rung), the dpid, the claim, and the three members of an entry
+    // that stands for many, null on an entry of one datum.
     let rec = |src: &str, path: &str, inst: (i64, u32, Option<i16>), dpid: &str| {
         Value::record(vec![
             ("source".into(), Value::Str(src.into())),
             ("path".into(), Value::Str(path.into())),
+            ("field".into(), Value::Null),
             (
                 "instant".into(),
                 Value::Instant {
@@ -3558,6 +3568,10 @@ fn value_side_provenance_projection() {
             ),
             ("instant-from".into(), Value::Null),
             ("dpid".into(), Value::Str(dpid.into())),
+            ("claim".into(), Value::Null),
+            ("count".into(), Value::Null),
+            ("at-most".into(), Value::Null),
+            ("query".into(), Value::Null),
         ])
     };
     assert_eq!(
@@ -3575,10 +3589,10 @@ fn value_side_provenance_projection() {
     let Value::Record(core) = rec("api-gateway", "/a/x.rs", (s7, n7, o7), "request-42") else {
         panic!("a record")
     };
-    assert_eq!(&whole[..5], &core[..]);
-    assert_eq!(whole[5], ("elided".to_string(), Value::Int(0)));
+    assert_eq!(&whole[..10], &core[..]);
+    assert_eq!(whole[10], ("elided".to_string(), Value::Int(0)));
     assert!(
-        matches!(&whole[6], (k, Value::Str(t)) if k == "text" && t.starts_with("?api-gateway@"))
+        matches!(&whole[11], (k, Value::Str(t)) if k == "text" && t.starts_with("?/api-gateway/a/x.rs@"))
     );
     assert_eq!(
         vals(&format!("{q} | $_:%provenance:path"), &t),
@@ -3636,7 +3650,7 @@ fn value_side_provenance_projection() {
         fields[1],
         (
             "from".to_string(),
-            Value::Str("?api-gateway@2026-04-07T02:00:01Z#request-42".into())
+            Value::Str("?/api-gateway/a/x.rs@2026-04-07T02:00:01Z#request-42".into())
         )
     );
     // A node answers the shaped keys too: one entry, its own
@@ -3645,10 +3659,11 @@ fn value_side_provenance_projection() {
     assert_eq!(vals("/a/x.rs:origin", &t), vec![Value::Int(2)]);
     assert_eq!(vals("/a/x.rs:%origin", &t), vec![coord(2, 0)]);
     assert_eq!(vals("/a/x.rs:elided", &t), vec![Value::Int(0)]);
-    // Origins without provenance answer null.
+    // An origin with nothing recorded is its address still: the
+    // node's locator alone (until 0.78 the text was null).
     assert_eq!(
         vals("/a/y.txt | .n(:index) | $.n:%provenance:text", &t),
-        vec![Value::Null]
+        vec![Value::Str("?/a/y.txt".into())]
     );
 }
 
@@ -5133,5 +5148,70 @@ fn the_expansion_adapter_forwards_the_datas_edges() {
     assert!(
         ad.edge_weights(ad.root(), "e", mount, None, true)
             .is_empty()
+    );
+}
+
+/// A name in a path is quoted exactly where a bare step would not
+/// spell it (spec: Data Provenance, `:path`): the parser's own rule
+/// and nothing narrower. The path writer quoted `@hosts` and `.git`,
+/// which a bare step spells (lang's finding of 2026-12-05).
+#[test]
+fn a_path_quotes_a_name_only_where_a_bare_step_would_not_spell_it() {
+    for bare in [
+        "row",
+        "42",
+        "a.b",
+        "x-y",
+        "v1.2.3",
+        "2026-12-01",
+        "@hosts",
+        ".git",
+        ".hidden.txt",
+        "README.md",
+        "日本",
+        "and",
+        "5km",
+    ] {
+        assert!(crate::bare_step_spells(bare), "{bare}");
+        assert_eq!(crate::step_name(bare), bare);
+    }
+    for quoted in [
+        "shelf name",
+        "x:y",
+        "a/b",
+        "[C].xml",
+        "5_km",
+        "a--b",
+        "_",
+        "~t",
+        "#tag",
+        "a*b",
+        "..",
+    ] {
+        assert!(!crate::bare_step_spells(quoted), "{quoted}");
+        assert_eq!(
+            crate::step_name(quoted),
+            crate::value::quarb_string(quoted),
+            "{quoted}"
+        );
+    }
+}
+
+/// The thread's record and the scope are copied at every command and
+/// at every call of the evaluator, so a member added to either is
+/// paid by every thread of every run. In 0.78 eight bytes in each,
+/// the origins of a match's groups, cost a scan that asks for none
+/// of it half a per cent, and the groups went behind one pointer
+/// instead. The sizes are held here so that a growth is a decision
+/// taken with the instruction counts in hand.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn the_thread_and_the_scope_keep_their_size() {
+    use crate::graph::navigate::GraphExt;
+    let thread = std::mem::size_of::<crate::thread::Thread<GraphExt>>();
+    let scope = std::mem::size_of::<crate::pipeline::Scope<'_, GraphExt>>();
+    assert!(
+        thread <= 464 && scope <= 216,
+        "Thread<GraphExt> is {thread} bytes (held to 464), Scope<GraphExt> {scope} (held to 216)"
     );
 }

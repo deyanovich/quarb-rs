@@ -298,10 +298,18 @@ fn the_forms_print_back_and_read_the_same() {
             r#"/plays/* | .k("tit") | ::"${.k}le""#,
             r#"/plays/* | .k("tit") | ::"${.k}le""#,
         ),
-        // glued to a head's path, the query is an expression on
-        // each node, as with the projection operator there
-        (r#"/plays/*::("title")"#, r#"= /plays/*::("title")"#),
-        (r#"/plays/*[1]:::("ident")"#, r#"= /plays/*[1]:::("ident")"#),
+        // glued to a path, the held key is the first command of the
+        // pipeline, read on each of the path's nodes, and the
+        // canonical text writes it after the pipe, as it writes
+        // every chain of a branch that stands alone (the user's
+        // ruling of 2026-12-08, AS177). Until then the path was an
+        // operand read from the root's thread, and the query
+        // printed as an expression head, `= /plays/*::("title")`.
+        (r#"/plays/*::("title")"#, r#"/plays/* | ::("title")"#),
+        (
+            r#"/plays/*[1]:::("ident")"#,
+            r#"/plays/*[1] | :::("ident")"#,
+        ),
         // the leading colon is the topic's, written out
         (
             r#"/plays/* | % | :("au" ++ "thor")"#,

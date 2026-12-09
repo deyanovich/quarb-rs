@@ -12,8 +12,9 @@
 //! Only *named* nodes appear (punctuation and keywords are
 //! syntax, not structure). Metadata: `:::kind`, `:::field` (this
 //! node's field name in its parent), `:::start-line` /
-//! `:::end-line` (1-based), `:::n-children`. Rust, Python,
-//! JavaScript, and C, by extension (`rs`, `py`, `js`, `c`); the
+//! `:::end-line` (1-based); the number of a node's children is
+//! the core `:n-children`. Rust, Python, JavaScript, and C, by
+//! extension (`rs`, `py`, `js`, `mjs`, `cjs`, `jsx`, `c`, `h`); the
 //! grammar set is compile-time and easily grown.
 //!
 //! This literal reading is *the syntax level* — the default for
@@ -192,19 +193,17 @@ impl TreeSitterAdapter {
         Self::parse(&text, &ext)
     }
 
-    /// A human-readable locator: `/kind[start-line]` chain.
+    /// A human-readable locator: the node's path as every mount
+    /// prints one, a step a node, with its ordinal among the siblings
+    /// of its kind where the kind repeats,
+    /// `/line_comment[1]/doc_comment` (the user's ruling of
+    /// 2026-12-07, AS113). It is the path the node's provenance
+    /// answers, and it reads as a query. The line a node starts at is
+    /// read at `:::start-line`. Until 0.78 the locator was a chain of
+    /// `kind:start-line`, a notation of this adapter alone, which no
+    /// query reads.
     pub fn locator(&self, node: NodeId) -> String {
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(n) = cur {
-            let nd = &self.nodes[n.0 as usize];
-            if nd.parent.is_some() {
-                parts.push(format!("{}:{}", nd.kind, nd.start_line));
-            }
-            cur = nd.parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        quarb::locator_path(self, node)
     }
 
     fn text_of(&self, n: &Node) -> &str {
@@ -325,6 +324,22 @@ impl AstAdapter for TreeSitterAdapter {
         let (_, idx) = n.fields.iter().find(|(f, _)| *f == name)?;
         let child = &self.nodes[n.children[*idx].0 as usize];
         Some(Value::Str(self.text_of(child).to_string()))
+    }
+
+    /// The names `:props` lists and `| %` reads: the fields the
+    /// grammar declares on this node, each once, in the order of the
+    /// source. A child is named by its kind, which is no property
+    /// (the trait's default listed the children's kinds and none of
+    /// the fields, so a function's `:props` named `identifier` where
+    /// `::name` answered).
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (field, _) in &self.nodes[node.0 as usize].fields {
+            if !names.iter().any(|n| n == field) {
+                names.push(field.to_string());
+            }
+        }
+        names
     }
 
     /// A node's source text.

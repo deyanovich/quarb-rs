@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// A folder of two files, 39 and 16 bytes.
+/// A directory of two files, 39 and 16 bytes.
 fn dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-descriptors-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

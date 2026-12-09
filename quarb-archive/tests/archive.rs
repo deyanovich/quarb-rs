@@ -64,6 +64,57 @@ fn zip_from_bytes() {
     assert!(ArchiveAdapter::from_zip_bytes(b"not an archive").is_err());
 }
 
+/// The files a store builds from are keyed by each entry's path as
+/// the archive holds it, whatever its names are made of: a locator
+/// writes a name in quotes where a bare step would not spell it, and
+/// a store's key is no locator.
+#[test]
+fn a_file_is_keyed_by_its_path_as_stored() {
+    let bytes = {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut ar = tar::Builder::new(gz);
+        for (path, text) in [
+            ("wiki/Persuasion.html", "one"),
+            ("wiki/Emma_(Austen).html", "two"),
+            ("wiki/Emma_(Austen)/Chapter_1.html", "three"),
+            ("wiki/Author:Jane_Austen.html", "four"),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(text.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            ar.append_data(&mut h, path, text.as_bytes()).unwrap();
+        }
+        ar.into_inner().unwrap().finish().unwrap()
+    };
+    let a = ArchiveAdapter::from_tar_bytes(&bytes).unwrap();
+    let mut files: Vec<(String, String)> = a.files();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            ("wiki/Author:Jane_Austen.html", "four"),
+            ("wiki/Emma_(Austen).html", "two"),
+            ("wiki/Emma_(Austen)/Chapter_1.html", "three"),
+            ("wiki/Persuasion.html", "one"),
+        ]
+        .map(|(p, t)| (p.to_string(), t.to_string()))
+    );
+    assert!(a.undecoded().is_empty());
+    // the locator is the printed form, and reads as a query
+    let mut printed = values(&a, "/wiki/*");
+    printed.sort();
+    assert_eq!(
+        printed,
+        [
+            "/wiki/\"Author:Jane_Austen.html\"",
+            "/wiki/\"Emma_(Austen)\"",
+            "/wiki/\"Emma_(Austen).html\"",
+            "/wiki/Persuasion.html",
+        ]
+    );
+}
+
 /// A tarball held in memory reads like one on disk.
 #[test]
 fn tar_from_bytes() {

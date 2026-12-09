@@ -24,7 +24,7 @@
 //! lets through is still held by the shared HTTP agent's resolver
 //! (`quarb-http`) on every request made later. Out of the switch's
 //! reach, by design: a program the user names (`serve:`, a query's
-//! own commands), and a local file or folder, whatever it holds.
+//! own commands), and a local file or directory, whatever it holds.
 
 use quarb_http::{Offline, refusal, url_hosts};
 
@@ -68,8 +68,10 @@ pub const OUTSIDE: &[(&str, Reach)] = &[
     ("neo4j://", Reach::Host),
     ("neo4j+s://", Reach::Host),
     ("falkor://", Reach::Host),
+    ("falkors://", Reach::Host),
     ("memgraph://", Reach::Host),
     ("arango://", Reach::Host),
+    ("arango+s://", Reach::Host),
     ("age://", Reach::Host),
     ("neptune://", Reach::EndpointOrHost),
     ("sparql:", Reach::Url),
@@ -193,7 +195,7 @@ fn endpoint(target: &str) -> Option<&str> {
 }
 
 /// The hosts of libpq's keyword form: `host=` and `hostaddr=`, each
-/// a comma list. A host that opens with `/` is a socket's folder,
+/// a comma list. A host that opens with `/` is a socket's directory,
 /// on this machine.
 fn keyword_hosts(target: &str) -> Vec<String> {
     target

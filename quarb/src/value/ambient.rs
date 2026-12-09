@@ -138,6 +138,100 @@ pub(crate) fn node_place(id: u64) -> Option<Rc<[u32]>> {
     ptr.and_then(|p| unsafe { (*p)(id) })
 }
 
+/// The run's answer to "which node stands above these two": the
+/// nearest common ancestor, by the adapter's own parents. A set of
+/// origins past its bound keeps one node above all the data points
+/// of a source (spec: Provenance of a Value, the entry that stands
+/// for many), and the thread layer cannot reach an adapter: the run
+/// hands it this, as it hands the place resolver.
+type Above = dyn Fn(u64, u64) -> Option<u64>;
+
+thread_local! {
+    static ABOVE: RefCell<Option<*const Above>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `above` as the common-ancestor resolver, as
+/// [`with_node_place`] installs the place resolver: a scoped
+/// thread-local, the pointer present for the duration of `f` alone.
+pub(crate) fn with_common_ancestor<R>(
+    above: &(dyn Fn(u64, u64) -> Option<u64> + '_),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const Above>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ABOVE.with(|s| *s.borrow_mut() = self.0);
+        }
+    }
+    // SAFETY: as in `with_unit_scale`: the raw pointer outlives
+    // neither `above` nor this call, `Restore` puts the previous
+    // value back when `f` returns or unwinds, and `common_ancestor`
+    // only dereferences the pointer while it is installed.
+    let erased: *const Above = unsafe {
+        std::mem::transmute::<*const (dyn Fn(u64, u64) -> Option<u64> + '_), *const Above>(above)
+    };
+    let previous = ABOVE.with(|s| s.replace(Some(erased)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The nearest node above both `a` and `b`, as the run in progress
+/// reads its arbor: `None` where no run installed a resolver, and
+/// where the two have no node above both (two trees).
+pub(crate) fn common_ancestor(a: u64, b: u64) -> Option<u64> {
+    let ptr = ABOVE.with(|s| *s.borrow());
+    // SAFETY: a pointer is present only inside
+    // `with_common_ancestor`, whose resolver is alive for exactly
+    // that span.
+    ptr.and_then(|p| unsafe { (*p)(a, b) })
+}
+
+/// The text of the query of the run in progress before its `n`th
+/// top-level command, in canonical form: what returns the data
+/// points of an aggregate that stands there (spec: Provenance of a
+/// Value, the entry that stands for many). The command loop cannot
+/// reach the query: the run hands it this.
+type QueryBefore = dyn Fn(usize) -> Option<String>;
+
+thread_local! {
+    static QUERY_BEFORE: RefCell<Option<*const QueryBefore>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `before` as the answer to [`query_before`], a scoped
+/// thread-local as [`with_node_place`] installs its resolver.
+pub(crate) fn with_query_before<R>(
+    before: &(dyn Fn(usize) -> Option<String> + '_),
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<*const QueryBefore>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUERY_BEFORE.with(|s| *s.borrow_mut() = self.0);
+        }
+    }
+    // SAFETY: as in `with_unit_scale`: the raw pointer outlives
+    // neither `before` nor this call, `Restore` puts the previous
+    // value back when `f` returns or unwinds, and `query_before`
+    // only dereferences the pointer while it is installed.
+    let erased: *const QueryBefore = unsafe {
+        std::mem::transmute::<*const (dyn Fn(usize) -> Option<String> + '_), *const QueryBefore>(
+            before,
+        )
+    };
+    let previous = QUERY_BEFORE.with(|s| s.replace(Some(erased)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// The query of the run in progress before its `n`th top-level
+/// command (from zero): `None` where no run installed an answer.
+pub(crate) fn query_before(n: usize) -> Option<String> {
+    let ptr = QUERY_BEFORE.with(|s| *s.borrow());
+    // SAFETY: a pointer is present only inside `with_query_before`,
+    // whose answer is alive for exactly that span.
+    ptr.and_then(|p| unsafe { (*p)(n) })
+}
+
 /// Run `f` with `scale` as the unit resolver. A scoped thread-local
 /// in the manner of `scoped_tls`: the pointer is installed for the
 /// duration of `f` and removed before `scale` can go out of scope,
@@ -269,6 +363,18 @@ pub(crate) struct Ambient {
     /// The scalars a read by name met, per name: one warning each
     /// when the run ends.
     pub(crate) no_record: Vec<NotARecord>,
+    /// The captures read on threads that hold no match, per capture
+    /// as written: one warning each when the run ends.
+    pub(crate) unbound: Vec<UnboundCapture>,
+    /// The arrow steps evaluated where the thread stands on no node,
+    /// per step: one warning each when the run ends.
+    pub(crate) off_node: Vec<StepOffNode>,
+    /// The reads of the thread's node after an expression head, per
+    /// read as written: one warning each when the run ends.
+    pub(crate) read_off: Vec<ReadOffNode>,
+    /// The values that name no node and were read for a property,
+    /// per read as written: one warning each when the run ends.
+    pub(crate) no_node: Vec<NotANodeValue>,
     /// The values a node-id anchor read that are of a kind never an
     /// id, per anchor as written: one warning each when the run
     /// ends.
@@ -363,6 +469,10 @@ pub(crate) struct Ambient {
     /// The digits a closing `@| pretty` that a tool draws was asked
     /// for, as the run read them ([`note_closing_precision`]).
     pub(crate) closing_precision: Option<usize>,
+    /// The columns of the one table a closing `@| csv` or `@| pretty`
+    /// that a tool draws read, where the command names none
+    /// ([`note_closing_columns`]).
+    pub(crate) closing_columns: Option<Vec<String>>,
 }
 
 /// One name read under the triple colon on a value that has no such
@@ -1180,6 +1290,222 @@ impl NotARecord {
     }
 }
 
+/// The reads of one capture, as written, on threads that hold no
+/// match (UNBOUND_CAPTURE; spec: Match Captures; the user's ruling
+/// AS146 of 2026-12-07: "ok"). Each reads null, as it did.
+pub(crate) struct UnboundCapture {
+    /// The capture as written: `$1`, `%+:year`.
+    capture: String,
+    count: usize,
+}
+
+impl UnboundCapture {
+    fn warning(&self) -> Diagnostic {
+        let UnboundCapture { capture, count } = self;
+        // (the capture is named in the text: a run tells a line
+        // once by its code and text, and two captures read with no
+        // match are two lines)
+        let met = match count {
+            1 => format!(
+                "1 read of '{capture}' met a thread on which no match has bound a group, \
+                 and answered null"
+            ),
+            _ => format!(
+                "{count} reads of '{capture}' met threads on which no match has bound a \
+                 group, and answered null"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::UNBOUND_CAPTURE,
+            capture.clone(),
+            format!(
+                "{met}; a match binds its groups where it keeps or drops a thread, in a \
+                 step's predicate or after a pipe"
+            ),
+        )
+    }
+}
+
+/// A read of `capture`, as written, on a thread that holds no match
+/// (UNBOUND_CAPTURE): tallied for the run's one line under the
+/// capture.
+pub(crate) fn unbound_capture(capture: &str) {
+    with_ambient(
+        |a| match a.unbound.iter_mut().find(|u| u.capture == capture) {
+            Some(u) => u.count += 1,
+            None => a.unbound.push(UnboundCapture {
+                capture: capture.to_string(),
+                count: 1,
+            }),
+        },
+    );
+}
+
+/// The evaluations of one arrow step where the thread stands on no
+/// node (NOT_A_NODE; spec: A value where a step is taken; the user's
+/// ruling AS149 of 2026-12-07: "ok"). Each matches nothing, as it
+/// did.
+pub(crate) struct StepOffNode {
+    /// The step as written: `<-knows`, and `-:Age` for the incoming
+    /// arrow by its alias.
+    step: String,
+    /// For the alias, the name the glued minus stands before.
+    negated: Option<String>,
+    count: usize,
+}
+
+impl StepOffNode {
+    fn warning(&self) -> Diagnostic {
+        let StepOffNode {
+            step,
+            negated,
+            count,
+        } = self;
+        // (the step is named in the text: a run tells a line once
+        // by its code and text, and two steps are two lines)
+        let met = match count {
+            1 => format!(
+                "the arrow step '{step}' was evaluated once where the thread stands on no \
+                 node and matched nothing"
+            ),
+            _ => format!(
+                "the arrow step '{step}' was evaluated {count} times where the thread \
+                 stands on no node and matched nothing"
+            ),
+        };
+        let way = match negated {
+            Some(name) => format!(
+                "the glued '-:' is the alias of the incoming arrow, and the negation is \
+                 written '-(:{name})'"
+            ),
+            None => "an arrow steps from a node".to_string(),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_NODE,
+            step.clone(),
+            format!("{met}; {way}"),
+        )
+    }
+}
+
+/// An arrow step evaluated where the thread stands on no node
+/// (NOT_A_NODE): tallied for the run's one line under the step as
+/// written; `negated` is the name after the glued minus where the
+/// step was written by the alias.
+pub(crate) fn step_off_node(step: String, negated: Option<String>) {
+    with_ambient(|a| match a.off_node.iter_mut().find(|s| s.step == step) {
+        Some(s) => s.count += 1,
+        None => a.off_node.push(StepOffNode {
+            step,
+            negated,
+            count: 1,
+        }),
+    });
+}
+
+/// The reads of the thread's node, one read as written, where the
+/// thread is the expression head's and has not navigated
+/// (NOT_A_NODE; spec: Expression Head; the user's ruling of
+/// 2026-12-08, IM13: "= means no data is looked at, therefore there
+/// is no root to speak of"). Each answers null. Until 0.78 the
+/// thread was held at the root, and `= 1 | :path` answered `/`.
+pub(crate) struct ReadOffNode {
+    /// The read as written: `::title`, `:path`, `:::kind`.
+    read: String,
+    count: usize,
+}
+
+impl ReadOffNode {
+    fn warning(&self) -> Diagnostic {
+        let ReadOffNode { read, count } = self;
+        // (the read is named in the text: a run tells a line once
+        // by its code and text, and two reads are two lines)
+        let met = match count {
+            1 => format!(
+                "'{read}' was read once after an expression head, where the thread stands \
+                 on no node, and answered null"
+            ),
+            _ => format!(
+                "'{read}' was read {count} times after an expression head, where the \
+                 thread stands on no node, and answered null"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_NODE,
+            read.clone(),
+            format!(
+                "{met}; the head reads no data, and a query that reads the root opens at \
+                 it ('^ | {read}')"
+            ),
+        )
+    }
+}
+
+/// A read of the thread's node, as written, where the thread is the
+/// expression head's and has not navigated (NOT_A_NODE): tallied for
+/// the run's one line under the read.
+pub(crate) fn read_off_node(read: String) {
+    with_ambient(|a| match a.read_off.iter_mut().find(|r| r.read == read) {
+        Some(r) => r.count += 1,
+        None => a.read_off.push(ReadOffNode { read, count: 1 }),
+    });
+}
+
+/// The values one property read met that name no node (NOT_A_NODE;
+/// spec: A value where a step is taken; the user's ruling of
+/// 2026-12-08, IM15: `$.n::title` where the regula holds a number
+/// answered null without a word). Each answers null, as it did; the
+/// sibling of [`NotARecord`], which the one-colon read tells.
+pub(crate) struct NotANodeValue {
+    /// The read as written: `::title`.
+    read: String,
+    count: usize,
+    /// The first of them, kind and value, as the warning shows it.
+    first: String,
+}
+
+impl NotANodeValue {
+    fn warning(&self) -> Diagnostic {
+        let NotANodeValue { read, count, first } = self;
+        let met = match count {
+            1 => format!("1 value read for '{read}' is no node ({first}) and answers null"),
+            _ => format!(
+                "{count} values read for '{read}' are no node (the first: {first}) and \
+                 answer null"
+            ),
+        };
+        Diagnostic::warning(
+            crate::diagnostic::NOT_A_NODE,
+            read.clone(),
+            format!(
+                "{met}; a property is read on a node, and a push that is to hold one files \
+                 the node ('| $$_')"
+            ),
+        )
+    }
+}
+
+/// A read of `projection` through a value that names no node
+/// (NOT_A_NODE): tallied for the run's one line under the read as
+/// written. A null asks nothing.
+pub(crate) fn property_of_no_node(
+    projection: &crate::syntax::ast::Projection,
+    v: &crate::value::Value,
+) {
+    if matches!(v, crate::value::Value::Null) {
+        return;
+    }
+    let read = crate::syntax::unparse::projection(projection);
+    with_ambient(|a| match a.no_node.iter_mut().find(|r| r.read == read) {
+        Some(r) => r.count += 1,
+        None => a.no_node.push(NotANodeValue {
+            read,
+            count: 1,
+            first: crate::stdlib::functions::shown(v),
+        }),
+    });
+}
+
 /// A read by `name` of a value that is no record (NOT_A_RECORD): a
 /// scalar is tallied for the run's one line under the name; a null
 /// and any other kind ask nothing.
@@ -1856,6 +2182,22 @@ impl Drop for AmbientGuard {
             let no_record: Vec<Diagnostic> =
                 done.no_record.iter().map(NotARecord::warning).collect();
             done.diagnostics.extend(no_record);
+            // and one per capture read where no match is held
+            let unbound: Vec<Diagnostic> =
+                done.unbound.iter().map(UnboundCapture::warning).collect();
+            done.diagnostics.extend(unbound);
+            // and one per arrow step evaluated on no node
+            let off_node: Vec<Diagnostic> =
+                done.off_node.iter().map(StepOffNode::warning).collect();
+            done.diagnostics.extend(off_node);
+            // and one per read of the thread's node after a head
+            let read_off: Vec<Diagnostic> =
+                done.read_off.iter().map(ReadOffNode::warning).collect();
+            done.diagnostics.extend(read_off);
+            // and one per property read on values that name no node
+            let no_node: Vec<Diagnostic> =
+                done.no_node.iter().map(NotANodeValue::warning).collect();
+            done.diagnostics.extend(no_node);
             // and one per anchor for the values that are no id
             let no_id: Vec<Diagnostic> = done.no_id.iter().map(NotAnId::warning).collect();
             done.diagnostics.extend(no_id);
@@ -2938,6 +3280,18 @@ pub(crate) fn note_closing_precision(digits: usize) {
 /// Take what [`note_closing_precision`] left in the last run.
 pub(crate) fn take_closing_precision() -> Option<usize> {
     FINISHED.with(|f| f.borrow_mut().closing_precision.take())
+}
+
+/// The columns of the one table a closing `@| csv` or `@| pretty`
+/// read, for the tool that draws it: the rows it hands back are the
+/// table's, and a table with no rows has its header nowhere else.
+pub(crate) fn note_closing_columns(columns: Vec<String>) {
+    with_ambient(|a| a.closing_columns = Some(columns));
+}
+
+/// Take what [`note_closing_columns`] left in the last run.
+pub(crate) fn take_closing_columns() -> Option<Vec<String>> {
+    FINISHED.with(|f| f.borrow_mut().closing_columns.take())
 }
 
 /// Run `f`, a walk beside the run that has just ended (the probe

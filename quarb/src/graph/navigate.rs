@@ -37,6 +37,18 @@ pub(crate) struct GraphExt {
     /// /clerk::name`), an absent neighbour has no root to go on
     /// from.
     pub(crate) absent: bool,
+    /// The expression head's thread before the query has navigated
+    /// (spec: Expression Head; the user's ruling of 2026-12-08,
+    /// IM13: "= means no data is looked at, therefore there is no
+    /// root to speak of"). It is unplaced as a reduction's thread
+    /// is, and differs in two things: a path written with no anchor
+    /// goes on from the root without a word, that being the head's
+    /// own rule and no restart, and a read of the thread's node is
+    /// told when the run ends (NOT_A_NODE), where a reduction's
+    /// answers null in silence. A navigation, a reduction and a
+    /// re-seating each make the attachment anew, so the mark ends
+    /// with the first of them.
+    pub(crate) head: bool,
     /// The walk that ended here (spec: Edge facts): set at a
     /// quantified group's exit, read by the one command after it
     /// (`$iter`, `$steps`, `$total`, `@total`), cleared when that
@@ -219,6 +231,7 @@ impl crate::thread::Attachment for GraphExt {
         GraphExt {
             unplaced: self.unplaced,
             absent: self.absent,
+            head: self.head,
             steps: self.steps,
             ..GraphExt::continuing(self.node)
         }
@@ -240,6 +253,7 @@ impl GraphExt {
             arrived: Vec::new(),
             unplaced: false,
             absent: false,
+            head: false,
             walk: None,
             trail: None,
         }
@@ -315,16 +329,24 @@ pub(crate) fn references(register: &[Reg]) -> impl Iterator<Item = NodeId> + '_ 
 }
 
 /// A reference to `node` (spec: The Capsa, "Node references"): its
-/// coordinate and its locator, the provenance path where the
-/// adapter gives one, else the name path. A provenance path of `/`
-/// alone says the node is its source's root (a web page within its
-/// URL) and locates nothing in the arbor: the name path then.
+/// coordinate and its locator, the source and the path as data
+/// provenance gives them, `/lib/books/2` under the mount `lib`,
+/// else the name path. A provenance path of `/` alone says the node
+/// is its source's root (a web page within its URL) and locates
+/// nothing in the arbor: the name path then. A node a model
+/// elevates is read from no mount, and its path stands alone.
+///
+/// Until 0.78 the locator was the path without the source, so under
+/// a named mount a reference printed `/books/2` where the same node
+/// as a result printed `/lib/books/2` (the node columns of
+/// `@| edges` and `@| nodes` among them).
 pub(crate) fn node_ref(adapter: &impl AstAdapter, node: NodeId) -> Value {
-    let locator = resolved_provenance(adapter, node)
-        .first()
-        .path
-        .filter(|p| p != "/")
-        .unwrap_or_else(|| ancestor_path(adapter, node, |a, n| a.name(n)));
+    let own = resolved_provenance(adapter, node).first();
+    let locator = match own.path.as_deref() {
+        None | Some("/") => ancestor_path(adapter, node, |a, n| a.name(n)),
+        Some(path) if own.is_derived() => path.to_string(),
+        Some(path) => own.locator().unwrap_or_else(|| path.to_string()),
+    };
     Value::Node(crate::value::NodeRef::new(node.0, locator))
 }
 
@@ -335,10 +357,7 @@ pub(crate) fn mark_reg(adapter: &impl AstAdapter, node: NodeId, name: Option<Str
         name,
         value: node_ref(adapter, node),
         prov: Prov::at(node.into(), command_now()),
-        site: Origin {
-            position: node.into(),
-            command: command_now(),
-        },
+        site: Origin::at(node.into(), command_now()),
         placed: true,
     }
 }
@@ -611,6 +630,7 @@ pub(crate) const CORE_FIELDS: &[&str] = &[
     "path",
     "instant",
     "dpid",
+    "claim",
     "provenance",
     "%provenance",
     "@provenance",
@@ -754,33 +774,58 @@ pub(crate) fn core_meta(adapter: &impl AstAdapter, node: NodeId, key: &str) -> O
                 .dpid
                 .map_or(Value::Null, Value::Str),
         ),
-        // The composite is the list: `?a@ts#x;b#y;+N` where the
-        // substrate records several sources, one entry otherwise.
+        // What the datum's own record declares of its source, kept
+        // apart from `:source` (spec: Data Provenance): a record of
+        // several sources lists them in its order, separated by `;`.
+        "claim" => Some(
+            resolved_provenance(adapter, node)
+                .own()
+                .claim
+                .map_or(Value::Null, Value::Str),
+        ),
+        // The composite: `?` and the node's locator, the instant
+        // after `@` and the identifier after `#`. A node has one
+        // entry, its own (spec: Data Provenance): where a record
+        // declares several sources of the datum, they are the data's
+        // claim and the entry is one still. Until 0.78 the line
+        // listed them, `?a@ts#x;b#y;+N`.
         "provenance" => Some(
             resolved_provenance(adapter, node)
+                .own()
                 .canonical()
                 .map_or(Value::Null, Value::Str),
         ),
         // The shaped keys: `%` the record, `@` the
         // list — of the provenance entries, and of the origin
         // coordinates. A node's origin is itself, at command 0.
-        "%provenance" => Some(prov_record(&resolved_provenance(adapter, node).first())),
-        "@provenance" => Some(Value::list(
-            resolved_provenance(adapter, node)
-                .entries
-                .iter()
-                .map(prov_record)
-                .collect(),
-        )),
-        "origin" => Some(Value::Int(node.0 as i64)),
-        "%origin" => Some(origin_record(Origin {
-            position: node.into(),
-            command: 0,
-        })),
-        "@origin" => Some(Value::list(vec![origin_record(Origin {
-            position: node.into(),
-            command: 0,
-        })])),
+        // (the record has one shape on a node and on a value: the
+        // anchoring entry's five components, then the count the
+        // bound dropped and the canonical text; spec: Data
+        // Provenance. Until 0.77 a node's had the five alone.)
+        "%provenance" => {
+            let list = resolved_provenance(adapter, node);
+            let own = list.own();
+            let Value::Record(mut fields) = prov_record(&own) else {
+                unreachable!("prov_record builds a record")
+            };
+            fields.push(("elided".to_string(), Value::Int(list.elided as i64)));
+            fields.push((
+                "text".to_string(),
+                own.canonical().map_or(Value::Null, Value::Str),
+            ));
+            Some(Value::Record(fields))
+        }
+        "@provenance" => Some(Value::list(vec![prov_record(
+            &resolved_provenance(adapter, node).own(),
+        )])),
+        // (the node the thread stands for: a role's node answers the
+        // source node it aliases, as `:id` does)
+        "origin" => Some(Value::Int(adapter.intrinsic(node).0 as i64)),
+        "%origin" => Some(origin_record(Origin::at(adapter.intrinsic(node).into(), 0))),
+        "@origin" => Some(Value::list(vec![origin_record(Origin::at(
+            adapter.intrinsic(node).into(),
+            0,
+        ))])),
         "elided" => Some(Value::Int(resolved_provenance(adapter, node).elided as i64)),
         _ => None,
     }

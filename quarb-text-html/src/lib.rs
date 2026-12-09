@@ -24,10 +24,14 @@
 //!   `language-*` class; `table` becomes a [`Block::Table`]
 //!   (caption from `<caption>`, headers from `thead`/`th` cells),
 //!   denormalized to nested lists by `quarb-text`.
-//! - Inline markup flattens to its text.
+//! - Inline markup flattens to its text, and two things in it are
+//!   kept beside the text: a link (`a` with an `href`) wherever it
+//!   stands, in a paragraph, a heading, a list item's or a
+//!   definition's bare text, a table's cell and a term, and what
+//!   the page sets as code (`code`), a span of its block.
 
 use ego_tree::NodeRef;
-use quarb_text::{Block, Cell, Container, HeadMeta, NoteFamily, TextModel};
+use quarb_text::{Block, Cell, Container, HeadMeta, NoteFamily, Part, TextModel};
 use scraper::{ElementRef, Html, Node as DomNode, Selector};
 
 /// Parse `html` and lower it to a text-level document, carrying
@@ -288,9 +292,10 @@ pub fn blocks(html: &str) -> Vec<Block> {
 fn blocks_of(document: &Html) -> Vec<Block> {
     let mut out = Vec::new();
     let mut run = String::new();
-    // The callouts met in the run, each with its place in it: they
-    // are emitted after the run's block ([`flush`]).
-    let mut met: Vec<(String, u32)> = Vec::new();
+    // What was met in the run, each with its place in it, a
+    // callout, a link, a stretch of code: emitted after the run's
+    // block ([`flush`]).
+    let mut met: Vec<Met> = Vec::new();
     // Synthetic pairing onyms for id-less marginalia asides.
     let mut aside_seq = 0usize;
 
@@ -302,9 +307,15 @@ fn blocks_of(document: &Html) -> Vec<Block> {
         match work {
             Work::Text(text) => run.push_str(&text),
             Work::Flush => flush(&mut run, &mut met, &mut out),
-            Work::Open { kind, lemma } => {
+            Work::Open { kind, lemma, marks } => {
                 flush(&mut run, &mut met, &mut out);
                 out.push(Block::Open { kind, lemma });
+                // the links and the code of the term, each at its
+                // place in the lemma
+                if !marks.is_empty() {
+                    out.push(Block::AtPart { part: Part::Lemma });
+                    emit_notes(marks, true, &mut out, &mut aside_seq);
+                }
             }
             Work::Close { hypograph } => {
                 flush(&mut run, &mut met, &mut out);
@@ -324,10 +335,21 @@ enum Work<'a> {
     Open {
         kind: Container,
         lemma: Option<String>,
+        /// The links and the code met in the lemma, placed in it.
+        marks: Vec<Note>,
     },
     Close {
         hypograph: Option<String>,
     },
+}
+
+/// What a run of bare text met beside its text, with its place in
+/// the run: a callout's onym, a link's (target, text), a stretch of
+/// code's two ends.
+enum Met {
+    Callout(String, u32),
+    Link(String, String, u32),
+    Code(u32, u32),
 }
 
 /// Elements whose entire subtree is soup at the text level.
@@ -439,7 +461,7 @@ const P_LIKE: &[&str] = &[
 fn element<'a>(
     el: ElementRef<'a>,
     run: &mut String,
-    met: &mut Vec<(String, u32)>,
+    met: &mut Vec<Met>,
     out: &mut Vec<Block>,
     stack: &mut Vec<Work<'a>>,
     aside_seq: &mut usize,
@@ -452,7 +474,7 @@ fn element<'a>(
             // after the run's block. (It closed the run where it
             // stood: `<div>word<a role="doc-noteref">1</a>, more</div>`
             // read as two paragraphs, `word` and `, more`.)
-            NoteKind::Ref(onym) => met.push((onym, run.len() as u32)),
+            NoteKind::Ref(onym) => met.push(Met::Callout(onym, run.len() as u32)),
             NoteKind::Body(mut onym, family) => {
                 flush(run, met, out);
                 // An aside's flow position IS its anchor: emit
@@ -566,7 +588,7 @@ fn element<'a>(
                 lemma: None,
             });
             stack.push(Work::Close { hypograph: None });
-            for (terms, dds) in dl_groups(el).into_iter().rev() {
+            for (terms, marks, dds) in dl_groups(el).into_iter().rev() {
                 stack.push(Work::Close { hypograph: None });
                 for dd in dds.into_iter().rev() {
                     push_children(dd, stack);
@@ -575,6 +597,7 @@ fn element<'a>(
                 stack.push(Work::Open {
                     kind: Container::Item,
                     lemma: Some(terms),
+                    marks,
                 });
             }
         }
@@ -593,7 +616,7 @@ fn element<'a>(
             // place: it was dropped with the markup)
             let mut notes = Vec::new();
             let text = text_and_notes_raw(el, &mut notes);
-            let notes = cell_notes(notes, &text);
+            let notes = callouts_of(notes, &text);
             out.push(Block::Verbatim {
                 lang: verbatim_lang(el),
                 text,
@@ -618,8 +641,39 @@ fn element<'a>(
             stack.push(Work::Flush);
             push_children(el.children().collect(), stack);
         }
-        // Everything else is inline: flatten to text.
-        _ => run.push_str(&text_of_raw(el)),
+        // Everything else is inline: flatten to text, and keep the
+        // links and the code met in it, each at its place in the
+        // run (the user's ruling of 2026-12-08, AS152: "the HTML
+        // text reading keeps inline code and links wherever they
+        // stand"). A list item's or a definition's bare text is
+        // such a run, and its links were dropped with the markup:
+        // a list of links read as a list of words.
+        _ => {
+            let base = run.len() as u32;
+            let mut notes = Vec::new();
+            let text = text_and_notes_raw(el, &mut notes);
+            // (the element itself, where it is the link or the code:
+            // the walk above reads what stands inside it)
+            if tag == "a"
+                && let Some(href) = el.value().attr("href")
+                && !href.trim().is_empty()
+            {
+                met.push(Met::Link(href.trim().to_string(), text.clone(), base));
+            }
+            if tag == "code" {
+                met.push(Met::Code(base, base + text.len() as u32));
+            }
+            for note in notes {
+                match note {
+                    Note::Link(target, words, at) => met.push(Met::Link(target, words, base + at)),
+                    Note::Code(lo, hi) => met.push(Met::Code(base + lo, base + hi)),
+                    // (a callout or an id inside inline markup of a
+                    // bare run is not read, as before)
+                    Note::Ref(..) | Note::Body(..) | Note::Point(..) => {}
+                }
+            }
+            run.push_str(&text);
+        }
     }
 }
 
@@ -640,29 +694,53 @@ fn push_children<'a>(children: Vec<NodeRef<'a, DomNode>>, stack: &mut Vec<Work<'
 /// batch per `dd` — HTML's serialization of "items with lemmas",
 /// regrouped.
 type DdBatches<'a> = Vec<Vec<NodeRef<'a, DomNode>>>;
-fn dl_groups<'a>(el: ElementRef<'a>) -> Vec<(String, DdBatches<'a>)> {
-    let mut groups: Vec<(String, DdBatches<'a>)> = Vec::new();
-    let mut terms: Vec<String> = Vec::new();
+fn dl_groups<'a>(el: ElementRef<'a>) -> Vec<(String, Vec<Note>, DdBatches<'a>)> {
+    let mut groups: Vec<(String, Vec<Note>, DdBatches<'a>)> = Vec::new();
+    // the terms of the group being read, each with the links and the
+    // code met in it, placed in the term's own text as folded
+    let mut terms: Vec<(String, Vec<Note>)> = Vec::new();
+    // A term: its text, and its links and code with their places.
+    fn term(dt: ElementRef) -> (String, Vec<Note>) {
+        let mut notes = Vec::new();
+        let read = text_and_notes_raw(dt, &mut notes);
+        let marks = marks_of(notes, &read);
+        (quarb_text::normalize_ws(&read), marks)
+    }
+    // The lemma the terms make, joined, and their marks moved to
+    // their places in it.
+    fn joined(terms: &mut Vec<(String, Vec<Note>)>) -> (String, Vec<Note>) {
+        let mut lemma = String::new();
+        let mut marks = Vec::new();
+        for (text, notes) in terms.drain(..) {
+            if !lemma.is_empty() {
+                lemma.push_str(", ");
+            }
+            let base = lemma.len() as u32;
+            lemma.push_str(&text);
+            marks.extend(notes.into_iter().map(|n| match n {
+                Note::Link(target, words, at) => Note::Link(target, words, base + at),
+                Note::Code(lo, hi) => Note::Code(base + lo, base + hi),
+                other => other,
+            }));
+        }
+        (lemma, marks)
+    }
+    let close = |terms: &mut Vec<(String, Vec<Note>)>,
+                 groups: &mut Vec<(String, Vec<Note>, DdBatches<'a>)>| {
+        if !terms.is_empty() {
+            let (lemma, marks) = joined(terms);
+            groups.push((lemma, marks, Vec::new()));
+        }
+    };
     for child in el.children() {
         let Some(cel) = ElementRef::wrap(child) else {
             continue;
         };
         match cel.value().name() {
-            "dt" => {
-                if !groups.is_empty()
-                    && terms.is_empty()
-                    && groups.last().is_some_and(|(_, dds)| dds.is_empty())
-                {
-                    // consecutive groups without dd stay separate
-                }
-                terms.push(text_of(cel));
-            }
+            "dt" => terms.push(term(cel)),
             "dd" => {
-                if !terms.is_empty() {
-                    groups.push((terms.join(", "), Vec::new()));
-                    terms.clear();
-                }
-                if let Some((_, dds)) = groups.last_mut() {
+                close(&mut terms, &mut groups);
+                if let Some((_, _, dds)) = groups.last_mut() {
                     dds.push(cel.children().collect());
                 }
             }
@@ -671,13 +749,10 @@ fn dl_groups<'a>(el: ElementRef<'a>) -> Vec<(String, DdBatches<'a>)> {
                 for inner in cel.children() {
                     if let Some(iel) = ElementRef::wrap(inner) {
                         match iel.value().name() {
-                            "dt" => terms.push(text_of(iel)),
+                            "dt" => terms.push(term(iel)),
                             "dd" => {
-                                if !terms.is_empty() {
-                                    groups.push((terms.join(", "), Vec::new()));
-                                    terms.clear();
-                                }
-                                if let Some((_, dds)) = groups.last_mut() {
+                                close(&mut terms, &mut groups);
+                                if let Some((_, _, dds)) = groups.last_mut() {
                                     dds.push(iel.children().collect());
                                 }
                             }
@@ -689,9 +764,7 @@ fn dl_groups<'a>(el: ElementRef<'a>) -> Vec<(String, DdBatches<'a>)> {
             _ => {}
         }
     }
-    if !terms.is_empty() {
-        groups.push((terms.join(", "), Vec::new()));
-    }
+    close(&mut terms, &mut groups);
     groups
 }
 
@@ -727,7 +800,7 @@ fn open_list<'a>(
     kind: Container,
     stack: &mut Vec<Work<'a>>,
     run: &mut String,
-    met: &mut Vec<(String, u32)>,
+    met: &mut Vec<Met>,
     out: &mut Vec<Block>,
 ) {
     flush(run, met, out);
@@ -788,7 +861,7 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
             "caption" => {
                 let mut notes = Vec::new();
                 let read = text_and_notes_raw(child, &mut notes);
-                let notes = cell_notes(notes, &read);
+                let notes = callouts_of(notes, &read);
                 if !notes.is_empty() {
                     met.push((0, 0, notes));
                 }
@@ -993,9 +1066,11 @@ fn table_block(el: ElementRef) -> (Block, Vec<(usize, usize, Vec<Note>)>) {
 }
 
 /// The notes of a table cell that are read: its callouts and inline
-/// note bodies, each place moved from the cell's text as read to the
-/// text as folded ([`quarb_text::normalized_offset`]), which is what
-/// a cell hands over.
+/// note bodies, its links and the code set in it, each place moved
+/// from the cell's text as read to the text as folded
+/// ([`quarb_text::normalized_offset`]), which is what a cell hands
+/// over. (A cell's links were not read until 0.78: a table of links
+/// read as a table of words.) An id met in a cell is not read.
 fn cell_notes(notes: Vec<Note>, read: &str) -> Vec<Note> {
     let folded = |at: u32| quarb_text::normalized_offset(read, at as usize) as u32;
     notes
@@ -1003,8 +1078,29 @@ fn cell_notes(notes: Vec<Note>, read: &str) -> Vec<Note> {
         .filter_map(|n| match n {
             Note::Ref(onym, at) => Some(Note::Ref(onym, folded(at))),
             Note::Body(onym, family, text, at) => Some(Note::Body(onym, family, text, folded(at))),
-            Note::Link(..) | Note::Point(..) => None,
+            Note::Link(target, text, at) => Some(Note::Link(target, text, folded(at))),
+            Note::Code(lo, hi) => Some(Note::Code(folded(lo), folded(hi))),
+            Note::Point(..) => None,
         })
+        .collect()
+}
+
+/// The callouts and inline note bodies among `notes`, placed as
+/// [`cell_notes`] places them: what is read of a verbatim block and
+/// of a table's title, whose links and code are not.
+fn callouts_of(notes: Vec<Note>, read: &str) -> Vec<Note> {
+    cell_notes(notes, read)
+        .into_iter()
+        .filter(|n| matches!(n, Note::Ref(..) | Note::Body(..)))
+        .collect()
+}
+
+/// The links and the code among `notes`, placed as [`cell_notes`]
+/// places them: what is read of a term.
+fn marks_of(notes: Vec<Note>, read: &str) -> Vec<Note> {
+    cell_notes(notes, read)
+        .into_iter()
+        .filter(|n| matches!(n, Note::Link(..) | Note::Code(..)))
         .collect()
 }
 
@@ -1068,13 +1164,31 @@ const CELL_BLOCKS: &[&str] = &[
 ];
 
 fn text_and_notes_in(el: ElementRef, notes: &mut Vec<Note>, breaks: bool) -> String {
+    // What is left to read: a node, the closing edge of a block
+    // element, or the end of a `code` element that began where it
+    // says.
+    enum Next<'a> {
+        Node(NodeRef<'a, DomNode>),
+        BlockEnd,
+        CodeEnd(u32),
+    }
     let mut out = String::new();
-    // (`None` marks the end of a block element: its closing edge)
-    let mut stack: Vec<Option<NodeRef<DomNode>>> = el.children().rev().map(Some).collect();
+    let mut stack: Vec<Next> = el.children().rev().map(Next::Node).collect();
     while let Some(next) = stack.pop() {
-        let Some(node) = next else {
-            out.push(' ');
-            continue;
+        let node = match next {
+            Next::Node(node) => node,
+            Next::BlockEnd => {
+                out.push(' ');
+                continue;
+            }
+            // what the page sets as code, the stretch of the text
+            // read between its two tags
+            Next::CodeEnd(from) => {
+                if out.len() as u32 > from {
+                    notes.push(Note::Code(from, out.len() as u32));
+                }
+                continue;
+            }
         };
         if let Some(child) = ElementRef::wrap(node) {
             match note_kind(child) {
@@ -1118,10 +1232,13 @@ fn text_and_notes_in(el: ElementRef, notes: &mut Vec<Note>, breaks: bool) -> Str
             }
             if breaks && CELL_BLOCKS.contains(&name) {
                 out.push(' ');
-                stack.push(None);
+                stack.push(Next::BlockEnd);
+            }
+            if name == "code" {
+                stack.push(Next::CodeEnd(out.len() as u32));
             }
             for c in child.children().rev() {
-                stack.push(Some(c));
+                stack.push(Next::Node(c));
             }
         } else if let DomNode::Text(text) = node.value() {
             out.push_str(text);
@@ -1141,6 +1258,9 @@ enum Note {
     /// (href, text, the length of the flow text read before it)
     Link(String, String, u32),
     Point(String),
+    /// What a `code` element holds: where its text begins and ends
+    /// in the flow text read.
+    Code(u32, u32),
 }
 
 /// A block element's own `id` labels the block just emitted —
@@ -1182,6 +1302,13 @@ fn emit_notes(notes: Vec<Note>, placed: bool, out: &mut Vec<Block>, aside_seq: &
                 });
             }
             Note::Point(onym) => out.push(Block::Anchor { onym }),
+            // (a stretch of the block's own text: none where the
+            // block has no text to mark)
+            Note::Code(lo, hi) => {
+                if placed {
+                    out.push(Block::Code { lo, hi });
+                }
+            }
             Note::Body(mut onym, family, text, at) => {
                 // Inline aside bodies anchor where they stood —
                 // same synthesis as the element path.
@@ -1218,28 +1345,50 @@ fn emit_notes(notes: Vec<Note>, placed: bool, out: &mut Vec<Block>, aside_seq: &
     }
 }
 
-/// Emit the run of bare text as its block, and after it the
-/// callouts met in it, each at its place. A run of no text has no
-/// block: a callout met in it is a block by itself, and the run is
-/// handed over empty to say so (the lowering reads the callout as
-/// closing the block before it, or as the container's where one has
-/// just opened).
-fn flush(run: &mut String, met: &mut Vec<(String, u32)>, out: &mut Vec<Block>) {
+/// Emit the run of bare text as its block, and after it what was met
+/// in it, in the order met, each at its place: a callout, a link, a
+/// stretch of code. A run of no text has no block: a callout met in
+/// it is a block by itself, and the run is handed over empty to say
+/// so (the lowering reads the callout as closing the block before
+/// it, or as the container's where one has just opened). A link
+/// with no text before or after it is a run of its own words, and
+/// one with no word at all in a run of none, a linked picture alone
+/// in its item, is not read: it has no block to be the link of.
+fn flush(run: &mut String, met: &mut Vec<Met>, out: &mut Vec<Block>) {
     let text = !run.trim().is_empty();
     if text {
         out.push(Block::Text { text: run.clone() });
-    } else if !met.is_empty() {
+    } else if met.iter().any(|m| matches!(m, Met::Callout(..))) {
         out.push(Block::Text {
             text: String::new(),
         });
     }
-    for (onym, at) in met.drain(..) {
-        out.push(Block::NoteRef {
-            onym,
-            family: None,
-            margin: false,
-            at: text.then_some(at),
-        });
+    for mark in met.drain(..) {
+        match mark {
+            Met::Callout(onym, at) => out.push(Block::NoteRef {
+                onym,
+                family: None,
+                margin: false,
+                at: text.then_some(at),
+            }),
+            Met::Link(target, words, at) => {
+                if !text {
+                    continue;
+                }
+                let internal = target.starts_with('#');
+                out.push(Block::Ref {
+                    target,
+                    text: Some(quarb_text::normalize_ws(&words)).filter(|t| !t.is_empty()),
+                    internal,
+                    at: Some(at),
+                });
+            }
+            Met::Code(lo, hi) => {
+                if text {
+                    out.push(Block::Code { lo, hi });
+                }
+            }
+        }
     }
     run.clear();
 }

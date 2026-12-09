@@ -1,6 +1,7 @@
-//! The expression head: a query may open with `= expr` — sugar
-//! for `^ | (expr)`, one row from the root anchor (spec: The
-//! Expression Head). Calculator detection (`is_calculator`) gates
+//! The expression head: a query may open with `= expr`, one row
+//! on a thread that stands on no node (spec: The Expression Head).
+//! Until 0.78 it was sugar for `^ | (expr)`, one row from the root
+//! anchor. Calculator detection (`is_calculator`) gates
 //! the no-target invocation in qua/quai. Ruling #12 rides along:
 //! shaped literals type themselves in arithmetic position.
 
@@ -16,9 +17,13 @@ fn refuse(q: &str) -> String {
 }
 
 #[test]
-fn head_desugars_to_root_anchor() {
-    // The head and its spelled-out form canonicalize identically.
-    assert_eq!(canon("= 2 + 2"), canon("^ | (2 + 2)"));
+fn head_and_root_anchor_print_as_written() {
+    // The head and the value at the root are two queries, and each
+    // prints as it was written: the head's thread stands on no node
+    // (the user's ruling of 2026-12-08), the other at the root. They
+    // were one tree, printed as the head.
+    assert_eq!(canon("= 2 + 2"), "= 2 + 2");
+    assert_eq!(canon("^ | (2 + 2)"), "^ | (2 + 2)");
     // Pipe from the head — commands compose.
     canon("= 2 + 2 | %(answer = $_)");
     // Parenthesized sub-expressions stay ordinary operands.

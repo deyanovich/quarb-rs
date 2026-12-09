@@ -36,11 +36,28 @@ use quarb::{AstAdapter, NodeId, Value};
 pub struct Mount {
     pub name: String,
     /// The target the mount was opened from (a path, a URL, a
-    /// connection string), retained as the provenance layer's
-    /// `:source` fill. `None` when the host constructed the
-    /// adapter without one; the mount name then stands in.
+    /// connection string). The mount's NAME is what `:source`
+    /// answers (the user's ruling of 2026-12-05); the target says
+    /// which file's modification time fills an instant, and is what
+    /// the name stands for in a run's table of mounts. `None` when
+    /// the host constructed the adapter without one.
     pub target: Option<String>,
     pub adapter: Box<dyn AstAdapter>,
+}
+
+/// What a mounted adapter says of a node, with the source left to
+/// the mount (spec: Data Provenance: the mount answers the source
+/// for every node beneath it, and no adapter does). A source an
+/// adapter names all the same is the data's own claim, and is kept
+/// as that where the adapter made none. A derivation stays: the
+/// node a model elevates was read from no mount.
+fn own_claim(mut said: quarb::Provenance) -> quarb::Provenance {
+    if !said.is_derived()
+        && let Some(named) = said.source.take()
+    {
+        said.claim.get_or_insert(named);
+    }
+    said
 }
 
 /// The identity a mount's target gives its root: a URL as itself;
@@ -107,6 +124,9 @@ struct Entry {
     cell: std::cell::OnceCell<Box<dyn AstAdapter>>,
     opener: std::cell::RefCell<Option<Opener>>,
     catalog: Option<quarb::CatalogLookup>,
+    /// What the mount has learnt of the names that repeat among a
+    /// parent's children, for the paths it answers.
+    ordinals: quarb::SiblingOrdinals,
 }
 
 impl Entry {
@@ -120,6 +140,7 @@ impl Entry {
             cell,
             opener: std::cell::RefCell::new(None),
             catalog: None,
+            ordinals: quarb::SiblingOrdinals::default(),
         }
     }
 }
@@ -226,6 +247,7 @@ impl MountAdapter {
             cell: std::cell::OnceCell::new(),
             opener: std::cell::RefCell::new(Some(latent.opener)),
             catalog: latent.catalog,
+            ordinals: quarb::SiblingOrdinals::default(),
         });
         Ok(self.mounts.len() - 1)
     }
@@ -1133,6 +1155,7 @@ impl AstAdapter for MountAdapter {
             if let Some(a) = e.cell.get() {
                 a.refresh();
             }
+            e.ordinals.clear();
         }
     }
 
@@ -1238,20 +1261,42 @@ impl AstAdapter for MountAdapter {
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         match self.decode(node) {
             None => quarb::Provenance::default(),
-            Some((m, inner)) => self
-                .adapter(m)
-                .provenance(inner)
-                .or(self.source_fill(m, inner)),
+            Some((m, inner)) => {
+                let said = own_claim(self.adapter(m).provenance(inner));
+                let wants_path = said.path.is_none();
+                said.or(self.source_fill(m, inner, wants_path))
+            }
         }
     }
     /// The same layering, entry by entry.
     fn provenance_list(&self, node: NodeId) -> quarb::ProvenanceList {
         match self.decode(node) {
             None => quarb::ProvenanceList::default(),
-            Some((m, inner)) => self
-                .adapter(m)
-                .provenance_list(inner)
-                .or(self.source_fill(m, inner)),
+            Some((m, inner)) => {
+                let mut said = self.adapter(m).provenance_list(inner);
+                said.entries = said.entries.into_iter().map(own_claim).collect();
+                // A list holds no entry that is a path and nothing
+                // else, so where the adapter records nothing more of
+                // the node, the path it says is asked as the singular
+                // answers it. An adapter says one where the names do
+                // not give the node's place: a log's entry, the third
+                // of those named `entry`. Until 0.78 the path of such
+                // a node was made here of the names whatever the
+                // adapter said, and its line and its `:path` lost the
+                // ordinal the singular kept.
+                let own = said
+                    .entries
+                    .is_empty()
+                    .then(|| self.adapter(m).provenance(inner).path)
+                    .flatten();
+                let wants_path = own.is_none()
+                    && (said.entries.is_empty() || said.entries.iter().any(|e| e.path.is_none()));
+                let mut fill = self.source_fill(m, inner, wants_path);
+                if own.is_some() {
+                    fill.path = own;
+                }
+                said.or(fill)
+            }
         }
     }
 
@@ -1291,27 +1336,42 @@ impl MountAdapter {
             .or_else(|| (0..self.mounts.len()).find(|&m| self.adapter(m).grafts_on_demand()))
     }
 
-    /// The mount's fill: `:source` its target (the real-world
-    /// address; the query-local name as a fallback), `:path` the
-    /// node's name-path inside the mounted adapter, and — for a
-    /// target that is a local file — the file's modification time
-    /// as the source rung of the instant ladder.
-    fn source_fill(&self, m: usize, inner: NodeId) -> quarb::Provenance {
+    /// The mount's fill (the user's ruling of 2026-12-05, D19):
+    /// `:source` is the mount's NAME, the name the query itself
+    /// reaches the datum under, so the source and the path together
+    /// are the node's locator. `:path` is the node's locator path
+    /// inside the mounted adapter. For a target that is a local file,
+    /// the file's modification time is the source rung of the
+    /// instant ladder.
+    ///
+    /// Until 0.78 the source was the mount's target as written: a
+    /// store's user and password stood in every `:source` (lang's
+    /// finding S26 of 2026-12-04), a file under a reading or an
+    /// option answered both and lost its modification time (S15),
+    /// and a lone source answered none where a named one answered
+    /// its file (S4). A name holds no credentials, and a run's table
+    /// of mounts says what each name stands for.
+    ///
+    /// `wants_path` where the mounted adapter said none: a composing
+    /// layer says its own (it holds what it learnt of the siblings,
+    /// and marks a graft's boundary), and the path is made here only
+    /// for an adapter mounted bare.
+    fn source_fill(&self, m: usize, inner: NodeId, wants_path: bool) -> quarb::Provenance {
         let mount = &self.mounts[m];
+        // (the file behind the target, with no reading in front and
+        // no option after: what the disk knows it as)
         let instant = mount
             .target
             .as_deref()
-            .and_then(|t| std::fs::metadata(t).ok())
-            .filter(|md| md.is_file())
-            .and_then(|md| md.modified().ok())
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| (d.as_secs() as i64, d.subsec_nanos(), Some(0)));
+            .and_then(quarb::source_modified)
+            .map(|(secs, nanos)| (secs, nanos, Some(0)));
         quarb::Provenance {
-            source: mount.target.clone().or_else(|| Some(mount.name.clone())),
-            path: Some(quarb::name_path(self.adapter(m), inner)),
+            source: Some(mount.name.clone()),
+            path: wants_path
+                .then(|| quarb::locator_path_held(self.adapter(m), inner, &mount.ordinals)),
             instant_from: instant.map(|_| quarb::InstantFrom::Source),
             instant,
-            dpid: None,
+            ..quarb::Provenance::default()
         }
     }
 }

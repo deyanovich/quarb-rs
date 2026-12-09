@@ -134,34 +134,43 @@ fn the_head_is_the_record_of_what_a_document_declares() {
 #[test]
 fn a_field_of_the_head_ends_a_path() {
     let dir = notes();
-    let folder = format!("text:{}", dir.display());
-    assert_eq!(ok(&["/iliad.md::head:year", &folder]), "-750");
+    let directory = format!("text:{}", dir.display());
+    assert_eq!(ok(&["/iliad.md::head:year", &directory]), "-750");
     assert_eq!(
-        ok(&["/*.md::head:year", &folder]),
+        ok(&["/*.md::head:year", &directory]),
         "null\nnull\n-750\n-725\nnull"
     );
-    assert_eq!(ok(&["^ | /iliad.md::head:edition:year", &folder]), "1902");
-    // inside brackets and records the chain reads as it did
-    assert_eq!(ok(&["/*[::head:year < -730]::title", &folder]), "The Iliad");
     assert_eq!(
-        ok(&["/odyssey.md | %(:name; y = ::head:year)", &folder]),
+        ok(&["^ | /iliad.md::head:edition:year", &directory]),
+        "1902"
+    );
+    // inside brackets and records the chain reads as it did
+    assert_eq!(
+        ok(&["/*[::head:year < -730]::title", &directory]),
+        "The Iliad"
+    );
+    assert_eq!(
+        ok(&["/odyssey.md | %(:name; y = ::head:year)", &directory]),
         r#"%(name = "odyssey.md"; y = -725)"#
     );
     // the documents that declare something: the empty record and
     // null both test false
     assert_eq!(
-        ok(&["/*[::head] | :name", &folder]),
+        ok(&["/*[::head] | :name", &directory]),
         "greek.md\niliad.md\nodyssey.md\npage.html"
     );
     // a union: the same fields on every branch
     assert_eq!(
-        ok(&["/iliad.md::head:year || /odyssey.md::head:year", &folder]),
+        ok(&["/iliad.md::head:year || /odyssey.md::head:year", &directory]),
         "-750\n-725"
     );
     // in a union each branch's closing projection takes its own
     // chain (ruled for 0.65; 0.64 refused branches that differed)
     assert_eq!(
-        ok(&["/iliad.md::head:year || /odyssey.md::head:title", &folder]),
+        ok(&[
+            "/iliad.md::head:year || /odyssey.md::head:title",
+            &directory
+        ]),
         "-750\nThe Odyssey"
     );
     // a chain on one branch, a plain projection on another, a core
@@ -169,7 +178,7 @@ fn a_field_of_the_head_ends_a_path() {
     assert_eq!(
         ok(&[
             "/iliad.md::head:edition:editor || /odyssey.md::title || /page.html:name",
-            &folder
+            &directory
         ]),
         "Monro\nThe Odyssey\npage.html"
     );
@@ -177,7 +186,7 @@ fn a_field_of_the_head_ends_a_path() {
     assert_eq!(
         ok(&[
             "/iliad.md::head:author || /odyssey.md::head:title | upper",
-            &folder
+            &directory
         ]),
         "HOMER\nTHE ODYSSEY"
     );
@@ -185,19 +194,19 @@ fn a_field_of_the_head_ends_a_path() {
     assert_eq!(
         ok(&[
             "/iliad.md::head:year || /iliad.md::head:author @| count",
-            &folder
+            &directory
         ]),
         "2"
     );
     assert_eq!(
         ok(&[
             "/iliad.md::head:year || /iliad.md::head:year @| count",
-            &folder
+            &directory
         ]),
         "1"
     );
     // a field no record of that branch has is told for that branch
-    let (success, out, err) = run(&["/iliad.md::head:isbn || /odyssey.md::head:year", &folder]);
+    let (success, out, err) = run(&["/iliad.md::head:isbn || /odyssey.md::head:year", &directory]);
     assert!(success);
     assert_eq!(out, "null\n-725");
     assert!(err.contains("warning UNKNOWN_FIELD (:isbn)"), "{err}");
@@ -206,12 +215,12 @@ fn a_field_of_the_head_ends_a_path() {
         ok(&[
             "--expand",
             r#"/iliad.md::head:year || /odyssey.md::head:"og:type" | upper"#,
-            &folder
+            &directory
         ]),
         r#"/iliad.md::head:year || /odyssey.md::head:"og:type" | upper"#
     );
     // a field no record has: null, told as after a pipe
-    let (success, out, err) = run(&["/iliad.md::head:isbn", &folder]);
+    let (success, out, err) = run(&["/iliad.md::head:isbn", &directory]);
     assert!(success);
     assert_eq!(out, "null");
     assert!(err.contains("warning UNKNOWN_FIELD (:isbn)"), "{err}");

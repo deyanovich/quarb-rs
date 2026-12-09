@@ -1,0 +1,255 @@
+//! A record keeps one part per field and a list one per item (spec:
+//! Provenance of a Value), wherever the value is built and however
+//! it is read back. Until 0.78 this held for a field of a record
+//! built after a pipe and nowhere else (lang's findings S8 and S9 of
+//! 2026-12-04): an item read back from a gathered list, a field of a
+//! pushed record, a record or a list built at an expression's head, a
+//! record inside a record and a row of a table folded from records
+//! all answered the origins of the whole.
+//!
+//! Each line of an answer is a datum's address, the node and the
+//! property read from it (the user's ruling of 2026-12-05, D5.2).
+
+use std::path::{Path, PathBuf};
+
+const SHELF: &str = r#"{"books":[
+  {"title":"The Iliad","year":-750},
+  {"title":"Candide","year":1759},
+  {"title":"Emma","year":1815}
+]}"#;
+
+fn fixture(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("quarb-parts-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shelf.json"), SHELF).unwrap();
+    dir
+}
+
+/// Standard output trimmed, with nothing on standard error.
+fn qua(dir: &Path, query: &str) -> String {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(dir)
+        .args(["--reproducible", query, "s=shelf.json"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    assert!(out.status.success(), "{query}: {err}");
+    assert_eq!(err, "", "{query}");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn an_item_read_back_has_its_own_origins() {
+    let d = fixture("item");
+    for (query, answer) in [
+        // a gathered list: the union for the whole, its own for an item
+        (
+            "/s/books/*::title @| @ | :%provenance:text",
+            "?/s/books/1::title;/s/books/2::title;/s/books/3::title",
+        ),
+        (
+            "/s/books/*::title @| @ | $_[1] | :%provenance:text",
+            "?/s/books/1::title",
+        ),
+        (
+            "/s/books/*::title @| @ | $_[-1] | :%provenance:text",
+            "?/s/books/3::title",
+        ),
+        // nodes gathered: each item its node
+        ("/s/books/* @| @ | $_[3] | :%provenance:text", "?/s/books/3"),
+        // a list pushed whole, and an item of the regula
+        (
+            "/s/books/*::title @| @ | .l($_) | $.l[2] | :%provenance:text",
+            "?/s/books/2::title",
+        ),
+        // a list constructor, after a pipe and pushed
+        (
+            "/s/books/1 | @(::title; ::year) | $_[2] | :%provenance:text",
+            "?/s/books/1::year",
+        ),
+        (
+            "/s/books/1 | .l(@(::title; ::year)) | $.l[-1] | :%provenance:text",
+            "?/s/books/1::year",
+        ),
+        // an item that reads nothing has no origin, beside one that does
+        (
+            r#"/s/books/1 | @(::title; "EUR") | $_[2] | :@provenance"#,
+            "@()",
+        ),
+    ] {
+        assert_eq!(qua(&d, query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_field_read_back_has_its_own_origins() {
+    let d = fixture("field");
+    for (query, answer) in [
+        // a pushed record: the regula read whole keeps its parts
+        (
+            "/s/books/1 | .r(%(t = ::title; y = ::year)) | $.r | :y:%provenance:text",
+            "?/s/books/1::year",
+        ),
+        (
+            "/s/books/1 | .r(%(t = ::title; y = ::year)) | %(a = $.r:t; b = 1) | :a:%provenance:text",
+            "?/s/books/1::title",
+        ),
+        // a record inside a record, to any depth
+        (
+            "/s/books/1 | %(in = %(t = ::title; y = ::year); n = :name) | :in:y:%provenance:text",
+            "?/s/books/1::year",
+        ),
+        (
+            "/s/books/1 | %(in = %(t = ::title; y = ::year); n = :name) | :in | :t:%provenance:text",
+            "?/s/books/1::title",
+        ),
+        // a field of an item of a gathered list of records
+        (
+            "/s/books/* | %(t = ::title; y = ::year) @| @ | $_[2]:y | :%provenance:text",
+            "?/s/books/2::year",
+        ),
+        (
+            "/s/books/* | %(t = ::title; y = ::year) @| @ | $_[2] | :y:%provenance:text",
+            "?/s/books/2::year",
+        ),
+    ] {
+        assert_eq!(qua(&d, query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// S9: a record or a list built at the head from path operands.
+#[test]
+fn a_value_built_at_the_head_keeps_its_parts() {
+    let d = fixture("head");
+    for (query, answer) in [
+        (
+            "= %(x = /s/books/1::title; y = /s/books/2::title) | :%provenance:text",
+            "?/s/books/1::title;/s/books/2::title",
+        ),
+        (
+            "= %(x = /s/books/1::title; y = /s/books/2::title) | :y:%provenance:text",
+            "?/s/books/2::title",
+        ),
+        (
+            "= @(/s/books/1::title; /s/books/2::title) | $_[2] | :%provenance:text",
+            "?/s/books/2::title",
+        ),
+    ] {
+        assert_eq!(qua(&d, query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table folded from records has a list for each cell (the user's
+/// ruling of 2026-12-05, AS111): the bare `| #` lays the records out
+/// as rows in their order, and a row and a cell read back answer
+/// their own.
+#[test]
+fn a_table_folded_from_records_keeps_a_part_for_each_cell() {
+    let d = fixture("table");
+    let rows = "/s/books/* | %(t = ::title; y = ::year) @| @ | #";
+    for (read, answer) in [
+        (
+            "$_[2] | :%provenance:text",
+            "?/s/books/2::title;/s/books/2::year",
+        ),
+        ("$_[2]:y | :%provenance:text", "?/s/books/2::year"),
+        // read as the list of its rows again
+        ("@ | $_[3]:t | :%provenance:text", "?/s/books/3::title"),
+    ] {
+        let query = format!("{rows} | {read}");
+        assert_eq!(qua(&d, &query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The export writes each field and each item under its own line, a
+/// field of a nested record too.
+#[test]
+fn the_export_writes_each_part_under_its_own_provenance() {
+    let d = fixture("export");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+        .env("QUARB_LOCALE", "C")
+        .current_dir(&d)
+        .args([
+            "--reproducible",
+            "--kaiv",
+            "= %(x = /s/books/1::title; y = /s/books/2::title)",
+            "s=shelf.json",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("?src1#books-1\nx=The Iliad\n"), "{text}");
+    assert!(text.contains("?src1#books-2\ny=Candide\n"), "{text}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A row read whole is one value with one origin, every property of
+/// its node: the record is the node's, and a field read back from it
+/// is the node's property of that name. The table folded from rows
+/// or from records, `@| #`, keeps a part for each row and each cell
+/// (AS111). The file's header stays the table's (ruling 2026-11-29),
+/// which asks that a row read whole keep no part per field.
+#[test]
+fn a_row_read_whole_and_the_table_of_rows() {
+    let d = std::env::temp_dir().join(format!("quarb-parts-{}-rows", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("lib.csv"),
+        "title,genre,pages\nThe Iliad,epic,560\nThe Odyssey,epic,430\nCandide,novel,130\n",
+    )
+    .unwrap();
+    let run = |query: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_qua"))
+            .env("QUARB_LOCALE", "C")
+            .current_dir(&d)
+            .args(["--reproducible", query, "lib.csv"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        assert!(out.status.success(), "{query}: {err}");
+        assert_eq!(err, "", "{query}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    for (query, answer) in [
+        ("/row[2] | % | :%provenance:text", "?/row[2]"),
+        ("/row[2] | % | :title:%provenance:text", "?/row[2]::title"),
+        (
+            "/row[2] | % | .r($_) | $.r:genre | :%provenance:text",
+            "?/row[2]::genre",
+        ),
+        // the table of rows, and of records
+        ("/row @| # | :%provenance:text", "?/row[1];/row[2];/row[3]"),
+        ("/row @| # | $_[2] | :%provenance:text", "?/row[2]"),
+        (
+            "/row @| # | $_[2]:title | :%provenance:text",
+            "?/row[2]::title",
+        ),
+        (
+            "/row | %(::title; ::pages) @| # | $_[3]:pages | :%provenance:text",
+            "?/row[3]::pages",
+        ),
+        (
+            "/row | % @| @ | # | $_[1]:genre | :%provenance:text",
+            "?/row[1]::genre",
+        ),
+        // the file's header is the table's, as before
+        (
+            "/row[..2] | % @| @ | #",
+            "#(@(title; genre; pages);\n  %(\"The Iliad\"; \"epic\"; 560);\n  %(\"The Odyssey\"; \"epic\"; 430))",
+        ),
+    ] {
+        assert_eq!(run(query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}

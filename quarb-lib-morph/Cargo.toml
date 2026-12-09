@@ -1,6 +1,6 @@
 [package]
 name = "quarb-lib-morph"
-description = "A Quarb command library wrapping pymorphy3, the Russian morphological analyser, through an embedded Python: lemma, parse, tag and inflect as declared commands under the morph: prefix"
+description = "A Quarb command library wrapping pymorphy3, the Russian morphological analyser, through an embedded Python: lemma, tag, pos, parse and inflect as declared commands under the morph: prefix"
 keywords = ["quarb", "pymorphy3", "morphology", "russian", "command-library"]
 categories = ["text-processing"]
 version.workspace = true
@@ -11,8 +11,8 @@ repository.workspace = true
 homepage.workspace = true
 
 [dependencies]
-quarb = { path = "../quarb", version = "0.77.0" }
-quarb-pyvalue = { path = "../quarb-pyvalue", version = "0.77.0" }
+quarb = { path = "../quarb", version = "0.78.0" }
+quarb-pyvalue = { path = "../quarb-pyvalue", version = "0.78.0" }
 # `auto-initialize`: the engine embeds CPython and starts it on the
 # first call; the host links against the local Python at build
 # time, behind the host's feature.

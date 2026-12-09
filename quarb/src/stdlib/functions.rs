@@ -388,6 +388,68 @@ pub fn sample_flag(call: &FnCall) -> bool {
 }
 
 /// `--desc` (`-d`) on `sort` / `sort_by`: the whole order flipped.
+/// The rank of each of `values` among `among` (spec: The Row-Aligned
+/// Commands, `rank`): one more than the number of `among`'s values
+/// that are less than it, as `sort` orders them, so the least has
+/// rank 1, equal values share a rank and a rank counts every lesser
+/// value (7, 8, 8 and 9 rank 1, 2, 2 and 4); under `desc` the count
+/// is of the greater, and the greatest has rank 1. A value `among`
+/// does not hold answers the rank it would have there. A null has
+/// no rank: it answers null and counts among no list's values.
+///
+/// Under `average` (`--average`; the user's ruling of 2026-12-08,
+/// AS164: "min is the default, --average as alternative") equal
+/// values share the mean of the ranks they would take in turn, a
+/// float always, so that a column of ranks is of one type: 7, 8, 8
+/// and 9 rank 1.0, 2.5, 2.5 and 4.0. A value the list does not hold
+/// has the rank it would take alone.
+pub(crate) fn ranks(
+    values: &[Value],
+    among: &[Value],
+    desc: bool,
+    average: bool,
+    scale: Scale,
+) -> Vec<Value> {
+    let mut keys: Vec<crate::value::SortKey> = among
+        .iter()
+        .filter(|v| !matches!(v, Value::Null))
+        .map(|v| v.sort_key_with(scale))
+        .collect();
+    keys.sort_by(|a, b| a.cmp_key(b));
+    values
+        .iter()
+        .map(|v| {
+            if matches!(v, Value::Null) {
+                return Value::Null;
+            }
+            let key = v.sort_key_with(scale);
+            let less = keys.partition_point(|k| k.cmp_key(&key) == Ordering::Less);
+            let through = keys.partition_point(|k| k.cmp_key(&key) != Ordering::Greater);
+            // the values before it in the order asked: the lesser,
+            // and under `desc` the greater
+            let before = match desc {
+                false => less,
+                true => keys.len() - through,
+            };
+            if !average {
+                return Value::Int(before as i64 + 1);
+            }
+            // the ranks `before + 1` through `before + equal`, whose
+            // mean it is
+            let equal = (through - less).max(1);
+            Value::Float(before as f64 + (equal as f64 + 1.0) / 2.0)
+        })
+        .collect()
+}
+
+/// `--average` on `rank`: equal values share the mean of their
+/// ranks. No short form (`-a` is `--atergo` on `sort`).
+pub fn average_flag(call: &FnCall) -> bool {
+    call.args
+        .iter()
+        .any(|a| matches!(a, Arg::Opt { name, value: None } if name == "--average"))
+}
+
 pub fn desc_flag(call: &FnCall) -> bool {
     call.args
         .iter()
@@ -1123,7 +1185,7 @@ fn apply_scalar_inner(
     // command it answers as a null does there, with one warning for
     // the command that counts them and names the remedy, `decode`
     // (NOT_TEXT; the user's ruling of 2026-12-03, for a walk over a
-    // folder or an archive meets an image as a matter of course. For
+    // directory or an archive meets an image as a matter of course. For
     // one commit the whole query was refused.)
     if let Value::Bytes(octets) = &topic {
         use crate::value::encoding as enc;
@@ -2389,7 +2451,7 @@ fn temporal_scalars(
         // `file(PATH)`: the topic as the content of a file the tool
         // may write (the user's ruling of 2026-12-03): the record
         // `%(path = PATH; content = TOPIC)`. The command writes
-        // nothing: `--save` to an archive or a folder writes one
+        // nothing: `--save` to an archive or a directory writes one
         // file for each such record. The content is a text or bytes;
         // a topic of another kind is refused, naming the path. PATH
         // is read on the thread, as every expression operand.
@@ -3643,6 +3705,14 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         crate::value::ambient::record_refusal(refusal);
         return vec![Value::Null];
     }
+    // A table with no rows still has its columns: `csv` and `pretty`
+    // print the header it has, where the rows alone, none of them,
+    // gave the one column `value` (lang's finding T1 of 2026-12-08,
+    // 0.77.0 too).
+    let lone_header: Option<Vec<String>> = match (call.name.as_str(), input.as_slice()) {
+        ("csv" | "pretty", [Value::Table(t)]) => table_keys(t),
+        _ => None,
+    };
     let input = match call.name.as_str() {
         "json" | "jsonl" | "kaiv" | "csv" | "pretty" => exported(input),
         _ => input,
@@ -3682,6 +3752,11 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
         "csv" | "pretty" if drawn_by_the_tool(call) => {
             if call.name == "pretty" {
                 crate::value::ambient::note_closing_precision(pretty_precision(call));
+            }
+            // (the one table's own columns, for a drawing that names
+            // none: with no rows they stand nowhere else)
+            if let Some(columns) = lone_header {
+                crate::value::ambient::note_closing_columns(columns);
             }
             input
         }
@@ -4097,7 +4172,9 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
                     _ => None,
                 })
                 .collect();
-            let columns = (!columns.is_empty()).then_some(columns.as_slice());
+            let columns = (!columns.is_empty())
+                .then_some(columns.as_slice())
+                .or(lone_header.as_deref());
             if call.name == "pretty" {
                 return vec![Value::Str(tabulate_pretty(
                     &input,
@@ -7298,7 +7375,20 @@ pub(crate) fn tabulate_table(
             )
         })
         .collect();
-    tabulate_with(&rows, columns, csv, delimiter)
+    // (the table's own columns where none are named: a table with
+    // no rows prints the header it has)
+    let own = (!keys.is_empty()).then_some(keys.as_slice());
+    tabulate_with(&rows, columns.or(own), csv, delimiter)
+}
+
+/// The names a table's columns tabulate under: its header, the
+/// ordinals on the array face, and none for a table with no column.
+pub fn table_keys(t: &crate::Table) -> Option<Vec<String>> {
+    let keys: Vec<String> = match &t.header {
+        Some(h) => h.clone(),
+        None => (1..=t.width()).map(|j| j.to_string()).collect(),
+    };
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// A table drawn by `pretty`: [`tabulate_table`] with the floats
@@ -7310,9 +7400,10 @@ pub(crate) fn tabulate_table_pretty(
     precision: usize,
 ) -> String {
     let rows = table_records(t);
+    let own = table_keys(t);
     tabulate_pretty(
         &rows,
-        columns,
+        columns.or(own.as_deref()),
         delimiter,
         &|v| match v {
             Value::Null => String::new(),
@@ -7625,9 +7716,17 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
             if items.is_empty() {
                 return Ok(Value::table(crate::Table::new(None, Vec::new())));
             }
-            if items.iter().all(|v| matches!(v, Value::Record(_))) {
+            // a null among the records is a row of nulls (the user's
+            // ruling AS150 of 2026-12-07; until 0.78 such a list was
+            // refused as rows of mixed kinds); nulls alone stay the
+            // sample they are
+            if items
+                .iter()
+                .all(|v| matches!(v, Value::Record(_) | Value::Null))
+                && items.iter().any(|v| matches!(v, Value::Record(_)))
+            {
                 let mut header: Vec<String> = Vec::new();
-                // the keys' declarations ride into the columns (ruling
+                // the keys' declarations go into the columns (ruling
                 // 2026-11-06): a key declared on some records and bare on
                 // others takes the declaration, two different ones refuse
                 let mut declared: Vec<Option<crate::value::ColumnType>> = Vec::new();
@@ -7679,7 +7778,7 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
                                     .unwrap_or(Value::Null)
                             })
                             .collect(),
-                        _ => unreachable!("records"),
+                        _ => vec![Value::Null; header.len()],
                     })
                     .collect();
                 return crate::Table::typed(Some(header), rows, declared).map(Value::table);
@@ -12350,9 +12449,11 @@ mod tests {
         // answered before the dispatcher: the executor's commands,
         // which read the thread, the host or the session, and the
         // words the parser retires
-        const ELSEWHERE: [&str; 16] = [
+        // (`rank` since 0.78: it ranks the topic in a list, which the
+        // executor reads)
+        const ELSEWHERE: [&str; 17] = [
             "strip", "map", "exchange", "fields", "graft", "xml", "markdown", "html", "atrep",
-            "conllu", "record", "rec", "session", "shift", "tree", "copy",
+            "conllu", "record", "rec", "session", "shift", "rank", "tree", "copy",
         ];
         assert_eq!(missing, ELSEWHERE);
     }
@@ -13129,6 +13230,38 @@ pub(crate) fn flat_cell(v: &Value) -> bool {
         v,
         Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Foreign(_)
     )
+}
+
+/// The refusal of the first cell among `rows` that may not stand in
+/// a table, by its row and its column (the column's name under
+/// `names`, else its ordinal), or `None` where every cell is flat
+/// (spec: The Table, "A table is flat"). What
+/// [`Table::typed`](crate::Table::typed) refuses with.
+///
+/// The one exception is declared (the same paragraph): a list in a
+/// column declared as a tuple, `key<(int; text)>` or the flattened
+/// index, which `tuple` tells by the column's ordinal. Its cast
+/// holds the list to the tuple's arity and types.
+pub(crate) fn unflat_cell_refusal(
+    names: &[String],
+    rows: &[Vec<Value>],
+    tuple: impl Fn(usize) -> bool,
+) -> Option<String> {
+    let (i, j, v) = rows.iter().enumerate().find_map(|(i, row)| {
+        row.iter()
+            .enumerate()
+            .find(|(j, v)| !flat_cell(v) && !(matches!(v, Value::List(_)) && tuple(*j)))
+            .map(|(j, v)| (i, j, v))
+    })?;
+    let column = match names.get(j) {
+        Some(name) => format!("'{name}'"),
+        None => (j + 1).to_string(),
+    };
+    Some(format!(
+        "row {}, column {column}: a table is flat, its cell a scalar or null, not {}",
+        i + 1,
+        kind_of(v)
+    ))
 }
 
 #[cfg(test)]

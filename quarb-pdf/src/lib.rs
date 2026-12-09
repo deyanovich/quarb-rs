@@ -219,21 +219,15 @@ impl PdfAdapter {
         }
     }
 
+    /// The locator a node prints as: its path, as on every mount
+    /// (spec: Provenance of a Value, "No source prints a node
+    /// otherwise: what a source knows of a node beside its path … is
+    /// read by a key"). Until 0.78 an object printed with its number
+    /// after its name, `/objects/page(4 0)/Resources`, where its
+    /// address is `/objects/page[2]/Resources`. The number and the
+    /// generation are the object's property `::id`.
     pub fn locator(&self, node: NodeId) -> String {
-        let mut parts = Vec::new();
-        let mut cur = Some(node.0 as usize);
-        while let Some(i) = cur {
-            if let Some(name) = &self.nodes[i].name {
-                let label = match self.nodes[i].props.iter().find(|(k, _)| k == "id") {
-                    Some((_, Value::Str(id))) => format!("{name}({id})"),
-                    _ => name.clone(),
-                };
-                parts.push(label);
-            }
-            cur = self.nodes[i].parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        quarb::locator_path(self, node)
     }
 }
 
@@ -348,6 +342,19 @@ impl AstAdapter for PdfAdapter {
             .iter()
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.clone())
+    }
+    /// The names `:props` lists and `| %` reads: the scalar entries
+    /// of the object's dictionary, with `id`, in the file's order. A
+    /// dictionary or an array written in place is a child and no
+    /// property (the trait's default listed those names and none of
+    /// these, so a font's `:props` was empty where `::BaseFont`
+    /// answered).
+    fn property_names(&self, node: NodeId) -> Vec<String> {
+        self.nodes[node.0 as usize]
+            .props
+            .iter()
+            .map(|(k, _)| k.clone())
+            .collect()
     }
     fn default_value(&self, node: NodeId) -> Option<Value> {
         self.nodes[node.0 as usize].value.clone()

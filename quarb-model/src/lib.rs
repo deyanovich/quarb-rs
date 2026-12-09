@@ -3021,7 +3021,7 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
             Some((c, _)) => match self.aliased(node) {
                 Some(base) => self.base.provenance(base),
                 None => quarb::Provenance {
-                    source: Some(format!("model:/{}", self.containers()[c].name)),
+                    source: Some(quarb::derivation_source(&self.containers()[c].name)),
                     ..Default::default()
                 },
             },

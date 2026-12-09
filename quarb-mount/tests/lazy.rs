@@ -266,7 +266,7 @@ fn a_latent_mount_narrows_to_the_path_the_plan_records() {
         catalog: Some(Box::new(move |ask| shelf(ask.scope))),
     })
     .unwrap();
-    // The folder's own listing prices the walk under it.
+    // The directory's own listing prices the walk under it.
     let plan = quarb::Query::parse("/shelf/verse//*", &m).unwrap().plan(&m);
     let e = plan.estimate().unwrap();
     assert_eq!(e.nodes, (1, u64::MAX));

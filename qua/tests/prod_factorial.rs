@@ -216,6 +216,24 @@ fn a_command_on_the_other_pipe_is_told_where_it_is_written() {
         err.contains("'upper' takes one value at a time: write '| upper'"),
         "{err}"
     );
+    // a projector after `@|` is refused for the same reason and in
+    // the same words: it reads one node at a time (it met the
+    // general line, "expected a command name after '|'")
+    for (query, read) in [
+        ("^ @| ::title", "::title"),
+        ("^ @| :name", ":name"),
+        ("^ @| :::length", ":::length"),
+        ("= 1 | (2 @| ::title)", "::title"),
+    ] {
+        let err = refusal(query);
+        assert!(
+            err.contains(&format!(
+                "'{read}' reads one node at a time: write '| {read}', and '| {read} @| @' for the \
+                 list of the reads"
+            )),
+            "{query}: {err}"
+        );
+    }
     // a number glued to a built-in unit is the literal it writes
     // (ruling 2026-11-29); it was a bare word and no command, with
     // the pointer at `12_h`. A unit only a source could declare

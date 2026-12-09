@@ -116,11 +116,11 @@ pub struct SourceCtx {
     /// Whether a database took them: another source has no
     /// reference to hold, and its `?crosslinks=` is refused.
     crosslinks_taken: std::cell::Cell<bool>,
-    /// The `?include=PATTERN` of a folder mount: the files the
-    /// folder lists (the user's ruling of 2026-11-28).
+    /// The `?include=PATTERN` of a directory mount: the files the
+    /// directory lists (the user's ruling of 2026-11-28).
     include: std::cell::RefCell<Option<String>>,
-    /// Whether a folder's opener took it: on a single file, and on a
-    /// folder read as one document, the option would do nothing and
+    /// Whether a directory's opener took it: on a single file, and on a
+    /// directory read as one document, the option would do nothing and
     /// is refused.
     include_taken: std::cell::Cell<bool>,
     csv: std::cell::RefCell<quarb_csv::CsvOptions>,
@@ -169,15 +169,15 @@ impl SourceCtx {
         !self.crosslinks.borrow().is_empty() && !self.crosslinks_taken.get()
     }
 
-    /// The `?include=PATTERN` in force for a folder mount: the files
-    /// the folder lists (none given: every file). Asked by the
-    /// folder's opener, which hands it to the walk.
+    /// The `?include=PATTERN` in force for a directory mount: the files
+    /// the directory lists (none given: every file). Asked by the
+    /// directory's opener, which hands it to the walk.
     pub fn include(&self) -> Option<String> {
         self.include_taken.set(true);
         self.include.borrow().clone()
     }
 
-    /// Whether an `?include=` was given and no folder took it.
+    /// Whether an `?include=` was given and no directory took it.
     pub fn include_untaken(&self) -> bool {
         self.include.borrow().is_some() && !self.include_taken.get()
     }
@@ -513,7 +513,7 @@ pub fn binary_text_kind(path: &Path) -> Option<&'static str> {
         // reading), `.odp` a deck, neither a text.
         "odt" | "fodt" | "sxw" => Some("odt"),
         // Hangul Word Processor, the OWPML package; the binary
-        // `.hwp` is not read yet.
+        // `.hwp` has its own arm below.
         "hwpx" => Some("hwpx"),
         // Uniform Office Format text: UOF 1.0 one XML, UOF 2.0 a
         // package; both by the root `uof:UOF`.
@@ -538,6 +538,19 @@ pub fn binary_text_kind(path: &Path) -> Option<&'static str> {
             .ok()
             .filter(|b| quarb_text_odt::declares_text(b))
             .map(|_| "odt"),
+        _ => None,
+    }
+}
+
+/// A file with no reading but the text model's, by its extension,
+/// for the refusal of its plain mount. It is named by the extension
+/// alone: a `.doc` may be Word's binary form or a plain text, and
+/// `text:` reads both.
+fn text_only_kind(path: &Path) -> Option<&'static str> {
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "doc" => Some("a .doc file"),
+        "hwp" => Some("an .hwp file"),
+        "rtf" => Some("an .rtf file"),
         _ => None,
     }
 }
@@ -606,7 +619,7 @@ pub fn set_encoding_option(label: &str, ctx: &SourceCtx) -> anyhow::Result<()> {
 
 /// The source-boundary rule for the mount being opened (its
 /// `?encoding=` and the host's declaration reporter), for the
-/// layers that read bytes themselves: a folder's grafts, an
+/// layers that read bytes themselves: a directory's grafts, an
 /// archive's members, a mailbox, a site's pages.
 pub fn current_decoding(ctx: &SourceCtx) -> anyhow::Result<quarb::source::SourceDecoding> {
     let explicit = ctx.encoding();
@@ -739,6 +752,29 @@ fn reset_reading_options(ctx: &SourceCtx) {
     ctx.set_milestones_inline(false);
 }
 
+/// `?encoding=LABEL` on a source that reads bytes of its own and
+/// takes no other option, a repository (`git:`) and a mailbox
+/// (`mail:`): the label is set for the reads that follow and the
+/// path comes back without it. Both crates take a decoding, and
+/// their arms passed the one in force; nothing took the option off
+/// the target, so `git:repo?encoding=latin1` went to git as the
+/// directory's name and was refused. Another option is refused by
+/// its name.
+fn take_encoding_alone(rest: &str, what: &str, ctx: &SourceCtx) -> anyhow::Result<String> {
+    let Some((path, query)) = target_options(rest) else {
+        return Ok(rest.to_string());
+    };
+    for pair in option_pairs(query) {
+        match pair.split_once('=') {
+            Some(("encoding", label)) => set_encoding_option(label, ctx)?,
+            _ => {
+                anyhow::bail!("unknown option {pair:?} on {what}:{path}: it takes encoding= alone")
+            }
+        }
+    }
+    Ok(path.to_string())
+}
+
 pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<String> {
     reset_reading_options(ctx);
     *ctx.format.borrow_mut() = None;
@@ -749,8 +785,8 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
     for pair in option_pairs(query) {
         match pair.split_once('=') {
             Some(("encoding", label)) => set_encoding_option(label, ctx)?,
-            // `?include=PATTERN`: the files a folder lists (ruling
-            // 2026-11-28); a reader that opens no folder leaves it
+            // `?include=PATTERN`: the files a directory lists (ruling
+            // 2026-11-28); a reader that opens no directory leaves it
             // untaken, and the mount is refused
             Some(("include", pattern)) => {
                 anyhow::ensure!(
@@ -779,7 +815,7 @@ pub fn take_reader_encoding(rest: &str, ctx: &SourceCtx) -> anyhow::Result<Strin
             }
             _ => anyhow::bail!(
                 "unknown option {pair:?} on {path} — this reader takes encoding=, references=, \
-                 notes=, scheme=, milestones=, format=, and over a folder include="
+                 notes=, scheme=, milestones=, format=, and over a directory include="
             ),
         }
     }
@@ -963,7 +999,7 @@ pub fn string_reader(ctx: &SourceCtx) -> quarb_compose::StringReader {
 }
 
 /// Apply the mount's `?references=` to a model just built (every
-/// document of a folder mount alike).
+/// document of a directory mount alike).
 pub fn apply_references(
     mut model: quarb_text::TextModel,
     ctx: &SourceCtx,
@@ -1323,6 +1359,14 @@ pub fn corpus_level(
     if is_ofd(target) {
         anyhow::bail!(
             "corpus: needs a prose reading, and an OFD's is line geometry — text:{rest} reads its lines"
+        );
+    }
+    // (a DjVu answered "not valid UTF-8 at byte 24 … say its encoding
+    // with ?encoding=LABEL", which names no way through: its bytes
+    // are no text in any encoding)
+    if is_djvu(target) {
+        anyhow::bail!(
+            "corpus: needs a prose reading, and a DjVu's is the zones of its pages — text:{rest} reads them"
         );
     }
     if is_archive(target) && binary_text_kind(target).is_none() {
@@ -1787,27 +1831,27 @@ pub fn read_prose(target: &Path, ctx: &SourceCtx) -> anyhow::Result<String> {
 pub fn refuse_untaken_graft(p: &Path) -> anyhow::Error {
     anyhow::anyhow!(
         "{}: graft asks for the documents a mount holds to be grafted, and graft=READING \
-         selects their reading (the leaves of a folder or an archive, the cells of a \
+         selects their reading (the leaves of a directory or an archive, the cells of a \
          database); this source is one document and grafts none — read it under the \
          property reading with its prefix, json2:FILE (yaml2:, toml2:)",
         p.display()
     )
 }
 
-/// `?include=` where no folder is listed: the option names the
-/// files a folder mount lists (spec: Mounts), and on a single file
-/// or a folder read as one document it would do nothing.
+/// `?include=` where no directory is listed: the option names the
+/// files a directory mount lists (spec: Mounts), and on a single file
+/// or a directory read as one document it would do nothing.
 pub fn refuse_untaken_include(target: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "{target}: include= names the files a folder mount lists, as in \
-         text:DIR?include=*.txt; this target is a single file, or a folder read as one \
+        "{target}: include= names the files a directory mount lists, as in \
+         text:DIR?include=*.txt; this target is a single file, or a directory read as one \
          document (treebank files), and lists none"
     )
 }
 
-/// `include=PATTERN` taken off a reader's folder options
+/// `include=PATTERN` taken off a reader's directory options
 /// ([`document_dir`]): the pattern goes to the context for the
-/// folder's walk, and the options left ride to every document.
+/// directory's walk, and the options left ride to every document.
 /// Without it the pattern rode to each document's own reader, which
 /// knows no such option.
 fn take_include_option(opts: Option<String>, ctx: &SourceCtx) -> anyhow::Result<Option<String>> {
@@ -2004,16 +2048,16 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
                 *ctx.format.borrow_mut() = Some(notation.to_string());
             }
             // `?graft`, the key alone: the mount's documents are
-            // grafted, a folder's files opened by what they declare
+            // grafted, a directory's files opened by what they declare
             // (the user's ruling of 2026-12-01; a mount string could
-            // not say it, and a model's folder grafted only where
+            // not say it, and a model's directory grafted only where
             // the command line that ran it said `--graft`)
             None if pair == "graft" => ctx.grafted.set(true),
             // `?graft=json2`: the mount's data grafts (a leaf, a
             // member, a cell declared JSON) read under the property
             // reading (ruling 2026-11-17). Naming the reading asks
             // for the grafts (the same ruling; without `--graft` it
-            // was refused, in a sentence that called a folder one
+            // was refused, in a sentence that called a directory one
             // document)
             Some(("graft", label)) => {
                 set_graft_option(label, &p.display().to_string(), ctx)?;
@@ -2025,9 +2069,9 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             Some(("crosslinks", labels)) => {
                 set_crosslinks_option(labels, &p.display().to_string(), ctx)?
             }
-            // `?include=PATTERN`: the files a folder mount lists
+            // `?include=PATTERN`: the files a directory mount lists
             // (ruling 2026-11-28). Refused here on what is no
-            // folder: a file opens through a door that asks nothing
+            // directory: a file opens through a door that asks nothing
             // of the option.
             Some(("include", pattern)) => {
                 anyhow::ensure!(disk(path).is_dir(), refuse_untaken_include(s));
@@ -2043,8 +2087,8 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             // (ruling 2026-11-08)
             Some(("null", label)) => set_csv_option(|c| c.with_null_label(label), ctx)?,
             _ => anyhow::bail!(
-                "unknown option {pair:?} on {path} — a file or folder takes encoding=, \
-                 format=, graft=, crosslinks=, delimiter=, decimal=, null=, and a folder \
+                "unknown option {pair:?} on {path} — a file or directory takes encoding=, \
+                 format=, graft=, crosslinks=, delimiter=, decimal=, null=, and a directory \
                  graft and include="
             ),
         }
@@ -2076,7 +2120,7 @@ pub fn take_source_record(ctx: &SourceCtx) -> Option<(String, usize)> {
     ctx.take_record()
 }
 
-/// `DIR[?options]` when the target is a folder of documents: a
+/// `DIR[?options]` when the target is a directory of documents: a
 /// directory that holds no treebank. The options ride to every
 /// document in it.
 pub fn document_dir(rest: &str) -> Option<(PathBuf, Option<String>)> {
@@ -2089,7 +2133,7 @@ pub fn document_dir(rest: &str) -> Option<(PathBuf, Option<String>)> {
 }
 
 /// Whether a prose document lies anywhere beneath a directory — a
-/// folder with neither a treebank nor a document is refused by the
+/// directory with neither a treebank nor a document is refused by the
 /// treebank reading, naming what it looked for.
 pub fn holds_documents(dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -2125,11 +2169,11 @@ pub fn holds_documents(dir: &Path) -> bool {
     })
 }
 
-/// A folder of documents as one arbor: the folder tree, subfolders
+/// A directory of documents as one arbor: the directory tree, subdirectories
 /// walked, each document leaf read by `reader` (or, where it
 /// declines, at the text level when the format is one the composed
 /// view parses itself).
-pub fn document_folder(
+pub fn document_directory(
     dir: &Path,
     hidden: bool,
     no_ignore: bool,
@@ -2155,7 +2199,7 @@ pub fn document_folder(
 
 thread_local! {
     /// What a run's readings could not read, for `--explain`: one
-    /// line per folder leaf a reading knew but refused.
+    /// line per directory leaf a reading knew but refused.
     static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -2164,13 +2208,13 @@ pub fn note(line: String) {
     NOTES.with(|n| n.borrow_mut().push(line));
 }
 
-/// Take the lines the readings left for `--explain` (the folder
+/// Take the lines the readings left for `--explain` (the directory
 /// leaves a reading refused), clearing them.
 pub fn take_notes() -> Vec<String> {
     NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()))
 }
 
-/// A folder leaf the reading knows but refuses stays a document:
+/// A directory leaf the reading knows but refuses stays a document:
 /// its declared fields answer null, and the refusal rides into
 /// `--explain`, so one unreadable file does not refuse the shelf.
 /// The same file mounted alone is refused with the reason.
@@ -2185,14 +2229,14 @@ fn refused_leaf(level: &str, path: &Path, e: &anyhow::Error) -> quarb_text::Text
     m
 }
 
-/// The reader a folder mount hands its document leaves to, by the
+/// The reader a directory mount hands its document leaves to, by the
 /// prefix's reading: `text` (the formats the composed view does not
 /// parse itself, and the XML vocabularies by their declared
 /// identity), `corpus` (every prose format, with its tokens and
 /// sentences), `lit` (the marked-up editions). A file the reading
 /// does not take stays a plain leaf; one it takes but cannot read
 /// becomes a document with null fields ([`refused_leaf`]).
-pub fn folder_reader(
+pub fn directory_reader(
     level: &'static str,
     opts: Option<String>,
     allow_shell: bool,
@@ -2288,7 +2332,7 @@ pub fn folder_reader(
 
 /// Whether a directory holds a treebank — a `.conllu` file anywhere
 /// beneath it. `text:DIR` reads the treebank when there is one, and
-/// the folder's documents otherwise.
+/// the directory's documents otherwise.
 pub fn holds_treebank(dir: &Path) -> bool {
     quarb_text::read_conllu_dir(dir).is_ok_and(|files| !files.is_empty())
 }
@@ -2383,6 +2427,7 @@ pub fn text_level_inner(text: &str, path: Option<&Path>) -> anyhow::Result<quarb
 pub const OPENER_WORDS: &[&str] = &[
     "age",
     "arango",
+    "arango+s",
     "athena",
     "az",
     "azl",
@@ -2398,6 +2443,7 @@ pub const OPENER_WORDS: &[&str] = &[
     "ddl",
     "dynamodb",
     "falkor",
+    "falkors",
     "firebase",
     "firestore",
     "gcl",
@@ -2424,6 +2470,7 @@ pub const OPENER_WORDS: &[&str] = &[
     "mt",
     "mysql",
     "neo4j",
+    "neo4j+s",
     "neptune",
     "oracle",
     "postgres",
@@ -2668,7 +2715,7 @@ pub fn catalog_for_seen(
 }
 
 /// [`catalog`] narrowed to the literal path `scope` names under
-/// the target: a folder's own listing, one file's size, one
+/// the target: a directory's own listing, one file's size, one
 /// archive member's header. `None` where the path names nothing
 /// the catalog can see (a node inside a document, a database).
 pub fn catalog_at(target: &str, scope: &[&str], cap: quarb::Cap) -> Option<quarb::Catalog> {
@@ -2858,22 +2905,22 @@ pub fn open_target(target: &str, opts: &OpenOpts) -> anyhow::Result<Mounted> {
     open_mount(Path::new(target), opts)
 }
 
-/// Mount kaiv text by its extension's pipeline command: `.kaiv` is
-/// canonical, `.daiv` is authored (compile + denormalize), `.raiv`
-/// is relational (denormalize). The file's directory anchors the
-/// resolver, so `.!units` / `.!types` imports (and a sibling
-/// `kaiv.kaiv`) resolve exactly as `kaiv build` there would.
+/// Mount kaiv text in the form its first line declares: `.!kaiv` is
+/// a document as it is written (compile + denormalize), `.!daiv`
+/// the canonical form, `.!raiv` the relational one (denormalize).
+/// The line decides whatever the extension says, and a text whose
+/// first line declares none is refused (the user's ruling of
+/// 2026-12-05; `quarb_kaiv::KaivAdapter::parse_declared_at`). `ext`
+/// is the form the name says, for the refusal's words. The file's
+/// directory anchors the resolver, so `.!units` / `.!types` imports
+/// (and a sibling `kaiv.kaiv`) resolve exactly as `kaiv build` there
+/// would.
 pub fn parse_kaiv_ext(
     ext: &str,
     text: &str,
     dir: Option<&Path>,
 ) -> anyhow::Result<quarb_kaiv::KaivAdapter> {
-    let parsed = match ext {
-        "kaiv" => quarb_kaiv::KaivAdapter::parse_kaiv_at(text, dir),
-        "raiv" => quarb_kaiv::KaivAdapter::parse_raiv_at(text, dir),
-        _ => quarb_kaiv::KaivAdapter::parse_daiv_at(text, dir),
-    };
-    parsed.map_err(|e| anyhow::anyhow!("parsing {ext}: {e}"))
+    quarb_kaiv::KaivAdapter::parse_declared_at(text, dir, ext).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// How large the file inside a lone compressed file may be: it is
@@ -2941,10 +2988,10 @@ impl AstAdapter for Kept {
 /// target rewritten to that file, so a reading prefix and the mount
 /// options apply to the inner file as they would to it bare
 /// (`text:hymn.md.gz`, `grain.csv.gz?delimiter=semicolon`), and a
-/// name nothing reads (`dump.gz`) is refused as `dump` would be,
-/// `?format=` being the way through. `None` for any other target:
-/// one that is no such file, or a compressed tar, which is an
-/// archive.
+/// name that names no notation (`dump.gz`) is read as `dump` would
+/// be, as JSON, `?format=` naming another. `None` for any other
+/// target: one that is no such file, or a compressed tar, which is
+/// an archive.
 fn unpack_lone(p: &Path) -> anyhow::Result<Option<(PathBuf, Unpacked)>> {
     let Some(s) = p.to_str() else {
         return Ok(None);
@@ -3436,7 +3483,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         // option opens the leaves it covers with or without the
         // flag; without it the option was accepted and the files
         // stayed leaves, in silence)
-        // `?include=PATTERN`: the files the folder lists
+        // `?include=PATTERN`: the files the directory lists
         let include = ctx.include();
         // (and so does the mount string's own `?graft`)
         if cli.graft || ctx.format().is_some() || ctx.grafted() {
@@ -3454,15 +3501,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
-                Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
         let a = Rc::new(FsAdapter::with_include(p, opts, include.as_deref())?);
         let r = a.clone();
-        return Ok(Mounted::of(
-            a,
-            Box::new(move |n| r.path(n).display().to_string()),
-        ));
+        return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
     if let Some(s) = p.to_str()
         && let Some(cmd) = s.strip_prefix("serve:")
@@ -3541,20 +3585,20 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         }
         ctx.set_include(None);
         if let Some((dir, opts)) = document_dir(rest) {
-            // `?include=PATTERN` is the folder's: the other options
+            // `?include=PATTERN` is the directory's: the other options
             // ride to every document in it
             let opts = take_include_option(opts, ctx)?;
-            let a = Rc::new(document_folder(
+            let a = Rc::new(document_directory(
                 &dir,
                 cli.hidden,
                 cli.no_ignore,
-                folder_reader("lit", opts, cli.allow_shell, ctx),
+                directory_reader("lit", opts, cli.allow_shell, ctx),
                 ctx,
             )?);
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
-                Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
         anyhow::ensure!(
@@ -3598,20 +3642,20 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         }
         ctx.set_include(None);
         if let Some((dir, opts)) = document_dir(rest) {
-            // `?include=PATTERN` is the folder's: the other options
+            // `?include=PATTERN` is the directory's: the other options
             // ride to every document in it
             let opts = take_include_option(opts, ctx)?;
-            let a = Rc::new(document_folder(
+            let a = Rc::new(document_directory(
                 &dir,
                 cli.hidden,
                 cli.no_ignore,
-                folder_reader("corpus", opts, cli.allow_shell, ctx),
+                directory_reader("corpus", opts, cli.allow_shell, ctx),
                 ctx,
             )?);
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
-                Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
         anyhow::ensure!(
@@ -3633,20 +3677,20 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         }
         let rest = &take_reader_encoding(rest, ctx)?;
         let target = &disk(rest);
-        // A directory of documents: the folder tree, each document
+        // A directory of documents: the directory tree, each document
         // leaf read at the text level.
         if target.is_dir() && !holds_treebank(target) {
-            let a = Rc::new(document_folder(
+            let a = Rc::new(document_directory(
                 target,
                 cli.hidden,
                 cli.no_ignore,
-                folder_reader("text", None, cli.allow_shell, ctx),
+                directory_reader("text", None, cli.allow_shell, ctx),
                 ctx,
             )?);
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
-                Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
         // A directory of treebank files: one document, a section
@@ -3813,7 +3857,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
             let r = a.clone();
             return Ok(Mounted::of(
                 a,
-                Box::new(move |n| r.locator(n, |o| r.outer().path(o).display().to_string())),
+                Box::new(move |n| r.locator(n, |o| r.outer().locator(o))),
             ));
         }
         let a = Rc::new(
@@ -3936,8 +3980,12 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         let r = a.clone();
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
+    // (each graph store's TLS scheme opens as its plain one does:
+    // the crates parsed `neo4j+s://`, `falkors://` and `arango+s://`
+    // and the door knew none of the three, so each was read as a
+    // file's name)
     if let Some(s) = p.to_str()
-        && s.starts_with("neo4j://")
+        && (s.starts_with("neo4j://") || s.starts_with("neo4j+s://"))
     {
         let a = Rc::new(Neo4jAdapter::connect(s).context("connecting to Neo4j")?);
         let r = a.clone();
@@ -3972,7 +4020,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
     if let Some(s) = p.to_str()
-        && s.starts_with("falkor://")
+        && (s.starts_with("falkor://") || s.starts_with("falkors://"))
     {
         let a = Rc::new(FalkorAdapter::connect(s).context("connecting to FalkorDB")?);
         let r = a.clone();
@@ -3986,7 +4034,7 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         return Ok(Mounted::of(a, Box::new(move |n| r.locator(n))));
     }
     if let Some(s) = p.to_str()
-        && s.starts_with("arango://")
+        && (s.starts_with("arango://") || s.starts_with("arango+s://"))
     {
         let a = Rc::new(ArangoAdapter::connect(s).context("connecting to ArangoDB")?);
         let r = a.clone();
@@ -4045,8 +4093,9 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     if let Some(s) = p.to_str()
         && let Some(repo) = s.strip_prefix("git:")
     {
+        let repo = take_encoding_alone(repo, "git", ctx)?;
         let a = Rc::new(
-            GitAdapter::open_with_decoding(std::path::Path::new(repo), current_decoding(ctx)?)
+            GitAdapter::open_with_decoding(&disk(&repo), current_decoding(ctx)?)
                 .context("opening git repository")?,
         );
         let r = a.clone();
@@ -4137,8 +4186,9 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     if let Some(t) = p.to_str()
         && let Some(mb) = t.strip_prefix("mail:")
     {
+        let mb = take_encoding_alone(mb, "mail", ctx)?;
         let a = Rc::new(
-            MaildirAdapter::open_with_decoding(std::path::Path::new(mb), mail_decoding(ctx)?)
+            MaildirAdapter::open_with_decoding(&disk(&mb), mail_decoding(ctx)?)
                 .context("opening mailbox")?,
         );
         let r = a.clone();
@@ -4225,6 +4275,22 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
     if is_djvu(p) {
         anyhow::bail!(
             "{}: a DjVu reads through the text model — text:{}",
+            p.display(),
+            p.display()
+        );
+    }
+    // The other formats that the text model alone reads are refused
+    // the same way. Their plain mount went on to the readers of
+    // text: a `.doc` or an `.hwp` answered "not valid UTF-8 at byte
+    // 0 … say its encoding with ?encoding=LABEL" and an `.rtf`
+    // "parsing JSON", and neither names a way through. A
+    // `?format=` says what the bytes are and is taken at its word.
+    if ctx.format().is_none()
+        && p.is_file()
+        && let Some(what) = text_only_kind(p)
+    {
+        anyhow::bail!(
+            "{}: {what} reads through the text model — text:{}",
             p.display(),
             p.display()
         );

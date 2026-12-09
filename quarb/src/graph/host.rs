@@ -26,13 +26,14 @@ fn whole_projection<A: AstAdapter>(
         return None;
     }
     let mut provs = Vec::with_capacity(scope.members.len());
+    let field = field_read(Some(p));
     let items: Vec<Value> = scope
         .members
         .iter()
         .map(|m| {
             let n = m.ext.node;
-            note(n.into());
-            provs.push(Prov::at(n.into(), command_now()));
+            note_read(n.into(), field);
+            provs.push(Prov::read(n.into(), command_now(), field));
             project(adapter, n, p)
         })
         .collect();
@@ -55,6 +56,25 @@ fn reads_no_node(ext: &GraphExt, steps: &[PathElem], anchor: &Anchor) -> bool {
     matches!(anchor, Anchor::Current) && (ext.absent || (ext.unplaced && steps.is_empty()))
 }
 
+/// NOT_A_NODE for a read that [`reads_no_node`] answered with
+/// nothing, where the thread is the expression head's and has not
+/// navigated: the read as written is tallied for the run's one line
+/// (spec: Expression Head, "a read of the thread's node, a property
+/// or a core field, is null as well and is told when the run ends";
+/// the user's ruling of 2026-12-08, IM13). A reduction's thread and
+/// an absent neighbour answer in silence, as before. Asked only
+/// where the read has already found no node, so a thread that stands
+/// on one pays nothing for it.
+#[cold]
+fn told_at_head(ext: &GraphExt, projection: Option<&Projection>) {
+    if ext.head
+        && !ext.absent
+        && let Some(p) = projection
+    {
+        crate::value::ambient::read_off_node(crate::syntax::unparse::projection(p));
+    }
+}
+
 impl<A: AstAdapter> Host for A {
     type Ext = GraphExt;
     type Trace = Correlation;
@@ -70,6 +90,9 @@ impl<A: AstAdapter> Host for A {
     }
     fn placed(&self, ext: &GraphExt) -> bool {
         !ext.unplaced
+    }
+    fn at_head(&self, ext: &GraphExt) -> bool {
+        ext.head
     }
     fn scale_of(&self, expr: &str) -> Option<(f64, String)> {
         // The run's declared units first (the model's, installed for
@@ -98,14 +121,14 @@ impl<A: AstAdapter> Host for A {
         Prov::at(ext.node.into(), command_now())
     }
     fn origin_at(&self, ext: &GraphExt) -> Origin {
-        Origin {
-            position: if ext.unplaced {
+        Origin::at(
+            if ext.unplaced {
                 Position::default()
             } else {
                 (ext.node).into()
             },
-            command: command_now(),
-        }
+            command_now(),
+        )
     }
     fn quantifier_bound(&self) -> usize {
         quantifier_bound(self)
@@ -177,6 +200,7 @@ impl<A: AstAdapter> Host for A {
         // body fed no neighbours read the empty list, above), and so
         // is the node of a thread that has no place
         if reads_no_node(ext, steps, anchor) {
+            told_at_head(ext, projection);
             return Vec::new();
         }
         let nodes = rel_nodes(
@@ -189,8 +213,11 @@ impl<A: AstAdapter> Host for A {
             scope,
             false,
         );
+        // (a read of a property records the property's name with the
+        // coordinate: spec, Provenance of a Value)
+        let field = field_read(projection);
         for &n in &nodes {
-            note(n.into());
+            note_read(n.into(), field);
         }
         match projection {
             Some(p) => nodes.iter().map(|&n| project(self, n, p)).collect(),
@@ -224,6 +251,7 @@ impl<A: AstAdapter> Host for A {
         scope: Scope<'_, GraphExt>,
     ) -> bool {
         if reads_no_node(ext, steps, anchor) {
+            told_at_head(ext, projection);
             return false;
         }
         // nodes alone are read: a walk expands by node (spec:
@@ -297,6 +325,7 @@ impl<A: AstAdapter> Host for A {
             return vec![(self.restate(&scope, ext), Some(list), prov, None)];
         }
         if reads_no_node(ext, steps, anchor) {
+            told_at_head(ext, projection);
             return Vec::new();
         }
         // the operand's path goes on from the thread's count of
@@ -335,7 +364,12 @@ impl<A: AstAdapter> Host for A {
                 if !steps.is_empty() {
                     at.arrived = reached.arrived;
                 }
-                (at, topic, Prov::at(n.into(), command_now()), captured)
+                (
+                    at,
+                    topic,
+                    Prov::read(n.into(), command_now(), field_read(projection)),
+                    captured,
+                )
             })
             .collect()
     }
@@ -371,8 +405,9 @@ impl<A: AstAdapter> Host for A {
                 scope.register,
             )
         };
+        let field = field_read(projection);
         for &n in &nodes {
-            note(n.into());
+            note_read(n.into(), field);
         }
         match projection {
             Some(p) => nodes.iter().map(|&n| project(self, n, p)).collect(),
@@ -458,7 +493,7 @@ impl<A: AstAdapter> Host for A {
             .caps
             .iter()
             .map(|p| {
-                note(p.ext.node.into());
+                note_read(p.ext.node.into(), field_read(Some(proj)));
                 project(self, p.ext.node, proj)
             })
             .collect();
@@ -511,6 +546,7 @@ impl<A: AstAdapter> Host for A {
             arrived: scope.ext.arrived.clone(),
             unplaced: at.unplaced,
             absent: at.absent,
+            head: at.head,
             walk: None,
             trail: at.trail.clone(),
         }
@@ -608,24 +644,23 @@ impl<A: AstAdapter> Host for A {
                 // the thread's captures are in reach of the predicates
                 // on its way, as its regulae are
                 let _from = crate::pipeline::SteppingBase::new(c.ext.steps);
-                let walked =
-                    crate::pipeline::with_enclosing_captures(&c.captures, &c.named, || {
-                        navigate_paths(
-                            &branch.steps,
-                            self,
-                            from,
-                            trace,
-                            outer,
-                            // The thread's witness is passed with the step, so
-                            // step predicates on the way read `$*k` per
-                            // thread (the results carry it on, below).
-                            &c.ext.bindings,
-                            &c.register,
-                            false,
-                            c.ext.trail.clone(),
-                            crate::graph::steps::StepOrdinals::Across(&mut before, among),
-                        )
-                    });
+                let walked = crate::pipeline::with_enclosing_captures(c.captured.as_ref(), || {
+                    navigate_paths(
+                        &branch.steps,
+                        self,
+                        from,
+                        trace,
+                        outer,
+                        // The thread's witness is passed with the step, so
+                        // step predicates on the way read `$*k` per
+                        // thread (the results carry it on, below).
+                        &c.ext.bindings,
+                        &c.register,
+                        false,
+                        c.ext.trail.clone(),
+                        crate::graph::steps::StepOrdinals::Across(&mut before, among),
+                    )
+                });
                 for (ext, register) in walked {
                     let topic = branch
                         .projection
@@ -647,15 +682,18 @@ impl<A: AstAdapter> Host for A {
                     };
                     out.push(GraphThread {
                         prov: if branch.projection.is_some() {
-                            Prov::at(ext.node.into(), command_now())
+                            Prov::read(
+                                ext.node.into(),
+                                command_now(),
+                                field_read(branch.projection.as_ref()),
+                            )
                         } else {
                             Prov::default()
                         },
                         register,
                         topic,
                         members: crate::thread::Members::None,
-                        captures: c.captures.clone(),
-                        named: c.named.clone(),
+                        captured: c.captured.clone(),
                         ext: GraphExt {
                             bindings: c.ext.bindings.clone(),
                             trail,
@@ -936,13 +974,36 @@ pub struct Traced {
 pub fn resolved_provenance<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> ProvenanceList {
     let mut list = adapter.provenance_list(node);
     if list.entries.is_empty() {
-        list.entries.push(Provenance::default());
+        // (nothing recorded but, perhaps, where the node stands: a
+        // layer says a path the names alone do not give, the `!` at a
+        // graft's boundary, and a list holds no entry that is a path
+        // and nothing else)
+        list.entries.push(Provenance {
+            path: adapter.provenance(node).path,
+            ..Provenance::default()
+        });
     }
-    let (reproducible, access) = run_option(|o| (o.reproducible, o.now));
+    // (reproducible by the host's word for the run, or by the
+    // session's setting as it stands: `session(--reproducible)`)
+    let (reproducible, access, apex) = run_option(|o| {
+        let session = o
+            .session
+            .as_ref()
+            .is_some_and(|s| s.try_borrow().is_ok_and(|s| s.reproducible));
+        (o.reproducible || session, o.now, o.apex_modified)
+    });
     let mut path: Option<String> = None;
     for e in &mut list.entries {
         if e.path.is_none() {
-            e.path = Some(path.get_or_insert_with(|| name_path(adapter, node)).clone());
+            // (the locator path, with the ordinal where a name
+            // repeats: ruling 2026-12-05, D5.1. A layer that answers
+            // many paths fills its own, from what it holds of the
+            // siblings; this is the one path of an adapter asked
+            // bare.)
+            e.path = Some(
+                path.get_or_insert_with(|| locator_path(adapter, node))
+                    .clone(),
+            );
         }
         if reproducible {
             if matches!(
@@ -952,11 +1013,21 @@ pub fn resolved_provenance<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) ->
                 e.instant = None;
                 e.instant_from = None;
             }
-        } else if e.instant.is_none()
-            && let Some((secs, nanos)) = access
-        {
-            e.instant = Some((secs, nanos, Some(0)));
-            e.instant_from = Some(InstantFrom::Access);
+        } else if e.instant.is_none() {
+            // The ladder's second rung before its third: a node of
+            // an apex mount (no layer named its source) whose source
+            // is a file answers the file's modification time, as a
+            // named mount supplies it, and the moment of reading
+            // only where the source records no time.
+            if e.source.is_none()
+                && let Some((secs, nanos)) = apex
+            {
+                e.instant = Some((secs, nanos, Some(0)));
+                e.instant_from = Some(InstantFrom::Source);
+            } else if let Some((secs, nanos)) = access {
+                e.instant = Some((secs, nanos, Some(0)));
+                e.instant_from = Some(InstantFrom::Access);
+            }
         }
     }
     list
@@ -1001,9 +1072,7 @@ pub(crate) fn origins_meta(adapter: &impl AstAdapter, o: &Origins, key: &str) ->
                     calendar: Default::default(),
                 }),
         ),
-        "provenance" => {
-            Some(Provenance::canonical_list(&entries, elided).map_or(Value::Null, Value::Str))
-        }
+        "provenance" => Some(Provenance::canonical_list(&entries).map_or(Value::Null, Value::Str)),
         // The record: the same answers the singular keys give.
         "%provenance" => {
             let newest = entries
@@ -1016,33 +1085,50 @@ pub(crate) fn origins_meta(adapter: &impl AstAdapter, o: &Origins, key: &str) ->
             // … plus the elided count and the canonical text, so
             // the record is the whole of the singular keys (spec:
             // Record Fields, draft 157).
+            // (the first entry's components, with the newest instant
+            // among the entries and its rung)
             let Value::Record(mut fields) = prov_record(&Provenance {
-                source: entries.first().and_then(|p| p.source.clone()),
-                path: entries.first().and_then(|p| p.path.clone()),
                 instant: newest.and_then(|p| p.instant),
                 instant_from: newest.and_then(|p| p.instant_from),
-                dpid: entries.first().and_then(|p| p.dpid.clone()),
+                ..entries.first().cloned().unwrap_or_default()
             }) else {
                 unreachable!("prov_record builds a record")
             };
             fields.push(("elided".to_string(), Value::Int(elided as i64)));
             fields.push((
                 "text".to_string(),
-                Provenance::canonical_list(&entries, elided).map_or(Value::Null, Value::Str),
+                Provenance::canonical_list(&entries).map_or(Value::Null, Value::Str),
             ));
             Some(Value::Record(fields))
         }
         "@provenance" => Some(Value::list(entries.iter().map(prov_record).collect())),
         // The coordinates: the first origin's id, its record, all.
-        "origin" => Some(
-            o.known
-                .first()
-                .map_or(Value::Null, |x| Value::Int(x.position.0 as i64)),
-        ),
-        "%origin" => Some(o.known.first().map_or(Value::Null, |x| origin_record(*x))),
-        "@origin" => Some(Value::list(
-            o.known.iter().map(|x| origin_record(*x)).collect(),
-        )),
+        // An origin read at a node of a model's role is answered as
+        // the source node the role stands for, the node `:id` names
+        // ([`intrinsic_origin`]).
+        "origin" => Some(o.known.first().map_or(Value::Null, |x| {
+            Value::Int(intrinsic_origin(adapter, *x).position.0 as i64)
+        })),
+        "%origin" => Some(o.known.first().map_or(Value::Null, |x| {
+            origin_record(intrinsic_origin(adapter, *x))
+        })),
+        // (one a coordinate, whatever properties were read at it,
+        // and by whichever of its names the node was reached)
+        "@origin" => {
+            let known: Vec<Origin> = o
+                .known
+                .iter()
+                .map(|x| intrinsic_origin(adapter, *x))
+                .collect();
+            Some(Value::list(
+                known
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, x)| !known[..*i].iter().any(|k| k.same_coordinate(x)))
+                    .map(|(_, x)| origin_record(*x))
+                    .collect(),
+            ))
+        }
         "elided" => Some(Value::Int(elided as i64)),
         _ => None,
     }
@@ -1054,31 +1140,88 @@ pub(crate) fn origins_meta(adapter: &impl AstAdapter, o: &Origins, key: &str) ->
 /// the count elided: by the origin bound, and by the origins' own
 /// records. An origin that answers nothing contributes nothing.
 pub(crate) fn origin_entries(adapter: &impl AstAdapter, o: &Origins) -> (Vec<Provenance>, u32) {
+    // A value with more origins than it keeps has one entry for each
+    // source INSTEAD, the entry that stands for many (spec: Provenance
+    // of a Value; the user's ruling of 2026-12-05, D9): the node
+    // above the value's data points in that source, and their
+    // number. The two kinds do not mix. Until 0.78 such a value
+    // listed the first eight origins and a count of the rest.
+    if let Some(spans) = &o.many {
+        return (
+            spans
+                .iter()
+                .map(|span| many_entry(adapter, span, o.query.as_deref()))
+                .collect(),
+            0,
+        );
+    }
     let mut out: Vec<Provenance> = Vec::new();
-    let mut elided = o.more;
-    for n in o.positions().map(NodeId::from) {
-        let list = resolved_provenance(adapter, n);
-        elided = elided.saturating_add(list.elided);
-        for p in list.entries {
-            // One entry per data point: the source's own key where
-            // it assigned one (several nodes under one dpid are one
-            // datum by the source's claim), the path otherwise.
-            let key =
-                |e: &Provenance| (e.source.clone(), e.dpid.clone().or_else(|| e.path.clone()));
-            let pk = key(&p);
-            match out.iter_mut().find(|q| key(q) == pk) {
-                Some(q) => {
-                    // The same datum read twice: the latest observation.
-                    if p.instant.map(|i| (i.0, i.1)) > q.instant.map(|i| (i.0, i.1)) {
-                        q.instant = p.instant;
-                        q.instant_from = p.instant_from;
-                    }
-                }
-                None => out.push(p),
+    // (what the origins' own records left unlisted: a kaiv line's
+    // `;+N`)
+    let mut elided = 0u32;
+    // (a node read for several properties is resolved once)
+    let mut resolved: Vec<(NodeId, ProvenanceList)> = Vec::new();
+    for origin in &o.known {
+        let n = NodeId::from(origin.position);
+        let list = match resolved.iter().find(|(at, _)| *at == n) {
+            Some((_, list)) => list.clone(),
+            None => {
+                let list = resolved_provenance(adapter, n);
+                elided = elided.saturating_add(list.elided);
+                resolved.push((n, list.clone()));
+                list
             }
+        };
+        // One entry a datum (spec: Provenance of a Value): a node,
+        // which the source and the path name, and the property the
+        // value was read from there. The entry answers as its node
+        // does, with the property's name as its field. Until 0.78 the
+        // path was the names alone, so the rows of a file were one
+        // entry, and an entry did not say which property it was.
+        let mut p = list.own();
+        // (the row read whole is the node, with no property)
+        p.field = origin.field.name();
+        let key = |e: &Provenance| (e.source.clone(), e.path.clone(), e.field.clone());
+        let pk = key(&p);
+        match out.iter_mut().find(|q| key(q) == pk) {
+            Some(q) => {
+                // The same datum read twice: the latest observation.
+                if p.instant.map(|i| (i.0, i.1)) > q.instant.map(|i| (i.0, i.1)) {
+                    q.instant = p.instant;
+                    q.instant_from = p.instant_from;
+                }
+            }
+            None => out.push(p),
         }
     }
     (out, elided)
+}
+
+/// The entry that stands for the many data points of one source: the
+/// source, the path of the node above them all (the source's root
+/// where none nearer is known), their count, and whether the count
+/// is an upper bound. `query` is the text that returns them, for an
+/// aggregate at the top level.
+fn many_entry(
+    adapter: &impl AstAdapter,
+    span: &crate::thread::prov::Span,
+    query: Option<&str>,
+) -> Provenance {
+    // (the source is named through one of its nodes: the layers
+    // above it answer its name)
+    let at = NodeId::from(span.ancestor.unwrap_or_else(|| span.any_node()));
+    let own = resolved_provenance(adapter, at).own();
+    Provenance {
+        source: own.source,
+        path: Some(match span.ancestor {
+            Some(_) => own.path.unwrap_or_else(|| "/".to_string()),
+            None => "/".to_string(),
+        }),
+        count: Some(span.count),
+        at_most: Some(!span.exact),
+        query: query.map(str::to_string),
+        ..Provenance::default()
+    }
 }
 
 /// The quantifier bound in force: the run's, else the adapter's.
@@ -1103,7 +1246,7 @@ pub(crate) fn eval_with(
     adapter: &impl AstAdapter,
     options: Option<Run>,
 ) -> QueryResult {
-    in_run(query, adapter, options, || {
+    in_run(query, adapter, options, false, || {
         eval_query(query, adapter, adapter.root(), &Correlation::default())
     })
 }
@@ -1118,33 +1261,90 @@ fn in_run<R>(
     query: &Query,
     adapter: &impl AstAdapter,
     options: Option<Run>,
+    traced: bool,
     evaluate: impl FnOnce() -> R,
 ) -> R {
-    let _run = enter(options);
+    let _run = enter(tracked(query, options, traced));
     crate::graph::threads::begin(query);
     // (the places of the arbor's nodes, for the comparisons that
     // order nodes: read as they are asked for, kept for the run)
     let places = crate::graph::place::Places::of(adapter);
     crate::value::ambient::with_unit_scale(&|e| adapter.unit_scale(e), || {
-        crate::value::ambient::with_node_place(&|id| places.place(id), evaluate)
+        crate::value::ambient::with_node_place(&|id| places.place(id), || {
+            // (the node above two others, for a set of origins past
+            // its bound: asked a data point, answered by a climb)
+            crate::value::ambient::with_common_ancestor(
+                &|a, b| common_ancestor(adapter, NodeId(a), NodeId(b)).map(|n| n.0),
+                || {
+                    // (the query before one of its commands, for the
+                    // entry of an aggregate that stands for many)
+                    crate::value::ambient::with_query_before(
+                        &|n| {
+                            let mut head = query.clone();
+                            head.pipeline.truncate(n);
+                            Some(crate::syntax::unparse::unparse(&head))
+                        },
+                        evaluate,
+                    )
+                },
+            )
+        })
     })
 }
 
+/// The run's options with its tracking decided (the user's ruling of
+/// 2026-12-05, D18: tracking only when asked; `graph::track`): a run
+/// tracks where its door hands provenance (`traced`), where its host
+/// said so, where its own query needs its values' origins, and
+/// inside a run that tracks, whose values its own flow into.
+fn tracked(query: &Query, options: Option<Run>, traced: bool) -> Option<Run> {
+    let within = crate::graph::run::in_a_run() && crate::thread::prov::tracking();
+    let mut run = match options {
+        Some(run) => run,
+        // (a run begun inside another with no options of its own
+        // keeps that run's, its tracking with them, unless its own
+        // query needs more)
+        None if crate::graph::run::in_a_run() => {
+            if within || !crate::graph::track::tracks(query, traced) {
+                return None;
+            }
+            inherited()
+        }
+        None => inherited(),
+    };
+    let asked = traced || within || run.track == Some(true);
+    run.track = Some(crate::graph::track::tracks(query, asked));
+    Some(run)
+}
+
 /// A run's threads as the traced doors hand them: each with the node
-/// it stands on, its topic (null for a thread that projected and
-/// holds none) and the topic's provenance.
+/// it stands on, its topic and the topic's provenance. A thread with
+/// no topic is a node result, as the plain door has it
+/// ([`to_result`]): a thread still standing on a node among the
+/// values, the branch of a union without a projector, answers the
+/// node itself. Only a thread that stands on no node (`unplaced`)
+/// and holds no value answers null.
+///
+/// Until 0.78 every thread of a projected query without a topic
+/// answered null here, so the same query printed a node on the plain
+/// door and `null` where provenance was asked (`--prov`, `--kaiv`):
+/// `/books/*[..2] || /authors/1::name` answered two nulls and a name
+/// for two nodes and a name. The asking changes nothing in the
+/// answer (spec: The Provenance Layer).
 fn traced<X: crate::thread::Attachment>(
     threads: Vec<crate::thread::Thread<X>>,
     projected: bool,
     node: impl Fn(&X) -> NodeId,
+    unplaced: impl Fn(&X) -> bool,
 ) -> Vec<Traced> {
     threads
         .into_iter()
         .map(|c| Traced {
             node: node(&c.ext),
-            topic: match projected {
-                true => Some(c.topic.unwrap_or(Value::Null)),
-                false => c.topic,
+            topic: match c.topic {
+                Some(value) => Some(value),
+                None if projected && unplaced(&c.ext) => Some(Value::Null),
+                None => None,
             },
             prov: c.prov,
         })
@@ -1164,10 +1364,12 @@ pub(crate) fn eval_traced_prov_with(
     adapter: &impl AstAdapter,
     options: Option<Run>,
 ) -> Vec<Traced> {
-    let (caps, projected) = in_run(query, adapter, options, || {
+    // (the traced door hands each value with its provenance: it
+    // asks for tracking)
+    let (caps, projected) = in_run(query, adapter, options, true, || {
         eval_query_caps(query, adapter, adapter.root(), &Correlation::default())
     });
-    traced(caps, projected, |ext| ext.node)
+    traced(caps, projected, |ext| ext.node, |ext| ext.unplaced)
 }
 
 /// The result of evaluating a query: a node set, or\,---\,after a
@@ -1239,6 +1441,12 @@ impl Host for Calc {
     fn absent_ext(&self) {}
     fn placed(&self, _: &()) -> bool {
         false
+    }
+    // (the calculator's query opens with a head and never navigates:
+    // a core field read there is on no node and is told, as the same
+    // query is told over a source; lang's word of 2026-12-08)
+    fn at_head(&self, _: &()) -> bool {
+        true
     }
     fn scale_of(&self, expr: &str) -> Option<(f64, String)> {
         // The units a model gave the run first (`qc --model`,
@@ -1507,21 +1715,28 @@ fn calc_threads(query: &Query, options: Option<Run>) -> (Vec<crate::thread::Thre
 /// output and the saved results.
 pub fn eval_calc_traced(query: &Query, options: Option<Run>) -> Vec<Traced> {
     let (caps, projected) = calc_threads(query, options);
-    traced(caps, projected, |_| Origin::default().position.into())
+    // (the calculator's threads stand on no node)
+    traced(
+        caps,
+        projected,
+        |_| Origin::default().position.into(),
+        |_| true,
+    )
 }
 
-/// A provenance entry as a record: `%(source; path; instant;
-/// instant-from; dpid)`, absent components null.
+/// A provenance entry as a record, in the one shape it has on a
+/// node and on a value (spec: Data Provenance, draft 281):
+/// `%(source; path; field; instant; instant-from; dpid; claim; count;
+/// at-most; query)`, absent components null. `field` is the property
+/// a value was read from, and `count`, `at-most` and `query` belong
+/// to the entry that stands for many. Until 0.78 the record had
+/// `source; path; instant; instant-from; dpid`.
 pub(crate) fn prov_record(p: &Provenance) -> Value {
+    let text = |s: &Option<String>| s.clone().map_or(Value::Null, Value::Str);
     Value::record(vec![
-        (
-            "source".to_string(),
-            p.source.clone().map_or(Value::Null, Value::Str),
-        ),
-        (
-            "path".to_string(),
-            p.path.clone().map_or(Value::Null, Value::Str),
-        ),
+        ("source".to_string(), text(&p.source)),
+        ("path".to_string(), text(&p.path)),
+        ("field".to_string(), text(&p.field)),
         (
             "instant".to_string(),
             p.instant
@@ -1537,11 +1752,35 @@ pub(crate) fn prov_record(p: &Provenance) -> Value {
             p.instant_from
                 .map_or(Value::Null, |f| Value::Str(f.name().to_string())),
         ),
+        ("dpid".to_string(), text(&p.dpid)),
+        ("claim".to_string(), text(&p.claim)),
         (
-            "dpid".to_string(),
-            p.dpid.clone().map_or(Value::Null, Value::Str),
+            "count".to_string(),
+            p.count.map_or(Value::Null, |n| Value::Int(n as i64)),
         ),
+        (
+            "at-most".to_string(),
+            p.at_most.map_or(Value::Null, Value::Bool),
+        ),
+        ("query".to_string(), text(&p.query)),
     ])
+}
+
+/// An origin as its coordinate is answered: at the node its position
+/// stands for. A node of a model's role has a number of its own,
+/// which navigation alone sees, and stands for the source node it
+/// aliases (identity is intrinsic, ruling 2026-11-06): `:id` answers
+/// that node, an anchor `((!N))` stands on it, and "on a node the
+/// origin is the node: its `:%origin:id` is its `:id`" (spec:
+/// Provenance of a Value). The role's own number was answered, a
+/// negative one, and an anchor on it stood nowhere without a word
+/// (lang's finding P5 of 2026-12-07). The set keeps the position as
+/// it was read, so a run that asks for no coordinate pays nothing.
+pub(crate) fn intrinsic_origin(adapter: &impl AstAdapter, o: Origin) -> Origin {
+    Origin {
+        position: adapter.intrinsic(NodeId::from(o.position)).into(),
+        ..o
+    }
 }
 
 /// An origin coordinate as a record: `%(id; command)`.

@@ -179,11 +179,20 @@ pub(crate) struct Thread<X: Attachment> {
     /// association; `eval_operand`'s arm on `reads_each_member`).
     /// The commands of the body read them and drop them.
     pub(crate) members: Members<X>,
-    /// The groups of the last successful pattern match in a filter
-    /// command (`$1` … `$9`); empty until one matches.
-    pub(crate) captures: Vec<String>,
-    /// The named groups of that match (`%+`), as `(name, text)`.
-    pub(crate) named: Vec<(String, String)>,
+    /// What the last successful pattern match in a filter command
+    /// left ([`Captured`](crate::pipeline::Captured)): its numbered
+    /// groups (`$1` … `$9`), its named groups (`%+`) as `(name,
+    /// text)`, and the origins of the text they were cut from in a
+    /// run that tracks its values' origins. None until a pattern
+    /// matches.
+    ///
+    /// One shared pointer: almost no thread holds a match, the
+    /// thread's record is copied at every command, and a thread that
+    /// holds one hands it on by a count. (The three were members of
+    /// the thread, 56 bytes of it; the third, added for the origins
+    /// in 0.78, took the record from 504 bytes to 512 and cost a
+    /// scan that asks for none of it half a per cent.)
+    pub(crate) captured: Option<std::sync::Arc<crate::pipeline::Captured>>,
     /// The layer above's state for this thread.
     pub(crate) ext: X,
 }
@@ -236,8 +245,7 @@ impl<X: Attachment> Thread<X> {
             topic,
             prov,
             members: Members::None,
-            captures: Vec::new(),
-            named: Vec::new(),
+            captured: None,
             ext,
         }
     }
@@ -249,8 +257,7 @@ impl<X: Attachment> Thread<X> {
             topic,
             prov: Prov::default(),
             members: Members::None,
-            captures: Vec::new(),
-            named: Vec::new(),
+            captured: None,
             ext,
         }
     }
@@ -268,8 +275,7 @@ impl<X: Attachment + Clone> Thread<X> {
             topic,
             prov,
             members: Members::None,
-            captures: self.captures.clone(),
-            named: self.named.clone(),
+            captured: self.captured.clone(),
             ext: self.ext.clone(),
         }
     }

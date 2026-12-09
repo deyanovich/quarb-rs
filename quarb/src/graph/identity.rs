@@ -3,6 +3,7 @@
 //! made absolute, a URL kept as written).
 
 use super::*;
+use std::collections::HashMap;
 
 /// The node's name-path from the adapter's root: `/teams/1/members/1`.
 pub fn name_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
@@ -19,6 +20,161 @@ pub fn name_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
     }
     parts.reverse();
     format!("/{}", parts.join("/"))
+}
+
+/// The repeats among the children of the parents asked about, kept
+/// by a layer that answers many paths over one adapter (a composing
+/// layer, an export): for a child whose name another child of its
+/// parent shares, its ordinal among the children of that name,
+/// counted from one in document order. A child alone of its name is
+/// not held. One listing a parent, however many of its children are
+/// asked for.
+#[derive(Default)]
+pub struct SiblingOrdinals {
+    by_parent: std::cell::RefCell<HashMap<NodeId, std::rc::Rc<HashMap<NodeId, u32>>>>,
+}
+
+impl SiblingOrdinals {
+    /// Forget what was learnt: the source was read again, and its
+    /// nodes are no longer those listed.
+    pub fn clear(&self) {
+        self.by_parent.borrow_mut().clear();
+    }
+
+    fn of<A: AstAdapter + ?Sized>(
+        &self,
+        adapter: &A,
+        parent: NodeId,
+    ) -> std::rc::Rc<HashMap<NodeId, u32>> {
+        if let Some(held) = self.by_parent.borrow().get(&parent) {
+            return held.clone();
+        }
+        let made = std::rc::Rc::new(repeats_under(adapter, parent));
+        self.by_parent.borrow_mut().insert(parent, made.clone());
+        made
+    }
+}
+
+/// The ordinals of the children of `parent` whose names repeat.
+fn repeats_under<A: AstAdapter + ?Sized>(adapter: &A, parent: NodeId) -> HashMap<NodeId, u32> {
+    let mut by_name: HashMap<String, Vec<NodeId>> = HashMap::new();
+    for child in adapter.children(parent) {
+        if let Some(name) = adapter.name(child) {
+            by_name.entry(name).or_default().push(child);
+        }
+    }
+    let mut ordinals = HashMap::new();
+    for nodes in by_name.into_values().filter(|nodes| nodes.len() > 1) {
+        for (i, child) in nodes.into_iter().enumerate() {
+            ordinals.insert(child, i as u32 + 1);
+        }
+    }
+    ordinals
+}
+
+/// The node's locator path from the adapter's root (spec: Provenance
+/// of a Value, the address; the user's ruling of 2026-12-05, D5.1):
+/// its name-path with the ordinal wherever a name repeats among
+/// siblings, `/shelf/scroll[2]`, `/row[3]`. A name that a bare step
+/// does not spell stands in quotes. So the path names one node, and
+/// typed again as a query it finds that node and no other.
+///
+/// The siblings are listed only where the adapter says its arbor may
+/// be walked ([`AstAdapter::walks_for_references`]: a document held
+/// in memory). A store's rows and a directory's files are named by
+/// their keys and their file names, which do not repeat, and to list
+/// a table for one row's path would read the table.
+pub fn locator_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
+    // (inside a run, what the run learnt of this adapter's siblings:
+    // the paths of a file's rows list the file once)
+    let at = std::ptr::from_ref(adapter).cast::<u8>() as usize;
+    match super::run::run_ordinals(at) {
+        Some(held) => locator_path_held(adapter, node, &held),
+        None => locator_path_held(adapter, node, &SiblingOrdinals::default()),
+    }
+}
+
+/// [`locator_path`] for a layer that answers many: what `held`
+/// learnt of a parent's children it does not ask again.
+pub fn locator_path_held<A: AstAdapter + ?Sized>(
+    adapter: &A,
+    node: NodeId,
+    held: &SiblingOrdinals,
+) -> String {
+    let listed = adapter.walks_for_references();
+    let mut parts = Vec::new();
+    let mut cur = node;
+    while let Some(parent) = adapter.parent(cur) {
+        if let Some(name) = adapter.name(cur) {
+            let step = crate::syntax::unparse::written_name(&name);
+            let ordinal = if listed {
+                held.of(adapter, parent).get(&cur).copied()
+            } else {
+                None
+            };
+            parts.push(match ordinal {
+                Some(k) => format!("{step}[{k}]"),
+                None => step,
+            });
+        }
+        cur = parent;
+    }
+    parts.reverse();
+    format!("/{}", parts.join("/"))
+}
+
+/// The nearest node above both `a` and `b` by the adapter's own
+/// parents, either of them where it stands above the other: the
+/// common ancestor that a value's entry for many names (spec:
+/// Provenance of a Value). `None` where the two have no node above
+/// both, and for a chain of parents longer than any arbor's.
+pub fn common_ancestor<A: AstAdapter + ?Sized>(
+    adapter: &A,
+    a: NodeId,
+    b: NodeId,
+) -> Option<NodeId> {
+    // (the longest way up that is followed: an adapter whose parents
+    // formed a cycle must not trap the fold)
+    const DEEPEST: usize = 4096;
+    if a == b {
+        return Some(a);
+    }
+    // the way up from `a`, itself first; in a fold `a` is the
+    // running ancestor, which stands high and has a short way up
+    let mut up = vec![a];
+    let mut at = a;
+    while let Some(parent) = adapter.parent(at) {
+        if up.len() >= DEEPEST {
+            return None;
+        }
+        up.push(parent);
+        at = parent;
+    }
+    let mut at = b;
+    for _ in 0..DEEPEST {
+        if up.contains(&at) {
+            return Some(at);
+        }
+        at = adapter.parent(at)?;
+    }
+    None
+}
+
+/// When the file behind a mount's target was last modified: the
+/// source rung of a datum's instant, which the mount supplies to
+/// every node beneath it (spec: Data Provenance, the ladder). The
+/// file is what the target names with no reading in front and no
+/// option after ([`crate::target_source`]). `None` where the target
+/// is no file of this machine: a directory, a store, an address.
+pub fn source_modified(target: &str) -> Option<(i64, u32)> {
+    let file = crate::target_source(target);
+    let md = std::fs::metadata(file).ok().filter(|md| md.is_file())?;
+    let at = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((at.as_secs() as i64, at.subsec_nanos()))
 }
 
 /// Whether `text` is a URL with a scheme and a host (`https://…`),
@@ -125,15 +281,22 @@ pub(crate) fn absolute_identity(reference: &str, base: Option<&str>) -> String {
 }
 
 /// The tree `from` is written in: the nearest ancestor-or-self that
-/// is the root of its source (its provenance path empty), named by
-/// the identity declared for it, or the base declared above it with
-/// the names down to it, else the automatic one (its mount's
-/// target, a file's path).
+/// is the root of a document (a file of a directory, which says so:
+/// `Provenance::document`) or of its source (its provenance path
+/// empty), named by the identity declared for it, or the base
+/// declared above it with the names down to it, else the automatic
+/// one (its mount's target, a file's path).
+///
+/// A file said that it is a root by its path alone until 0.78, `/`.
+/// Its path is now its place under the mount, `/guide/reading.html`,
+/// and the walk went on past it to the directory's root: a link written
+/// in a page of a subdirectory was resolved against the directory, so
+/// `searching.html` beside `guide/reading.html` was not found.
 pub(crate) fn identity_of(adapter: &impl AstAdapter, from: NodeId) -> Option<String> {
     let mut document = from;
     loop {
         let p = adapter.provenance(document);
-        let at_root = p.path.as_deref().is_none_or(|x| x.is_empty() || x == "/");
+        let at_root = p.document || p.path.as_deref().is_none_or(|x| x.is_empty() || x == "/");
         if at_root {
             break;
         }

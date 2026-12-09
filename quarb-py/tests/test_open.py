@@ -147,3 +147,40 @@ def test_highlight_binding():
     assert "\x1b[1;36mrec\x1b[0m" in h
     assert "\x1b[1;36mcount\x1b[0m" in h
     assert '\x1b[32m"a"\x1b[0m' in h
+
+
+SHELF_XML = """<shelf>
+  <scroll pages="24">Iliad</scroll>
+  <scroll pages="24">Odyssey</scroll>
+  <scroll pages="1">Theogony</scroll>
+</shelf>
+"""
+
+
+def test_a_node_comes_back_under_its_whole_locator(tmp_path):
+    """Three elements of one name are three locators, as the command
+    line prints them. ``open`` and ``mount`` rendered a node by the
+    names on its path alone (the opener's own renderer was dropped),
+    so the three came back as ``/shelf/scroll`` three times, where
+    ``load`` answered ``[1]``, ``[2]``, ``[3]``. On 0.77.0 too."""
+    xml = tmp_path / "shelf.xml"
+    xml.write_text(SHELF_XML)
+    csv = tmp_path / "ships.csv"
+    csv.write_text("leader,ships\nNestor,90\nDiomedes,80\n")
+    whole = ["/shelf/scroll[1]", "/shelf/scroll[2]", "/shelf/scroll[3]"]
+    assert quarb.load(str(xml)).values("/shelf/scroll") == whole
+    assert quarb.open(str(xml)).values("/shelf/scroll") == whole
+    assert quarb.open(str(xml)).nodes("/shelf/scroll") == whole
+    assert quarb.open(str(xml)).lines("/shelf/scroll") == whole
+    assert quarb.open(str(csv)).values("/row") == ["/row[1]", "/row[2]"]
+    # several sources: the mount's name, then the source's own locator
+    both = quarb.mount([str(xml), str(csv)])
+    assert both.values("/shelf/shelf/scroll") == [
+        "/shelf/shelf/scroll[1]",
+        "/shelf/shelf/scroll[2]",
+        "/shelf/shelf/scroll[3]",
+    ]
+    assert both.values("/ships/row") == ["/ships/row[1]", "/ships/row[2]"]
+    # a locator names one node: read again as a query it finds that one
+    for locator in whole:
+        assert quarb.open(str(xml)).values(locator) == [locator]

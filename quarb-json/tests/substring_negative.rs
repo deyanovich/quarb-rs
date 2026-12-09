@@ -17,7 +17,7 @@ const BOOKS: &str = r#"{"books": [
  {"title": "Odyssey", "author": "Homer", "year": -725, "tags": ["epic", "sea"]},
  {"title": "Aeneid", "author": "Virgil", "year": -19, "tags": ["epic"]},
  {"title": "Histories", "author": "Herodotus", "year": -430, "tags": ["history"]},
- {"title": "Beowulf", "author": null, "tags": []}
+ {"title": "The Epic of Gilgamesh", "author": null, "tags": []}
 ]}"#;
 
 fn rows(q: &str) -> Vec<String> {
@@ -44,8 +44,8 @@ fn expanded(q: &str) -> String {
 #[test]
 fn it_is_the_negation_of_the_substring_test() {
     assert_eq!(
-        rows(r#"/books/*[::title !*= "i"]::title"#),
-        [r#""Odyssey""#, r#""Beowulf""#]
+        rows(r#"/books/*[::title !*= "d"]::title"#),
+        [r#""Histories""#, r#""The Epic of Gilgamesh""#]
     );
     for (fused, written) in [
         (r#"::title !*= "i""#, r#"!(::title *= "i")"#),
@@ -63,7 +63,11 @@ fn it_is_the_negation_of_the_substring_test() {
     // a number is searched as its text
     assert_eq!(
         rows(r#"/books/*[::year !*= "7"]::title"#),
-        [r#""Aeneid""#, r#""Histories""#, r#""Beowulf""#]
+        [
+            r#""Aeneid""#,
+            r#""Histories""#,
+            r#""The Epic of Gilgamesh""#
+        ]
     );
 }
 
@@ -75,9 +79,12 @@ fn a_null_side_holds() {
     assert_eq!(rows(r#"= "x" !*= null"#), ["true"]);
     assert_eq!(
         rows(r#"/books/*[::author !*= "o"]::title"#),
-        [r#""Aeneid""#, r#""Beowulf""#]
+        [r#""Aeneid""#, r#""The Epic of Gilgamesh""#]
     );
-    assert_eq!(rows(r#"/books/*[::year !*= "-"]::title"#), [r#""Beowulf""#]);
+    assert_eq!(
+        rows(r#"/books/*[::year !*= "-"]::title"#),
+        [r#""The Epic of Gilgamesh""#]
+    );
     assert_eq!(rows(r#"/books/*[::nosuch !*= "x"] @| count"#), ["5"]);
 }
 
@@ -90,13 +97,13 @@ fn in_value_position_it_is_one_boolean() {
     assert_eq!(rows(r#"= 1876 !*= "18""#), ["false"]);
     assert_eq!(rows(r#"= @("ab"; "cd") !*= "a""#), ["false"]);
     assert_eq!(
-        rows(r#"/books/* | %(t = ::title; n = ::title !*= "i")"#),
+        rows(r#"/books/* | %(t = ::title; n = ::title !*= "d")"#),
         [
             r#"%(t = "Iliad"; n = false)"#,
-            r#"%(t = "Odyssey"; n = true)"#,
+            r#"%(t = "Odyssey"; n = false)"#,
             r#"%(t = "Aeneid"; n = false)"#,
-            r#"%(t = "Histories"; n = false)"#,
-            r#"%(t = "Beowulf"; n = true)"#,
+            r#"%(t = "Histories"; n = true)"#,
+            r#"%(t = "The Epic of Gilgamesh"; n = true)"#,
         ]
     );
 }
@@ -106,12 +113,12 @@ fn in_value_position_it_is_one_boolean() {
 #[test]
 fn it_opens_a_short_comparison() {
     assert_eq!(
-        rows(r#"/books/*::title | [!*= "i"]"#),
-        [r#""Odyssey""#, r#""Beowulf""#]
+        rows(r#"/books/*::title | [!*= "d"]"#),
+        [r#""Histories""#, r#""The Epic of Gilgamesh""#]
     );
     assert_eq!(
-        rows(r#"/books/*::title | !*= "i""#),
-        ["false", "true", "false", "false", "true"]
+        rows(r#"/books/*::title | !*= "d""#),
+        ["false", "false", "false", "true", "true"]
     );
 }
 

@@ -1,33 +1,60 @@
 # quarb-tree-sitter
 
-Tree-sitter syntax-level adapter for the Quarb query engine.
+The syntax-level adapter of [Quarb](https://quarb.org), one path
+language over everything tree-shaped. A source file is read as the
+syntax tree its tree-sitter grammar parses: a node is named by its
+kind in the grammar, its value is its source text, and the fields
+the grammar declares are its properties.
 
-A source file parses (tree-sitter) into its syntax tree, and the
-tree is the arbor, taken literally: node kinds are the edge names,
-tree-sitter's fields are properties, a node's value is its source
-text. This is *the syntax level* — the default reading of source
-files. The [`quarb-code`](https://crates.io/crates/quarb-code)
-crate builds *the code level* on top of this parse, where declared
-identifiers become node names.
+```text
+$ qua '//function_item::name' calls.rs
+lex
+is_name_char
+helper
+run
 
-Published as `quarb-code` through 0.21.0; from 0.22.0 that name
-hosts the code level built on this crate.
+$ qua '//function_item[::name = "helper"] | %(:::start-line; :::end-line)' calls.rs
+%(start-line = 35; end-line = 41)
 
-Not to be confused with `tree-sitter-quarb`:
-`quarb-tree-sitter` mounts *other* languages' source through
-their tree-sitter grammars; `tree-sitter-quarb` is the
-tree-sitter grammar for Quarb's own query files.
+$ qua '//call_expression::function @| unique' calls.rs
+c.is_alphanumeric
+Vec::new
+input.chars
+is_name_char
+out.push
+f
+lx.helper
+```
 
-Part of [Quarb](https://quarb.org), a query language for *arbors*
-— tree-spanned graphs (a hierarchical backbone enriched with
-non-hierarchical "crosslink" relations). This crate is an adapter:
-it maps its data source onto the arbor model so the shared
-[`quarb`](https://crates.io/crates/quarb) engine can query it, and
-the [`qua`](https://quarb.org) CLI can reach it alongside every
-other source.
+The file is at <https://data.quarb.org/recipes/calls.rs>.
 
-See [quarb.org](https://quarb.org) for the language specification,
-the user guide, and the full list of adapters.
+A source file mounts this way by its extension, with no prefix:
+`.rs` for Rust, `.py` for Python, `.js`, `.mjs`, `.cjs` and `.jsx`
+for JavaScript, `.c` and `.h` for C. The named nodes of the
+grammar are the nodes of the tree, and punctuation and keywords
+are left out. `:::kind` is a node's kind, `:::field` the field it
+fills in its parent, and `:::start-line` and `:::end-line` its
+lines, counted from one. In a directory mounted with `--graft` every
+source file opens where it stands, so one query reads the syntax
+of a whole tree of files.
+
+The names here are the grammar's own, and they differ from one
+language to the next: a function is a `function_item` in Rust and
+a `function_definition` in Python. The code level, the prefix
+`code:`, reads the same parse under one vocabulary, through the
+crate `quarb-code`.
+
+## Where it is used
+
+`qua`, the command-line tool, mounts a source file through this
+crate: `cargo install qua`. With `--cache` a parsed tree is kept
+on the disk, by the content of its file, and the next query loads
+it. In Rust the adapter is
+`quarb_tree_sitter::TreeSitterAdapter`, on
+[docs.rs](https://docs.rs/quarb-tree-sitter).
+
+More in the manual, under
+[Source Code as an Arbor](https://quarb.org/manual.html#sec:code-level).
 
 ## License
 

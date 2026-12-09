@@ -434,6 +434,7 @@ fn empty_query() -> Query {
         join_at: 0,
         outer: false,
         every: false,
+        head: false,
     }
 }
 
@@ -485,6 +486,7 @@ impl Form {
                 labels: Vec::new(),
                 traits: Vec::new(),
                 predicates: Vec::new(),
+                rounded: false,
             })),
             "group" => Form::Elem(PathElem::Group(Group {
                 alts: Vec::new(),

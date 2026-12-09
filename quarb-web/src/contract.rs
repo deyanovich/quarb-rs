@@ -248,7 +248,7 @@ pub trait WebStore {
     /// The page's document.
     fn html(&self, key: PageKey) -> Option<String>;
     /// The length in bytes of the page's source as the reading
-    /// received it: the file in the folder or in the archive, the
+    /// received it: the file in the directory or in the archive, the
     /// body of a fetched page (`:::size`; the user's ruling of
     /// 2026-12-03). `None` where the store recorded none: a row
     /// that is no page, an index built before 0.77.

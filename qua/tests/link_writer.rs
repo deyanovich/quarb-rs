@@ -23,6 +23,19 @@ const PAGE_HTML: &str = "<html><body><h1>Links</h1>\
 canticles</a> it stays. See <a href=\"#the-frame\"> the frame</a>.</p>\
 <h2 id=\"the-frame\">The frame</h2><p>Last words.</p></body></html>\n";
 
+/// Code that holds a link beside other words: in a heading, a
+/// paragraph (one link, two links, a link with no space around
+/// it), a list item and a table's cell.
+const COVER_HTML: &str = "<html><body>\
+<h2>Head <code>qua <a href=\"https://example.org/h\">man</a></code></h2>\
+<p>Part: <code>qua <a href=\"https://example.org/p\">man</a> sort</code>, two: \
+<code><a href=\"https://example.org/1\">a</a> <a href=\"https://example.org/2\">b</a></code>, \
+glued: <code>foo<a href=\"https://example.org/g\">bar</a>baz</code>.</p>\
+<ul><li>item <code><a href=\"https://example.org/li\">man</a> sort</code> here</li></ul>\
+<table><tr><th>k</th><th>v</th></tr>\
+<tr><td>one</td><td>see <code>qua <a href=\"https://example.org/c\">man</a> x|y</code></td></tr>\
+</table></body></html>\n";
+
 fn fixture(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("quarb-linkwriter-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -134,5 +147,63 @@ fn html_writes_an_anchor_at_its_place() {
          <li><a href=\"inferno.md\">Inferno</a> first, then <a href=\"il \
          paradiso.md\">Paradiso</a>.</li>\n</ul>"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A `code` element that holds a link is written around the link by
+/// the HTML writer, and the page written reads back as the page
+/// read: the same code with the same ends, the same links at the
+/// same places, the same nodes and the same text of each. A code
+/// span of Markdown holds no link, so the Markdown writer writes
+/// such a span in parts: the page it writes reads back with the same
+/// nodes, the same text and the same links at the same places, and
+/// its code in those parts. Either page, written again from what was
+/// written, is the same page (the Readings, Serialization Commands:
+/// "a `code` span as inline code … at its place in its block's
+/// prose"; lang's finding of 2026-12-08).
+#[test]
+fn code_around_a_link_reads_back() {
+    let d = fixture("cover");
+    std::fs::write(d.join("cover.html"), COVER_HTML).unwrap();
+    let codes = r"^\code | %(c = ::; s = :::start; e = :::end)";
+    let refs = "//ref | %(t = ::; target = ::target; at = :::at)";
+
+    let html = ok(&d, "^ | html", "text:cover.html");
+    assert!(
+        html.contains(r#"<code>qua <a href="https://example.org/p">man</a> sort</code>"#),
+        "{html}"
+    );
+    std::fs::write(d.join("back.html"), &html).unwrap();
+    for query in [codes, refs, "//*", "//*::"] {
+        assert_eq!(
+            ok(&d, query, "text:back.html"),
+            ok(&d, query, "text:cover.html"),
+            "{query}"
+        );
+    }
+    assert_eq!(ok(&d, "^ | html", "text:back.html"), html);
+
+    let markdown = ok(&d, "^ | markdown", "text:cover.html");
+    assert!(
+        markdown.contains("`qua` [`man`](https://example.org/p) `sort`"),
+        "{markdown}"
+    );
+    std::fs::write(d.join("back.md"), &markdown).unwrap();
+    for query in [refs, "//*", "//*::"] {
+        assert_eq!(
+            ok(&d, query, "text:back.md"),
+            ok(&d, query, "text:cover.html"),
+            "{query}"
+        );
+    }
+    // the part span, in its three parts
+    assert!(
+        ok(&d, codes, "text:back.md").contains(
+            "%(c = \"qua\"; s = 6; e = 9)\n%(c = \"man\"; s = 10; e = 13)\n%(c = \"sort\"; s = 14; e = 18)"
+        ),
+        "{}",
+        ok(&d, codes, "text:back.md")
+    );
+    assert_eq!(ok(&d, "^ | markdown", "text:back.md"), markdown);
     let _ = std::fs::remove_dir_all(&d);
 }

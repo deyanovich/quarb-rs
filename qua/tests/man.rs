@@ -190,13 +190,16 @@ fn a_pipe_is_its_page_and_its_commands() {
     // the glyphs of one kind, by the kind's name or its plural
     let (pipes, ok) = qua(&["man", "syntax", "pipe"]);
     assert!(ok, "{pipes}");
+    // (twenty rows since 0.78, the fold over the rows and its tuple
+    // form among them)
     assert!(
         pipes.lines().count() >= 3
-            && pipes.lines().count() < 20
+            && pipes.lines().count() < 24
             && pipes.lines().all(|l| l.contains("  pipe  ")),
         "{pipes}"
     );
     assert!(pipes.lines().any(|l| l.starts_with("@| ")), "{pipes}");
+    assert!(pipes.lines().any(|l| l.starts_with("|{:")), "{pipes}");
     assert_eq!(qua(&["man", "syntax", "pipes"]).0, pipes);
     let (operators, ok) = qua(&["man", "syntax", "operators"]);
     assert!(
