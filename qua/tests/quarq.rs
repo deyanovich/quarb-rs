@@ -50,22 +50,23 @@ fn fixpoint(q: &str) -> String {
 fn a_quarq_is_a_literal_that_prints_as_its_source() {
     assert_eq!(one("= q(+ 3) | type"), "quarq");
     // the canonical source, as every unparse is canonical
-    assert_eq!(one("= q(+ 3)"), "q($_ + 3)");
+    assert_eq!(one("= q(+ 3)"), "q(+ 3)");
+    assert_eq!(one("= q($_ + 3)"), "q(+ 3)");
     assert_eq!(one("= q(| round(3))"), "q(round(3))");
     // a pipeline in the parenthesis, as a def body holds one
-    assert_eq!(one("= q(mean | $_ * 5.6)"), "q(mean | $_ * 5.6)");
+    assert_eq!(one("= q(mean | $_ * 5.6)"), "q(mean | * 5.6)");
     // held in a register, recalled bare: the quarq itself, not run
-    assert_eq!(one("= q(+ 3) | .f | $.f"), "q($_ + 3)");
+    assert_eq!(one("= q(+ 3) | .f | $.f"), "q(+ 3)");
     // two are equal when their source is
     assert_eq!(one("= q(+ 3) | .a | q(+  3) | .b | $.a = $.b"), "true");
     assert_eq!(one("= q(+ 3) | .a | q(+ 4) | .b | $.a = $.b"), "false");
     assert_eq!(
         fixpoint("= q(+ 3) | .f | 10 | &$.f"),
-        "= q($_ + 3) | .f | 10 | &$.f"
+        "= q(+ 3) | .f | 10 | &$.f"
     );
     assert_eq!(
         fixpoint("= @(1; 2) | map(q(+ 3))"),
-        "= @(1; 2) | map(q($_ + 3))"
+        "= @(1; 2) | map(q(+ 3))"
     );
 }
 
@@ -101,7 +102,7 @@ fn a_quarq_written_in_place_applies_and_a_held_one_is_spliced() {
     // a bare register is its value wherever a value stands
     assert_eq!(
         one("= q(+ 3) | .f | @(1; 2) | map($.f)"),
-        "@(q($_ + 3); q($_ + 3))"
+        "@(q(+ 3); q(+ 3))"
     );
     // the fragment sigil before the register splices the held quarq
     assert_eq!(one("= q(+ 3) | .f | @(1; 2) | map(&$.f)"), "@(4; 5)");
@@ -192,10 +193,10 @@ fn a_quarq_answers_its_text_through_its_core_field() {
         one("def &long: /rows/*[::pages > 500]; = q(&long @| count)"),
         "q(/rows/*[::pages > 500] @| count)"
     );
-    assert_eq!(one(&format!("= q(+ 3) | :{f}")), "$_ + 3");
+    assert_eq!(one(&format!("= q(+ 3) | :{f}")), "+ 3");
     // a held quarq, a record's field, a list's items
-    assert_eq!(one(&format!("= q(+ 3) | .f | $.f:{f}")), "$_ + 3");
-    assert_eq!(one(&format!("= %(f = q(+ 3)) | :f:{f}")), "$_ + 3");
+    assert_eq!(one(&format!("= q(+ 3) | .f | $.f:{f}")), "+ 3");
+    assert_eq!(one(&format!("= %(f = q(+ 3)) | :f:{f}")), "+ 3");
     assert_eq!(
         one(&format!("= @(q(/a); q(/b)) | map(:{f})")),
         "@(\"/a\"; \"/b\")"
@@ -245,11 +246,11 @@ fn a_held_quarq_applies_late_windowed_or_as_pushed() {
     // the canonical text keeps the suffix
     assert_eq!(
         fixpoint("= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!!"),
-        "= 5 | .k(2) | .f(q($_ * $.k)) | 7 | &$.f!!"
+        "= 5 | .k(2) | .f(q(* $.k)) | 7 | &$.f!!"
     );
     assert_eq!(
         fixpoint("= 5 | .k(2) | .f(q($_ * $.k)) | 7&$.f!"),
-        "= 5 | .k(2) | .f(q($_ * $.k)) | (7&$.f!)"
+        "= 5 | .k(2) | .f(q(* $.k)) | (7&$.f!)"
     );
     // a never-pushed quarq has no regula to window before
     let err = run("= 5 | .k(2) | &$.k!!").unwrap_err().to_string();

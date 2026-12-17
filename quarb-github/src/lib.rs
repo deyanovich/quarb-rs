@@ -235,7 +235,7 @@ impl GithubAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -661,6 +661,35 @@ impl AstAdapter for GithubAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// What GitHub itself calls the datum: a user's login, a
+    /// repository's `owner/name`, an issue's and a pull request's
+    /// reference (`owner/name#12`), a release by its tag
+    /// (`owner/name@v1.0`). A file is named by its path, which the
+    /// node's own path says. Nothing is asked of the service for it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let n = &nodes[node.0 as usize];
+        let dpid = match &n.kind {
+            Kind::User { login } => Some(login.clone()),
+            Kind::Repo { key } => Some(key.clone()),
+            Kind::Item => match n.parent.map(|p| &nodes[p.0 as usize].kind) {
+                Some(Kind::Section { repo, sec }) => {
+                    let mark = match sec {
+                        Sec::Releases => '@',
+                        _ => '#',
+                    };
+                    n.name.as_ref().map(|name| format!("{repo}{mark}{name}"))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// The kind first (spec: Traits): `<forge>` at the root, then

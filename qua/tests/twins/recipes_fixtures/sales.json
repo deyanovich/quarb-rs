@@ -1,0 +1,6 @@
+{"sales": [
+  {"city": "London", "books": 1234567, "takings": 98765.5,  "at": "1899-10-06T14:30:00"},
+  {"city": "Zürich", "books": 234567,  "takings": 8765.25,  "at": "1899-10-07T09:15:00"},
+  {"city": "Évreux", "books": 34567,   "takings": 765.125,  "at": "1899-10-08T18:45:00"},
+  {"city": "Moscow", "books": 4567,    "takings": 65.5,     "at": "1899-10-09T11:00:00"}
+]}

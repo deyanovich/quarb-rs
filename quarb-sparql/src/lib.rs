@@ -269,7 +269,7 @@ impl SparqlAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -492,6 +492,27 @@ impl AstAdapter for SparqlAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The siblings of a node were read with it, so the names that
+    /// repeat among them are told apart for nothing.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.nodes.borrow()[parent.0 as usize]
+            .children
+            .borrow()
+            .is_some()
+    }
+
+    /// A resource's IRI, and a class's.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Class { iri, .. } | Kind::Resource { iri, .. } => Some(iri.clone()),
+            Kind::Root => None,
+        };
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     fn traits(&self, node: NodeId) -> Vec<String> {

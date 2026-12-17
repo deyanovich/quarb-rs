@@ -45,7 +45,7 @@ fn a_drawing_leaves_its_html_form_on_the_outcome() {
         "{html}"
     );
     assert!(
-        html.contains("<div class=\"node\">y &lt;array&gt;</div>"),
+        html.contains("<div class=\"node\">y &lt;list&gt;</div>"),
         "{html}"
     );
     assert!(html.ends_with("</details></details></div>"), "{html}");

@@ -33,6 +33,20 @@ fn values(query: &str) -> Vec<String> {
     got
 }
 
+/// What a query's run tells beside its answer, each as its text.
+fn diagnostics(query: &str) -> Vec<String> {
+    let adapter = JsonAdapter::parse(DOC).unwrap();
+    let run = quarb::Run::ambient();
+    quarb::Query::parse(query, &adapter)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .run(&adapter, &run)
+        .unwrap_or_else(|e| panic!("{query}: {e}"))
+        .diagnostics
+        .iter()
+        .map(|d| d.to_string())
+        .collect()
+}
+
 /// Value expressions with path operands over JSON numbers.
 #[test]
 fn value_expressions() {
@@ -80,8 +94,25 @@ fn type_traits() {
         nodes("//name<string>"),
         vec!["/users/1/name", "/users/2/name"]
     );
-    // the array
-    assert_eq!(nodes("/*<array>"), vec!["/users"]);
+    // the list (its trait was `array` until 0.79: the user's ruling
+    // of 2026-12-09, AS224, "we should use list consistently"), and
+    // its kind with it; `:::type` stays the JSON type
+    assert_eq!(nodes("/*<list>"), vec!["/users"]);
+    assert_eq!(values("/users:kind"), vec!["list"]);
+    assert_eq!(values(r#"/*[:kind = "list"]:name"#), vec!["users"]);
+    assert_eq!(values("/users:::type"), vec!["array"]);
+    // the old word matches nothing, and the run says which word it
+    // is now (KIND_RENAMED), where it answered nothing in silence
+    assert_eq!(nodes("/*<array>"), Vec::<String>::new());
+    assert_eq!(
+        diagnostics("/*<array>"),
+        [
+            "warning KIND_RENAMED (//*<array>): no node of this source carries the trait \
+          'array': a list node carries 'list' since 0.79 ('<list>', and ':kind' answers \
+          \"list\"). Spell it another way: qua man KIND_RENAMED"
+        ]
+    );
+    assert_eq!(diagnostics("/*<list>"), Vec::<String>::new());
     // boolean values
     assert_eq!(
         nodes("//*<boolean>"),
@@ -89,7 +120,11 @@ fn type_traits() {
     );
     // `scalar` umbrellas the primitive types, null included; a
     // container is never one.
-    assert_eq!(nodes("//*<scalar>"), nodes("//*<!object><!array>"));
+    assert_eq!(nodes("//*<scalar>"), nodes("//*<!object><!list>"));
+    // (the old word negated holds for every node, the lists among
+    // them, and is told as the positive one is)
+    assert_eq!(nodes("//*<!object><!array>").len(), 8);
+    assert_eq!(diagnostics("//*<!object><!array>").len(), 1);
     assert_eq!(nodes("/*<scalar>"), vec!["/count"]);
     assert_eq!(nodes("/users/1/*<scalar>"), nodes("/users/1/*"));
 }
@@ -327,6 +362,20 @@ fn property_reading() {
     // A mixed array: a node for the container, its scalars as `::`.
     assert_eq!(run("/mixed::"), ["1, s"]);
     assert_eq!(run("/mixed/*::x"), ["2"]);
+    // Each scalar item is the list node's property under its
+    // one-based name, the name `:props` lists it by: it reads, where
+    // it answered null. The container item is a child, no property.
+    assert_eq!(run("/mixed::1"), ["1"]);
+    assert_eq!(run("/mixed::3"), ["s"]);
+    // (a null prints empty here)
+    assert_eq!(run("/mixed::2"), [""]);
+    assert_eq!(run("/mixed::4"), [""]);
+    assert_eq!(run(r#"/mixed::"01""#), [""]);
+    // the whole-row record reads each scalar item it names (the
+    // container item is listed among the names by the engine's
+    // default, which names a node's children too, and has no value)
+    assert_eq!(run("/mixed | :props"), ["1, 3, 2"]);
+    assert_eq!(run("/mixed | %"), [r#"%("1" = 1; "3" = "s"; "2" = null)"#]);
     // Length counts fields and children alike; the ref still resolves.
     assert_eq!(run("/server:::length"), ["4"]);
     assert_eq!(run(r##"/ref::"$ref"-->::name"##), ["Kitty"]);

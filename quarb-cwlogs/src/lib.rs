@@ -427,6 +427,38 @@ impl CwlAdapter {
         id
     }
 
+    /// The stream and the event id of the event the node is, or stands
+    /// in, its group before them where the mount holds several.
+    fn entry_id(&self, node: NodeId) -> Option<String> {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Event { group, idx } = &n.kind {
+                return {
+                    let groups = self.groups.borrow();
+                    let (full, events) = &groups[*group];
+                    let e = &events[*idx];
+                    let several = n
+                        .parent
+                        .is_some_and(|p| matches!(nodes[p.0 as usize].kind, Kind::Group(_)));
+                    e.id.as_ref().map(|id| {
+                        several
+                            .then_some(full.as_str())
+                            .into_iter()
+                            .chain(e.stream.as_deref())
+                            .map(quarb::step_name)
+                            .chain(std::iter::once(id.clone()))
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    })
+                };
+            }
+            at = n.parent;
+        }
+        None
+    }
+
     /// A human-readable locator: `[group/]entry[N]/…`.
     pub fn locator(&self, node: NodeId) -> String {
         let mut parts = Vec::new();
@@ -625,13 +657,14 @@ impl AstAdapter for CwlAdapter {
     /// of a Value, the path "with its ordinal among the siblings of
     /// that name wherever the name repeats"). Every entry is named
     /// `entry`, and the engine lists a node's siblings for a walked
-    /// document only: until 0.78 the provenance line and a reference
+    /// document only: until 0.78 the provenance string and a reference
     /// of the third entry said `/entry`, where it prints `/entry[3]`.
     /// The place is the entry's among those this reading fetched,
     /// which another reading may give to another entry.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         quarb::Provenance {
             path: Some(self.locator(node)),
+            dpid: self.entry_id(node),
             ..Default::default()
         }
     }
@@ -652,7 +685,7 @@ impl AstAdapter for CwlAdapter {
             Kind::Field(f) => vec![
                 match f {
                     Field::Map(_) => "map",
-                    Field::List(_) => "array",
+                    Field::List(_) => "list",
                     Field::Scalar(v) => quarb::adapter::value_kind(v),
                 }
                 .into(),
@@ -730,6 +763,11 @@ impl AstAdapter for CwlAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let (g, i) = self.event_at(node)?;
         let groups = self.groups.borrow();
         let (full, events) = &groups[g];

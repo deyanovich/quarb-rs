@@ -1,0 +1,40 @@
+store = "Corner Books"
+
+[[books]]
+title = "The Histories"
+author = "Herodotus"
+price = 22.5
+genre = "history"
+stock = 3
+
+[[books]]
+title = "Don Quixote"
+author = "Cervantes"
+price = 9.99
+genre = "satire"
+stock = 12
+
+[[books]]
+title = "Candide"
+author = "Voltaire"
+price = 7.5
+genre = "classic"
+stock = 0
+
+[[books]]
+title = "The Divine Comedy"
+author = "Dante"
+price = 11.0
+genre = "poetry"
+stock = 5
+
+[[books]]
+title = "The Peloponnesian War"
+author = "Thucydides"
+price = 18.0
+genre = "history"
+stock = 2
+
+[clerk]
+name = "Ines"
+id = 7

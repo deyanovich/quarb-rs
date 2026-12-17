@@ -45,8 +45,10 @@ fn the_synopsis_is_checked_before_the_run() {
         e.contains("'morph:lemma' has no option '--foo'") && e.contains("--lang="),
         "{e}"
     );
-    let e = refuse("/w/* | :: | morph:lemma(extra)");
-    assert!(e.contains("takes 0 operands, 1 given"), "{e}");
+    // One operand over is the nested form, its first operand the
+    // input (the count): the refusal is for two over.
+    let e = refuse("/w/* | :: | morph:lemma(extra; more)");
+    assert!(e.contains("takes 0 operands, 2 given"), "{e}");
     let e = refuse("/w/* | :: | morph:parse(-n)");
     assert!(e.contains("takes a value"), "{e}");
     let e = refuse("/w/* | :: | morph:nope");
@@ -93,6 +95,12 @@ fn lemma_parse_and_inflect_over_russian_forms() {
     assert_eq!(
         run("/w/* | :: | morph:lemma").unwrap(),
         vec!["книга", "стать", "книга"]
+    );
+    // By the count the one operand over is the input: the nested
+    // form of the line above, whatever the pipe carries.
+    assert_eq!(
+        run("/w/2 | :: | morph:lemma(\"книги\")").unwrap(),
+        vec!["книга"]
     );
     // `$_` places the input itself; an option is a keyword argument.
     assert_eq!(

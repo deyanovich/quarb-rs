@@ -1,0 +1,16 @@
+title = "rfc: colors"
+
+[[replies]]
+who = "ada"
+
+[[replies.replies]]
+who = "bo"
+replies = [
+    { who = "cy" },
+]
+
+[[replies.replies]]
+who = "dee"
+
+[[replies]]
+who = "eli"

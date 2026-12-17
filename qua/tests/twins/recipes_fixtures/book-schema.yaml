@@ -1,0 +1,9 @@
+title: Book
+properties:
+  title:
+    type: string
+    description: the title as printed
+  author:
+    type: string
+  year:
+    type: integer

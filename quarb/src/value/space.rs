@@ -1101,6 +1101,11 @@ struct ColumnBuilder {
     /// that does not, held for the refusal.
     declared: Option<ColumnType>,
     failed: Option<(usize, String)>,
+    /// An undeclared column in which a list of scalars arrived: a
+    /// LIST column (spec: The Table, "List columns"). Its cells stay
+    /// raw until the end, where the items of all of them are typed
+    /// together ([`type_list_column`]).
+    lists: bool,
 }
 
 impl ColumnBuilder {
@@ -1112,6 +1117,7 @@ impl ColumnBuilder {
             base: None,
             declared,
             failed: None,
+            lists: false,
         }
     }
 
@@ -1171,6 +1177,15 @@ impl ColumnBuilder {
         // a column of projectors is a projector table's (held, read
         // where it is applied): its cells stay as they are
         if matches!(cell, Value::Projection { .. }) {
+            self.leader = TEXT_RANK + 1;
+            self.typed = None;
+            self.raw.push(cell);
+            return;
+        }
+        // a list of scalars is a list column's cell: the cells stay
+        // raw, and the items are typed together when the column ends
+        if crate::stdlib::list_cell(&cell) {
+            self.lists = true;
             self.leader = TEXT_RANK + 1;
             self.typed = None;
             self.raw.push(cell);
@@ -1299,11 +1314,66 @@ impl ColumnBuilder {
         if let Some(failed) = self.failed {
             return Err(failed);
         }
+        if self.lists {
+            let cells: Vec<Value> = (0..self.raw.len()).map(|i| self.raw.get(i)).collect();
+            let mut out = Column::Null(0);
+            match type_list_column(&cells) {
+                Some((_, typed)) => typed.into_iter().for_each(|c| out.push(c)),
+                // lists beside single values: the checked build has
+                // refused this column (`unflat_cell_refusal`), and a
+                // build that cannot refuse keeps what it did before
+                // there were list columns, every cell as its text
+                None => {
+                    return Ok(Self::coerced_all(&self.raw, &ColumnType::Text, &mut None)
+                        .expect("every cell has a text form"));
+                }
+            }
+            return Ok(out);
+        }
         Ok(match self.typed {
             Some(t) => t,
             None => self.raw,
         })
     }
+}
+
+/// A list column typed (spec: The Table, "List columns"): where
+/// every non-null cell of `cells` is a list of scalars and one at
+/// least is there, the items' type, the least type all the items of
+/// all the cells coerce to (text where no cell holds an item that
+/// is not null: "a column whose lists are all empty is a list column
+/// of text"), and the cells with their items coerced. `None` where a
+/// cell that is not null is no such list, or no cell is a list.
+pub(crate) fn type_list_column(cells: &[Value]) -> Option<(ColumnType, Vec<Value>)> {
+    let mut any = false;
+    let mut items: Vec<Value> = Vec::new();
+    for c in cells {
+        match c {
+            Value::Null => {}
+            Value::List(l) if l.iter().all(crate::stdlib::flat_cell) => {
+                any = true;
+                items.extend(l.iter().cloned());
+            }
+            _ => return None,
+        }
+    }
+    if !any {
+        return None;
+    }
+    let (ty, coerced) = if items.iter().all(|i| matches!(i, Value::Null)) {
+        (ColumnType::Text, items)
+    } else {
+        type_column(items)
+    };
+    let mut next = coerced.into_iter();
+    let typed = cells
+        .iter()
+        .map(|c| match c {
+            Value::List(l) => Value::list(next.by_ref().take(l.len()).collect()),
+            _ => Value::Null,
+        })
+        .collect();
+    Some((ty, typed))
 }
 
 /// A table built a row at a time (the columnar round, 2026-11-06),
@@ -1451,7 +1521,7 @@ impl TableBuilder {
                     return Err(format!(
                         "column '{}' is declared {}, and row {} holds {}, which does not cast to it",
                         name_of(j),
-                        ty.map(|t| t.word()).unwrap_or_default(),
+                        ty.map(|t| t.declared_words()).unwrap_or_default(),
                         i + 1,
                         held,
                     ));
@@ -1527,6 +1597,22 @@ pub enum ColumnType {
     /// compared item by item, printed in the quarb form; never
     /// inferred, it arises by declaration or as the flattened index.
     Tuple(std::sync::Arc<Vec<ColumnType>>),
+    /// A LIST column (spec: The Table, "List columns"; the user's
+    /// words of 2026-12-08, AS163: "Let's explore allowing
+    /// homogenous lists <@(int)> as a column type", and of 12-09:
+    /// "Let's start with the list column type"): its cells are
+    /// lists of any length whose items are of the one scalar type,
+    /// compared item by item, printed in the quarb form. The items
+    /// are scalars: a list of lists or of tuples is no column type.
+    /// It is written with the list sigil on the column's name and
+    /// the items' type in the bracket, `:@marks<int>` (rulings
+    /// AS220 and AS221 of 12-09: "the sigil is in the column
+    /// :@marks, no need in the type <int>"); `@(int)` is the word
+    /// `| type` answers, and no spelling of the header. Declared, a
+    /// scalar is a list of one; undeclared, a column whose every
+    /// cell that is not null is a list is one (IM26, "inferred as
+    /// well").
+    List(std::sync::Arc<ColumnType>),
     /// A UNIT column (spec: Projectors, the unit trait, ruling
     /// 2026-11-08), declared only: `t<_h>` holds quantities of the
     /// unit's dimension written in the unit — a quantity converted
@@ -1689,6 +1775,7 @@ impl ColumnType {
                         .join("; ")
                 )
             }
+            ColumnType::List(item) => format!("@({})", item.word()),
         }
     }
 
@@ -1699,6 +1786,16 @@ impl ColumnType {
     /// and <quantity> becomes sugar for it"): the quantity a value
     /// writes, in its own unit. `| type` and a header's reported type
     /// keep the word.
+    /// The type as a refusal says a column is declared: its word,
+    /// and for a list column its items', since the declaration is
+    /// written `:@marks<int>` and `@(int)` is no spelling of it.
+    pub fn declared_words(&self) -> String {
+        match self {
+            ColumnType::List(item) => format!("a list of {}", item.word()),
+            other => other.word().to_string(),
+        }
+    }
+
     pub fn trait_word(&self) -> String {
         match self {
             ColumnType::Quantity => "_*".to_string(),
@@ -1710,6 +1807,7 @@ impl ColumnType {
                     .collect::<Vec<_>>()
                     .join("; ")
             ),
+            ColumnType::List(item) => format!("@({})", item.trait_word()),
             other => other.word(),
         }
     }
@@ -1733,6 +1831,13 @@ impl ColumnType {
         // 2026-11-10): the offset an instant is written at
         if let Some(m) = offset_word(word) {
             return m.ok().map(ColumnType::Offset);
+        }
+        // `@(int)` — the list type's word: one scalar type in the
+        // list's own parentheses (no list of lists, none of tuples)
+        if let Some(inner) = word.strip_prefix("@(").and_then(|w| w.strip_suffix(')')) {
+            return ColumnType::from_word(inner.trim())
+                .filter(|item| !matches!(item, ColumnType::Tuple(_) | ColumnType::List(_)))
+                .map(|item| ColumnType::List(std::sync::Arc::new(item)));
         }
         if let Some(inner) = word.strip_prefix('(').and_then(|w| w.strip_suffix(')')) {
             let items: Option<Vec<ColumnType>> = inner
@@ -1801,17 +1906,31 @@ impl ColumnType {
 /// name, each typed as a flat header's are or holding a level of its
 /// own. A projector takes brackets or a level, never both: the types
 /// are the columns', and a column is a leaf.
+///
+/// `List` is the list sigil of a LIST column's projector, `:@marks`
+/// (spec: The Table, "List columns"), with what its brackets say of
+/// the ITEMS: `:@marks<int>` declares them, `:@marks<*; int>`
+/// reports them, `:@marks` says nothing of them. The sigil stands
+/// on the name and the items' type in the bracket (rulings AS220 and
+/// AS221 of 2026-12-09), so the projector is told from a field whose
+/// own name begins with the sign, `:"@type"`, by this and not by
+/// its key.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Typing {
     Declared(ColumnType),
     Star(Option<ColumnType>),
     Levels(Vec<Value>),
+    List(Option<Box<Typing>>),
 }
 
 impl Typing {
     /// The brackets' text: `<int>`, `<(int; text)>`, `<*>`, `<*; float>`.
+    /// A list column's are its items' (the sigil is the name's to
+    /// print), and none where the projector wrote none.
     pub fn spelling(&self) -> String {
         match self {
+            Typing::List(None) => String::new(),
+            Typing::List(Some(items)) => items.spelling(),
             Typing::Declared(t) => format!("<{}>", t.trait_word()),
             Typing::Star(None) => "<*>".to_string(),
             Typing::Star(Some(t)) => format!("<*; {}>", t.word()),
@@ -1826,11 +1945,29 @@ impl Typing {
         }
     }
 
-    /// The type declared, `None` under the star.
+    /// The type declared, `None` under the star. A list column's
+    /// projector that declares its items declares the list of them.
     pub fn declared(&self) -> Option<ColumnType> {
         match self {
             Typing::Declared(t) => Some(t.clone()),
-            Typing::Star(_) | Typing::Levels(_) => None,
+            Typing::Star(_) | Typing::Levels(_) | Typing::List(None) => None,
+            Typing::List(Some(items)) => items
+                .declared()
+                .map(|item| ColumnType::List(std::sync::Arc::new(item))),
+        }
+    }
+
+    /// Whether this is a list column's projector, `:@marks`.
+    pub fn is_list(&self) -> bool {
+        matches!(self, Typing::List(_))
+    }
+
+    /// The typing of a list column's projector over what the
+    /// brackets after it say of the items.
+    pub fn of_list(items: Option<Typing>) -> Typing {
+        match items {
+            Some(list @ Typing::List(_)) => list,
+            other => Typing::List(other.map(Box::new)),
         }
     }
 
@@ -2039,6 +2176,29 @@ pub(crate) fn cast_cell(v: &Value, t: &ColumnType) -> Option<Value> {
             .collect();
         return cast.map(Value::list);
     }
+    // a list: every item cast to the items' type, whatever the
+    // length; a scalar is a list of one (a header that repeats in
+    // one message and stands once in the next, `::cc<@(text)>`).
+    // An item is a scalar or null: a structure among them does not
+    // cast, where text, the top, would have taken its spelling.
+    if let ColumnType::List(item) = t {
+        let scalar = |c: &Value| {
+            !matches!(
+                c,
+                Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Foreign(_)
+            )
+        };
+        return match v {
+            Value::Null => Some(Value::Null),
+            Value::List(cells) => cells
+                .iter()
+                .map(|c| scalar(c).then(|| cast_cell(c, item)).flatten())
+                .collect::<Option<Vec<Value>>>()
+                .map(Value::list),
+            one if scalar(one) => cast_cell(one, item).map(|c| Value::list(vec![c])),
+            _ => None,
+        };
+    }
     coerce_cell(v, t).or_else(|| match (v, t) {
         (Value::Float(f), ColumnType::Integer) if f.fract() == 0.0 && f.abs() < 9.0e15 => {
             Some(Value::Int(*f as i64))
@@ -2081,7 +2241,7 @@ pub(crate) fn held_text(c: &Value) -> String {
 pub(crate) fn coerce_text(s: &str, t: &ColumnType) -> Option<Value> {
     use ColumnType as T;
     match t {
-        T::Tuple(_) => None,
+        T::Tuple(_) | T::List(_) => None,
         T::Unit(u) => cast_unit(&Value::Str(s.to_string()), u),
         T::Offset(m) => cast_offset(&Value::Str(s.to_string()), *m),
         T::Boolean => match s {
@@ -2148,8 +2308,8 @@ fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
         return coerce_text(s, t);
     }
     match t {
-        // a tuple is cast, never coerced: see `cast_cell`
-        T::Tuple(_) => None,
+        // a tuple and a list are cast, never coerced: see `cast_cell`
+        T::Tuple(_) | T::List(_) => None,
         T::Unit(u) => cast_unit(v, u),
         T::Offset(m) => cast_offset(v, *m),
         T::Boolean => match v {
@@ -2247,6 +2407,15 @@ fn coerce_cell(v: &Value, t: &ColumnType) -> Option<Value> {
 /// stored coerced — read off the column as held, one cell at a time.
 fn type_raw(col: &Column) -> Column {
     let n = col.len();
+    // a list column: the items of all its cells typed together
+    if col.any_cell(|c| matches!(c, Value::List(_))) {
+        let cells: Vec<Value> = (0..n).map(|i| col.get(i)).collect();
+        if let Some((_, typed)) = type_list_column(&cells) {
+            let mut out = Column::Null(0);
+            typed.into_iter().for_each(|c| out.push(c));
+            return out;
+        }
+    }
     'types: for t in ColumnType::ORDER {
         let mut out = Column::Null(0);
         let mut base: Option<String> = None;
@@ -2525,7 +2694,7 @@ impl Table {
                 Err((i, held)) => {
                     return Err(format!(
                         "column '{name}' is declared {}, and row {} holds {held}, which does not cast to it",
-                        ty.word(),
+                        ty.declared_words(),
                         i + 1
                     ));
                 }
@@ -2676,7 +2845,10 @@ impl Table {
     ) -> Result<Table, String> {
         if let Some(why) =
             crate::stdlib::unflat_cell_refusal(header.as_deref().unwrap_or(&[]), &rows, |j| {
-                matches!(declared.get(j), Some(Some(ColumnType::Tuple(_))))
+                matches!(
+                    declared.get(j),
+                    Some(Some(ColumnType::Tuple(_) | ColumnType::List(_)))
+                )
             })
         {
             return Err(why);
@@ -2728,7 +2900,7 @@ impl Table {
                                 return Err(format!(
                                     "column '{}' is declared {}, and row {} holds {}, which does not cast to it",
                                     self.column_name(j),
-                                    ty.word(),
+                                    ty.declared_words(),
                                     i + 1,
                                     held_text(&c),
                                 ));
@@ -2807,6 +2979,18 @@ impl Table {
                 return Err(format!("--index names column '{name}' twice"));
             }
             order.push(j);
+        }
+        // a list column is no index column (spec: The Table, "List
+        // columns"): a row's label is one value
+        for (j, (name, ty)) in order.iter().zip(levels) {
+            if self.list_column(*j) == Some(true) || matches!(ty, Some(ColumnType::List(_))) {
+                return Err(format!(
+                    "--index names column '{name}', a list column, and a list column is no \
+                     index: a row's label is one value (explode(:@{}) gives a row for each \
+                     item)",
+                    crate::syntax::unparse::list_name_text(name)
+                ));
+            }
         }
         let n = order.len();
         let chosen = order.clone();
@@ -3286,9 +3470,19 @@ impl Table {
         let types = self.types();
         let columns: Vec<(String, Option<Typing>)> = (0..self.width())
             .map(|j| {
-                let typing = match self.declaration(j) {
-                    Some(t) => Typing::Declared(t),
-                    None => Typing::Star(Some(types[j].clone())),
+                // a list column is written with the list sigil, the
+                // type of its items in the bracket (spec: "List
+                // columns": `:@marks<int>` declared, `:@marks<*; int>`
+                // inferred)
+                let typing = match (self.declaration(j), &types[j]) {
+                    (Some(ColumnType::List(item)), _) => {
+                        Typing::of_list(Some(Typing::Declared((*item).clone())))
+                    }
+                    (Some(t), _) => Typing::Declared(t),
+                    (None, ColumnType::List(item)) => {
+                        Typing::of_list(Some(Typing::Star(Some((**item).clone()))))
+                    }
+                    (None, t) => Typing::Star(Some(t.clone())),
                 };
                 (self.column_name(j), Some(typing))
             })
@@ -3305,11 +3499,20 @@ impl Table {
     /// `| fields`: the columns as bare projectors, by ordinal on the
     /// array face, nested by level as `header` nests them.
     pub fn field_projectors(&self) -> Vec<Value> {
-        let names: Vec<String> = (0..self.width()).map(|j| self.column_name(j)).collect();
+        // (a list column's projector takes the list sigil, `:@marks`)
+        let columns: Vec<(String, Option<Typing>)> = (0..self.width())
+            .map(|j| {
+                let list = (self.list_column(j) == Some(true)).then(|| Typing::of_list(None));
+                (self.column_name(j), list)
+            })
+            .collect();
         if self.header_has_levels() {
-            return nest_projectors(names.into_iter().map(|n| (n, None)).collect());
+            return nest_projectors(columns);
         }
-        names.into_iter().map(|n| Value::projection(1, n)).collect()
+        columns
+            .into_iter()
+            .map(|(name, typing)| Value::typed_projection(1, name, typing))
+            .collect()
     }
 
     /// A matrix from rows of one width: every cell coerced TOGETHER
@@ -3338,11 +3541,63 @@ impl Table {
                 if let Some(ty) = self.declaration(j) {
                     return ty;
                 }
-                self.rows()
-                    .find_map(|r| ColumnType::of(&r.get(j)))
-                    .unwrap_or(ColumnType::Text)
+                match self
+                    .rows()
+                    .map(|r| r.get(j))
+                    .find(|c| !matches!(c, Value::Null))
+                {
+                    // a list column: its items are of one type, the
+                    // first that is not null in any cell (text where
+                    // every list is empty)
+                    Some(Value::List(_)) => ColumnType::List(std::sync::Arc::new(
+                        self.rows()
+                            .find_map(|r| match r.get(j) {
+                                Value::List(items) => items.iter().find_map(ColumnType::of),
+                                _ => None,
+                            })
+                            .unwrap_or(ColumnType::Text),
+                    )),
+                    Some(cell) => ColumnType::of(&cell).unwrap_or(ColumnType::Text),
+                    None => ColumnType::Text,
+                }
             })
             .collect()
+    }
+
+    /// Whether a cell of the table may hold a list: a column
+    /// declared as a list or a tuple, or one stored as values, the
+    /// only storage a list fits. The cheap test before a column's
+    /// kind is asked ([`Table::list_column`]): most tables hold
+    /// none, and their rows are read with no word of this.
+    pub fn holds_structures(&self) -> bool {
+        self.declared
+            .iter()
+            .any(|d| matches!(d, Some(ColumnType::Tuple(_) | ColumnType::List(_))))
+            || self.columns.iter().any(|c| matches!(c, Column::Mixed(_)))
+    }
+
+    /// Whether the column at `j` is a LIST column (spec: The Table,
+    /// "List columns"): declared one, or undeclared with a list in
+    /// its first cell that is not null. `None` where the column has
+    /// no value in any row, which answers either read. Read off the
+    /// column's storage: a typed column holds single values, and
+    /// only one stored as values is looked into.
+    pub fn list_column(&self, j: usize) -> Option<bool> {
+        if let Some(ty) = self.declaration(j) {
+            return Some(matches!(ty, ColumnType::List(_)));
+        }
+        let col = self.columns.get(j)?;
+        match col {
+            Column::Null(_) => None,
+            Column::Mixed(cells) => cells
+                .iter()
+                .find(|c| !matches!(c, Value::Null))
+                .map(|c| matches!(c, Value::List(_))),
+            Column::Bool { nulls, .. }
+            | Column::Int { nulls, .. }
+            | Column::Float { nulls, .. }
+            | Column::Text { nulls, .. } => (nulls.count < col.len()).then_some(false),
+        }
     }
 
     /// `| types`: the column types as a list of words.
@@ -3544,6 +3799,31 @@ impl Table {
 
     fn column_at(&self, j: usize) -> Value {
         Value::list(self.rows().map(|r| r.get(j)).collect())
+    }
+
+    /// The kinds of the columns by name, for the reads of a row
+    /// (spec: The Table, "List columns"): `Some(true)` a list
+    /// column, `Some(false)` a column of single values, `None` a
+    /// column with no value in any row, which answers either read.
+    pub fn column_kinds(&self) -> Vec<(String, Option<bool>)> {
+        (0..self.width())
+            .map(|j| (self.column_name(j), self.list_column(j)))
+            .collect()
+    }
+
+    /// Where the column named `name` stands (0-based): the header's
+    /// name on a frame, else the ordinal, as [`Table::column`] reads.
+    pub fn column_position(&self, name: &str) -> Option<usize> {
+        let ordinal = || {
+            name.parse::<usize>()
+                .ok()
+                .filter(|&j| j >= 1 && j <= self.width())
+                .map(|j| j - 1)
+        };
+        match &self.header {
+            Some(h) => h.iter().position(|c| c == name).or_else(ordinal),
+            None => ordinal(),
+        }
     }
 
     /// A column by name, as a list: the header's name on a frame, the
@@ -3776,6 +4056,11 @@ impl Value {
     /// the colons and the key, quoted where it is no identifier.
     pub fn projector_spelling(ladder: u8, key: &str, typing: Option<&Typing>) -> String {
         let mut s = Value::projection_spelling(ladder, key);
+        // a list column's projector: the list sigil before the name
+        if typing.is_some_and(Typing::is_list) {
+            let colons = s.len() - s.trim_start_matches(':').len();
+            s.insert(colons, '@');
+        }
         if let Some(t) = typing {
             s.push_str(&t.spelling());
         }
@@ -5953,6 +6238,106 @@ pub fn is_bare_key(k: &str) -> bool {
         && !k.contains("--")
         && !is_bool_word(k)
         && !matches!(k, "true" | "false" | "null" | "nan" | "inf")
+}
+
+#[cfg(test)]
+mod list_column_tests {
+    //! The list column type, `tags<@(text)>` (the user's words of
+    //! 2026-12-08 and 12-09, AS163): its word, and the cast of a
+    //! cell under the declaration.
+    use super::*;
+
+    fn s(x: &str) -> Value {
+        Value::Str(x.to_string())
+    }
+
+    fn l(items: Vec<Value>) -> Value {
+        Value::list(items)
+    }
+
+    #[test]
+    fn the_type_has_its_word() {
+        let ints = ColumnType::from_word("@(int)").unwrap();
+        assert_eq!(
+            ints,
+            ColumnType::List(std::sync::Arc::new(ColumnType::Integer))
+        );
+        assert_eq!(ints.word(), "@(int)");
+        assert_eq!(ints.trait_word(), "@(int)");
+        // the items' type by any of its words, a unit and the open
+        // unit among them
+        assert_eq!(
+            ColumnType::from_word("@(_*)").unwrap().trait_word(),
+            "@(_*)"
+        );
+        assert_eq!(
+            ColumnType::from_word("@(quantity)").unwrap().word(),
+            "@(quantity)"
+        );
+        assert_eq!(ColumnType::from_word("@(_km)").unwrap().word(), "@(_km)");
+        assert_eq!(
+            ColumnType::from_word("@( text )").unwrap().word(),
+            "@(text)"
+        );
+        // one scalar type: no list of lists, none of tuples, and no
+        // second word
+        for no in [
+            "@()",
+            "@(nope)",
+            "@((int; text))",
+            "@(@(int))",
+            "@(int; text)",
+        ] {
+            assert_eq!(ColumnType::from_word(no), None, "{no}");
+        }
+        // the tuple's word is its own still
+        assert!(matches!(
+            ColumnType::from_word("(int; text)"),
+            Some(ColumnType::Tuple(_))
+        ));
+    }
+
+    #[test]
+    fn a_cell_casts_item_by_item() {
+        let ints = ColumnType::from_word("@(int)").unwrap();
+        // every item to the items' type, whatever the length
+        assert_eq!(
+            cast_cell(&l(vec![s("3"), Value::Int(5), Value::Float(7.0)]), &ints),
+            Some(l(vec![Value::Int(3), Value::Int(5), Value::Int(7)]))
+        );
+        assert_eq!(cast_cell(&l(vec![]), &ints), Some(l(vec![])));
+        // null is the missing value, in the column and in a list
+        assert_eq!(cast_cell(&Value::Null, &ints), Some(Value::Null));
+        assert_eq!(
+            cast_cell(&l(vec![Value::Int(1), Value::Null]), &ints),
+            Some(l(vec![Value::Int(1), Value::Null]))
+        );
+        // a scalar is a list of one
+        assert_eq!(
+            cast_cell(&Value::Int(4), &ints),
+            Some(l(vec![Value::Int(4)]))
+        );
+        assert_eq!(cast_cell(&s("4"), &ints), Some(l(vec![Value::Int(4)])));
+        // an item that does not cast refuses the cell
+        assert_eq!(cast_cell(&l(vec![Value::Int(1), s("a")]), &ints), None);
+        assert_eq!(cast_cell(&s("a"), &ints), None);
+        // no list of lists, under text either: the top has a text
+        // for every scalar, and a structure is none
+        let texts = ColumnType::from_word("@(text)").unwrap();
+        assert_eq!(cast_cell(&l(vec![l(vec![Value::Int(1)])]), &ints), None);
+        assert_eq!(cast_cell(&l(vec![l(vec![Value::Int(1)])]), &texts), None);
+        assert_eq!(
+            cast_cell(&l(vec![Value::Int(1), s("x")]), &texts),
+            Some(l(vec![s("1"), s("x")]))
+        );
+        assert_eq!(
+            cast_cell(
+                &Value::record(vec![("a".to_string(), Value::Int(1))]),
+                &texts
+            ),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

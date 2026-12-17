@@ -1,0 +1,10 @@
+{ "teams": [
+  { "name": "platform", "members": [
+      { "name": "ada", "level": "staff",  "langs": ["Rust", "Go"] },
+      { "name": "bo",  "level": "senior", "langs": ["Rust"] } ] },
+  { "name": "data", "members": [
+      { "name": "cy", "level": "staff",  "langs": ["Python", "SQL"] },
+      { "name": "di", "level": "junior", "langs": ["Python"], "mentor": "cy" } ] },
+  { "name": "web", "members": [
+      { "name": "eu", "level": "senior", "langs": ["TypeScript", "Go"] },
+      { "name": "fi", "level": "junior", "langs": ["TypeScript"], "mentor": "ada" } ] } ] }

@@ -6,7 +6,6 @@
 //! commands transform, aggregate, push, and recall.
 
 pub(crate) use crate::stdlib;
-pub(crate) use crate::stdlib::flat_cell;
 pub(crate) use crate::syntax::ast::visit::{self, Visitor as _};
 pub(crate) use crate::syntax::ast::{
     Anchor, Arg, Axis, Branch, CmpOp, Command, FnCall, Group, InterpSeg, Matcher, Operand,

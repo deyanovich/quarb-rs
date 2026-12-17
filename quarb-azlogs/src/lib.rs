@@ -417,6 +417,29 @@ impl AzlAdapter {
         id
     }
 
+    /// The table and the `_ItemId` of the entry the node is, or stands
+    /// in, where the reading has that column.
+    fn entry_id(&self, node: NodeId) -> Option<String> {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Entry { table, idx } = &n.kind {
+                return {
+                    let (name, rows) = &self.tables[*table];
+                    rows[*idx].cells.iter().find_map(|(k, f)| match f {
+                        Field::Scalar(Value::Str(id)) if k == "_ItemId" => {
+                            Some(format!("{}/{id}", quarb::step_name(name)))
+                        }
+                        _ => None,
+                    })
+                };
+            }
+            at = n.parent;
+        }
+        None
+    }
+
     /// A human-readable locator: `[Table/]entry[N]/…`.
     pub fn locator(&self, node: NodeId) -> String {
         let mut parts = Vec::new();
@@ -568,13 +591,14 @@ impl AstAdapter for AzlAdapter {
     /// of a Value, the path "with its ordinal among the siblings of
     /// that name wherever the name repeats"). Every entry is named
     /// `entry`, and the engine lists a node's siblings for a walked
-    /// document only: until 0.78 the provenance line and a reference
+    /// document only: until 0.78 the provenance string and a reference
     /// of the third entry said `/entry`, where it prints `/entry[3]`.
     /// The place is the entry's among those this reading fetched,
     /// which another reading may give to another entry.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         quarb::Provenance {
             path: Some(self.locator(node)),
+            dpid: self.entry_id(node),
             ..Default::default()
         }
     }
@@ -595,7 +619,7 @@ impl AstAdapter for AzlAdapter {
             Kind::Field(f) => vec![
                 match f {
                     Field::Map(_) => "map",
-                    Field::List(_) => "array",
+                    Field::List(_) => "list",
                     Field::Scalar(v) => quarb::adapter::value_kind(v),
                 }
                 .into(),
@@ -682,6 +706,11 @@ impl AstAdapter for AzlAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let (t, i) = self.entry_at(node)?;
         match key {
             "table" => Some(Value::Str(self.tables[t].0.clone())),

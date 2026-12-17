@@ -1,0 +1,6 @@
+events = [
+    { what = "deploy", time = "2026-03-01T09:30" },
+    { what = "alert", time = "2026-02-28T22:10" },
+    { what = "deploy", time = "2026-02-27T08:00" },
+    { what = "alert", time = "2026-03-01T11:45" },
+]

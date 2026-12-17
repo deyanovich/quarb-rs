@@ -172,7 +172,7 @@ fn the_entry_of_a_top_level_aggregate_holds_the_query_before_it() {
         one("/big/row::n @| count | :%provenance:query"),
         "/big/row::n"
     );
-    let before = r#"/big/row[::g = "a"]::n | $_ * 2"#;
+    let before = r#"/big/row[::g = "a"]::n | * 2"#;
     assert_eq!(
         one(&format!("{before} @| sum | :%provenance:query")),
         before

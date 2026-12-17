@@ -54,8 +54,32 @@ pub(crate) fn regex_test(a: &Value, b: &Value, want: bool) -> bool {
     if matches!(a, Value::Bytes(_)) || matches!(b, Value::Bytes(_)) {
         return !want;
     }
-    match compiled_regex(&b.to_string()) {
+    let pattern = b.to_string();
+    match compiled_regex(&pattern) {
         Some(re) => re.is_match(&a.to_string()) == want,
-        None => false,
+        // A text read from the data that is no regular expression:
+        // the comparison is false, as it was, and is told when the
+        // run ends (NOT_A_PATTERN; it dropped the thread with no
+        // word). A literal pattern is refused where the query is
+        // read, so none arrives here.
+        None => {
+            crate::value::ambient::pattern_fault(
+                crate::diagnostic::NOT_A_PATTERN,
+                if want { "==" } else { "!==" },
+                &pattern,
+                Regex::new(&pattern).err().map(|e| regex_why(&e)),
+            );
+            false
+        }
     }
+}
+
+/// Why a text is no regular expression, in the regex's own last
+/// line (the first lines draw the pattern with a caret under it).
+pub(crate) fn regex_why(e: &regex::Error) -> String {
+    let text = e.to_string();
+    text.lines()
+        .last()
+        .map(|l| l.trim().trim_start_matches("error: ").to_string())
+        .unwrap_or(text)
 }

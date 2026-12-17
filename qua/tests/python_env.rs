@@ -167,8 +167,10 @@ fn headless_the_first_operand_fills_the_slot_when_the_operands_reach() {
     // At the head of an expression or in a subcontext body no pipe
     // fills the stdin slot (spec: The stdin slot, ruling 2026-11-02):
     // the first operand does when the operands reach the parameters,
-    // the seed otherwise; after a pipe the pipe fills it and a
-    // surplus operand refuses.
+    // the seed otherwise. After a pipe the pipe fills it, and a call
+    // written with every parameter of the function is one operand
+    // over: its first operand is its input (the count rule, 0.79;
+    // refused until then). Two over are refused.
     let math: Arc<dyn quarb::CommandLibrary> =
         Arc::new(quarb_pyvalue::ModuleEnvironment::mount("m", "math").unwrap());
     let run_math = |q: &str| -> quarb::Result<Vec<String>> {
@@ -193,8 +195,9 @@ fn headless_the_first_operand_fills_the_slot_when_the_operands_reach() {
         run_math("= 2 | %(p = m:pow(2; 3))").unwrap(),
         vec!["%(p = 8.0)"]
     );
-    let e = run_math("= 2 | m:pow(2; 3)").unwrap_err().to_string();
-    assert!(e.contains("takes 1 operand, 2 given"), "{e}");
+    assert_eq!(run_math("= 9 | m:pow(2; 3)").unwrap(), vec!["8.0"]);
+    let e = run_math("= 2 | m:pow(2; 3; 4)").unwrap_err().to_string();
+    assert!(e.contains("takes 1 operand, 3 given"), "{e}");
     // the module fixture: `round_to(x, n=0)` headless with one
     // operand takes the seed as x, with two takes neither
     assert_eq!(

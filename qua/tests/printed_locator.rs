@@ -8,7 +8,7 @@
 //!
 //! Each family is mounted alone (the apex), under a name, and inside
 //! a directory with the graft on. For every node the printed locator is
-//! held against the locator of its provenance line.
+//! held against the locator of its provenance string.
 
 use std::path::{Path, PathBuf};
 
@@ -63,7 +63,7 @@ fn qua(dir: &Path, args: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// The locator of a provenance line: what stands after the `?`, up to
+/// The locator of a provenance string: what stands after the `?`, up to
 /// the instant or the identifier.
 fn locator_of(line: &str) -> &str {
     let rest = line.strip_prefix('?').unwrap_or(line);
@@ -120,7 +120,7 @@ fn the_syntax_level_and_a_kaiv_file_print_the_path() {
         "// the lexer\n// of the shelf\nfn scan() {}\n",
     )
     .unwrap();
-    // every node: printed, by its provenance line and as a reference.
+    // every node: printed, by its provenance string and as a reference.
     // In the line a name that holds one of the line's marks stands in
     // quotes (the user's ruling of 2026-12-07, AS125): a kaiv table's
     // name begins with `@`, which is also the line's mark before an

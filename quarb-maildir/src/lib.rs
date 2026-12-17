@@ -442,6 +442,19 @@ impl AstAdapter for MaildirAdapter {
         (node.0 != 0).then_some(NodeId(0))
     }
 
+    /// The `Message-ID` a message declares of itself, without its angle
+    /// brackets, as the reference to it is written.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = self
+            .header(node, "message-id")
+            .map(|id| id.to_string().trim_matches(['<', '>']).to_string())
+            .filter(|id| !id.is_empty());
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
+    }
+
     /// The kind (spec: Traits): `<mailbox>` at the root, `<message>`
     /// under it.
     fn traits(&self, node: NodeId) -> Vec<String> {

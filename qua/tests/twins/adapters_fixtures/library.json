@@ -1,0 +1,11 @@
+{
+  "library": "Alexandria",
+  "founded": -283,
+  "open": true,
+  "keeper": {"name": "Callimachus", "since": -260},
+  "shelves": [
+    {"id": 1, "subject": "epic", "scrolls": ["Iliad", "Odyssey"]},
+    {"id": 2, "subject": "history", "scrolls": ["Histories"], "keeper": {"$ref": "#/keeper"}},
+    {"id": 3, "subject": "lyric", "scrolls": [], "note": null}
+  ]
+}

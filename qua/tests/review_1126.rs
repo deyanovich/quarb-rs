@@ -374,12 +374,18 @@ fn a_refusal_names_what_to_write() {
         ),
         r#"%(big = true; who = "Anna Karenina, Ivanhoe") %(big = false; who = "Resurrection")"#
     );
-    // B3: the input written as the first operand, a read of the node
-    assert!(lib("/books/* | substr(::title; 1..3)").contains(
-        "'substr' takes 1 operand at most, 2 given: after a pipe its input is the pipe's, \
-             so the read stands before the pipe, '::title | substr(1..3)'"
-    ));
+    // B3: the input written as the first operand, a read of the
+    // node. The refusal named the spelling with the read before the
+    // pipe; from 0.79 one operand more than the command takes is the
+    // nested form (the count rule), and two more are refused with
+    // the signature alone
+    assert_eq!(answer("/books/* | substr(::title; 1..3)"), "Ann Res Iva");
     assert_eq!(answer("/books/* | ::title | substr(1..3)"), "Ann Res Iva");
+    assert!(
+        lib("/books/* | substr(::title; 1..3; 5)").contains(
+            "'substr' takes 1 operand at most, 3 given; the signature: substr{text}(range)"
+        )
+    );
     // B4: a record's field in a push body
     assert!(
         refused(
@@ -713,15 +719,16 @@ fn more_refusals_name_what_to_write() {
     let d = books("more");
     let lib = |q: &str| refused(&d, &[q, "lib.json"]);
     // a scalar command's call form after a pipe: one operand more
-    // than it takes, the first of them its input
-    assert_eq!(
-        refused(&d, &["= 1 | abs(3 - 5)"]),
-        "error SYNTAX (query): parse error: 'abs' takes no operand, 1 given: after a pipe its \
-         input is the pipe's, so the value stands before the pipe, '3 - 5 | abs', and inside \
-         an expression the call takes it first, '(abs(3 - 5))'; the signature: abs{number}()"
-    );
+    // than it takes, the first of them its input. The refusal named
+    // both spellings; from 0.79 the call is read so (the count rule)
+    assert_eq!(quiet(&d, &["= 1 | abs(3 - 5)"]), "2");
     assert_eq!(quiet(&d, &["= 3 - 5 | abs"]), "2");
     assert_eq!(quiet(&d, &["= (abs(3 - 5))"]), "2");
+    assert_eq!(
+        refused(&d, &["= 1 | abs(3 - 5; 2)"]),
+        "error SYNTAX (query): parse error: 'abs' takes no operand, 2 given; the signature: \
+         abs{number}()"
+    );
     // a macro with no parameter
     assert!(refused(&d, &["macro &gen(): q(= 1); &gen()"]).contains(
         "a macro with no parameter is written without the parentheses, 'macro &gen: …;', \

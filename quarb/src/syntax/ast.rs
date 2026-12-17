@@ -1005,6 +1005,33 @@ pub enum Arg {
     },
 }
 
+/// The refusal of a range open on one side where a value stands
+/// (spec: par:ranges: a range of values is two integers glued
+/// around the dots; the open forms are the index's and the ordinal
+/// predicate's). One text for the evaluator and for the reader of a
+/// field's value.
+pub const OPEN_RANGE_AS_VALUE: &str = "a range open on one side stands in brackets, where it \
+     names a side of what they pick from ('[..3]', '[2..]'); a range of values has both bounds";
+
+/// The name a list read asks for, `:@marks` (spec: The Table, "List
+/// columns"): the key under the list sigil, where it is none of a
+/// value's own layers (`:@provenance`, `:@origin`, which the same
+/// spelling reads and no list column is named after).
+pub fn list_read_key(key: &str) -> Option<&str> {
+    key.strip_prefix('@')
+        .filter(|name| !name.is_empty() && !matches!(*name, "provenance" | "origin"))
+}
+
+/// Whether a list column's name stands bare after the list sigil,
+/// `:@marks`, `:@2`, `:@_x`: letters, digits, `_` and `-`, begun by
+/// a letter, a digit or an underscore (the lexer's rule for the
+/// name after the sigil). Any other is quoted there, `:@"my tags"`.
+pub fn bare_after_list_sigil(name: &str) -> bool {
+    let mut cs = name.chars();
+    matches!(cs.next(), Some(c) if c.is_alphanumeric() || c == '_')
+        && cs.all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+}
+
 /// The field name an expression carries on its own, for `record(...)`
 /// auto-naming: the projection's key (`::href` → `href`,
 /// `/a/b::c` → `c`, `:name` → `name`, `:::tag` → `tag`). Computed
@@ -1036,8 +1063,10 @@ pub fn auto_field_name(op: &Operand) -> Option<&str> {
     if let Operand::Lit(crate::Value::Projection { key, .. }) = op {
         return Some(key);
     }
+    // (a list read names its field as the plain read does, `:@tags`
+    // the field `tags`: the sigil is the read's, no part of the name)
     if let Operand::ValueMeta { key, .. } = op {
-        return Some(key);
+        return Some(list_read_key(key).unwrap_or(key));
     }
     // `<-link:.v` — an attached regula derives its name as a
     // recall does.
@@ -1659,7 +1688,13 @@ pub enum Operand {
     /// stands only beside a `:*`. The two characters reach the
     /// parser as the reverse arrow's colon spelling, so the item is
     /// read where an item starts and its name ends it.
-    MinusItem(String),
+    MinusItem {
+        name: String,
+        /// Written with the list sigil, `-:@tags`: the item names a
+        /// list column, as that column's projector does (spec: The
+        /// Table, "List columns").
+        list: bool,
+    },
     /// `:Fare@{:Pclass}`, `:Fare@[-1..1]`, `:Fare@{:Pclass}[-1]` —
     /// the windowed read (spec: Table Construction, "Windowed
     /// reads"): the column over the rows around the row whose cell a
@@ -1810,6 +1845,13 @@ pub enum Operand {
         /// table's names are then paths. A quoted name is one name
         /// whatever it holds, `"Time (HH:MM)"`, and makes no level.
         levels: bool,
+        /// The columns the header writes as LIST columns, with the
+        /// list sigil, `#(@(t; :@marks<int>); …)` (spec: The Table,
+        /// "List columns"), by the column's ordinal; empty where it
+        /// writes none. Such a column is of lists: declared with its
+        /// items' type it takes a single value for a list of one,
+        /// and with none it is refused over single values.
+        lists: Vec<bool>,
     },
     /// `@%(...)` — the record array (spec: List Construction):
     /// sugar over a list of records in the table literal's shape, a
@@ -2190,6 +2232,15 @@ pub enum CmpOp {
     NotWithin,
     /// `!>>=` — the negation of `>>=`.
     NotEncloses,
+    /// `><=` — the two sides overlap (the user's ruling of
+    /// 2026-12-09, AS222, by lang's relay: "intersection means
+    /// overlap. if there is a single value that is contained on
+    /// both sides, that is true"): two lists that share an item, two
+    /// periods that share an instant, a list beside a period where
+    /// an item lies within it; one value stands as a list of one.
+    Meets,
+    /// `!><=` — the negation of `><=`.
+    NotMeets,
     /// `!<` — the negation of `<` as one operator (the user's ruling
     /// of 2026-11-29: "all comparison operators should have a
     /// negative form as well"; `a !op b` is `!(a op b)`): true
@@ -2225,6 +2276,8 @@ impl CmpOp {
             CmpOp::Encloses => ">>=",
             CmpOp::NotWithin => "!<<=",
             CmpOp::NotEncloses => "!>>=",
+            CmpOp::Meets => "><=",
+            CmpOp::NotMeets => "!><=",
             CmpOp::NotLt => "!<",
             CmpOp::NotLe => "!<=",
             CmpOp::NotGt => "!>",
@@ -2256,6 +2309,8 @@ impl CmpOp {
             CmpOp::NotWithin => CmpOp::Within,
             CmpOp::Encloses => CmpOp::NotEncloses,
             CmpOp::NotEncloses => CmpOp::Encloses,
+            CmpOp::Meets => CmpOp::NotMeets,
+            CmpOp::NotMeets => CmpOp::Meets,
         }
     }
 
@@ -2290,6 +2345,8 @@ impl CmpOp {
             CmpOp::Encloses,
             CmpOp::NotWithin,
             CmpOp::NotEncloses,
+            CmpOp::Meets,
+            CmpOp::NotMeets,
             CmpOp::NotLt,
             CmpOp::NotLe,
             CmpOp::NotGt,

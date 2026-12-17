@@ -944,10 +944,18 @@ pub fn apply_scalar(
     // the record, field by field, as well as the entire table, cell
     // by cell, by default"). A record answered null in silence and a
     // table was refused.)
+    if refuses_a_quarq(call, &topic) {
+        return vec![Value::Null];
+    }
     let row = crate::syntax::registry::spec(&call.name);
     if crate::syntax::man::is_scalar_kind(&call.name) && !row.is_some_and(|s| s.whole) {
         let numeric = row.and_then(|s| s.numeric);
         let one = |v: Value| {
+            // (a quarq among the items is the same slip as a quarq
+            // for the whole)
+            if refuses_a_quarq(call, &v) {
+                return Value::Null;
+            }
             // a cell of a kind a numeric command does not take stays
             // as it is (ruling 2026-11-10: `sqrt`, the logarithms,
             // `exp` and `pow` made it null, where `round` kept it)
@@ -1008,6 +1016,48 @@ pub fn apply_scalar(
         }
     }
     apply_scalar_inner(call, topic, scale)
+}
+
+/// A quarq that was not dereferenced is no input for a value command
+/// (0.79; the user's ruling of 2026-12-09, AS202): the command
+/// refuses it when it runs, whichever way it arrived, the pipe (`|
+/// $.f | upper`), the count (`| upper($.f)`) or a field (`%(r =
+/// round($.f; 1))`), and the refusal names the dereferenced
+/// spelling. Until 0.79 the command read the quarq's text (`| $.f |
+/// upper` answered Q(UPPER) for a held `q(upper)`), or answered
+/// null, some with a warning that it met no number and some with
+/// none.
+///
+/// A value command is a command of the inventory's kind `scalar`.
+/// Those that read any value read a quarq as one: `default` hands it
+/// on, `not` reads its truth, `rnd` reads no input, the writers
+/// print its text and the record constructors hold it. `type` and
+/// the serializations are of another kind and read it as before.
+fn refuses_a_quarq(call: &FnCall, input: &Value) -> bool {
+    if !matches!(input, Value::Quarq(_))
+        || !crate::syntax::man::is_scalar_kind(&call.name)
+        || matches!(
+            call.name.as_str(),
+            "default"
+                | "not"
+                | "rnd"
+                | "xml"
+                | "html"
+                | "markdown"
+                | "atrep"
+                | "conllu"
+                | "record"
+                | "rec"
+        )
+    {
+        return false;
+    }
+    crate::value::ambient::record_refusal(format!(
+        "'{}' takes a value, and its input is a quarq that was not dereferenced: what a \
+         quarq held in '.f' answers is written '&$.f'",
+        call.name
+    ));
+    true
 }
 
 /// Whether a numeric command works on a quantity, in its written
@@ -1642,6 +1692,77 @@ fn text_scalars(
                 return vec![Value::Null];
             }
             vec![Value::Float(strsim::jaro_winkler(&text, &other))]
+        }
+        // `captures((/(?<w>[a-z]+)(?<n>\d+)/))` — the named groups
+        // of the pattern's first match in the text, as a record (the
+        // user's ruling AS165 of 2026-12-08, "agreed"; pandas'
+        // str.extract; the corners lang's, 2026-12-09). It is the
+        // record `%+` answers after a filter, with no filter and
+        // nothing bound: a group that took no part is the empty
+        // text, and where the text does not match the record has the
+        // pattern's names with null in each, so that the rows keep
+        // one shape. The pattern is the regex literal, held apart by
+        // the parser, or a text read from the data: one that names
+        // no group answers the empty record, one that is no regular
+        // expression null, each told once.
+        "captures" => {
+            let (source, written) = match call.args.first() {
+                Some(Arg::Named {
+                    name,
+                    value: Value::Str(pat),
+                }) if name == "regex" => (pat.clone(), true),
+                Some(Arg::Lit(Value::Null)) => return vec![Value::Null],
+                Some(Arg::Lit(v)) => (v.to_string(), false),
+                _ => {
+                    crate::value::ambient::record_refusal(
+                        "captures takes a pattern: the regex literal, \
+                         captures((/(?<year>\\d{4})/)), or one read from the data, \
+                         captures(::pattern)"
+                            .into(),
+                    );
+                    return vec![Value::Null];
+                }
+            };
+            if matches!(topic, Value::Null) {
+                return vec![Value::Null];
+            }
+            // (the pattern comparison's memo: a literal is one
+            // pattern for the run, and a column of patterns repeats)
+            let Some(regex) = crate::stdlib::text::compiled_regex(&source) else {
+                crate::value::ambient::pattern_fault(
+                    crate::diagnostic::NOT_A_PATTERN,
+                    "captures",
+                    &source,
+                    regex::Regex::new(&source)
+                        .err()
+                        .map(|e| crate::stdlib::text::regex_why(&e)),
+                );
+                return vec![Value::Null];
+            };
+            let names: Vec<&str> = regex.capture_names().flatten().collect();
+            if names.is_empty() && !written {
+                crate::value::ambient::pattern_fault(
+                    crate::diagnostic::NO_NAMED_GROUP,
+                    "captures",
+                    &source,
+                    None,
+                );
+            }
+            let found = regex.captures(&text);
+            vec![Value::record(
+                names
+                    .iter()
+                    .map(|name| {
+                        let value = match &found {
+                            Some(c) => {
+                                Value::Str(c.name(name).map_or("", |m| m.as_str()).to_string())
+                            }
+                            None => Value::Null,
+                        };
+                        (name.to_string(), value)
+                    })
+                    .collect(),
+            )]
         }
         // `levenshtein(other)` — the edit distance between the
         // topic's text and the argument's, in codepoints (insert,
@@ -4437,6 +4558,41 @@ fn apply_inner(call: &FnCall, input: Vec<Value>, scale: Scale) -> Vec<Value> {
     }
 }
 
+/// The places, from zero, that the items an order or selection
+/// command answers had in the list it was given: `sort`, `reverse`,
+/// `unique`, and `first` and `last` under a count. So that each item
+/// answered keeps its own origins (the user's ruling of 2026-12-16,
+/// AS115 (b); the list had one list of origins for the whole).
+/// `None` for any other command, for `sample` and `shuffle`, whose
+/// draw is made once, and for a `sort` that is refused.
+pub(crate) fn ordered_places(call: &FnCall, items: &[Value], scale: Scale) -> Option<Vec<usize>> {
+    let n = items.len();
+    Some(match call.name.as_str() {
+        "sort" if !value_flag(call) => {
+            sort_keyed(call, items.iter().cloned().zip(0..n).collect(), scale)
+                .into_iter()
+                .map(|(_, at)| at)
+                .collect()
+        }
+        "reverse" => (0..n).rev().collect(),
+        "unique" => {
+            let mut seen: std::collections::HashSet<crate::value::SortKey> =
+                std::collections::HashSet::new();
+            (0..n)
+                .filter(|at| seen.insert(items[*at].sort_key_with(scale)))
+                .collect()
+        }
+        "first" | "last" => {
+            let k = (arg_int(call, 0)?.max(0) as usize).min(n);
+            match call.name.as_str() {
+                "first" => (0..k).collect(),
+                _ => (n - k..n).collect(),
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// The reducers that answer the list they were given, ordered or
 /// cut: over a list topic on the plain pipe their answer is a list,
 /// of one member as of several (ruling 2026-11-15: `@(5) | sort`
@@ -5085,6 +5241,10 @@ fn autocast(call: &FnCall, topic: Value) -> Result<Value, String> {
                         name,
                         bare: true,
                     }) if matches!(**base, crate::syntax::ast::Operand::Topic) => name.as_str(),
+                    // a list column by its projector, `autocast(:@tags)`
+                    Arg::Expr(e) if sigiled_name(e).is_some() => {
+                        sigiled_name(e).expect("a list read")
+                    }
                     _ => {
                         return Err(
                             "autocast names its columns bare: autocast(:a; :b), or alone for every undeclared column"
@@ -5092,12 +5252,18 @@ fn autocast(call: &FnCall, topic: Value) -> Result<Value, String> {
                         );
                     }
                 };
+                let sigil = matches!(a, Arg::Expr(e) if sigiled_name(e).is_some());
                 let Some(j) = names.iter().position(|n| n == name) else {
                     return Err(format!(
                         "autocast names column '{name}', and the table has no such column (its columns: {})",
                         names.join(", ")
                     ));
                 };
+                // (named by its projector: the spelling of the other
+                // kind of column is refused, as its read is)
+                if let Some(why) = named_column_kind(name, sigil, t.list_column(j)) {
+                    return Err(why);
+                }
                 // a declared column is left as declared (the final
                 // word of 2026-11-06): the promise stands
                 only.push(j);
@@ -5214,6 +5380,10 @@ fn clean(call: &FnCall, topic: Value) -> Result<Value, String> {
                     {
                         name.as_str()
                     }
+                    // a list column by its projector, `clean(:@tags)`
+                    Arg::Expr(e) if sigiled_name(e).is_some() => {
+                        sigiled_name(e).expect("a list read")
+                    }
                     _ => {
                         return Err(
                             "clean names its columns bare: clean(:a; :b), or alone for every text column"
@@ -5221,12 +5391,18 @@ fn clean(call: &FnCall, topic: Value) -> Result<Value, String> {
                         );
                     }
                 };
+                let sigil = matches!(a, Arg::Expr(e) if sigiled_name(e).is_some());
                 let Some(j) = names.iter().position(|n| n == name) else {
                     return Err(format!(
                         "clean names column '{name}', and the table has no such column (its columns: {})",
                         names.join(", ")
                     ));
                 };
+                // (named by its projector: the spelling of the other
+                // kind of column is refused, as its read is)
+                if let Some(why) = named_column_kind(name, sigil, t.list_column(j)) {
+                    return Err(why);
+                }
                 only.push(j);
             }
             let types = t.types();
@@ -7755,11 +7931,14 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
                             }
                             // The table is flat: a record whose
                             // field holds a structure keeps its
-                            // shape as a record.
-                            if !flat_cell(v) {
+                            // shape as a record. A list of scalars
+                            // is a list column's cell (spec: "List
+                            // columns", "from a read that answers a
+                            // list").
+                            if !may_be_cell(v) {
                                 return Err(format!(
-                                    "a table is flat, its cell a scalar or null: '{k}' holds {} in row {}; the records keep their shape",
-                                    kind_of(v),
+                                    "a table is flat, its cell a scalar, a list of scalars or null: '{k}' holds {} in row {}; the records keep their shape",
+                                    refused_cell_kind(v),
                                     i + 1
                                 ));
                             }
@@ -7800,12 +7979,12 @@ pub(crate) fn table_reading(v: Value) -> Result<Value, String> {
                             l.len()
                         ));
                     }
-                    if let Some((j, v)) = l.iter().enumerate().find(|(_, v)| !flat_cell(v)) {
+                    if let Some((j, v)) = l.iter().enumerate().find(|(_, v)| !may_be_cell(v)) {
                         return Err(format!(
-                            "a table is flat, its cell a scalar or null: row {}, column {} holds {}; the lists keep their shape",
+                            "a table is flat, its cell a scalar, a list of scalars or null: row {}, column {} holds {}; the lists keep their shape",
                             i + 1,
                             j + 1,
-                            kind_of(v)
+                            refused_cell_kind(v)
                         ));
                     }
                     let mut row = l.to_vec();
@@ -8598,10 +8777,10 @@ fn place_named(
         .map_or_else(|| rows.first().map_or(0, Vec::len), Vec::len);
     let mut row = vec![Value::Null; w];
     for (k, v) in fields {
-        if !flat_cell(v) {
+        if !may_be_cell(v) {
             return Err(format!(
-                "row {n}: '{k}' holds {}; a table is flat, its cell a scalar or null",
-                kind_of(v)
+                "row {n}: '{k}' holds {}; a table is flat, its cell a scalar, a list of scalars or null",
+                refused_cell_kind(v)
             ));
         }
         let j = match header {
@@ -8667,10 +8846,10 @@ pub(crate) fn concat_row(
             let mut cells = vec![Value::Null; w];
             let mut next = 0;
             for (name, v) in row {
-                if !flat_cell(&v) {
+                if !may_be_cell(&v) {
                     return Err(format!(
-                        "row {n}: a cell holds {}; a table is flat, its cell a scalar or null",
-                        kind_of(&v)
+                        "row {n}: a cell holds {}; a table is flat, its cell a scalar, a list of scalars or null",
+                        refused_cell_kind(&v)
                     ));
                 }
                 // a column name as written, quoted or bare
@@ -9003,7 +9182,16 @@ pub(crate) fn table_command_shaped(
         Arg::Lit(Value::Int(n)) => return Err(format!("#(--width={n}): a table has at least one column")),
         // a header of projectors, typed or not: the declared build
         Arg::Lit(Value::List(items)) if items.iter().any(|i| matches!(i, Value::Projection { .. })) => {
-            let built = typed_table(&header_items(items)?, v)?;
+            let columns = header_items(items)?;
+            // a list column written with no declared type is of
+            // lists: refused over single values
+            let sigiled: Vec<String> = sigiled_undeclared(items);
+            let built = typed_table(&columns, &sigiled, v)?;
+            if let Value::Table(t) = &built
+                && let Some(why) = sigiled_over_single_values(t, &sigiled, ":")
+            {
+                return Err(format!("#(--header=…): {why}"));
+            }
             // a header written with levels names its columns by path
             return finish(match built {
                 Value::Table(t) if header_writes_levels(items) => {
@@ -9038,7 +9226,7 @@ pub(crate) fn table_command_shaped(
     if let (Value::Table(_), Some(names)) = (&v, &header) {
         let declared: Vec<(String, Option<crate::value::ColumnType>)> =
             names.iter().map(|n| (n.clone(), None)).collect();
-        return finish(typed_table(&declared, v)?);
+        return finish(typed_table(&declared, &[], v)?);
     }
     let items = match v {
         Value::List(l) => l,
@@ -9064,7 +9252,7 @@ pub(crate) fn table_command_shaped(
     }
     if let Some((i, v)) = items.iter().enumerate().find(|(_, v)| !flat_cell(v)) {
         return Err(format!(
-            "#(--width={width}): item {} holds {}; a table is flat, its cell a scalar or null",
+            "#(--width={width}): item {} holds {}; a table is flat, its cell a scalar, a list of scalars or null",
             i + 1,
             kind_of(v)
         ));
@@ -9141,6 +9329,33 @@ fn header_writes_levels(items: &[Value]) -> bool {
     })
 }
 
+/// The columns a header's items write as list columns with no
+/// declared type, `:@marks` bare or under the star, by name (a
+/// column under levels by its path).
+fn sigiled_undeclared(items: &[Value]) -> Vec<String> {
+    use crate::value::Typing;
+    fn walk(prefix: &str, items: &[Value], out: &mut Vec<String>) {
+        for i in items {
+            match i {
+                Value::Projection {
+                    key,
+                    typing: Some(Typing::Levels(below)),
+                    ..
+                } => walk(&format!("{prefix}{key}:"), below, out),
+                Value::Projection {
+                    key,
+                    typing: Some(t),
+                    ..
+                } if t.is_list() && t.declared().is_none() => out.push(format!("{prefix}{key}")),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk("", items, &mut out);
+    out
+}
+
 /// The columns a header's items declare: a name undeclared, a
 /// projector by its key, declared where its brackets declare a type
 /// (`:a<int>`), undeclared under the star or bare — the inferred
@@ -9159,6 +9374,7 @@ fn header_items(
         items: &[Value],
         out: &mut Vec<(String, Option<crate::value::ColumnType>)>,
         colon: &mut Option<String>,
+        lists: &mut Option<String>,
     ) {
         for i in items {
             let key = match i {
@@ -9172,18 +9388,40 @@ fn header_items(
                 Value::Projection {
                     typing: Some(Typing::Levels(below)),
                     ..
-                } => walk(&format!("{prefix}{key}:"), below, out, colon),
-                Value::Projection { typing, .. } => out.push((
-                    format!("{prefix}{key}"),
-                    typing.as_ref().and_then(Typing::declared),
-                )),
+                } => walk(&format!("{prefix}{key}:"), below, out, colon, lists),
+                // (a list column, `:@marks<int>`, declares the list
+                // of its items' type by the same reading: spec, "List
+                // columns". Undeclared, under the star or bare, the
+                // sigil is a report as the star's type is, and the
+                // column is typed by its cells.)
+                Value::Projection { typing, .. } => {
+                    if typing.as_ref().is_some_and(Typing::is_list)
+                        && matches!(key.as_str(), "provenance" | "origin")
+                        && lists.is_none()
+                    {
+                        *lists = Some(key.clone());
+                    }
+                    out.push((
+                        format!("{prefix}{key}"),
+                        typing.as_ref().and_then(Typing::declared),
+                    ))
+                }
                 _ => out.push((format!("{prefix}{key}"), None)),
             }
         }
     }
     let mut out = Vec::new();
     let mut colon = None;
-    walk("", items, &mut out, &mut colon);
+    let mut layer: Option<String> = None;
+    walk("", items, &mut out, &mut colon, &mut layer);
+    // `:@provenance` and `:@origin` are a value's own layers (spec:
+    // Provenance of a Value): no list column bears either name
+    if let Some(name) = layer {
+        return Err(format!(
+            "#(--header=…): ':@{name}' reads a value's own {name}, the list of its entries, so \
+             no list column is named '{name}': give the column another name"
+        ));
+    }
     if header_writes_levels(items)
         && let Some(name) = colon
     {
@@ -9273,6 +9511,7 @@ fn declare_fields(v: Value, declared: &[(String, crate::value::ColumnType)]) -> 
 /// a named column the data lacks refuses.
 fn typed_table(
     declared: &[(String, Option<crate::value::ColumnType>)],
+    sigiled: &[String],
     v: Value,
 ) -> Result<Value, String> {
     use crate::value::ColumnType;
@@ -9286,7 +9525,16 @@ fn typed_table(
             declared
                 .iter()
                 .map(|(k, t)| match t {
+                    // (a list column as the header writes it)
+                    Some(ColumnType::List(item)) => format!(
+                        ":@{}<{}>",
+                        crate::syntax::unparse::list_name_text(k),
+                        item.trait_word()
+                    ),
                     Some(t) => format!(":{k}<{}>", t.trait_word()),
+                    None if sigiled.contains(k) => {
+                        format!(":@{}", crate::syntax::unparse::list_name_text(k))
+                    }
                     None => format!(":{k}"),
                 })
                 .collect::<Vec<_>>()
@@ -9296,14 +9544,22 @@ fn typed_table(
     let wrap = |e: String| format!("#({}): {e}", spelled());
     match v {
         // the flat list laid in rows of the header's width (a list
-        // item a cell under a declared tuple)
+        // item a cell under a declared tuple, or where the header
+        // writes a list column)
         Value::List(items)
             if items.iter().all(|i| {
                 flat_cell(i)
                     || (matches!(i, Value::List(_))
-                        && declared
-                            .iter()
-                            .any(|(_, t)| matches!(t, Some(crate::value::ColumnType::Tuple(_)))))
+                        && (!sigiled.is_empty()
+                            || declared.iter().any(|(_, t)| {
+                                matches!(
+                                    t,
+                                    Some(
+                                        crate::value::ColumnType::Tuple(_)
+                                            | crate::value::ColumnType::List(_)
+                                    )
+                                )
+                            })))
             }) =>
         {
             let width = declared.len();
@@ -9782,7 +10038,15 @@ pub(crate) fn flatten_value(call: &FnCall, v: Value) -> Result<Value, String> {
             }
             Ok(Value::list(out))
         }
-        Value::Table(t) => Ok(Value::list(t.rows().flat_map(|r| r.iter()).collect())),
+        // (a list column's cell is a nested list as any other: opened
+        // with the rest, the table's own rows the first level)
+        Value::Table(t) => {
+            let mut out = Vec::new();
+            for cell in t.rows().flat_map(|r| r.iter()) {
+                open(&cell, depth.map(|d| d.saturating_sub(1)), &mut out);
+            }
+            Ok(Value::list(out))
+        }
         // a record flattens to the list of its values: a composite
         // label to the list of its levels (spec: The Table, "The index")
         Value::Record(r) => Ok(Value::list(r.iter().map(|(_, v)| v.clone()).collect())),
@@ -10463,13 +10727,15 @@ pub(crate) fn header_shift(call: &FnCall, v: Value) -> Result<Value, String> {
 /// a value whole (spec: Command Libraries, "A library value"). One
 /// table for both pipes: the names stood in three lists, and a
 /// command added to two of them took the third's default in silence.
-const STRUCTURE: [&str; 15] = [
+const STRUCTURE: [&str; 17] = [
     "@",
     "rows",
     "%",
     "columns",
     "#",
     "transpose",
+    "explode",
+    "rename",
     "header",
     "dim",
     "[]",
@@ -10507,10 +10773,304 @@ fn structure_reading(
         "dim" => table_meta(whole, "dim"),
         "[]" => table_rows_at(call, whole),
         "cell" => table_cell(call, whole),
+        "explode" => explode_reading(call, whole),
+        "rename" => rename_reading(call, whole),
         "row-to-header" | "header-to-row" => header_shift(call, whole),
         // `transpose`, the last of the table
         _ => transpose_reading(whole),
     }
+}
+
+/// `rename(fare = :Fare; cls = :Pclass)` (the user's ruling AS167 of
+/// 2026-12-08, "Agreed for the rename command"; the corners lang's,
+/// 2026-12-09): the named columns or fields under new names, each in
+/// its place with its type, the others as they are. It is the
+/// constructor's form, `#(fare = :Fare; …)`, with every column not
+/// named passed through in its place, and answers what that form
+/// answers:
+///
+/// - a table keeps the column's place, type, declaration and part
+///   in the index; a name it lacks is refused, as a column's read
+///   is; a headerless table is taken, the columns not renamed under
+///   their ordinals;
+/// - a record that lacks the field passes as it is, a field no
+///   record read has told when the run ends (UNKNOWN_FIELD);
+/// - the names are applied at once, so `rename(a = :b; b = :a)`
+///   swaps; a new name another column or field bears is refused
+///   unless that one is renamed in the same call;
+/// - it renames and nothing more: a right side that is computed is
+///   refused naming the constructor, a trait naming `map`.
+fn rename_reading(call: &FnCall, whole: Value) -> Result<Value, String> {
+    use crate::syntax::ast::Operand;
+    const FORM: &str = "each item gives a column a new name: rename(fare = :Fare; cls = :Pclass)";
+    // the pairs: the new name, the column as its read names it, and
+    // whether the read wrote the list sigil
+    let mut pairs: Vec<(String, String, bool)> = Vec::new();
+    let mut i = 0;
+    while i < call.args.len() {
+        let (Arg::Lit(Value::Str(new)), Some(value)) = (&call.args[i], call.args.get(i + 1)) else {
+            return Err(FORM.to_string());
+        };
+        let spelled = |e: &Operand| crate::syntax::unparse::operand_text(e);
+        match value {
+            Arg::Expr(Operand::Field { base, name, .. }) if matches!(**base, Operand::Topic) => {
+                pairs.push((new.clone(), name.clone(), false));
+            }
+            Arg::Expr(Operand::ValueMeta { base, key })
+                if matches!(**base, Operand::Topic)
+                    && crate::syntax::ast::list_read_key(key).is_some() =>
+            {
+                let plain = crate::syntax::ast::list_read_key(key).expect("a list read");
+                pairs.push((new.clone(), plain.to_string(), true));
+            }
+            Arg::Expr(
+                Operand::Typed { .. }
+                | Operand::InType { .. }
+                | Operand::InUnit { .. }
+                | Operand::InOffset { .. },
+            ) => {
+                let n = crate::syntax::unparse::name_text(new);
+                return Err(format!(
+                    "it gives a column a new name and nothing more: a column's type is \
+                     declared by map, map(<int>; --to=:{n})"
+                ));
+            }
+            Arg::Expr(e) => {
+                let n = crate::syntax::unparse::name_text(new);
+                return Err(format!(
+                    "'{n} = {}' computes a value, and rename gives a column a new name: a \
+                     computed column is the constructor's, #(:*; {n} = {})",
+                    spelled(e),
+                    spelled(e)
+                ));
+            }
+            Arg::Lit(v) => {
+                let n = crate::syntax::unparse::name_text(new);
+                return Err(format!(
+                    "'{n} = {}' gives a value, and rename gives a column a new name: {FORM}",
+                    v.to_quarb()
+                ));
+            }
+            _ => return Err(FORM.to_string()),
+        }
+        i += 2;
+    }
+    if pairs.is_empty() {
+        return Err(FORM.to_string());
+    }
+    // a column or a field renamed twice has no one name
+    for (k, (_, old, _)) in pairs.iter().enumerate() {
+        if pairs[..k].iter().any(|(_, o, _)| o == old) {
+            return Err(format!("'{old}' is renamed twice: it has one name"));
+        }
+    }
+    let first_twice = |names: &[String]| {
+        names
+            .iter()
+            .enumerate()
+            .find(|(k, n)| names[..*k].contains(n))
+            .map(|(_, n)| n.clone())
+    };
+    let record = |fields: &crate::value::Record, at: Option<usize>| -> Result<Value, String> {
+        let keys: Vec<String> = fields.iter().map(|(k, _)| k.clone()).collect();
+        let mut names = keys.clone();
+        for (new, old, sigil) in &pairs {
+            // (the read's own bookkeeping: a field no record read
+            // has is told when the run ends)
+            let held = crate::value::ambient::read_field(fields, old);
+            let Some(k) = keys.iter().position(|k| k == old) else {
+                continue;
+            };
+            if *sigil && !matches!(held, Some(Value::List(_) | Value::Null)) {
+                let n = crate::syntax::unparse::name_text(old);
+                let l = crate::syntax::unparse::list_name_text(old);
+                return Err(format!(
+                    "':@{l}' reads a list, and the field '{old}' holds a single value: its \
+                     read is ':{n}'"
+                ));
+            }
+            names[k] = new.clone();
+        }
+        if let Some(name) = first_twice(&names) {
+            return Err(match at {
+                Some(n) => format!(
+                    "record {n} has the field '{name}' already; a name stands once in a record"
+                ),
+                None => format!(
+                    "the record has the field '{name}' already; a name stands once in a record"
+                ),
+            });
+        }
+        let mut out = crate::value::Record::new(
+            names
+                .into_iter()
+                .zip(fields.iter().map(|(_, v)| v.clone()))
+                .collect(),
+        );
+        for k in 0..keys.len() {
+            if let Some(ty) = fields.declaration(k) {
+                out.declare(k, Some(ty));
+            }
+        }
+        Ok(Value::Record(out))
+    };
+    match whole {
+        Value::Null => Ok(Value::Null),
+        Value::Table(t) => {
+            let mut names: Vec<String> = (0..t.width()).map(|j| t.column_name(j)).collect();
+            for (new, old, sigil) in &pairs {
+                let Some(j) = t.column_position(old) else {
+                    return Err(t.no_column(old));
+                };
+                // the two reads are held to the column's kind, as
+                // anywhere a cell is read
+                match (t.list_column(j), sigil) {
+                    (Some(true), false) => {
+                        return Err(crate::pipeline::list_column_read_plain(old));
+                    }
+                    (Some(false), true) => {
+                        return Err(crate::pipeline::single_column_read_as_list(old));
+                    }
+                    _ => {}
+                }
+                names[j] = new.clone();
+            }
+            if let Some(name) = first_twice(&names) {
+                return Err(format!(
+                    "'{name}' is already a column of the table; a name stands once in a header"
+                ));
+            }
+            let mut renamed = (*t).clone();
+            renamed.header = Some(names);
+            Ok(Value::table(renamed))
+        }
+        Value::Record(fields) => record(&fields, None),
+        Value::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (k, item) in items.iter().enumerate() {
+                match item {
+                    Value::Record(fields) => out.push(record(fields, Some(k + 1))?),
+                    other => {
+                        return Err(format!(
+                            "it takes a table, a record or a list of records, and item {} of \
+                             the list is {}",
+                            k + 1,
+                            kind_of(other)
+                        ));
+                    }
+                }
+            }
+            Ok(Value::list(out))
+        }
+        other => Err(format!(
+            "it takes a table, a record or a list of records; the topic is {}",
+            kind_of(&other)
+        )),
+    }
+}
+
+/// `explode(:@tags)` (spec: The Table, "List columns": "the way
+/// back"): a row for each item of the named list column's cell, the
+/// other cells repeated, and the column then one of single values,
+/// declared as its items were. A row whose list is empty or null is
+/// kept, with null in the column (the user's ruling IM28 of
+/// 2026-12-09, "null"; no flag drops it). The index, the header's
+/// name and its levels stay, a label repeating where its row had
+/// several items.
+fn explode_reading(call: &FnCall, whole: Value) -> Result<Value, String> {
+    use crate::syntax::ast::Operand;
+    use crate::value::{ColumnType, Typing};
+    // the column, by its projector: the list sigil is the column's
+    // own, and a quoted or bare word names it as a header does
+    let (name, sigil) = match call.args.as_slice() {
+        // (the operand stays as written: `names_columns`)
+        [Arg::Expr(Operand::ValueMeta { base, key })]
+            if matches!(**base, Operand::Topic)
+                && crate::syntax::ast::list_read_key(key).is_some() =>
+        {
+            (
+                crate::syntax::ast::list_read_key(key)
+                    .expect("a list read")
+                    .to_string(),
+                true,
+            )
+        }
+        [Arg::Expr(Operand::Field { base, name, .. })] if matches!(**base, Operand::Topic) => {
+            (name.clone(), false)
+        }
+        [
+            Arg::Lit(Value::Projection {
+                ladder: 1,
+                key,
+                typing,
+            })
+            | Arg::Expr(Operand::Lit(Value::Projection {
+                ladder: 1,
+                key,
+                typing,
+            })),
+        ] => (key.clone(), typing.as_ref().is_some_and(Typing::is_list)),
+        [Arg::Lit(Value::Str(name)) | Arg::Expr(Operand::Lit(Value::Str(name)))] => {
+            (name.clone(), true)
+        }
+        _ => {
+            return Err("it names one list column by its projector, explode(:@tags)".to_string());
+        }
+    };
+    let n = crate::syntax::unparse::list_name_text(&name);
+    let Value::Table(t) = whole else {
+        return Err(format!(
+            "it takes a table and gives a row for each item of a list column; the topic is {}",
+            kind_of(&whole)
+        ));
+    };
+    let Some(j) = t.column_position(&name) else {
+        return Err(t.no_column(&name));
+    };
+    match t.list_column(j) {
+        Some(false) => {
+            return Err(format!(
+                "'{name}' holds single values, and explode opens a column of lists"
+            ));
+        }
+        Some(true) if !sigil => {
+            return Err(format!(
+                "'{name}' is a list column, and its projector takes the list sigil: \
+                 explode(:@{n})"
+            ));
+        }
+        _ => {}
+    }
+    let mut rows: Vec<Vec<Value>> = Vec::with_capacity(t.n_rows());
+    for r in t.rows() {
+        let cells = r.cells();
+        match &cells[j] {
+            Value::List(items) if !items.is_empty() => {
+                for item in items.iter() {
+                    let mut row = cells.clone();
+                    row[j] = item.clone();
+                    rows.push(row);
+                }
+            }
+            _ => {
+                let mut row = cells;
+                row[j] = Value::Null;
+                rows.push(row);
+            }
+        }
+    }
+    let mut declared: Vec<Option<ColumnType>> = (0..t.width()).map(|k| t.declaration(k)).collect();
+    if let Some(Some(ColumnType::List(item))) = declared.get(j).cloned() {
+        declared[j] = Some((*item).clone());
+    }
+    crate::Table::typed(t.header.clone(), rows, declared).map(|built| {
+        Value::table(
+            built
+                .with_index(t.index)
+                .with_name(t.name.clone())
+                .with_levels(t.levels),
+        )
+    })
 }
 
 /// The list view of one value, `| @` and `| rows` (ruling 2026-11-22:
@@ -10760,6 +11320,21 @@ fn transposed_frame(t: &crate::Table) -> Result<Value, String> {
 /// `transpose` — a list of lists with its rows and columns
 /// exchanged; the rows must be of one length.
 pub(crate) fn transpose_reading(v: Value) -> Result<Value, String> {
+    // A list column has no place in a transpose (spec: The Table,
+    // "List columns": "refused by name by a consumer that needs
+    // scalars"): its cells are coerced together with the others to
+    // one type, text at the top, and a list has no text there but
+    // its items in a row.
+    if let Value::Table(t) = &v
+        && let Some(j) = (0..t.width()).find(|&j| t.list_column(j) == Some(true))
+    {
+        let name = t.column_name(j);
+        return Err(format!(
+            "column '{name}' is a list column, and a transpose's cells are single values: \
+             explode(:@{}) gives a row for each item, and a projector leaves the column out",
+            crate::syntax::unparse::list_name_text(&name)
+        ));
+    }
     // The rows of one width, from an array or a list of lists.
     let rows: Vec<Vec<Value>> = match v {
         Value::Foreign(f) => {
@@ -10870,8 +11445,62 @@ fn field_name(o: &crate::syntax::ast::Operand) -> Option<&str> {
             name,
             bare: true,
         } if matches!(**base, Operand::Topic) => Some(name.as_str()),
+        // a list column by its projector, `melt(:t; :@tags)`: the
+        // name the sigil stands before ([`sigiled_name`] says that
+        // it was written so)
+        Operand::ValueMeta { .. } => sigiled_name(o),
         Operand::Lit(Value::Str(s)) => Some(s.as_str()),
         Operand::Lit(Value::Projection { key, .. }) => Some(key.as_str()),
+        _ => None,
+    }
+}
+
+/// The column an operand names with the list sigil, `:@tags`: its
+/// plain name. `None` for any other operand.
+fn sigiled_name(o: &crate::syntax::ast::Operand) -> Option<&str> {
+    use crate::syntax::ast::Operand;
+    match o {
+        Operand::ValueMeta { base, key } if matches!(**base, Operand::Topic) => {
+            crate::syntax::ast::list_read_key(key)
+        }
+        _ => None,
+    }
+}
+
+/// The columns a call's operands name with the list sigil, alone or
+/// in a list, by their plain names.
+fn sigiled_args(call: &FnCall) -> Vec<&str> {
+    use crate::syntax::ast::Operand;
+    let mut out = Vec::new();
+    for a in &call.args {
+        match a {
+            Arg::Expr(Operand::List(items)) => out.extend(items.iter().filter_map(sigiled_name)),
+            Arg::Expr(e) => out.extend(sigiled_name(e)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The refusal of a column named, as a command's operand, in the
+/// spelling of the other kind of column (spec: The Table, "List
+/// columns": "Wherever a projector names the column the sigil goes
+/// with it, and the spelling of the other kind is refused there as
+/// the read is"; lang's reading of 2026-12-09 for the commands that
+/// name columns bare). `kind` is the column's
+/// ([`crate::Table::list_column`]).
+fn named_column_kind(name: &str, sigil: bool, kind: Option<bool>) -> Option<String> {
+    let n = crate::syntax::unparse::name_text(name);
+    let l = crate::syntax::unparse::list_name_text(name);
+    match (kind, sigil) {
+        (Some(true), false) => Some(format!(
+            "':{n}' names a column of single values, and '{name}' is a list column: it is \
+             written with the list sigil, ':@{l}'"
+        )),
+        (Some(false), true) => Some(format!(
+            "':@{l}' names a list column, and '{name}' holds single values: it is written \
+             ':{n}'"
+        )),
         _ => None,
     }
 }
@@ -11220,6 +11849,34 @@ fn melt(call: &FnCall, input: Vec<Value>) -> Result<Vec<Value>, String> {
             .find(|id| (0..t.width()).all(|j| t.column_name(j) != **id))
         {
             return Err(format!("melt: {}", t.no_column(missing)));
+        }
+        // an identifier names its column by the column's projector
+        let sigiled = sigiled_args(call);
+        for id in &ids {
+            if let Some(j) = t.column_position(id)
+                && let Some(why) = named_column_kind(id, sigiled.contains(id), t.list_column(j))
+            {
+                return Err(format!("melt: {why}"));
+            }
+        }
+        // The melted columns are gathered into one column, which is
+        // of single values or of lists: a list column among columns
+        // of single values is refused here, by its name and with what
+        // to write (the build refused the column `value` it would
+        // have made, naming a declaration nobody can write there).
+        let melted: Vec<usize> = (t.index..t.width())
+            .filter(|&j| !ids.contains(&t.column_name(j).as_str()))
+            .collect();
+        if melted.iter().any(|&j| t.list_column(j) == Some(false))
+            && let Some(&j) = melted.iter().find(|&&j| t.list_column(j) == Some(true))
+        {
+            let name = t.column_name(j);
+            let l = crate::syntax::unparse::list_name_text(&name);
+            return Err(format!(
+                "melt: the melted columns are gathered into one column of single values, and \
+                 '{name}' is a list column: name it among the identifiers, 'melt(…; :@{l})', \
+                 or leave it out before, '#(:*; -:@{l})'"
+            ));
         }
         // on an indexed table the index is the id, and the long table
         // is indexed by it with `variable` as the inner level (spec:
@@ -13084,10 +13741,17 @@ mod atergo_and_stress_tests {
         assert!(parses("/w @| sort(ru-RU; -a)"));
         assert!(parses("/w | sort(ru-RU, -a)"));
         assert!(parses("/w @| sort(ru-RU; -ad)"));
-        // the word is a flag now (draft 203), and there is one locale
+        // the word is a flag now (draft 203)
         assert!(!parses("/w @| sort(atergo)"));
         assert!(!parses("/w @| sort(atergo; ru-RU)"));
+        // There is one locale. One operand more, written first, is
+        // the key read on each member (the count, 0.79, AS201: `@|
+        // sort(::name; sv-SE)` is `@| sort(sv-SE; --of=::name)`). A
+        // literal there is no key and stays refused (AS205), and so
+        // are two operands more.
+        assert!(parses("/w @| sort(::name; sv-SE)"));
         assert!(!parses("/w @| sort(ru-RU; sv-SE)"));
+        assert!(!parses("/w @| sort(ru-RU; sv-SE; de-DE)"));
         assert!(!parses("/w @| sort(nonsense!)"));
     }
 
@@ -13232,36 +13896,133 @@ pub(crate) fn flat_cell(v: &Value) -> bool {
     )
 }
 
+/// The refusal of a header that writes a column as a list column,
+/// `:@marks` with no declared type, over cells that are single
+/// values (spec: The Table, "List columns": "the sigil says that a
+/// cell is a list"; lang's reading of 2026-12-09, by the rule that a
+/// refusal can become an answer later). `sigiled` names the columns
+/// the header wrote so; `None` where each is a list column of `t`
+/// or has no value in any row. The declaration with the items'
+/// type is not asked here: it takes a single value for a list of
+/// one.
+pub(crate) fn sigiled_over_single_values(
+    t: &crate::Table,
+    sigiled: &[String],
+    colon: &str,
+) -> Option<String> {
+    sigiled.iter().find_map(|name| {
+        let j = t.column_position(name)?;
+        (t.list_column(j) == Some(false)).then(|| {
+            // (`colon`: the header's own spelling of the column, its
+            // projector under `--header=`, `:@marks`, and its name
+            // behind the sigil in a literal, `@marks`)
+            let n = crate::syntax::unparse::list_name_text(name);
+            format!(
+                "column '{name}': the header writes it as a list column, '{colon}@{n}', and \
+                 its cells are single values; declared with its items' type, \
+                 '{colon}@{n}<type>', it takes a single value for a list of one"
+            )
+        })
+    })
+}
+
+/// Whether a value is a list column's cell (spec: The Table, "List
+/// columns"): a list whose items are scalars or null, of any length.
+pub(crate) fn list_cell(v: &Value) -> bool {
+    matches!(v, Value::List(items) if items.iter().all(flat_cell))
+}
+
+/// Whether a value may stand in a table's cell: a scalar or null, or
+/// the list of scalars a list column holds. Which of the two a
+/// column holds is the builder's to settle
+/// ([`unflat_cell_refusal`]): a column is of single values or of
+/// lists, never of both.
+pub(crate) fn may_be_cell(v: &Value) -> bool {
+    flat_cell(v) || list_cell(v)
+}
+
+/// What a value refused as a cell is, for the refusal: its kind,
+/// and of a list what in it is no scalar (a list of scalars is a
+/// cell, so "a list" alone would say the wrong thing).
+pub(crate) fn refused_cell_kind(v: &Value) -> String {
+    match v {
+        Value::List(items) => match items.iter().find(|x| !flat_cell(x)) {
+            Some(inner) => format!("a list that holds {}", kind_of(inner)),
+            None => kind_of(v),
+        },
+        other => kind_of(other),
+    }
+}
+
 /// The refusal of the first cell among `rows` that may not stand in
 /// a table, by its row and its column (the column's name under
-/// `names`, else its ordinal), or `None` where every cell is flat
-/// (spec: The Table, "A table is flat"). What
+/// `names`, else its ordinal), or `None` where every cell may (spec:
+/// The Table, "A table is flat"). What
 /// [`Table::typed`](crate::Table::typed) refuses with.
 ///
-/// The one exception is declared (the same paragraph): a list in a
-/// column declared as a tuple, `key<(int; text)>` or the flattened
-/// index, which `tuple` tells by the column's ordinal. Its cast
-/// holds the list to the tuple's arity and types.
+/// A cell is a scalar or null, or a list of scalars, the cell of a
+/// list column (spec: "List columns"; the user's ruling of
+/// 2026-12-09, a list column "inferred as well"). A column holds the
+/// one or the other: lists in some rows and single values in others
+/// refuse, naming the declaration that takes a single value for a
+/// list of one.
+///
+/// A declared column answers for its own cells: a list in a column
+/// declared as a tuple, `key<(int; text)>` or the flattened index,
+/// or as a list, `:@marks<int>`, which `declared` tells by the
+/// column's ordinal. Its cast holds the cell to the declaration.
 pub(crate) fn unflat_cell_refusal(
     names: &[String],
     rows: &[Vec<Value>],
-    tuple: impl Fn(usize) -> bool,
+    declared: impl Fn(usize) -> bool,
 ) -> Option<String> {
-    let (i, j, v) = rows.iter().enumerate().find_map(|(i, row)| {
-        row.iter()
-            .enumerate()
-            .find(|(j, v)| !flat_cell(v) && !(matches!(v, Value::List(_)) && tuple(*j)))
-            .map(|(j, v)| (i, j, v))
-    })?;
-    let column = match names.get(j) {
+    let column = |j: usize| match names.get(j) {
         Some(name) => format!("'{name}'"),
         None => (j + 1).to_string(),
     };
-    Some(format!(
-        "row {}, column {column}: a table is flat, its cell a scalar or null, not {}",
-        i + 1,
-        kind_of(v)
-    ))
+    if let Some((i, j, v)) = rows.iter().enumerate().find_map(|(i, row)| {
+        row.iter()
+            .enumerate()
+            .find(|(j, v)| !may_be_cell(v) && !(matches!(v, Value::List(_)) && declared(*j)))
+            .map(|(j, v)| (i, j, v))
+    }) {
+        return Some(format!(
+            "row {}, column {}: a table is flat, its cell a scalar, a list of scalars or null, not {}",
+            i + 1,
+            column(j),
+            refused_cell_kind(v)
+        ));
+    }
+    // a column of lists or of single values, never of both
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for j in (0..width).filter(|j| !declared(*j)) {
+        let cells = || {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(i, row)| Some((i, row.get(j)?)))
+        };
+        let Some((li, _)) = cells().find(|(_, v)| matches!(v, Value::List(_))) else {
+            continue;
+        };
+        if let Some((si, single)) =
+            cells().find(|(_, v)| !matches!(v, Value::List(_) | Value::Null))
+        {
+            let name = match names.get(j) {
+                Some(name) => crate::syntax::unparse::list_name_text(name),
+                None => (j + 1).to_string(),
+            };
+            return Some(format!(
+                "column {}: row {} holds a list and row {} a single value ({}); a column is of \
+                 lists or of single values, and the declaration of a list column takes a \
+                 single value for a list of one, ':@{name}<type>'",
+                column(j),
+                li + 1,
+                si + 1,
+                single.to_quarb(),
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

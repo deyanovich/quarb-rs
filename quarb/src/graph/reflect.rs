@@ -869,12 +869,14 @@ impl QueryArbor {
             }
             // `-:Cabin` — the item the star leaves out (0.78), by the
             // name it writes
-            Operand::MinusItem(name) => {
-                self.intern(
-                    Some("minus-item"),
-                    vec![("name".to_string(), Value::Str(name.clone()))],
-                    Some(parent),
-                );
+            // (a list column's, `-:@tags`, says its sigil as a list
+            // read does, in `shape`)
+            Operand::MinusItem { name, list } => {
+                let mut props = vec![("name".to_string(), Value::Str(name.clone()))];
+                if *list {
+                    props.push(("shape".to_string(), Value::Str("@".to_string())));
+                }
+                self.intern(Some("minus-item"), props, Some(parent));
             }
             // the gathering is the callee's input reading, no node
             Operand::Gathered(inner) => self.walk_operand(inner, parent),
@@ -984,10 +986,13 @@ impl QueryArbor {
             // `type` (`*` under the star); `map`'s bare trait body
             // has no key.
             Operand::Typed { inner, typing } => {
-                let word = match typing {
-                    crate::Typing::Declared(t) => t.word().to_string(),
-                    // a level is a header's, never a trait written
-                    crate::Typing::Star(_) | crate::Typing::Levels(_) => "*".to_string(),
+                let word = match typing.declared() {
+                    // (a list column's read under its items' type,
+                    // `:@marks<int>`, is of the list's type)
+                    Some(t) => t.word().to_string(),
+                    // the star; a level is a header's, never a trait
+                    // written
+                    None => "*".to_string(),
                 };
                 self.walk_typed(inner, word, parent);
             }
@@ -2117,6 +2122,12 @@ impl AstAdapter for ExpansionAdapter<'_> {
     }
     fn walks_for_references(&self) -> bool {
         self.data.walks_for_references()
+    }
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        Self::is_data(parent)
+            && self
+                .untag(parent)
+                .is_some_and(|real| self.data.siblings_held(real))
     }
     fn can_refer_to(&self, source: NodeId, target: NodeId) -> Option<bool> {
         if !Self::is_data(source) || !Self::is_data(target) {

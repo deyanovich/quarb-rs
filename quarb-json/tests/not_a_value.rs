@@ -90,27 +90,25 @@ fn a_value_command_on_an_unprojected_node_warns() {
 #[test]
 fn a_stage_headed_by_the_topic_warns() {
     // the operator at the head, the topic left out or written: one
-    // form to the engine
+    // form to the engine, named as it prints, the opener alone
+    // (ruling IM25, 2026-12-09)
     for q in ["/books/*/price | + 2", "/books/*/price | $_ + 2"] {
         let (values, diagnostics) = outcome(q);
         assert_eq!(values, ["null"; 4], "{q}");
         assert_eq!(
             diagnostics,
-            [warning("$_ + 2", "|", "price", "answer null")],
+            [warning("+ 2", "|", "price", "answer null")],
             "{q}"
         );
     }
     // a comparison answers false
     let (values, diagnostics) = outcome("/books/*/price | > 10");
     assert_eq!(values, ["false"; 4]);
-    assert_eq!(
-        diagnostics,
-        [warning("$_ > 10", "|", "price", "answer false")]
-    );
+    assert_eq!(diagnostics, [warning("> 10", "|", "price", "answer false")]);
     let (_, diagnostics) = outcome(r#"/books/*/price | ++ "x""#);
     assert_eq!(
         diagnostics,
-        [warning(r#"$_ ++ "x""#, "|", "price", "answer null")]
+        [warning(r#"++ "x""#, "|", "price", "answer null")]
     );
     // the topic read anywhere else is told nothing
     let (values, diagnostics) = outcome("/books/*/price | %(a = $_)");
@@ -171,4 +169,50 @@ fn a_command_that_reads_the_node_is_told_nothing() {
     let (values, diagnostics) = outcome("/books/*/price @| @");
     assert_eq!(values, ["@(null; null; null; null)"]);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A value command whose first written operand is a read (the
+/// piped-read remedy, 2026-12-09): from 0.79 the head of a field
+/// reads the pipe as the head of a stage does, so `t = lpad(::title;
+/// 20)` in a record after a pipe reads the node and takes the title
+/// for the width, and this warning is all a writer of 0.78's form is
+/// told. It printed the call with its operands already read, so the
+/// read was gone from it, and proposed `:: | lpad(…)`, which projects
+/// the node. The call is told as written, with the piped read before
+/// the general remedy; at a stage and in a field alike.
+#[test]
+fn a_read_written_first_is_named_and_piped() {
+    let piped = "warning NOT_A_VALUE (pipeline): 'lpad(::title; 20)' reads a value: 4 threads \
+                 stand on a node with nothing projected (the first: /books/1) and answer null; \
+                 '::title' is an operand here: where it is the input, pipe it, '::title | \
+                 lpad(20)'; else project the value first: ':: | lpad(::title; 20)'. Spell it \
+                 another way: qua man NOT_A_VALUE";
+    let (values, diagnostics) = outcome("/books/* | lpad(::title; 20)");
+    assert_eq!(values, ["null"; 4].map(String::from));
+    assert_eq!(diagnostics, [piped]);
+    let (values, diagnostics) = outcome("/books/* | %(t = lpad(::title; 20))");
+    assert_eq!(values, ["%(t = null)"; 4].map(String::from));
+    assert_eq!(diagnostics, [piped]);
+    // the piped read is what the warning says it is
+    let (values, diagnostics) = outcome("/books/1 | %(t = ::title | lpad(8))");
+    assert_eq!(values, [r#"%(t = "   Iliad")"#]);
+    assert_eq!(diagnostics, Vec::<String>::new());
+    // a literal first keeps the general remedy alone, and so does a
+    // projection its writer marked as an operand
+    let (_, diagnostics) = outcome("/books/* | lpad(20)");
+    assert_eq!(
+        diagnostics,
+        [
+            "warning NOT_A_VALUE (pipeline): 'lpad(20)' reads a value: 4 threads stand on a node \
+          with nothing projected (the first: /books/1) and answer null; project the value \
+          first: ':: | lpad(20)'. Spell it another way: qua man NOT_A_VALUE"
+        ]
+    );
+    let (_, diagnostics) = outcome("/books/* | %(d = levenshtein(&::title))");
+    assert_eq!(diagnostics.len(), 1);
+    assert!(
+        diagnostics[0].contains("project the value first: ':: | levenshtein(")
+            && !diagnostics[0].contains("is an operand here"),
+        "{diagnostics:?}"
+    );
 }

@@ -424,10 +424,12 @@ fn the_labels_are_mapped_under_to_index_and_a_list_makes_a_tuple_column() {
         e.contains("column 'key' is declared (int; text), and row 2 holds @(2)"),
         "{e}"
     );
-    let e = refuse(r#"= #(@(key); %(@(1; "x")))"#);
-    assert!(
-        e.contains("a table is flat") || e.contains("holds a list") || e.contains("list"),
-        "{e}"
+    // (an undeclared list in a cell is no tuple: from 0.79 it is a
+    // list column's cell, its items typed together, text here; it
+    // was refused as no cell of a flat table)
+    assert_eq!(
+        one(r#"= #(@(key); %(@(1; "x"))) | header"#),
+        "@(:@key<*; text>)"
     );
     let e = refuse(&format!("= {D} | map(<int>; --to=:::index) | :::index"));
     assert!(e.contains("column 'date' is declared int"), "{e}");

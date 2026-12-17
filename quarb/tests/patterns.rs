@@ -230,7 +230,7 @@ fn map_pipe_round_trip() {
     for q in [
         "/a | @-::roles $| upper",
         "/a | @. $| [$_ > 1] $| [1..2]",
-        "/a | .p((@. $| $_ * 2))",
+        "/a | .p((@. $| * 2))",
     ] {
         assert_eq!(canon(q), q, "not a fixpoint: {q}");
     }

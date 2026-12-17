@@ -31,6 +31,12 @@ thread_local! {
     static SENTENCE_BONDS: RefCell<Option<Rc<dyn SentenceBonds>>> = const { RefCell::new(None) };
     static AMBIENTS: RefCell<Vec<Ambient>> = const { RefCell::new(Vec::new()) };
     static FINISHED: RefCell<Ambient> = RefCell::new(Ambient::default());
+    /// What the sources have told since the outermost run in progress,
+    /// or the last one, began: the code and the opening of each
+    /// ([`warn_once_from_source`]). A run's diagnostics leave with its
+    /// answer, and a host that then reads the source to print that
+    /// answer would be told a second time.
+    static SOURCES_TOLD: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// What sources had to tell when they were mounted, until a run
     /// ends and tells it ([`raise_at_mount`]).
     static AT_MOUNT: RefCell<Vec<Diagnostic>> = const { RefCell::new(Vec::new()) };
@@ -50,6 +56,50 @@ pub fn raise_at_mount(d: Diagnostic) {
 /// Take what the mounts raised and no run has told yet.
 pub fn take_at_mount() -> Vec<Diagnostic> {
     AT_MOUNT.with(|m| std::mem::take(&mut *m.borrow_mut()))
+}
+
+/// Raise a warning from a source whenever it has one to tell, once
+/// for one source: `head` opens the message and names the source,
+/// `rest` says what happened, and a second warning of the code that
+/// opens with `head` is dropped, so a source that fails at every
+/// read tells the first. In a run it is the run's, as
+/// [`record_warning`] is. Outside one (a host that reads the source
+/// to print an answer) it waits with what the mounts raised and is
+/// told with the next run reported ([`raise_at_mount`]): one
+/// recorded on the last run's record would be dropped by the next.
+/// Once for a run whichever side of it the source is read on: before
+/// it (what waits is seen by the run), inside it, and after it, where
+/// a host reads the source to print the answer.
+pub fn warn_once_from_source(code: &str, site: &str, head: &str, rest: &str) {
+    let told = |d: &Diagnostic| d.code == code && d.message.starts_with(head);
+    // (one that waits is told in front of this run's own)
+    if AT_MOUNT.with(|m| m.borrow().iter().any(told)) {
+        return;
+    }
+    let known = SOURCES_TOLD.with(|t| {
+        let mut t = t.borrow_mut();
+        let known = t.iter().any(|(c, h)| c == code && h == head);
+        if !known {
+            t.push((code.to_string(), head.to_string()));
+        }
+        known
+    });
+    if known {
+        return;
+    }
+    let raised = || Diagnostic::warning(code, site, format!("{head}{rest}"));
+    let in_a_run = AMBIENTS.with(|s| match s.borrow_mut().last_mut() {
+        Some(top) => {
+            if !top.diagnostics.iter().any(told) {
+                top.diagnostics.push(raised());
+            }
+            true
+        }
+        None => false,
+    });
+    if !in_a_run {
+        AT_MOUNT.with(|m| m.borrow_mut().push(raised()));
+    }
 }
 
 /// The invocation instant, pinned once by the tool layer (`qua
@@ -366,6 +416,10 @@ pub(crate) struct Ambient {
     /// The captures read on threads that hold no match, per capture
     /// as written: one warning each when the run ends.
     pub(crate) unbound: Vec<UnboundCapture>,
+    /// The texts read as a pattern that are no regular expression,
+    /// and the patterns handed to `captures` that name no group, per
+    /// code and spelling: one warning each when the run ends.
+    pub(crate) pattern_faults: Vec<PatternFault>,
     /// The arrow steps evaluated where the thread stands on no node,
     /// per step: one warning each when the run ends.
     pub(crate) off_node: Vec<StepOffNode>,
@@ -1326,6 +1380,90 @@ impl UnboundCapture {
     }
 }
 
+/// The patterns read from the data that one spelling met and could
+/// not use (NOT_A_PATTERN: a text that is no regular expression;
+/// NO_NAMED_GROUP: a pattern handed to `captures` that names no
+/// group). The answer is what it was: a comparison false, the
+/// command's null or its empty record.
+pub(crate) struct PatternFault {
+    code: &'static str,
+    /// Where it was read: the comparison's operator, or the command.
+    site: String,
+    count: usize,
+    /// The first such text, and for one that did not compile why.
+    first: String,
+    why: Option<String>,
+}
+
+impl PatternFault {
+    fn warning(&self) -> Diagnostic {
+        let PatternFault {
+            code,
+            site,
+            count,
+            first,
+            why,
+        } = self;
+        let first = crate::value::Value::Str(first.clone()).to_quarb();
+        let first = match why {
+            Some(why) => format!("{first}: {why}"),
+            None => first,
+        };
+        let message = if *code == crate::diagnostic::NOT_A_PATTERN {
+            let answered = match site.as_str() {
+                "captures" => "the command answered null",
+                _ => "the comparison was false",
+            };
+            match count {
+                1 => format!(
+                    "1 text read from the data as a pattern is no regular expression (it: \
+                     {first}), and {answered} there"
+                ),
+                _ => format!(
+                    "{count} texts read from the data as a pattern are no regular expression \
+                     (the first: {first}), and {answered} there"
+                ),
+            }
+        } else {
+            match count {
+                1 => format!(
+                    "1 pattern read from the data names no group (it: {first}), and the \
+                     command answered the empty record there; a group is named \
+                     '(?<name>…)'"
+                ),
+                _ => format!(
+                    "{count} patterns read from the data name no group (the first: \
+                     {first}), and the command answered the empty record there; a group is \
+                     named '(?<name>…)'"
+                ),
+            }
+        };
+        Diagnostic::warning(*code, site.clone(), message)
+    }
+}
+
+/// A pattern read from the data that `site` could not use
+/// ([`PatternFault`]): tallied for the run's one line under the
+/// code and the site.
+pub(crate) fn pattern_fault(code: &'static str, site: &str, text: &str, why: Option<String>) {
+    with_ambient(|a| {
+        match a
+            .pattern_faults
+            .iter_mut()
+            .find(|f| f.code == code && f.site == site)
+        {
+            Some(f) => f.count += 1,
+            None => a.pattern_faults.push(PatternFault {
+                code,
+                site: site.to_string(),
+                count: 1,
+                first: text.to_string(),
+                why,
+            }),
+        }
+    });
+}
+
 /// A read of `capture`, as written, on a thread that holds no match
 /// (UNBOUND_CAPTURE): tallied for the run's one line under the
 /// capture.
@@ -2061,6 +2199,10 @@ pub(crate) struct Unprojected {
     count: usize,
     /// The first node's path.
     first: String,
+    /// The remedy that comes before the general one, where the
+    /// command's first written operand is an expression: the piped
+    /// read.
+    piped: Option<String>,
 }
 
 /// What a command answers a thread it could read no value from.
@@ -2099,8 +2241,13 @@ impl Unprojected {
             answer,
             count,
             first,
+            piped,
             ..
         } = self;
+        let piped = piped
+            .as_deref()
+            .map(|p| format!("{p}; else "))
+            .unwrap_or_default();
         let met = match count {
             1 => format!(
                 "1 thread stands on a node with nothing projected ({first}) and {}",
@@ -2116,7 +2263,8 @@ impl Unprojected {
             crate::diagnostic::NOT_A_VALUE,
             "pipeline",
             format!(
-                "'{command}' reads a value: {met}; project the value first: ':: {pipe} {command}'"
+                "'{command}' reads a value: {met}; {piped}project the value first: ':: {pipe} \
+                 {command}'"
             ),
         )
     }
@@ -2125,7 +2273,20 @@ impl Unprojected {
 /// Open an ambient for a run; it closes when the guard drops, and
 /// its refusal then waits in the finished slot.
 pub(crate) fn enter(a: Ambient) -> AmbientGuard {
-    AMBIENTS.with(|s| s.borrow_mut().push(a));
+    AMBIENTS.with(|s| {
+        let mut s = s.borrow_mut();
+        // (an outermost run: what the sources told belongs to the
+        // run before it)
+        if s.is_empty() {
+            SOURCES_TOLD.with(|t| {
+                let mut t = t.borrow_mut();
+                if !t.is_empty() {
+                    t.clear();
+                }
+            });
+        }
+        s.push(a);
+    });
     AmbientGuard
 }
 
@@ -2186,6 +2347,14 @@ impl Drop for AmbientGuard {
             let unbound: Vec<Diagnostic> =
                 done.unbound.iter().map(UnboundCapture::warning).collect();
             done.diagnostics.extend(unbound);
+            // and one per spelling for the patterns read from the
+            // data that are none, or name no group
+            let faults: Vec<Diagnostic> = done
+                .pattern_faults
+                .iter()
+                .map(PatternFault::warning)
+                .collect();
+            done.diagnostics.extend(faults);
             // and one per arrow step evaluated on no node
             let off_node: Vec<Diagnostic> =
                 done.off_node.iter().map(StepOffNode::warning).collect();
@@ -3119,6 +3288,20 @@ pub(crate) fn record_unprojected(
     command: impl FnOnce() -> String,
     first: impl FnOnce() -> String,
 ) {
+    record_unprojected_with(key, pipe, answer, command, first, || None);
+}
+
+/// [`record_unprojected`] with the remedy of a call whose first
+/// written operand is an expression (`piped`, the piped read in
+/// words), which the warning puts before the general one.
+pub(crate) fn record_unprojected_with(
+    key: &str,
+    pipe: &'static str,
+    answer: Unread,
+    command: impl FnOnce() -> String,
+    first: impl FnOnce() -> String,
+    piped: impl FnOnce() -> Option<String>,
+) {
     with_ambient(|a| {
         match a
             .unprojected
@@ -3133,7 +3316,31 @@ pub(crate) fn record_unprojected(
                 answer,
                 count: 1,
                 first: first(),
+                piped: piped(),
             }),
+        }
+    });
+}
+
+/// The warning [`record_unprojected`] holds for `key`, told by the
+/// call as written where it was recorded with the call's operands
+/// already read: `written` answers the call's text and the piped
+/// read's words. Nothing where no such warning is recorded, or the
+/// one recorded has its piped read.
+pub(crate) fn amend_unprojected(
+    key: &str,
+    pipe: &'static str,
+    written: impl FnOnce() -> (String, String),
+) {
+    with_ambient(|a| {
+        if let Some(u) = a
+            .unprojected
+            .iter_mut()
+            .find(|u| u.key == key && u.pipe == pipe && u.piped.is_none())
+        {
+            let (command, piped) = written();
+            u.command = command;
+            u.piped = Some(piped);
         }
     });
 }

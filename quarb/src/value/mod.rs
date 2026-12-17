@@ -18,3 +18,5 @@ pub mod quantity;
 pub mod table;
 pub mod translit;
 pub mod unit_words;
+#[cfg(feature = "decode-formats")]
+pub mod yaml;

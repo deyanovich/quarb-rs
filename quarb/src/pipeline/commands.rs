@@ -119,6 +119,17 @@ pub(crate) fn command_reads_context(command: &Command) -> bool {
 /// else is null.
 pub(crate) fn record_field(v: Value, name: &str) -> Value {
     match v {
+        // A list column is read with the list sigil (spec: The
+        // Table, "List columns": `:tags` on a list column is
+        // refused, naming the other spelling).
+        Value::Table(t)
+            if t.holds_structures()
+                && t.column_position(name)
+                    .is_some_and(|j| t.list_column(j) == Some(true)) =>
+        {
+            record_refusal(crate::pipeline::run::list_column_read_plain(name));
+            Value::Null
+        }
         // A frame's column by name, as a list — on an indexed table
         // the record keyed by the labels (draft 166); a headerless
         // table has none.
@@ -147,6 +158,59 @@ pub(crate) fn record_field(v: Value, name: &str) -> Value {
         // one is told when the run ends (NOT_A_RECORD)
         other => {
             crate::value::ambient::field_of_no_record(name, &other);
+            Value::Null
+        }
+    }
+}
+
+/// The list read of a field, `:@name` (spec: The Table, "List
+/// columns"): on a table its list column, the cells' lists in a
+/// list (on an indexed table the record keyed by the labels, as any
+/// column answers); on a record the list its field holds ("a
+/// record's field that holds a list is read under either
+/// spelling"); on a list of records the read of each. A column or a
+/// field of single values is refused, naming the read without the
+/// sigil; a column with no value in any row and a field that is
+/// null or missing answer as the plain read does.
+pub(crate) fn list_field(v: Value, name: &str) -> Value {
+    match v {
+        Value::Table(t) => match t.column_position(name) {
+            Some(j) if t.list_column(j) == Some(false) => {
+                record_refusal(crate::pipeline::run::single_column_read_as_list(name));
+                Value::Null
+            }
+            _ => match t.column_value(name) {
+                Ok(v) => v,
+                Err(why) => {
+                    record_refusal(why);
+                    Value::Null
+                }
+            },
+        },
+        Value::Record(fields) => match crate::value::ambient::read_field(&fields, name) {
+            None | Some(Value::Null) => Value::Null,
+            Some(list @ Value::List(_)) => list.clone(),
+            Some(_) => {
+                let n = crate::syntax::unparse::name_text(name);
+                let l = crate::syntax::unparse::list_name_text(name);
+                record_refusal(format!(
+                    "':@{l}' reads a list, and the field '{name}' holds a single value: its \
+                     read is ':{n}'"
+                ));
+                Value::Null
+            }
+        },
+        Value::List(items) => Value::list(
+            items
+                .iter()
+                .cloned()
+                .map(|item| list_field(item, name))
+                .collect(),
+        ),
+        // a value that holds no field: null, and told when the run
+        // ends (NOT_A_RECORD), under the read as it was written
+        other => {
+            crate::value::ambient::field_of_no_record(&format!("@{name}"), &other);
             Value::Null
         }
     }
@@ -425,6 +489,23 @@ pub(crate) fn run_commands<H: Host>(
             }),
             None => apply_command_in(command, mode, caps, host, trace, outer),
         });
+        // A call whose operands were read in the enclosing scope met
+        // its warnings with the values in their place: NOT_A_VALUE
+        // of `at = strptime(::stamp; "%m/%d/%Y")` printed the stamp's
+        // text where the read was written. Where every answer is
+        // null (the warning's own case, and no other pays for the
+        // look), the warning recorded for the command is told by
+        // the call as written, with the piped read.
+        if !std::ptr::eq(command, written)
+            && let Command::Func(call) = written
+            && !caps.is_empty()
+            && caps.iter().all(|c| matches!(c.topic, Some(Value::Null)))
+            && let Some(piped) = piped_read(call)
+        {
+            crate::value::ambient::amend_unprojected(&call.name, "|", || {
+                (crate::syntax::unparse::fn_call_text(call), piped)
+            });
+        }
         // A thread that read its members in the tail's scope
         // (`Members::OfScope`) and still stands for them after the
         // command is given them in hand, so the next command meets
@@ -644,6 +725,62 @@ fn apply_command_inner<H: Host>(
     trace: &H::Trace,
     outer: Option<&Scope<'_, H::Ext>>,
 ) -> Vec<Thread<H::Ext>> {
+    // A NULL TOPIC IS NO LONE VALUE (the user's ruling AS233 of
+    // 2026-12-10, (c), "every null"; spec: sec:lone-value): after
+    // the plain pipe a command whose input is a list answers null
+    // where the list is missing, and no warning is raised. So
+    // `::tags | count` is null on a node that has no such property,
+    // and a chain keeps the null, `::tags | sort | count`. (A null
+    // was read as a list of one null and told with the lone values:
+    // `count` answered 1, `any` false, `frequencies` the empty list.)
+    // Under the map pipe an item is the command's topic, and a null
+    // item answers null there as well: `@(@(1; 2); null) $| count`
+    // is `@(2; null)` (lang's reading of the ruling, 2026-12-10).
+    // Under the aggregation pipe a null topic is one of the topics
+    // the command is handed, and does not come here. The threads
+    // that hold null pass as they are, each in its place, and the
+    // command runs on the others.
+    //
+    // THE SAME FOR A TABLE OR A RECORD (the user's ruling AS244 of
+    // 2026-12-10): a command whose input is one answers null where
+    // it is missing, `:meta | keys` on a record whose `meta` is
+    // null, the records beside it answering their keys. Each of
+    // them refused the null by its kind, and ended the run.
+    // (The topics are looked at first: a run with no null among
+    // them asks nothing of the command's row.)
+    if let Command::Func(call) = command
+        && caps.iter().any(|c| matches!(c.topic, Some(Value::Null)))
+        && null_for_a_null_topic(call)
+    {
+        let null = |c: &Thread<H::Ext>| matches!(c.topic, Some(Value::Null));
+        let marks: Vec<bool> = caps.iter().map(null).collect();
+        let (nulls, rest): (Vec<_>, Vec<_>) = caps.into_iter().partition(null);
+        let asked = rest.len();
+        let answered = match rest.is_empty() {
+            // (what a lone value's warning would have read is spent)
+            true => {
+                crate::value::ambient::take_lone_from();
+                crate::value::ambient::take_call_form_told();
+                Vec::new()
+            }
+            false => apply_command_inner(command, mode, rest, host, trace, outer),
+        };
+        // one thread for each, as a command after the plain pipe
+        // answers: each null back in its place. (A command that
+        // answered otherwise keeps its threads together, the nulls
+        // after them.)
+        if answered.len() != asked {
+            return answered.into_iter().chain(nulls).collect();
+        }
+        let (mut answered, mut nulls) = (answered.into_iter(), nulls.into_iter());
+        return marks
+            .into_iter()
+            .filter_map(|null| match null {
+                true => nulls.next(),
+                false => answered.next(),
+            })
+            .collect();
+    }
     // The context's snapshot (`@_`): materialized only when the command actually
     // reads the context (the scan is cheap; the clone is not). A
     // wrapper hands the command it wraps to a run of its own, which
@@ -3078,6 +3215,63 @@ pub(crate) fn takes_a_list(name: &str) -> bool {
     })
 }
 
+/// The commands whose input is a table or a record, the reshapes and
+/// the renderings of one among them: a null topic is the missing
+/// table or the missing record, and they answer null to it with no
+/// warning, as a list command does to the missing list (the user's
+/// ruling AS244 of 2026-12-10; spec: sec:lone-value; the inventory's
+/// on-null cell says null for each, which a test holds). A value of
+/// another kind is refused by kind as it was. In the names' order,
+/// for the search.
+pub(crate) const NULL_FOR_NULL: &[&str] = &[
+    "atrep",
+    "autocast",
+    "autoindex",
+    "cell",
+    "columns",
+    "conllu",
+    "copy",
+    "correlate",
+    "csv",
+    "dim",
+    "explode",
+    "fields",
+    "header-to-row",
+    "html",
+    "keys",
+    "markdown",
+    "melt",
+    "pivot",
+    "rename",
+    "row-to-header",
+    "stack",
+    "transpose",
+    "tree",
+    "unstack",
+    "values",
+    "xml",
+];
+
+/// Whether a null topic is the command's missing input, to which it
+/// answers null: a list command (AS233), a table's or a record's
+/// (AS244), and the bare `%`, the row read whole. With items `%` is
+/// the record its items make, whatever the topic.
+pub(crate) fn null_for_a_null_topic(call: &FnCall) -> bool {
+    if takes_a_list(&call.name) {
+        return true;
+    }
+    let Some(spec) = crate::syntax::registry::spec(&call.name) else {
+        return false;
+    };
+    match spec.name {
+        "%" => !call
+            .args
+            .iter()
+            .any(|a| !matches!(a, crate::syntax::ast::Arg::Opt { .. })),
+        name => NULL_FOR_NULL.binary_search(&name).is_ok(),
+    }
+}
+
 /// Whether a value is what a list command reads as it stands: a
 /// list, a record (its fields), a table (its rows).
 pub(crate) fn iterable(v: &Value) -> bool {
@@ -3409,6 +3603,12 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         )),
                         _ => None,
                     };
+                    // (the kinds of the columns, for the reads of a
+                    // row's cell: a list column takes the list sigil)
+                    let rows_table = match &c.topic {
+                        Some(Value::Table(t)) if members.is_empty() => Some(t.clone()),
+                        _ => None,
+                    };
                     let threads: Vec<Thread<H::Ext>> = if !members.is_empty() {
                         c.topic.take();
                         members
@@ -3445,11 +3645,16 @@ pub(crate) fn agg_as_func_command<H: Host>(
                         }
                     };
                     let read = || of_values(expr, threads, host, trace, outer, peers);
-                    let read = match rows_of {
-                        Some((columns, headed)) => {
+                    let read = match (rows_of, rows_table) {
+                        (Some((columns, headed)), Some(t)) => {
+                            crate::pipeline::run::with_table_kinds(&t, || {
+                                crate::pipeline::run::with_table_rows(columns, headed, read)
+                            })
+                        }
+                        (Some((columns, headed)), None) => {
                             crate::pipeline::run::with_table_rows(columns, headed, read)
                         }
-                        None => read(),
+                        (None, _) => read(),
                     };
                     if crate::thread::prov::tracking() {
                         read_on = Some(read.iter().map(|t| t.prov.origins.clone()).collect());
@@ -3616,7 +3821,41 @@ pub(crate) fn agg_as_func_command<H: Host>(
             let of_a_record = call.name == "values"
                 && crate::thread::prov::tracking()
                 && matches!(items.as_slice(), [Value::Record(_)]);
+            // `cell(i; j)` hands back one cell of a table: the row's
+            // own part for the column, and no other row's origins
+            // (AS158).
+            let mut of_a_cell = match items.as_slice() {
+                [Value::Table(t)]
+                    if call.name == "cell"
+                        && crate::thread::prov::tracking()
+                        && c.prov.parts.is_list() =>
+                {
+                    cell_prov(&c.prov, t, call)
+                }
+                _ => None,
+            };
+            // An order or a selection of one list's items: the place
+            // each answered item had, where the list keeps a part an
+            // item (AS115 (b)). Held with the items, which the command
+            // takes.
+            let ordered = (crate::thread::prov::tracking()
+                && on_one_list
+                && read_on.is_none()
+                && !picks
+                && !items.is_empty()
+                && c.prov.parts.len() == items.len())
+            .then(|| stdlib::ordered_places(call, &items, &|e| host.scale_of(e)))
+            .flatten()
+            .map(|places| (places, items.clone()));
             let mut out = stdlib::apply(call, items, &|e| host.scale_of(e));
+            // (the places are the answer's own: each answered item is
+            // the item that stood there)
+            let mut ordered = ordered
+                .filter(|(places, given)| {
+                    places.len() == out.len()
+                        && places.iter().zip(&out).all(|(at, v)| given[*at] == *v)
+                })
+                .map(|(places, _)| places);
             c.topic = Some(match out.len() {
                 // a reducer that answers a list keeps it, of one
                 // member as of several; a table's rows drawn or
@@ -3652,6 +3891,13 @@ pub(crate) fn agg_as_func_command<H: Host>(
                 }
                 // the item handed back, with the parts it has
                 (None, Some(i)) => c.prov.item(i),
+                (None, None) if of_a_cell.is_some() => of_a_cell.take().expect("checked"),
+                // the items in their new order, each with its part
+                (None, None)
+                    if ordered.is_some() && matches!(&c.topic, Some(Value::List(_))) =>
+                {
+                    c.prov.picked(&ordered.take().expect("checked"))
+                }
                 // `values` of a record: the list of its fields'
                 // values, each with its field's part, in the
                 // record's order (it answered the record's whole
@@ -4092,9 +4338,16 @@ fn expr_command_at<H: Host>(
                     cols: None,
                 } = expr
                 && matches!(**base, Operand::Topic)
-                && let Some(Value::List(items)) = &c.topic
-                && !items.is_empty()
-                && c.prov.parts.len() == items.len()
+                && let Some(n) = match &c.topic {
+                    Some(Value::List(items)) => Some(items.len()),
+                    // (a table's rows, one a part: a row kept by a
+                    // condition keeps its own provenance; the user's
+                    // ruling of 2026-11-28, lang's finding P2)
+                    Some(Value::Table(t)) if c.prov.parts.is_list() => Some(t.n_rows()),
+                    _ => None,
+                }
+                && n > 0
+                && c.prov.parts.len() == n
             {
                 use crate::pipeline::run::KeptItems;
                 let by = rows as *const IndexSpec as usize;
@@ -4112,16 +4365,23 @@ fn expr_command_at<H: Host>(
                 {
                     let value = values.pop().unwrap_or(Value::Null);
                     let prov = match (&value, kept) {
-                        (_, Some(KeptItems::One(at))) if at < items.len() => Some(c.prov.item(at)),
+                        (_, Some(KeptItems::One(at))) if at < n => Some(c.prov.item(at)),
                         (Value::List(out), Some(KeptItems::Several(places)))
-                            if out.len() == places.len()
-                                && places.iter().all(|at| *at < items.len()) =>
+                            if out.len() == places.len() && places.iter().all(|at| *at < n) =>
                         {
                             Some(Prov::list(
                                 places.iter().map(|at| c.prov.item(*at)).collect(),
                             ))
                         }
-                        _ => None,
+                        (Value::Table(out), Some(KeptItems::Several(places)))
+                            if out.n_rows() == places.len() && places.iter().all(|at| *at < n) =>
+                        {
+                            Some(c.prov.picked(&places))
+                        }
+                        // (an index that noted no places: what a
+                        // read of the held value answers for it, a
+                        // table's row by its ordinal among them)
+                        _ => crate::pipeline::operand::held_prov(expr, &scope),
                     };
                     let mut prov = prov.unwrap_or_else(|| c.prov.flat());
                     // (what the brackets' own expression read)
@@ -4491,6 +4751,23 @@ pub(crate) fn map_cells_command<H: Host>(
         (None, Some(v)) => Some(*v),
         (None, None) => None,
     };
+    // (which of the columns `--to=` names it wrote with the list
+    // sigil, `--to=:@tags`, by name: the option names a column by
+    // the column's projector, and the two spellings are held to the
+    // column's kind as its reads are)
+    let to_lists: Vec<String> = {
+        let sigiled = |o: &Operand| match o {
+            Operand::ValueMeta { base, key } if matches!(**base, Operand::Topic) => {
+                crate::syntax::ast::list_read_key(key).map(str::to_string)
+            }
+            _ => None,
+        };
+        match first_to {
+            Some(Some(Operand::List(items))) => items.iter().filter_map(sigiled).collect(),
+            Some(Some(one)) => sigiled(one).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    };
     let to: Option<To<'_>> = match first_to {
         None => None,
         Some(Some(v)) => {
@@ -4498,9 +4775,16 @@ pub(crate) fn map_cells_command<H: Host>(
                 Operand::Field { base, name, .. } if matches!(**base, Operand::Topic) => {
                     Some(name.clone())
                 }
+                // a list column by its projector, `--to=:@tags`
+                Operand::ValueMeta { base, key } if matches!(**base, Operand::Topic) => {
+                    crate::syntax::ast::list_read_key(key).map(str::to_string)
+                }
                 _ => None,
             };
             match v {
+                Operand::ValueMeta { .. } if name_of(v).is_some() => {
+                    Some(To::Columns(vec![name_of(v).expect("checked")]))
+                }
                 Operand::Rel {
                     steps,
                     projection: Some(Projection::AdapterMeta(k)),
@@ -4556,6 +4840,48 @@ pub(crate) fn map_cells_command<H: Host>(
             }
             let topic = c.topic.take().unwrap_or(Value::Null);
             let scope = c.scope_at(i + 1, peers, outer);
+            // `--to=:tags` on a list column, `--to=:@year` on a
+            // column of single values: refused, each naming the
+            // other spelling (spec: The Table, "List columns"; lang's
+            // reading of 2026-12-09, one rule for every place a
+            // projector names a column). A record's field that holds
+            // a list is named under either, as it is read.
+            if let Some(To::Columns(names)) = &to {
+                let wrong = names.iter().find_map(|name| {
+                    let list = to_lists.contains(name);
+                    let kind = match &topic {
+                        Value::Table(t) => t.column_position(name).and_then(|j| t.list_column(j)),
+                        Value::Record(fields) => match fields.get(name) {
+                            Some(Value::List(_)) if list => Some(true),
+                            Some(Value::List(_) | Value::Null) | None => None,
+                            Some(_) => Some(false),
+                        },
+                        _ => None,
+                    };
+                    let n = crate::syntax::unparse::name_text(name);
+                    let l = crate::syntax::unparse::list_name_text(name);
+                    match (kind, list) {
+                        (Some(true), false) => Some(format!(
+                            "map: '--to=:{n}' names a column of single values, and '{name}' is a \
+                             list column: it is written with the list sigil, '--to=:@{l}'"
+                        )),
+                        (Some(false), true) if matches!(topic, Value::Record(_)) => Some(format!(
+                            "map: '--to=:@{l}' names a list, and the field '{name}' holds a \
+                             single value: it is written '--to=:{n}'"
+                        )),
+                        (Some(false), true) => Some(format!(
+                            "map: '--to=:@{l}' names a list column, and '{name}' holds single \
+                             values: it is written '--to=:{n}'"
+                        )),
+                        _ => None,
+                    }
+                });
+                if let Some(why) = wrong {
+                    record_refusal(why);
+                    c.topic = Some(Value::Null);
+                    return c;
+                }
+            }
             if let Some(typing) = &redeclare {
                 let redeclared: Result<Value, String> = match &topic {
                     Value::Table(t) => {
@@ -4596,9 +4922,18 @@ pub(crate) fn map_cells_command<H: Host>(
                         } else {
                             let mut declared: Vec<Option<crate::ColumnType>> =
                                 (0..t.width()).map(|j| t.declaration(j)).collect();
+                            // (a list column named with its sigil,
+                            // `map(<float>; --to=:@marks)`, is declared
+                            // by its items' type, as its projector
+                            // declares it, `:@marks<float>`)
                             for (j, on) in on.iter().enumerate() {
                                 if *on {
-                                    declared[j] = typing.declared();
+                                    declared[j] = match to_lists.contains(&t.column_name(j)) {
+                                        true => typing
+                                            .declared()
+                                            .map(|item| crate::ColumnType::List(std::sync::Arc::new(item))),
+                                        false => typing.declared(),
+                                    };
                                 }
                             }
                             crate::Table::typed(t.header.clone(), t.rows_vec(), declared).map(|nt| Value::table(nt.with_levels(t.levels)))
@@ -4967,27 +5302,30 @@ pub(crate) fn map_cells_command<H: Host>(
                     // (the rows a windowed read in the body reads
                     // around)
                     let window = crate::pipeline::run::RowWindow::over(&t);
-                    let rows = t
-                        .rows()
-                        .enumerate()
-                        .map(|(i, r)| {
-                            let row = Value::record(
-                                names.iter().cloned().zip(r.iter()).collect(),
-                            );
-                            crate::pipeline::run::at_window_row(&window, i, || {
-                                r.iter()
-                                    .enumerate()
-                                    .map(|(j, cell)| {
-                                        if on_cell(i, j) {
-                                            apply(&cell, Some(row.clone()))
-                                        } else {
-                                            cell.clone()
-                                        }
-                                    })
-                                    .collect()
+                    // (and the kinds of its columns, which hold a
+                    // cell's read in the body to its spelling)
+                    let rows = crate::pipeline::run::with_table_kinds(&t, || {
+                        t.rows()
+                            .enumerate()
+                            .map(|(i, r)| {
+                                let row = Value::record(
+                                    names.iter().cloned().zip(r.iter()).collect(),
+                                );
+                                crate::pipeline::run::at_window_row(&window, i, || {
+                                    r.iter()
+                                        .enumerate()
+                                        .map(|(j, cell)| {
+                                            if on_cell(i, j) {
+                                                apply(&cell, Some(row.clone()))
+                                            } else {
+                                                cell.clone()
+                                            }
+                                        })
+                                        .collect()
+                                })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    });
                     // a declared column casts the results or refuses,
                     // an undeclared one re-types
                     match t.rebuild(rows) {
@@ -5989,6 +6327,8 @@ pub(crate) fn func_command<H: Host>(
                 matches!(a, Arg::Expr(_))
                     || matches!(a, Arg::Opt { value: Some(v), .. } if !matches!(v, Operand::Lit(_)))
             };
+            // (the call as written, for a warning's words)
+            let written = call;
             let resolved;
             // (an argument that names a column stays a name:
             // `stdlib::names_columns`)
@@ -6053,6 +6393,14 @@ pub(crate) fn func_command<H: Host>(
             } else {
                 call
             };
+            // `cell(i; j)` hands back one cell of the table: the row's
+            // own part for the column, and no other row's origins.
+            let prov = match (&topic, call.name.as_str()) {
+                (Value::Table(t), "cell") if c.prov.parts.is_list() => {
+                    cell_prov(&c.prov, t, call).unwrap_or(prov)
+                }
+                _ => prov,
+            };
             let out = stdlib::apply_scalar(call, topic, &|e| host.scale_of(e));
             // a command that reads a value, on a thread standing on a
             // node with nothing projected: it read null (NOT_A_VALUE)
@@ -6061,7 +6409,9 @@ pub(crate) fn func_command<H: Host>(
                 && out.iter().all(|v| matches!(v, Value::Null))
             {
                 use crate::value::ambient::Unread;
-                crate::value::ambient::record_unprojected(
+                // (a call whose first written operand is a read is
+                // told as written, with the piped read)
+                crate::value::ambient::record_unprojected_with(
                     &call.name,
                     "|",
                     if out.is_empty() {
@@ -6069,14 +6419,73 @@ pub(crate) fn func_command<H: Host>(
                     } else {
                         Unread::Null
                     },
-                    || crate::syntax::unparse::fn_call_text(call),
+                    || {
+                        crate::syntax::unparse::fn_call_text(match piped_read(written) {
+                            Some(_) => written,
+                            None => call,
+                        })
+                    },
                     || node_path(&c, host),
+                    || piped_read(written),
                 );
             }
             out.into_iter()
                 .map(move |v| c.with_topic(Some(v), prov.clone()))
         })
         .collect()
+}
+
+/// The remedy NOT_A_VALUE gives before its general one, for a call
+/// whose first written operand is an expression: the piped read.
+/// `at = strptime(::stamp; "%m/%d/%Y")` at a field's head reads the
+/// row and takes the stamp for its format (head position, 0.79;
+/// until then a field's first operand was its input), and it
+/// answers null with this warning alone, so the words name the
+/// read: printed with its operands read, the call showed a value
+/// where `::stamp` was written, and `:: | strptime(…)` would
+/// project the row. `None` for a call with no operand, a literal
+/// first, or a projection its writer marked as an operand
+/// (`levenshtein(&::title)`).
+fn piped_read(call: &FnCall) -> Option<String> {
+    let at = call
+        .args
+        .iter()
+        .position(|a| !matches!(a, Arg::Opt { .. }))?;
+    let Arg::Expr(first) = &call.args[at] else {
+        return None;
+    };
+    if matches!(first, Operand::Lit(_) | Operand::Deref(_)) {
+        return None;
+    }
+    let mut rest = call.clone();
+    rest.args.remove(at);
+    let read = crate::syntax::unparse::operand_text(first);
+    Some(format!(
+        "'{read}' is an operand here: where it is the input, pipe it, '{read} | {}'",
+        crate::syntax::unparse::fn_call_text(&rest)
+    ))
+}
+
+/// The provenance of the one cell `cell(i; j)` reads of a table
+/// whose parts are its rows: the part of row `i` for column `j`,
+/// named or by its ordinal. `None` where the call names no one cell
+/// (a range) or the place is out of the table.
+fn cell_prov(whole: &Prov, t: &crate::value::Table, call: &FnCall) -> Option<Prov> {
+    if whole.parts.len() != t.n_rows() {
+        return None;
+    }
+    let Some(Arg::Lit(Value::Int(i))) = call.args.first() else {
+        return None;
+    };
+    let row = whole
+        .parts
+        .item(crate::pipeline::resolve_pos(*i, whole.parts.len())?)?;
+    let name = match call.args.get(1)? {
+        Arg::Lit(Value::Str(name)) => name.clone(),
+        Arg::Lit(Value::Int(j)) => t.column_name(crate::pipeline::resolve_pos(*j, t.width())?),
+        _ => return None,
+    };
+    Some(row.field(&name))
 }
 
 /// `$| inner` — the map pipe's command over each member of the
@@ -6261,11 +6670,35 @@ fn row_fold<H: Host>(
     let names: Vec<String> = (0..t.width()).map(|j| t.column_name(j)).collect();
     let mut key_cols: Vec<usize> = Vec::with_capacity(keys.len());
     for k in keys {
-        match names.iter().position(|n| n == k) {
-            Some(j) if key_cols.contains(&j) => {}
-            Some(j) => key_cols.push(j),
-            // refused as wherever a column is read
-            None => return Err(t.no_column(k)),
+        // a column of that very name first (a name that begins with
+        // the sign was written quoted); else a key under the list
+        // sigil, `:@tags`, names the list column `tags`. The two
+        // spellings are held to the column's kind as its reads are
+        // (spec: The Table, "List columns").
+        let j = match names.iter().position(|n| n == k) {
+            Some(j) => {
+                if t.list_column(j) == Some(true) {
+                    return Err(crate::pipeline::run::list_column_read_plain(k));
+                }
+                j
+            }
+            None => match crate::syntax::ast::list_read_key(k)
+                .and_then(|plain| Some((plain, names.iter().position(|n| n == plain)?)))
+            {
+                Some((plain, j)) => {
+                    if t.list_column(j) == Some(false) {
+                        return Err(crate::pipeline::run::single_column_read_as_list(plain));
+                    }
+                    j
+                }
+                // refused as wherever a column is read
+                None => {
+                    return Err(t.no_column(crate::syntax::ast::list_read_key(k).unwrap_or(k)));
+                }
+            },
+        };
+        if !key_cols.contains(&j) {
+            key_cols.push(j);
         }
     }
     let key_names: Vec<String> = key_cols.iter().map(|&j| names[j].clone()).collect();
@@ -6651,7 +7084,7 @@ pub(crate) fn rows_that_hold<H: Host>(
     host: &H,
     ext: &H::Ext,
     mut holds: impl FnMut(&Value) -> bool,
-) -> Option<Value> {
+) -> Option<(Value, Vec<usize>)> {
     if let Some(name) = properties_read_of_the_cursor(cond)
         .into_iter()
         .find(|name| {
@@ -6670,24 +7103,31 @@ pub(crate) fn rows_that_hold<H: Host>(
         None => (1..=t.width()).map(|j| j.to_string()).collect(),
     };
     let mut kept: Vec<Vec<Value>> = Vec::new();
+    // (the places of the rows kept, from zero: a row kept keeps its
+    // own provenance)
+    let mut places: Vec<usize> = Vec::new();
     // (the rows a windowed read in the condition reads around)
     let window = crate::pipeline::run::RowWindow::over(t);
-    crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
-        for (i, row) in t.rows().enumerate() {
-            let record = Value::Record(match &t.header {
-                Some(h) => h.iter().cloned().zip(row.iter()).collect(),
-                None => row
-                    .iter()
-                    .enumerate()
-                    .map(|(j, v)| ((j + 1).to_string(), v))
-                    .collect(),
-            });
-            if crate::pipeline::run::at_window_row(&window, i, || holds(&record)) {
-                kept.push(row.cells());
+    // (the kinds of the columns hold a cell's read to its spelling)
+    crate::pipeline::run::with_table_kinds(t, || {
+        crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
+            for (i, row) in t.rows().enumerate() {
+                let record = Value::Record(match &t.header {
+                    Some(h) => h.iter().cloned().zip(row.iter()).collect(),
+                    None => row
+                        .iter()
+                        .enumerate()
+                        .map(|(j, v)| ((j + 1).to_string(), v))
+                        .collect(),
+                });
+                if crate::pipeline::run::at_window_row(&window, i, || holds(&record)) {
+                    kept.push(row.cells());
+                    places.push(i);
+                }
             }
-        }
+        })
     });
-    Some(Value::table(t.keep_rows(kept)))
+    Some((Value::table(t.keep_rows(kept)), places))
 }
 
 fn filter_threads<H: Host>(
@@ -6763,14 +7203,23 @@ fn bare_column(e: &Operand, t: &crate::Table) -> Option<usize> {
     if !matches!(**base, Operand::Topic) {
         return None;
     }
-    (0..t.width()).find(|&j| t.column_name(j) == *name)
+    // (a list column is no bare column here: its read takes the
+    // list sigil, and the key written without it is read on the
+    // row, where it is refused naming the other spelling)
+    (0..t.width())
+        .find(|&j| t.column_name(j) == *name)
+        .filter(|&j| !t.holds_structures() || t.list_column(j) != Some(true))
 }
 
 /// A keyed command over a table whose every key is a bare column
 /// read, ranked by the columns themselves: `None` where a key is
 /// anything else (an expression, a quarq), which reads a record per
 /// row as before.
-fn keyed_by_columns<H: Host>(call: &FnCall, t: &crate::Table, host: &H) -> Option<Value> {
+fn keyed_by_columns<H: Host>(
+    call: &FnCall,
+    t: &crate::Table,
+    host: &H,
+) -> Option<(Value, Vec<usize>)> {
     let (count, key_args): (Option<&Arg>, &[Arg]) = match call.args.split_first() {
         Some((sel @ (Arg::Lit(Value::Int(_)) | Arg::Range(_, _)), rest))
             if matches!(call.name.as_str(), "top" | "bottom") =>
@@ -6820,7 +7269,7 @@ fn keyed_by_columns<H: Host>(call: &FnCall, t: &crate::Table, host: &H) -> Optio
     .into_iter()
     .map(|(_, i)| i)
     .collect();
-    Some(Value::table(t.take_rows(&idx)))
+    Some((Value::table(t.take_rows(&idx)), idx))
 }
 
 /// A keyed thread command over a table or list VALUE (ruling
@@ -6839,6 +7288,21 @@ fn keyed_over_value<H: Host>(
 ) -> Thread<H::Ext> {
     let topic = c.topic.take();
     let make = |v: Value| c.with_topic(Some(v), c.prov.clone());
+    // Where the value keeps a part an item or a row, each stands as a
+    // thread with its own, and what the command keeps answers with the
+    // parts of the kept (AS115 (b): `sort_by`, `top` and their kind had
+    // one list of origins for the whole).
+    let n_parts = match &topic {
+        Some(Value::List(items)) => Some(items.len()),
+        Some(Value::Table(t)) => Some(t.n_rows()),
+        _ => None,
+    };
+    let parted = crate::thread::prov::tracking() && n_parts == Some(c.prov.parts.len());
+    let part_of = |v: Value, at: usize| match parted {
+        true => c.with_topic(Some(v), c.prov.item(at)),
+        false => make(v),
+    };
+    let mut kept_parts: Option<Prov> = None;
     let answer = match topic {
         Some(Value::Table(t)) => {
             let names: Vec<String> = (0..t.width()).map(|j| t.column_name(j)).collect();
@@ -6846,21 +7310,31 @@ fn keyed_over_value<H: Host>(
             // every key a bare column read: the keys straight from the
             // columns, the kept rows gathered, no record per row (the
             // columnar round, 2026-11-06)
-            if let Some(answer) = keyed_by_columns(&call, &t, host) {
+            if let Some((answer, places)) = keyed_by_columns(&call, &t, host) {
                 c.topic = Some(answer);
-                c.prov = c.prov.flat();
+                c.prov = match parted {
+                    true => c.prov.picked(&places),
+                    false => c.prov.flat(),
+                };
                 return c;
             }
             let rows: Vec<Thread<H::Ext>> = t
                 .rows()
-                .map(|r| make(Value::record(names.iter().cloned().zip(r.iter()).collect())))
+                .enumerate()
+                .map(|(at, r)| {
+                    part_of(
+                        Value::record(names.iter().cloned().zip(r.iter()).collect()),
+                        at,
+                    )
+                })
                 .collect();
             // a key naming a column the table lacks is refused on
             // the row (ruling 2026-11-11)
-            let kept =
+            let kept = crate::pipeline::run::with_table_kinds(&t, || {
                 crate::pipeline::run::with_table_rows(names.clone(), t.header.is_some(), || {
                     keyed_agg(&call, rows, host, trace, outer, peers)
-                });
+                })
+            });
             let rows: Vec<Vec<Value>> = kept
                 .iter()
                 .map(|m| match &m.topic {
@@ -6871,6 +7345,9 @@ fn keyed_over_value<H: Host>(
                     _ => vec![Value::Null; names.len()],
                 })
                 .collect();
+            if parted {
+                kept_parts = Some(Prov::list(kept.iter().map(|m| m.prov.clone()).collect()));
+            }
             match Ok::<crate::Table, String>(t.keep_rows(rows)) {
                 Ok(nt) => Value::table(nt),
                 Err(why) => {
@@ -6880,8 +7357,16 @@ fn keyed_over_value<H: Host>(
             }
         }
         Some(Value::List(items)) => {
-            let threads: Vec<Thread<H::Ext>> = items.iter().cloned().map(make).collect();
+            let threads: Vec<Thread<H::Ext>> = items
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(at, item)| part_of(item, at))
+                .collect();
             let kept = keyed_agg(call, threads, host, trace, outer, peers);
+            if parted {
+                kept_parts = Some(Prov::list(kept.iter().map(|m| m.prov.clone()).collect()));
+            }
             Value::list(
                 kept.iter()
                     .map(|m| crate::pipeline::effective_topic(m, host))
@@ -6891,7 +7376,7 @@ fn keyed_over_value<H: Host>(
         other => other.unwrap_or(Value::Null),
     };
     c.topic = Some(answer);
-    c.prov = c.prov.flat();
+    c.prov = kept_parts.unwrap_or_else(|| c.prov.flat());
     c
 }
 
@@ -8028,8 +8513,10 @@ pub(crate) fn keyed_agg<H: Host>(
             Some(h) => h.clone(),
             None => (1..=t.width()).map(|j| j.to_string()).collect(),
         };
-        let kept = crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
-            keyed_agg(call, probes, host, trace, outer, peers)
+        let kept = crate::pipeline::run::with_table_kinds(&t, || {
+            crate::pipeline::run::with_table_rows(columns, t.header.is_some(), || {
+                keyed_agg(call, probes, host, trace, outer, peers)
+            })
         });
         let rows: Vec<Vec<Value>> = kept
             .into_iter()

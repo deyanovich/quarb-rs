@@ -12,7 +12,13 @@
 //! property to filter on:
 //! `/music/'Beatles'[::song = "Help!"]::year`. `:::hash-key` /
 //! `:::range-key` on a table name the schema; `:index` is the
-//! stable position within the (key-sorted, deterministic) scan.
+//! stable position within the (key-sorted, deterministic) scan. A
+//! node's path tells two items of one name apart by their ordinal,
+//! `/music/Beatles[2]`.
+//!
+//! **Identifier.** An item's `:dpid` is its table and its primary
+//! key, the sort key where the table has one, `music/Beatles/Help!`;
+//! what stands in its attributes answers the same.
 //!
 //! **References.** DynamoDB declares no foreign keys, so `->`
 //! enumerates nothing; the by-convention pointers single-table
@@ -73,6 +79,8 @@ enum Kind {
     /// and its decoded attributes.
     Item {
         table: String,
+        /// The primary key's values as texts, the hash key's first.
+        key: Vec<String>,
         attrs: Vec<(String, Field)>,
     },
     /// A node inside an item's attribute tree.
@@ -182,7 +190,7 @@ impl DynamodbAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -383,11 +391,14 @@ impl DynamodbAdapter {
         Ok(raw
             .into_iter()
             .map(|item| {
-                let (h, _) = key_of(&item);
+                let (h, r) = key_of(&item);
                 let attrs = decode_map(&item);
+                let mut key = vec![h.clone()];
+                key.extend(range.is_some().then_some(r));
                 self.push(Node {
                     kind: Kind::Item {
                         table: table.clone(),
+                        key,
                         attrs,
                     },
                     name: Some(h),
@@ -440,13 +451,31 @@ impl DynamodbAdapter {
             .pointer(&format!("/{hash}"))
             .map(decode_scalar_text)
             .unwrap_or_default();
+        let mut key = vec![name.clone()];
+        key.extend(range.as_ref().map(|r| {
+            item.pointer(&format!("/{r}"))
+                .map(decode_scalar_text)
+                .unwrap_or_default()
+        }));
+        // (the item stands under its table, as one reached by steps
+        // does: with no parent its path left the table out)
+        let parent = {
+            let nodes = self.nodes.borrow();
+            let tables = nodes[0].children.borrow();
+            tables
+                .iter()
+                .flatten()
+                .copied()
+                .find(|id| nodes[id.0 as usize].name.as_deref() == Some(table))
+        };
         Some(self.push(Node {
             kind: Kind::Item {
                 table: table.to_string(),
+                key,
                 attrs,
             },
             name: Some(name),
-            parent: None,
+            parent,
             children: RefCell::new(None),
         }))
     }
@@ -561,6 +590,39 @@ impl AstAdapter for DynamodbAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// A table's items are read whole before one of them is a node,
+    /// so their repeated partition keys are told apart for nothing.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.nodes.borrow()[parent.0 as usize]
+            .children
+            .borrow()
+            .is_some()
+    }
+
+    /// The item the node is, or stands in: `table/hash-key`, and the sort
+    /// key after it where the table has one.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Item { table, key, .. } = &n.kind {
+                return quarb::Provenance {
+                    dpid: Some(
+                        std::iter::once(table)
+                            .chain(key)
+                            .map(|step| quarb::step_name(step))
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    ),
+                    ..quarb::Provenance::default()
+                };
+            }
+            at = n.parent;
+        }
+        quarb::Provenance::default()
+    }
+
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["database".into()],
@@ -569,7 +631,7 @@ impl AstAdapter for DynamodbAdapter {
             Kind::Field { value } => vec![
                 match value {
                     Field::Map(_) => "map",
-                    Field::List(_) => "array",
+                    Field::List(_) => "list",
                     Field::Scalar(v) => quarb::adapter::value_kind(v),
                 }
                 .into(),
@@ -601,6 +663,11 @@ impl AstAdapter for DynamodbAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let (table_name, item_table) = {
             let nodes = self.nodes.borrow();
             match &nodes[node.0 as usize].kind {

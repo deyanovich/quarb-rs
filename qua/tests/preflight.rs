@@ -394,19 +394,19 @@ fn a_parse_error_prints_one_line_with_or_without_a_target() {
     // The same refusal, whether the query runs as a calculator or
     // over a target: one line, no context chain.
     let dir = scratch();
-    let (_, head, ok) = qua(&dir, &["= null | mi(22; 355; 690; 71275)"]);
+    let (_, head, ok) = qua(&dir, &["= null | mi(22; 355; 690; 71275; 1)"]);
     assert!(!ok);
     assert!(
         head.starts_with(
-            "error SYNTAX (query): parse error: 'mi' takes 3 operands at most, 4 given"
+            "error SYNTAX (query): parse error: 'mi' takes 3 operands at most, 5 given"
         ),
         "{head}"
     );
     assert!(!head.contains("Caused by"), "{head}");
-    let (_, target, ok) = qua(&dir, &["/* | upper(::name)", "shelf/karenina.txt"]);
+    let (_, target, ok) = qua(&dir, &["/* | upper(::name; 1)", "shelf/karenina.txt"]);
     assert!(!ok);
     assert!(
-        target.starts_with("error SYNTAX (query): parse error: 'upper' takes no operand, 1 given"),
+        target.starts_with("error SYNTAX (query): parse error: 'upper' takes no operand, 2 given"),
         "{target}"
     );
     assert!(!target.contains("Caused by"), "{target}");

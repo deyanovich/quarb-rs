@@ -1,0 +1,15 @@
+people:
+- name: ada
+  team: infra
+- name: bo
+  team: web
+tickets:
+- id: 1
+  title: tls renewal
+  assignee: ada
+- id: 2
+  title: css overflow
+  assignee: bo
+- id: 3
+  title: backup audit
+  assignee: ada

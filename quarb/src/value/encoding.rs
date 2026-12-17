@@ -326,7 +326,9 @@ pub fn json_to_value(text: &str) -> Option<crate::value::Value> {
 /// Parse YAML text into a [`Value`] (the JSON data model applies).
 #[cfg(feature = "decode-formats")]
 pub fn yaml_to_value(text: &str) -> Option<crate::value::Value> {
-    let v: serde_json::Value = serde_yaml_ng::from_str(text).ok()?;
+    // (the one reader of YAML: what a mount of the same text reads,
+    // a key written twice making the text no YAML)
+    let v = crate::value::yaml::document(text).ok()?;
     Some(from_serde(&v))
 }
 

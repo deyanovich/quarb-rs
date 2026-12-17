@@ -819,7 +819,7 @@ impl Filler {
             | Operand::Recall(_)
             | Operand::Topic
             | Operand::Cursor
-            | Operand::MinusItem(_)
+            | Operand::MinusItem { .. }
             | Operand::WindowedRead { .. }
             | Operand::NamedCaptures
             | Operand::ThreadOrdinal

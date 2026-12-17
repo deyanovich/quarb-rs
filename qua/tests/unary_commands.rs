@@ -68,7 +68,7 @@ fn neg_and_not_are_piped_into() {
 }
 
 #[test]
-fn the_calls_ride_their_operand() {
+fn the_calls_take_their_operand() {
     let f = fixture("calls");
     assert_eq!(lines("= neg(3)", &f), ["-3"]);
     assert_eq!(lines("= not(false)", &f), ["true"]);
@@ -83,12 +83,15 @@ fn the_calls_ride_their_operand() {
     assert_eq!(lines("/items/*[neg(::n) > 0]::n", &f), ["-2"]);
     let err = refusal("/items/*[not ::ok]::n", &f);
     assert!(err.contains("the bare word 'not' is retired"), "{err}");
-    // after a pipe the pipe fills the one slot: an operand is one
-    // too many
-    let err = refusal("/items/* | not(::ok)", &f);
-    assert!(err.contains("'not' takes no operand"), "{err}");
-    let err = refusal("/items/* | neg(::n)", &f);
-    assert!(err.contains("'neg' takes no operand"), "{err}");
+    // after a pipe the pipe fills the one slot, and one operand
+    // written there is the input in the pipe's place (the count
+    // rule, 0.79; one too many until then). Two are refused
+    assert_eq!(lines("/items/* | not(::ok)", &f), ["true", "false"]);
+    assert_eq!(lines("/items/* | neg(::n)", &f), ["-3", "2"]);
+    let err = refusal("/items/* | not(::ok; 1)", &f);
+    assert!(err.contains("'not' takes no operand, 2 given"), "{err}");
+    let err = refusal("/items/* | neg(::n; 1)", &f);
+    assert!(err.contains("'neg' takes no operand, 2 given"), "{err}");
 }
 
 #[test]

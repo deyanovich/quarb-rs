@@ -388,7 +388,7 @@ fn walk_operand_in<V: Visitor + ?Sized>(v: &mut V, o: &Operand) {
         | Operand::Topic
         | Operand::Cursor
         | Operand::Seed
-        | Operand::MinusItem(_)
+        | Operand::MinusItem { .. }
         | Operand::WindowedRead { .. }
         | Operand::NamedCaptures
         | Operand::ThreadOrdinal

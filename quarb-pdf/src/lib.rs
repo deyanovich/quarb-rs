@@ -114,7 +114,7 @@ impl PdfAdapter {
                     a.fill_dict(n, &dict, &by_id);
                 }
                 Object::Array(items) => {
-                    a.nodes[n].kind = "array";
+                    a.nodes[n].kind = "list";
                     let items = items.clone();
                     a.fill_array(n, &items, &by_id, n, "item");
                 }
@@ -164,7 +164,7 @@ impl PdfAdapter {
                     self.fill_dict(c, &inner.clone(), by_id);
                 }
                 Object::Array(items) => {
-                    let c = self.push("array", Some(key.clone()), Some(n));
+                    let c = self.push("list", Some(key.clone()), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_array(c, &items.clone(), by_id, n, &key);
                 }
@@ -203,7 +203,7 @@ impl PdfAdapter {
                     self.fill_dict(c, &inner.clone(), by_id);
                 }
                 Object::Array(inner) => {
-                    let c = self.push("array", Some("item".into()), Some(n));
+                    let c = self.push("list", Some("item".into()), Some(n));
                     self.nodes[n].children.push(c);
                     self.fill_array(c, &inner.clone(), by_id, link_node, link_label);
                 }
@@ -332,7 +332,7 @@ impl AstAdapter for PdfAdapter {
     /// The kind (spec: Traits): `<document>` at the root, `<trailer>`,
     /// `<section>` over the objects, a declared type (`<page>`,
     /// `<catalog>`, `<outline>`...), else `<dictionary>`, `<stream>`,
-    /// `<array>`, or a scalar's value kind.
+    /// `<list>`, or a scalar's value kind.
     fn traits(&self, node: NodeId) -> Vec<String> {
         vec![self.nodes[node.0 as usize].kind.to_string()]
     }
@@ -360,6 +360,11 @@ impl AstAdapter for PdfAdapter {
         self.nodes[node.0 as usize].value.clone()
     }
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         self.nodes[node.0 as usize]
             .meta
             .iter()

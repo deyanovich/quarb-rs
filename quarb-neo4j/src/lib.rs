@@ -334,7 +334,7 @@ impl Neo4jAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -573,6 +573,20 @@ impl AstAdapter for Neo4jAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// A graph node's whole `elementId`, the store's own id (the
+    /// user's ruling of 2026-12-16, IM33: a store may give a deleted
+    /// node's id to another, so it is read with the instant).
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Entity { eid, .. } => Some(eid.clone()),
+            _ => None,
+        };
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// An entity's traits are its labels (all of them, so

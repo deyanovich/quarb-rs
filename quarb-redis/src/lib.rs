@@ -281,7 +281,7 @@ impl RedisAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -582,6 +582,26 @@ impl AstAdapter for RedisAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The key the node is, or stands in, as the store holds it. A
+    /// segment that only keys share is no datum of the store.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        let mut dpid = None;
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Path { key, .. } = &n.kind {
+                dpid = key.clone();
+                break;
+            }
+            at = n.parent;
+        }
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// A key node's trait is its Redis type.

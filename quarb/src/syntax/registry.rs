@@ -477,6 +477,9 @@ pub const SPECS: &[FnSpec] = &[
         ListAnswer::Always,
     ),
     scalar("levenshtein"),
+    // `captures((/(?<w>[a-z]+)/))`: the named groups of the first
+    // match as a record (the user's ruling AS165)
+    scalar("captures"),
     scalar("jaro_winkler"),
     with_null(scalar("tokens"), OnNull::Nothing),
     scalar("casefold"),
@@ -557,6 +560,12 @@ pub const SPECS: &[FnSpec] = &[
     with_null(both("@"), OnNull::Nothing),
     both("%"),
     both("transpose"),
+    // `explode(:@tags)`: a list column opened into a row per item
+    // (spec: The Table, "List columns")
+    both("explode"),
+    // `rename(new = :old)`: columns or fields under new names, each
+    // in its place (the user's ruling AS167)
+    both("rename"),
     both("#"),
     with_null(both("rows"), OnNull::Nothing),
     both("columns"),
@@ -1092,7 +1101,7 @@ pub fn known_keyed(name: &str) -> bool {
 /// values and were refused.)
 pub fn names_columns(command: &str, arg: &crate::syntax::ast::Arg) -> bool {
     match command {
-        "autocast" | "melt" | "clean" | "pivot" => true,
+        "autocast" | "melt" | "clean" | "pivot" | "explode" | "rename" => true,
         "correlate" => {
             matches!(arg, crate::syntax::ast::Arg::Opt { name, .. } if name == "--on")
         }

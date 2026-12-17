@@ -1,0 +1,26 @@
+[[quiz]]
+q = "Who wrote the Aeneid?"
+options = [
+    "Homer",
+    "Virgil",
+    "Dante",
+]
+answer = 2
+
+[[quiz]]
+q = "Who wrote Don Quixote?"
+options = [
+    "Cervantes",
+    "Pushkin",
+    "Goethe",
+]
+answer = 1
+
+[[quiz]]
+q = "Who wrote Faust?"
+options = [
+    "Dante",
+    "Cervantes",
+    "Goethe",
+]
+answer = 3

@@ -81,7 +81,9 @@ fn repeats_under<A: AstAdapter + ?Sized>(adapter: &A, parent: NodeId) -> HashMap
 ///
 /// The siblings are listed only where the adapter says its arbor may
 /// be walked ([`AstAdapter::walks_for_references`]: a document held
-/// in memory). A store's rows and a directory's files are named by
+/// in memory) or that it holds them already
+/// ([`AstAdapter::siblings_held`]: a topic's messages, whose keys
+/// repeat). A store's rows and a directory's files are named by
 /// their keys and their file names, which do not repeat, and to list
 /// a table for one row's path would read the table.
 pub fn locator_path<A: AstAdapter + ?Sized>(adapter: &A, node: NodeId) -> String {
@@ -107,7 +109,7 @@ pub fn locator_path_held<A: AstAdapter + ?Sized>(
     while let Some(parent) = adapter.parent(cur) {
         if let Some(name) = adapter.name(cur) {
             let step = crate::syntax::unparse::written_name(&name);
-            let ordinal = if listed {
+            let ordinal = if listed || adapter.siblings_held(parent) {
                 held.of(adapter, parent).get(&cur).copied()
             } else {
                 None

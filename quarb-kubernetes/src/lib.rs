@@ -387,7 +387,7 @@ impl KubernetesAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -626,6 +626,29 @@ impl AstAdapter for KubernetesAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The object the node is, or stands in: its `metadata.uid`, which
+    /// tells it from an object of its name made after it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        let mut dpid = None;
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            dpid = match &n.kind {
+                Kind::Object { key } => self.object(key).and_then(|info| info.uid.clone()),
+                _ => None,
+            };
+            if dpid.is_some() {
+                break;
+            }
+            at = n.parent;
+        }
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
+    }
+
     /// `<resource>` on listings; the lowercased kind on objects
     /// (`<pod>`, `<replicaset>`); a field's value kind
     /// (`<instant>` for timestamps).
@@ -639,7 +662,7 @@ impl AstAdapter for KubernetesAdapter {
             },
             Kind::Field { value } => match value {
                 Field::Map(_) => "map",
-                Field::Array(_) => "array",
+                Field::Array(_) => "list",
                 Field::Scalar(Value::Str(_)) => "string",
                 Field::Scalar(Value::Int(_) | Value::Float(_)) => "number",
                 Field::Scalar(Value::Bool(_)) => "boolean",
@@ -761,6 +784,11 @@ impl AstAdapter for KubernetesAdapter {
     /// count), and `:::length` (element count for an array or
     /// map, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match key {
             "path" => Some(Value::Str(self.name_path(node))),
             "n-fields" => match &self.nodes.borrow()[node.0 as usize].kind {

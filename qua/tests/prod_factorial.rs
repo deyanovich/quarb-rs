@@ -173,9 +173,15 @@ fn factorial_answers_null_for_what_it_does_not_take_and_says_so() {
     let (out, err) = answer_and_warnings("= @(3; -1; \"x\") | factorial");
     assert_eq!(out, "@(6; null; \"x\")");
     assert!(err.contains("factorial takes"), "{err}");
-    // it takes no operand
-    let err = refusal("= 5 | factorial(2)");
-    assert!(err.contains("'factorial' takes no operand"), "{err}");
+    // it takes no operand: one written after a pipe is its input in
+    // the pipe's place (the count rule, 0.79; refused until then),
+    // and two are refused
+    assert_eq!(answer("= 5 | factorial(3)"), "6");
+    let err = refusal("= 5 | factorial(2; 3)");
+    assert!(
+        err.contains("'factorial' takes no operand, 2 given"),
+        "{err}"
+    );
 }
 
 #[test]

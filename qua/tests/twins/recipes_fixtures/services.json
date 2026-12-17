@@ -1,0 +1,2 @@
+{"web-01": {"tier": "prod"}, "web-02": {"tier": "prod"},
+ "db-01": {"tier": "prod"}, "*": {"tier": "wildcard-key"}}

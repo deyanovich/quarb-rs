@@ -26,34 +26,14 @@ pub fn parse(text: &str) -> Result<JsonAdapter, serde_yaml_ng::Error> {
 /// Parse YAML `text` under the given reading (the property reading
 /// is `yaml2:FILE`).
 pub fn parse_as(text: &str, reading: Reading) -> Result<JsonAdapter, serde_yaml_ng::Error> {
-    // Fast path: a document whose mapping keys are all strings maps
-    // straight onto the JSON model, exactly as before.
-    match serde_yaml_ng::from_str::<serde_json::Value>(text) {
-        Ok(value) => Ok(JsonAdapter::from_json_value_as(value, reading)),
-        // Fall back for a shape `serde_json::Value` rejects but that is
-        // still valid YAML: a mapping with non-string keys. Parsing into
-        // YAML's own value model and stringifying the keys recovers it.
-        Err(_) => match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text) {
-            Ok(value) => Ok(JsonAdapter::from_json_value_as(
-                yaml_to_json(value),
-                reading,
-            )),
-            // Neither reading takes a file of several documents:
-            // the root is the list of them. Where that reading fails
-            // too, on a text that holds a separator, the error is its
-            // own (the one-document reading's says "more than one
-            // document is not supported", which is not so); any other
-            // failure is the one-document reading's.
-            Err(e) => match documents(text) {
-                Ok(docs) if docs.len() > 1 => Ok(JsonAdapter::from_json_value_as(
-                    serde_json::Value::Array(docs),
-                    reading,
-                )),
-                Err(several) if text.lines().any(|l| l.trim_end() == "---") => Err(several),
-                _ => Err(e),
-            },
-        },
-    }
+    // The one reader (`quarb::yaml`): a key named by the text it is
+    // written as, a tag of the file's own dropped, a merge key
+    // applied, a stream of documents the list of them, and a key
+    // written twice in one mapping the file's refusal (the user's
+    // rulings AS237 and AS245 of 2026-12-10).
+    quarb::yaml::document(text)
+        .map(|value| JsonAdapter::from_json_value_as(value, reading))
+        .map_err(quarb::yaml::Failure::into_error)
 }
 
 /// A YAML header at the top of a text (a Markdown note's front
@@ -89,10 +69,13 @@ pub fn front_matter(text: &str) -> Option<(Vec<(String, quarb::Value)>, &str)> {
             if block.trim().is_empty() {
                 return Some((Vec::new(), body));
             }
-            let serde_yaml_ng::Value::Mapping(map) =
-                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(block).ok()?
-            else {
-                return None;
+            let map = match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(block) {
+                Ok(serde_yaml_ng::Value::Mapping(map)) => map,
+                Ok(_) => return None,
+                Err(_) => {
+                    header_unread(block);
+                    return None;
+                }
             };
             let entries = map
                 .into_iter()
@@ -127,47 +110,49 @@ fn yaml_to_value(value: serde_yaml_ng::Value) -> quarb::Value {
     }
 }
 
-/// The documents of a `---`-separated stream, each in the JSON data
-/// model (an empty document is null).
-fn documents(text: &str) -> Result<Vec<serde_json::Value>, serde_yaml_ng::Error> {
-    use serde::Deserialize;
-    serde_yaml_ng::Deserializer::from_str(text)
-        .map(|doc| serde_yaml_ng::Value::deserialize(doc).map(yaml_to_json))
-        .collect()
-}
-
-/// Convert a natively-parsed YAML value into the JSON data model,
-/// stringifying any non-string mapping keys (JSON object keys are
-/// always strings).
-fn yaml_to_json(value: serde_yaml_ng::Value) -> serde_json::Value {
-    use serde_json::Value as Json;
-    use serde_yaml_ng::Value as Yaml;
-    match value {
-        Yaml::Null => Json::Null,
-        Yaml::Bool(b) => Json::Bool(b),
-        Yaml::Number(n) => {
-            // Mirror how serde_yaml_ng drives serde_json directly:
-            // signed int, else unsigned int, else float.
-            let num = if let Some(i) = n.as_i64() {
-                Some(serde_json::Number::from(i))
-            } else if let Some(u) = n.as_u64() {
-                Some(serde_json::Number::from(u))
-            } else {
-                n.as_f64().and_then(serde_json::Number::from_f64)
-            };
-            num.map_or(Json::Null, Json::Number)
-        }
-        Yaml::String(s) => Json::String(s),
-        Yaml::Sequence(items) => Json::Array(items.into_iter().map(yaml_to_json).collect()),
-        Yaml::Mapping(map) => Json::Object(
-            map.into_iter()
-                .map(|(k, v)| (yaml_key_to_string(k), yaml_to_json(v)))
-                .collect(),
+/// YAML_HEADER_UNREAD (the user's ruling AS246 of 2026-12-10, as
+/// lang read it): a block between the two lines that writes a key
+/// twice is no YAML and so no header, and that is told at the mount,
+/// the key named and its two values shown, each shortened, so that a
+/// search finds the note among many (the readers that take a header
+/// are handed the text alone and cannot name the file). The text was
+/// read as one with no header in silence, its declared title, its
+/// author and its tags gone with it.
+fn header_unread(block: &str) {
+    let Err(quarb::yaml::Failure::Twice(twice)) = quarb::yaml::document(block) else {
+        return;
+    };
+    // (a text shortened inside its quotes, anything else as JSON
+    // writes it)
+    let cut = |text: &str, to: usize| match text.chars().count() > to {
+        true => format!("{}…", text.chars().take(to - 1).collect::<String>()),
+        false => text.to_string(),
+    };
+    let short = |v: &serde_json::Value| match v {
+        serde_json::Value::String(text) => format!("\"{}\"", cut(text, 38)),
+        other => cut(&other.to_string(), 40),
+    };
+    let keys = match &twice.other {
+        Some(other) => format!("its keys '{}' and '{other}' are one key", twice.key),
+        None => format!("its key '{}' is", twice.key),
+    };
+    let values = match &twice.values {
+        Some((first, second)) => format!(" ({}, {})", short(first), short(second)),
+        None => String::new(),
+    };
+    let why = match twice.one_name {
+        Some(plain) => format!(
+            "its keys \"{0}\" and {0} are two keys in YAML, a text and {plain}, and one \
+             name here{values}",
+            twice.key
         ),
-        // A tagged node (`!Foo value`) carries its tag out of band; the
-        // JSON model has no tags, so project to the underlying value.
-        Yaml::Tagged(tagged) => yaml_to_json(tagged.value),
-    }
+        None => format!("{keys} written twice{values}, and a YAML mapping's keys are unique"),
+    };
+    quarb::raise_at_mount(quarb::Diagnostic::warning(
+        quarb::diagnostic::YAML_HEADER_UNREAD,
+        "mount",
+        format!("the YAML header is not read: {why}; the text is read with no header"),
+    ));
 }
 
 /// Render a YAML mapping key as the string JSON uses for its object

@@ -241,7 +241,7 @@ impl DatastoreAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -489,7 +489,35 @@ impl AstAdapter for DatastoreAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
-    /// `<kind>`, `<entity>`, `<key>`, `<array>`, `<map>`, or the
+    /// The entity the node is, or stands in: its kind and its key, an
+    /// entity with ancestors by the whole key path, as the store
+    /// identifies it. The project and the database are the mount's.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        let mut dpid = None;
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            dpid = match &n.kind {
+                Kind::Entity { kind, key } => Some(format!(
+                    "{}/{}",
+                    quarb::step_name(kind),
+                    quarb::step_name(key)
+                )),
+                _ => None,
+            };
+            if dpid.is_some() {
+                break;
+            }
+            at = n.parent;
+        }
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
+    }
+
+    /// `<kind>`, `<entity>`, `<key>`, `<list>`, `<map>`, or the
     /// scalar's JSON kind.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let t = match &self.nodes.borrow()[node.0 as usize].kind {
@@ -498,7 +526,7 @@ impl AstAdapter for DatastoreAdapter {
             Kind::Entity { .. } => "entity",
             Kind::Field { value } => match value {
                 Prop::Key(..) => "key",
-                Prop::Array(_) => "array",
+                Prop::Array(_) => "list",
                 Prop::Entity(_) => "map",
                 Prop::Scalar(Value::Str(_)) => "string",
                 Prop::Scalar(Value::Int(_) | Value::Float(_)) => "number",
@@ -545,6 +573,11 @@ impl AstAdapter for DatastoreAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match key {
             "path" => Some(Value::Str(self.name_path(node))),
             "n-entities" => match &self.nodes.borrow()[node.0 as usize].kind {

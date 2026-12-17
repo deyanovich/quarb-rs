@@ -490,6 +490,16 @@ impl AstAdapter for MountAdapter {
             .filter_map(|m| self.active(m))
             .all(|a| a.walks_for_references())
     }
+    /// Within one mount its own answer, and a mount that may be
+    /// walked holds its nodes whatever stands beside it: a document
+    /// mounted beside a store lost the ordinals of its repeated
+    /// names, two nodes under one path.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.decode(parent).is_some_and(|(m, inner)| {
+            let a = self.adapter(m);
+            a.walks_for_references() || a.siblings_held(inner)
+        })
+    }
     /// Within one mount its own declarations answer; across mounts
     /// only a reference property of the source's own can reach.
     fn can_refer_to(&self, source: NodeId, target: NodeId) -> Option<bool> {

@@ -1,0 +1,11 @@
+title = "Book"
+
+[properties.title]
+type = "string"
+description = "the title as printed"
+
+[properties.author]
+type = "string"
+
+[properties.year]
+type = "integer"

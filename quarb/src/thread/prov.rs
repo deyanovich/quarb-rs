@@ -571,6 +571,28 @@ impl Origins {
         std::sync::Arc::make_mut(self.many.as_mut().expect("opened above"))
     }
 
+    /// These origins as those of one field of what they were read
+    /// whole: a row read at its node, whole ([`Field::ALL`]) or as
+    /// the node itself (no field, as a table's own origins name its
+    /// rows), is the row's property `field`, and a read of a
+    /// property stays what it is. The data points counted past the
+    /// bound are nodes and stay as they are.
+    pub(crate) fn narrowed(&self, field: Field) -> Origins {
+        let mut out = self.clone();
+        let whole = |o: &Origin| o.field.is_all() || o.field.is_none();
+        if out.known.iter().any(whole) {
+            for o in &mut out.known {
+                if whole(o) {
+                    o.field = field;
+                }
+            }
+            if out.index.is_some() {
+                out.index = Some(std::sync::Arc::new(Index::of(&out.known)));
+            }
+        }
+        out
+    }
+
     pub fn union(&mut self, other: &Origins) {
         // (the mark of a withheld property flows whether the run
         // tracks or not)
@@ -666,33 +688,47 @@ pub struct Parts(Option<std::sync::Arc<Held>>);
 
 #[derive(Debug)]
 enum Held {
+    /// A record's fields, by their names.
     Named(Vec<(String, Prov)>),
+    /// A list's items, by their decimal index ([`Prov::list`]). Told
+    /// apart from a record's fields so that a field read on the
+    /// value is known for the column it is ([`Prov::column`]): a
+    /// record may name a field `0`.
+    Items(Vec<(String, Prov)>),
+    /// The rows of a table read whole from nodes, or one column of
+    /// them: each part a read at its node of `field`, every property
+    /// ([`Field::ALL`]) for a row and the column's for a cell.
     Rows {
-        nodes: Vec<Position>,
+        nodes: std::sync::Arc<Vec<Position>>,
         command: u32,
+        field: Field,
         made: std::sync::OnceLock<Vec<(String, Prov)>>,
     },
 }
 
 impl Clone for Held {
     fn clone(&self) -> Held {
-        Held::Named(self.slice().to_vec())
+        match self {
+            Held::Named(parts) => Held::Named(parts.clone()),
+            _ => Held::Items(self.slice().to_vec()),
+        }
     }
 }
 
 impl Held {
     fn slice(&self) -> &[(String, Prov)] {
         match self {
-            Held::Named(parts) => parts,
+            Held::Named(parts) | Held::Items(parts) => parts,
             Held::Rows {
                 nodes,
                 command,
+                field,
                 made,
             } => made.get_or_init(|| {
                 nodes
                     .iter()
                     .enumerate()
-                    .map(|(i, node)| (i.to_string(), Prov::read(*node, *command, Field::ALL)))
+                    .map(|(i, node)| (i.to_string(), Prov::read(*node, *command, *field)))
                     .collect()
             }),
         }
@@ -717,6 +753,16 @@ impl Parts {
         }
     }
 
+    /// The parts of a list, one an item, keyed by the decimal index;
+    /// kept under the same rule as [`new`](Self::new).
+    pub fn items(parts: Vec<(String, Prov)>) -> Parts {
+        if parts.is_empty() || (!tracking() && !parts.iter().any(|(_, part)| part.withheld())) {
+            Parts(None)
+        } else {
+            Parts(Some(std::sync::Arc::new(Held::Items(parts))))
+        }
+    }
+
     /// The parts of a table's rows, each a row read whole at its
     /// node at `command` (one value with one origin, every property
     /// of the node: [`Field::ALL`]), in the rows' order.
@@ -725,18 +771,25 @@ impl Parts {
             Parts(None)
         } else {
             Parts(Some(std::sync::Arc::new(Held::Rows {
-                nodes,
+                nodes: std::sync::Arc::new(nodes),
                 command,
+                field: Field::ALL,
                 made: std::sync::OnceLock::new(),
             })))
         }
+    }
+
+    /// Whether the parts are a list's items or a table's rows, one a
+    /// part: a field read on such a value is a column.
+    pub fn is_list(&self) -> bool {
+        matches!(self.0.as_deref(), Some(Held::Items(_) | Held::Rows { .. }))
     }
 
     /// How many parts, with none made.
     pub fn len(&self) -> usize {
         match self.0.as_deref() {
             None => 0,
-            Some(Held::Named(parts)) => parts.len(),
+            Some(Held::Named(parts) | Held::Items(parts)) => parts.len(),
             Some(Held::Rows { nodes, .. }) => nodes.len(),
         }
     }
@@ -749,17 +802,22 @@ impl Parts {
     /// decimal index. A row held as its node is read alone.
     pub fn get(&self, key: &str) -> Option<Prov> {
         match self.0.as_deref()? {
-            Held::Named(parts) => parts
+            Held::Named(parts) | Held::Items(parts) => parts
                 .iter()
                 .find(|(k, _)| k == key)
                 .map(|(_, part)| part.clone()),
-            Held::Rows { nodes, command, .. } => {
+            Held::Rows {
+                nodes,
+                command,
+                field,
+                ..
+            } => {
                 let at: usize = key.parse().ok()?;
                 // (the key as an index writes it, and no other text)
                 (at.to_string() == key)
                     .then(|| nodes.get(at))
                     .flatten()
-                    .map(|node| Prov::read(*node, *command, Field::ALL))
+                    .map(|node| Prov::read(*node, *command, *field))
             }
         }
     }
@@ -767,10 +825,15 @@ impl Parts {
     /// The part of the item at `at`, from zero.
     pub fn item(&self, at: usize) -> Option<Prov> {
         match self.0.as_deref()? {
-            Held::Rows { nodes, command, .. } => nodes
+            Held::Rows {
+                nodes,
+                command,
+                field,
+                ..
+            } => nodes
                 .get(at)
-                .map(|node| Prov::read(*node, *command, Field::ALL)),
-            Held::Named(_) => self.get(&at.to_string()),
+                .map(|node| Prov::read(*node, *command, *field)),
+            Held::Named(_) | Held::Items(_) => self.get(&at.to_string()),
         }
     }
 
@@ -786,9 +849,9 @@ impl Parts {
                 .get_or_insert_with(|| std::sync::Arc::new(Held::Named(Vec::new()))),
         );
         if let Held::Rows { .. } = held {
-            *held = Held::Named(held.slice().to_vec());
+            *held = Held::Items(held.slice().to_vec());
         }
-        if let Held::Named(parts) = held {
+        if let Held::Named(parts) | Held::Items(parts) = held {
             parts.push((key, part));
         }
     }
@@ -844,13 +907,132 @@ impl Prov {
 
     /// A list's provenance: parts keyed by decimal index.
     pub fn list(items: Vec<Prov>) -> Prov {
-        Prov::record(
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| (i.to_string(), p))
-                .collect(),
-        )
+        let mut origins = Origins::default();
+        for p in &items {
+            origins.union(&p.origins);
+        }
+        Prov {
+            origins,
+            parts: Parts::items(
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (i.to_string(), p))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The part of this value for its field `name`: its own part
+    /// where it keeps one; the node's property where the value is a
+    /// row read whole at its node (one origin, every property of the
+    /// node); else the value's origins, which do not tell the field
+    /// apart. A row of a table with no header is a list, and its
+    /// column goes by the ordinal, from one.
+    pub fn field(&self, name: &str) -> Prov {
+        if self.parts.is_list() {
+            return name
+                .parse::<usize>()
+                .ok()
+                .and_then(|j| self.parts.item(j.checked_sub(1)?))
+                .unwrap_or_else(|| self.flat());
+        }
+        if let Some(part) = self.parts.get(name) {
+            return part;
+        }
+        if let ([row], 0, true) = (
+            self.origins.known.as_slice(),
+            self.origins.more,
+            self.parts.is_empty(),
+        ) && row.field.is_all()
+        {
+            return Prov::read(row.position, row.command, Field::of(name));
+        }
+        self.flat()
+    }
+
+    /// The column `name` of a value whose parts are a table's rows
+    /// or a list's items: a list with a part a row, the row's own
+    /// part for the field ([`field`](Self::field)), so that a cell
+    /// picked out of the column, or the one a reduction hands back,
+    /// answers its own origin and no other row's (the user's ruling
+    /// of 2026-11-28, "a pick keeps its own origins"; lang's finding
+    /// P2 of 2026-12-07: a column answered every row of its table).
+    /// The rows of a table read whole from nodes stay nodes: the
+    /// column is the same nodes read for one property, and no part
+    /// is made until one is asked. `None` where the parts are no
+    /// rows and no items.
+    pub fn column(&self, name: &str) -> Option<Prov> {
+        match self.parts.0.as_deref()? {
+            Held::Rows {
+                nodes,
+                command,
+                field,
+                ..
+            } if field.is_all() => {
+                let field = Field::of(name);
+                Some(Prov {
+                    origins: self.origins.narrowed(field),
+                    parts: Parts(Some(std::sync::Arc::new(Held::Rows {
+                        nodes: std::sync::Arc::clone(nodes),
+                        command: *command,
+                        field,
+                        made: std::sync::OnceLock::new(),
+                    }))),
+                })
+            }
+            Held::Items(rows) => Some(Prov::list(
+                rows.iter().map(|(_, row)| row.field(name)).collect(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The parts at `places` (from zero), in that order, of a value
+    /// whose parts are a table's rows or a list's items: what a
+    /// selection keeps, each kept part with its own origins and no
+    /// other row's. Rows held as their nodes stay nodes.
+    pub fn picked(&self, places: &[usize]) -> Prov {
+        match self.parts.0.as_deref() {
+            Some(Held::Rows {
+                nodes,
+                command,
+                field,
+                ..
+            }) => {
+                let kept: Vec<Position> = places
+                    .iter()
+                    .filter_map(|at| nodes.get(*at).copied())
+                    .collect();
+                let mut origins = Origins::default();
+                for node in &kept {
+                    // (a row is named as its node, as the table's own
+                    // origins name it; a cell with its property)
+                    origins.insert(match field.is_all() {
+                        true => Origin::at(*node, *command),
+                        false => Origin {
+                            position: *node,
+                            command: *command,
+                            field: *field,
+                        },
+                    });
+                }
+                origins.omitted |= self.origins.omitted;
+                Prov {
+                    origins,
+                    parts: match kept.is_empty() {
+                        true => Parts(None),
+                        false => Parts(Some(std::sync::Arc::new(Held::Rows {
+                            nodes: std::sync::Arc::new(kept),
+                            command: *command,
+                            field: *field,
+                            made: std::sync::OnceLock::new(),
+                        }))),
+                    },
+                }
+            }
+            _ => Prov::list(places.iter().map(|at| self.item(*at)).collect()),
+        }
     }
 
     /// The named part, else the whole (a value read as one).

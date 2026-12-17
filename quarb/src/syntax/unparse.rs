@@ -164,6 +164,16 @@ pub(crate) fn branch(b: &Branch) -> String {
     // projection without the topic's own spelling
     for c in &b.fields {
         if let Command::Expr(read) = c {
+            // (the record constructor glued to the branch, `/a:%(n =
+            // count)`: the record after the pipe on the thread)
+            if let Operand::Piped { expr, commands } = read
+                && matches!(**expr, Operand::Seed)
+                && let [Command::Func(call)] = commands.as_slice()
+                && is_record_call(&call.name)
+            {
+                out.push_str(&format!(":%{}", record_args(call, "; ")));
+                continue;
+            }
             let text = operand(read);
             out.push_str(text.strip_prefix("$_").unwrap_or(&text));
         }
@@ -654,6 +664,17 @@ fn trait_lit(lit: &str) -> String {
 /// as a bare name. The canonical text is the stricter writer: beside
 /// what the parser reads as a bare step it keeps to letters, digits
 /// and `. - _ + ·`, and quotes a name that opens with a dot.
+/// A list column's name as it stands after the list sigil: bare,
+/// `:@marks`, or quoted, `:@"my tags"`
+/// ([`crate::syntax::ast::bare_after_list_sigil`]). The bare names
+/// are fewer than a step's: a dot ends the name there.
+pub(crate) fn list_name_text(n: &str) -> String {
+    match crate::syntax::ast::bare_after_list_sigil(n) {
+        true => n.to_string(),
+        false => crate::value::quarb_string(n),
+    }
+}
+
 pub(crate) fn name_text(n: &str) -> String {
     // a name expansion prints as written (design paper: the
     // quasiquote)
@@ -1067,7 +1088,8 @@ fn operand_in(o: &Operand) -> String {
         } => format!("{}{}", held(base, POSTFIX), projection(read)),
         Operand::Spread(inner) => format!("{}...", held(inner, POSTFIX)),
         // the item the star leaves out, the minus glued to its colon
-        Operand::MinusItem(name) => format!("-:{}", name_text(name)),
+        Operand::MinusItem { name, list: false } => format!("-:{}", name_text(name)),
+        Operand::MinusItem { name, list: true } => format!("-:@{}", list_name_text(name)),
         // `:Fare@{:Pclass}[-1]` — the windowed read: the selector,
         // then the span, each where it is written
         Operand::WindowedRead { column, keys, span } => {
@@ -1115,12 +1137,22 @@ fn operand_in(o: &Operand) -> String {
                     // expression the bare text read back as a row
                     // (`$_:%(:a) * 2` printed `%(:a) * 2`, which does
                     // not parse).
+                    // A record with no projection among its items
+                    // keeps the parenthesis it was written in,
+                    // `v:(%(n = count))`: bare after the colon it is
+                    // the record after the pipe (AS204), the
+                    // constructor on the value as a whole, where the
+                    // projection operator reads each item of a list
+                    // of records.
                     Operand::Piped { expr, commands }
                         if matches!(**expr, Operand::Topic)
                             && let [Command::Func(c)] = commands.as_slice()
                             && c.name == "rec" =>
                     {
-                        format!("{b}:%{}", record_args(c, "; "))
+                        match has_projection_item(c) {
+                            true => format!("{b}:%{}", record_args(c, "; ")),
+                            false => format!("{b}:(%{})", record_args(c, "; ")),
+                        }
                     }
                     other => format!("{b}:({})", operand(other)),
                 },
@@ -1182,7 +1214,7 @@ fn operand_in(o: &Operand) -> String {
             let base = spread_item(base).unwrap_or(base);
             format!(
                 "{}[[{}]]",
-                read_base(base, held_body(base, POSTFIX)),
+                read_base(base, chain_base(base)),
                 labels.iter().map(body_text).collect::<Vec<_>>().join("; ")
             )
         }
@@ -1201,8 +1233,31 @@ fn operand_in(o: &Operand) -> String {
             held(inner, POSTFIX),
             crate::value::offset_spelling(*minutes)
         ),
+        // (a list read under its items' type, `:@marks<int>`: the
+        // sigil says the list, the bracket the items)
+        Operand::InType {
+            inner,
+            ty: crate::ColumnType::List(item),
+            ..
+        } if matches!(
+            &**inner,
+            Operand::ValueMeta { key, .. } if crate::syntax::ast::list_read_key(key).is_some()
+        ) =>
+        {
+            format!("{}<{}>", held(inner, POSTFIX), item.trait_word())
+        }
         Operand::InType { inner, ty, .. } => {
             format!("{}<{}>", held(inner, POSTFIX), ty.trait_word())
+        }
+        // (the list read of the topic's field stands bare, `:@marks`,
+        // as the field's plain read does; a value's own layer keeps
+        // its topic, `$_:@provenance`)
+        Operand::ValueMeta { base, key }
+            if matches!(**base, Operand::Topic)
+                && crate::syntax::ast::list_read_key(key).is_some() =>
+        {
+            let plain = crate::syntax::ast::list_read_key(key).expect("a list read");
+            format!(":@{}", list_name_text(plain))
         }
         Operand::ValueMeta { base, key } => {
             format!("{}:{key}", read_base(base, held(base, POSTFIX)))
@@ -1213,11 +1268,21 @@ fn operand_in(o: &Operand) -> String {
         },
         Operand::NamedCaptures => "%+".to_string(),
         Operand::List(items) => {
-            let inner: Vec<String> = items.iter().map(|i| grouped(held_body(i, ITEM))).collect();
+            let inner: Vec<String> = items.iter().map(|i| grouped(field_body(i, ITEM))).collect();
             format!("@({})", inner.join("; "))
         }
         Operand::Coalesce { left, right } => {
-            format!("{} ?? {}", body_text(left), body_text(right))
+            // (a side prints headless, `cc ?? 0`; a head call with
+            // operands is written with its input here too, since the
+            // whole is read back in a parenthesis: `| round(1) ?? 0`
+            // printed `| (round(1) ?? 0)`, which rounds 1)
+            let side = |o: &Operand| match reads_the_pipe_with_operands(o)
+                || head_chain_base(o).is_some()
+            {
+                true => operand(o),
+                false => body_text(o),
+            };
+            format!("{} ?? {}", side(left), side(right))
         }
         Operand::Index { base, rows, cols } => {
             fn spec(s: &crate::syntax::ast::IndexSpec) -> String {
@@ -1239,7 +1304,7 @@ fn operand_in(o: &Operand) -> String {
             // (a spread answer the parser stood in a list prints as
             // the command it was written on, `words[1]`)
             let base = spread_item(base).unwrap_or(base);
-            let read = read_base(base, held_body(base, POSTFIX));
+            let read = read_base(base, chain_base(base));
             match cols {
                 Some(c) => format!("{read}[{}; {}]", spec(rows), spec(c)),
                 None => format!("{read}[{}]", spec(rows)),
@@ -1286,6 +1351,7 @@ fn operand_in(o: &Operand) -> String {
             declared,
             rows,
             levels,
+            lists,
         } => {
             // A table shape nested in another constructor
             // (`%(t = #(::Name; ::Age))`) is read as a table with the
@@ -1328,11 +1394,28 @@ fn operand_in(o: &Operand) -> String {
                         // something else
                         // (a number names its column by its text, and
                         // prints as the number it was written)
+                        let raw = n;
                         let n = if n.parse::<f64>().is_ok() {
                             n.clone()
                         } else {
                             crate::value::header_spelling(n, *levels)
                         };
+                        // a list column is written as its projector,
+                        // the sigil on the name and the items' type
+                        // in the bracket: `:@marks<int>`
+                        // (a list column is written as its name
+                        // behind the sigil, the trait on the name:
+                        // `@marks<int>`, ruling AS234; the name as
+                        // every name stands after the sigil)
+                        if lists.get(j).copied().unwrap_or(false) {
+                            let n = list_name_text(raw);
+                            return match declared.get(j) {
+                                Some(Some(crate::ColumnType::List(item))) => {
+                                    format!("@{n}<{}>", item.trait_word())
+                                }
+                                _ => format!("@{n}"),
+                            };
+                        }
                         match declared.get(j) {
                             Some(Some(t)) => format!("{n}<{}>", t.trait_word()),
                             _ => n,
@@ -1395,6 +1478,23 @@ fn operand_in(o: &Operand) -> String {
             full: true,
         } => "##.*".to_string(),
         Operand::CtxTable => "#_".to_string(),
+        // A call with operands that reads the seed (a call in head
+        // position, `r = round(1)`, `| round(1) + 1`) is written
+        // bare where it is a whole body (`body_text`). Inside an
+        // expression its parentheses alone would make it the call
+        // form on reading, `(round(1))` being 1 rounded, so the
+        // input is written out: `($_ | round(1))`. A library's or an
+        // environment's call in head position
+        // (`| sh:tr(a-z; A-Z) ++ "!"`, `up = sh:tr(a-z; A-Z) ++ "!"`)
+        // is written so too: read in a parenthesis its first operand
+        // would fill the slot, `(sh:tr(a-z; A-Z))` handing the
+        // program `a-z`.
+        Operand::Piped { commands, .. } if reads_the_pipe_with_operands(o) => {
+            format!(
+                "($_ {})",
+                commands.iter().map(command).collect::<Vec<_>>().join(" ")
+            )
+        }
         Operand::Piped { expr, commands } if matches!(**expr, Operand::Seed) => {
             parens(&headless(commands))
         }
@@ -1697,6 +1797,87 @@ fn held_body(o: &Operand, min: u8) -> String {
     }
 }
 
+/// Whether an operand is a call with operands that reads the seed: a
+/// call in head position (`r = round(1)`, `| round(1) + 1`, `up =
+/// sh:tr(a-z; A-Z)`). A whole body prints it bare (`body_text`), and
+/// inside an expression it is written with its input.
+fn reads_the_pipe_with_operands(o: &Operand) -> bool {
+    matches!(
+        o,
+        Operand::Piped { expr, commands }
+            if matches!(**expr, Operand::Seed)
+                && matches!(
+                    commands.first(),
+                    Some(Command::Func(call))
+                        if call.args.iter().any(|a| !matches!(a, Arg::Opt { .. }))
+                            && (!call.headless
+                                || call.name.chars().all(|c| c.is_alphanumeric() || c == '_'))
+                )
+    )
+}
+
+/// Whether a record's call holds a projection among its items, as
+/// the parser's look-ahead sees one (`projector_items_ahead`): an
+/// item that opens with one colon or two, `:name`, `::prop`, the
+/// rest `:*`. Such a record after a pipe or a colon is the projector
+/// applied, and any other the constructor.
+fn has_projection_item(call: &crate::syntax::ast::FnCall) -> bool {
+    let mut i = 0;
+    while i < call.args.len() {
+        match &call.args[i] {
+            Arg::Lit(Value::Str(_)) | Arg::Key(_) if i + 1 < call.args.len() => i += 2,
+            item => {
+                let text = arg_text(item);
+                let opens = match text.strip_prefix("::") {
+                    Some(rest) => !rest.starts_with(':'),
+                    None => text.strip_prefix(':').is_some_and(|rest| {
+                        rest.starts_with(|c: char| {
+                            c.is_alphabetic() || matches!(c, '_' | '*' | '"')
+                        })
+                    }),
+                };
+                if opens {
+                    return true;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+/// [`held_body`] for the value of a record's field or of a list's
+/// item, which may stand in head position. A library's or an
+/// environment's call written bare there is the stage it would be
+/// after the pipe (0.79), so one that takes its first operand for
+/// its input (`headless`: it was written in a parenthesis, or in a
+/// structure that follows no pipe) keeps a parenthesis, in which it
+/// reads back as it was read: `up = (sh:tr($_; a-z; A-Z))`.
+fn field_body(o: &Operand, min: u8) -> String {
+    if takes_its_first_operand(o) {
+        parens(&body_text(o))
+    } else {
+        held_body(o, min)
+    }
+}
+
+/// Whether a whole body is a library's or an environment's call with
+/// operands that was read in an operand position ([`field_body`]).
+fn takes_its_first_operand(o: &Operand) -> bool {
+    matches!(
+        o,
+        Operand::Piped { expr, commands }
+            if matches!(**expr, Operand::Seed)
+                && matches!(
+                    commands.first(),
+                    Some(Command::Func(call))
+                        if call.headless
+                            && crate::syntax::registry::split_env(&call.name).is_some()
+                            && call.args.iter().any(|a| !matches!(a, Arg::Opt { .. }))
+                )
+    )
+}
+
 fn arith_precedence(op: ArithOp) -> u8 {
     match op {
         ArithOp::Add | ArithOp::Sub | ArithOp::Monus => 1,
@@ -1726,6 +1907,57 @@ pub(crate) fn literal(v: &Value) -> String {
         Value::List(_) | Value::Record(_) | Value::Table(_) => v.to_quarb(),
         other => other.to_string(),
     }
+}
+
+/// A stage's expression as the operator that opens the stage, the
+/// topic left out (the user's ruling of 2026-12-09, IM25: "drop the
+/// $_"): `| div 2`, `| * 2 + 1`, `| ++ "x"`, `| ?? 0`, `| > 3`,
+/// `| > 3 ? "a" : "b"`. Until 0.79 the printer wrote the topic out,
+/// `| $_ div 2`, and a comparison in parentheses, `| ($_ > 3)`.
+///
+/// `None` where the expression is no opener's: its left end is not
+/// the bare topic, or the text without it would read back as another
+/// tree. An arithmetic opener goes on at its own level alone, so
+/// `$_ + 1 > 3`, a comparison over an arithmetic, keeps its
+/// parentheses; a comparison opener compares the topic itself.
+fn opener_text(e: &Operand) -> Option<String> {
+    // the left end of an arithmetic or a concatenation, through
+    // operators of those two kinds alone
+    fn left_end(e: &Operand) -> &Operand {
+        match e {
+            Operand::Arith { left, .. } | Operand::Concat { left, .. } => left_end(left),
+            other => other,
+        }
+    }
+    // the first comparison of a condition, through its conjunctions
+    fn first(p: &PredExpr) -> &PredExpr {
+        match p {
+            PredExpr::Or(l, _) | PredExpr::And(l, _) => first(l),
+            other => other,
+        }
+    }
+    let on_the_topic = |p: &PredExpr| match first(p) {
+        PredExpr::Compare(l, ..) => matches!(l, Operand::Topic),
+        PredExpr::Chain(operands, _) => matches!(operands.first(), Some(Operand::Topic)),
+        _ => false,
+    };
+    let text = match e {
+        Operand::Arith { .. } | Operand::Concat { .. } if matches!(left_end(e), Operand::Topic) => {
+            operand(e)
+        }
+        Operand::Coalesce { left, .. } if matches!(**left, Operand::Topic) => operand(e),
+        Operand::Group(cond) if on_the_topic(cond) => pred_expr(cond),
+        // (the conditional prints in its own parentheses as an
+        // operand: the stage writes it without them)
+        Operand::Cond { cond, .. } if on_the_topic(cond) => {
+            let text = operand(e);
+            text.strip_prefix('(')
+                .and_then(|t| t.strip_suffix(')'))
+                .map(str::to_string)?
+        }
+        _ => return None,
+    };
+    text.strip_prefix("$_ ").map(str::to_string)
 }
 
 pub(crate) fn command(st: &Command) -> String {
@@ -1900,11 +2132,16 @@ pub(crate) fn command(st: &Command) -> String {
         // A literal stands bare after a pipe (draft 164): `| 0`,
         // never `| (0)`, which is the rounded register.
         Command::Expr(e) => {
+            // `| div 2`, `| > 3` — an operator that opens the stage
+            // is written as it opens it, the topic left out
+            if let Some(opener) = opener_text(e) {
+                return format!("| {opener}");
+            }
             let text = operand(e);
             // `| transpose[1]`, `| #[..3]` — a command with the
             // brackets written on it stands bare, as it was written
             if command_with_brackets(e) {
-                return format!("| {text}");
+                return format!("| {}", bare_head_chain(e).unwrap_or(text));
             }
             // the projector on the topic, as the whole command,
             // prints bare
@@ -1914,6 +2151,16 @@ pub(crate) fn command(st: &Command) -> String {
                 && bare.starts_with("%(")
             {
                 return format!("| {bare}");
+            }
+            // and so does the record constructor on the topic,
+            // `| $_:%(n = count)`, which is the record after the
+            // pipe (AS204)
+            if let Operand::Piped { expr, commands } = e
+                && matches!(**expr, Operand::Seed)
+                && let [record @ Command::Func(call)] = commands.as_slice()
+                && is_record_call(&call.name)
+            {
+                return command(record);
             }
             // (the totals list, `@total`, stands bare as it is
             // written: it printed in parentheses)
@@ -2086,10 +2333,14 @@ fn record_args(call: &crate::syntax::ast::FnCall, sep: &str) -> String {
                     Arg::Expr(Operand::Typed { inner, typing }) => {
                         out.push(format!("{key}{} = {}", typing.spelling(), body_text(inner)));
                     }
-                    Arg::Expr(e) => out.push(format!("{key} = {}", held_body(e, ITEM))),
+                    Arg::Expr(e) => out.push(format!("{key} = {}", field_body(e, ITEM))),
                     value => out.push(format!("{key} = {}", arg_text(value))),
                 }
                 i += 2;
+            }
+            Arg::Expr(e) if takes_its_first_operand(e) => {
+                out.push(parens(&body_text(e)));
+                i += 1;
             }
             a => {
                 out.push(grouped(arg_text(a)));
@@ -2149,8 +2400,55 @@ fn headless(commands: &[crate::syntax::ast::Command]) -> String {
 pub(crate) fn body_text(op: &Operand) -> String {
     match op {
         Operand::Piped { expr, commands } if matches!(**expr, Operand::Seed) => headless(commands),
-        _ => operand(op),
+        _ => bare_head_chain(op).unwrap_or_else(|| operand(op)),
     }
+}
+
+/// The base of a bracket's read, written before it: a headless body
+/// bare (`words[1]`), but a head call with operands with its input,
+/// `($_ | split(","))[1]`, since the read may stand anywhere in an
+/// expression and the bare call would be the nested form on reading
+/// (`(split(",")[1] ++ "!")` split the comma). A whole command and a
+/// whole field print the call bare again ([`bare_head_chain`]).
+fn chain_base(base: &Operand) -> String {
+    match reads_the_pipe_with_operands(base) {
+        true => operand(base),
+        false => held_body(base, POSTFIX),
+    }
+}
+
+/// The head call a chain of brackets and fields is written on,
+/// where it is a call with operands that reads the seed.
+fn head_chain_base(o: &Operand) -> Option<&Operand> {
+    let mut at = o;
+    let mut read = false;
+    loop {
+        at = match at {
+            Operand::Index { base, .. }
+            | Operand::LabelIndex { base, .. }
+            | Operand::Field { base, .. }
+            | Operand::ValueMeta { base, .. } => {
+                read = true;
+                spread_item(base).unwrap_or(base)
+            }
+            other => return (read && reads_the_pipe_with_operands(other)).then_some(other),
+        };
+    }
+}
+
+/// A chain of reads on a head call, as a whole command or a whole
+/// field's value, where it stands in head position: the call bare,
+/// `split(",")[1]`, as it was written.
+fn bare_head_chain(o: &Operand) -> Option<String> {
+    let base = head_chain_base(o)?;
+    let Operand::Piped { commands, .. } = base else {
+        return None;
+    };
+    let with_input = operand(o);
+    let head = operand(base);
+    with_input
+        .strip_prefix(&head)
+        .map(|rest| format!("{}{rest}", headless(commands)))
 }
 
 pub(crate) fn arg_text(a: &Arg) -> String {
@@ -2165,6 +2463,11 @@ pub(crate) fn arg_text(a: &Arg) -> String {
             a.map(|n| n.to_string()).unwrap_or_default(),
             b.map(|n| n.to_string()).unwrap_or_default()
         ),
+        // `captures((/(?<w>[a-z]+)/))`: the regex literal as written
+        Arg::Named {
+            name,
+            value: Value::Str(pat),
+        } if name == "regex" => regex_literal(pat, false),
         Arg::Named { name, value } => format!("{name} = {}", literal(value)),
         Arg::Pairs { keys, values } => format!("{} = {}", body_text(keys), body_text(values)),
         // An option's string value prints bare when the shell
@@ -2221,6 +2524,10 @@ pub(crate) fn call_form_spellings(
 fn fn_call(call: &crate::syntax::ast::FnCall) -> String {
     if call.args.is_empty() {
         return call.name.clone();
+    }
+    // `rename(fare = :Fare)`: its items as a constructor writes them
+    if call.name == "rename" {
+        return format!("rename{}", record_args(call, "; "));
     }
     let args: Vec<String> = call
         .args
@@ -2283,7 +2590,11 @@ pub(crate) fn fold_selector(regs: &[RegRef]) -> String {
 /// each column as a read names it, a name that is no word quoted.
 pub(crate) fn row_fold_selector(keys: &[String]) -> String {
     keys.iter()
-        .map(|k| format!(":{}", name_text(k)))
+        .map(|k| match crate::syntax::ast::list_read_key(k) {
+            // (a list column's key, `:@tags`: the sigil stands bare)
+            Some(plain) => format!(":@{}", list_name_text(plain)),
+            _ => format!(":{}", name_text(k)),
+        })
         .collect::<Vec<_>>()
         .join("; ")
 }
@@ -2378,9 +2689,11 @@ mod tests {
         ] {
             assert_fixpoint(q);
         }
-        // the operator after a pipe is the topic's expression
-        assert_eq!(rt("= 1 | * 2"), "= 1 | $_ * 2");
-        assert_eq!(rt("= 1 | + 2 * 3"), "= 1 | $_ + 2 * 3");
+        // the operator after a pipe is the topic's expression, and
+        // prints as the opener it is, the topic written or left out
+        assert_eq!(rt("= 1 | * 2"), "= 1 | * 2");
+        assert_eq!(rt("= 1 | $_ * 2"), "= 1 | * 2");
+        assert_eq!(rt("= 1 | + 2 * 3"), "= 1 | + 2 * 3");
     }
 
     #[test]
@@ -2469,7 +2782,7 @@ mod tests {
     fn expression_heads_strings_and_chains_round_trip() {
         // `= 3` is not `| (3)`, which is the capture `$3`
         assert_eq!(rt("= 3"), "= 3");
-        assert_eq!(rt("= 1 + 2 | $_ * 2"), "= 1 + 2 | $_ * 2");
+        assert_eq!(rt("= 1 + 2 | $_ * 2"), "= 1 + 2 | * 2");
         // the rounded hole's opener is escaped inside a string; the
         // opener of before draft 166, `(,`, is text like any other
         assert_eq!(rt("= 'a(_b'"), r#"= "a\(_b""#);

@@ -2440,7 +2440,7 @@ fn an_expansion_the_fill_does_not_reach_is_refused() {
         e.contains("'| [2]' holds an ordinal here (2)") && e.contains("'$_[2]'"),
         "{e}"
     );
-    assert_eq!(ok(&d, &["= 2 | q($_ + ${$_}) | :unq"]), "$_ + 2");
+    assert_eq!(ok(&d, &["= 2 | q($_ + ${$_}) | :unq"]), "+ 2");
 }
 
 /// The review's pipeline F14: the map pipe ran its command in

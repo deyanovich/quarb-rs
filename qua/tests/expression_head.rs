@@ -58,13 +58,16 @@ fn a_literal_after_a_pipe_opens_an_expression() {
         );
     }
     assert!(refuse("= 12 h").contains("12_h"));
-    // a slash written for division: the refusal names the word
-    // (it was "unexpected trailing input at '/'")
-    for q in ["= 3 / 4", "= (/rows/* @| count) / 4", "/rows/* | ::x / 2"] {
+    // a slash glued on a side, written for division: the refusal
+    // names the spaced form and the word (it was "unexpected
+    // trailing input at '/'"); between spaces it divides (0.79,
+    // ruling AS174)
+    for q in ["= 3/4", "= (/rows/* @| count)/4", "/rows/* | ::x /2"] {
         let e = refuse(q);
-        assert!(e.contains("'div'"), "{q}: {e}");
+        assert!(e.contains("' / '") && e.contains("'div'"), "{q}: {e}");
     }
     assert_eq!(one("= 3 div 4"), "0.75");
+    assert_eq!(one("= 3 / 4"), "0.75");
     // a glued literal is a literal (ruling 2026-11-29): the span
     // it writes. It was refused as a bare word, with the pointer at
     // `12_h` and at the quoted text.

@@ -11,7 +11,7 @@
 //! "fix colligo, ship fix with 0.77", then "Please fix all issues
 //! in colligo").
 
-use quarb::{QueryResult, Value};
+use quarb::QueryResult;
 
 fn doc() -> quarb_json::JsonAdapter {
     quarb_json::JsonAdapter::parse(r#"{"w": [1]}"#).unwrap()

@@ -7,9 +7,11 @@
 //! - A node's *name* is the object key or the ordinal that leads to
 //!   it, counted from one, so `/users/1/name` navigates by key and
 //!   ordinal just like a file path. The root is unnamed.
-//! - A node's *trait* is its JSON type (`<object>`, `<array>`,
-//!   `<string>`, `<number>`, `<boolean>`, `<null>`), so the value
-//!   type is available for filtering alongside the key.
+//! - A node's *trait* is its JSON type (`<object>`, `<string>`,
+//!   `<number>`, `<boolean>`, `<null>`), so the value type is
+//!   available for filtering alongside the key. An array's trait is
+//!   `<list>`, Quarb's word for it (since 0.79), and `:::type`
+//!   keeps the JSON type, `array`.
 //! - A primitive's default projection (`::`) is its value.
 //! - A scalar-valued object field is *also* a property of its
 //!   object (`::port` where `port` holds a primitive) — dual
@@ -90,11 +92,21 @@ impl Kind {
     fn name(self) -> &'static str {
         match self {
             Kind::Object => "object",
-            Kind::Array => "array",
+            Kind::Array => "list",
             Kind::String => "string",
             Kind::Number => "number",
             Kind::Boolean => "boolean",
             Kind::Null => "null",
+        }
+    }
+
+    /// The JSON type, as `:::type` answers it: the source's own
+    /// word, `array` where the node's trait is `list` (the trait
+    /// was `array` too until 0.79).
+    fn json_type(self) -> &'static str {
+        match self {
+            Kind::Array => "array",
+            other => other.name(),
         }
     }
 }
@@ -960,6 +972,19 @@ impl AstAdapter for JsonAdapter {
     /// container answers only to navigation.
     fn property(&self, node: NodeId, name: &str) -> Option<Value> {
         let n = &self.nodes[node.0 as usize];
+        // The property reading: a list node's scalar items answer
+        // under their one-based names, the names `properties` lists
+        // them by. (`/mixed::1` answered null, with a warning that
+        // named `1` among the node's properties, and `| %` on the
+        // node a null for each: lang's finding of 2026-12-09.)
+        if self.reading == Reading::Property && matches!(n.kind, Kind::Array) {
+            let ordinal: usize = name.parse().ok()?;
+            return n
+                .items
+                .iter()
+                .find(|(i, _)| i + 1 == ordinal && item_name(*i as u32) == name)
+                .map(|(_, v)| v.clone());
+        }
         if !matches!(n.kind, Kind::Object) {
             return None;
         }
@@ -1051,9 +1076,14 @@ impl AstAdapter for JsonAdapter {
     /// `:::type` (the JSON type) and `:::length` (element count for a
     /// container, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let n = &self.nodes[node.0 as usize];
         match key {
-            "type" => Some(Value::Str(n.kind.name().to_string())),
+            "type" => Some(Value::Str(n.kind.json_type().to_string())),
             "length" => match n.kind {
                 Kind::Object | Kind::Array => Some(Value::Int(
                     (n.children.len() + n.fields.len() + n.items.len()) as i64,
@@ -1417,7 +1447,7 @@ impl AstAdapter for JsonLines {
 
     fn traits(&self, node: NodeId) -> Vec<String> {
         match Self::unpack(node) {
-            None => vec!["array".to_string()],
+            None => vec!["list".to_string()],
             Some((i, local)) => self.with_line(i, |a| a.traits(local)).unwrap_or_default(),
         }
     }
@@ -1449,6 +1479,11 @@ impl AstAdapter for JsonLines {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match Self::unpack(node) {
             None => match key {
                 "type" => Some(Value::Str("array".into())),
@@ -1975,6 +2010,11 @@ impl AstAdapter for JsonArray {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match Self::unpack(node) {
             Some((i, local)) => self.with_element(i, |a| a.metadata(local, key)).flatten(),
             None if node == self.anchor => match key {

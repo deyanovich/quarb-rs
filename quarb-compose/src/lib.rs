@@ -1703,6 +1703,18 @@ impl<A: AstAdapter> AstAdapter for ComposeAdapter<A> {
     fn walks_for_references(&self) -> bool {
         self.outer.walks_for_references()
     }
+    /// A grafted document is held once it is reached, whatever the
+    /// tree it stands in.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        match self.split(parent) {
+            Some((g, inner)) => {
+                let grafts = self.grafts.borrow();
+                let a = grafts[g].inner.adapter();
+                a.walks_for_references() || a.siblings_held(inner)
+            }
+            None => self.outer.siblings_held(parent),
+        }
+    }
     /// A declaration answers on its own side of the boundary; across
     /// it only a reference property of the source's own can reach.
     fn can_refer_to(&self, source: NodeId, target: NodeId) -> Option<bool> {

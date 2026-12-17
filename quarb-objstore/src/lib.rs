@@ -86,8 +86,6 @@ struct Node {
 pub struct ObjstoreAdapter {
     backend: Backend,
     bucket: String,
-    /// The target's prefix, "" for the whole bucket.
-    base: String,
     nodes: RefCell<Vec<Node>>,
 }
 
@@ -205,7 +203,6 @@ impl ObjstoreAdapter {
         let adapter = ObjstoreAdapter {
             backend,
             bucket,
-            base: prefix.clone(),
             nodes: RefCell::new(vec![Node {
                 key: prefix,
                 name: None,
@@ -229,7 +226,7 @@ impl ObjstoreAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -579,6 +576,29 @@ impl AstAdapter for ObjstoreAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// An object's key, below the prefix where the mount names one: the
+    /// bucket and the prefix are the mount's. A prefix that objects
+    /// share is no datum of the store.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let n = &nodes[node.0 as usize];
+        let mounted = &nodes[0].key;
+        let below = match mounted.is_empty() {
+            true => Some(n.key.as_str()),
+            false => n
+                .key
+                .strip_prefix(mounted.as_str())
+                .map(|below| below.trim_start_matches('/')),
+        };
+        let dpid = below
+            .filter(|below| n.is_object && !below.is_empty())
+            .map(str::to_string);
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// The kind (spec: Traits): `<bucket>` at the root, `<object>` /

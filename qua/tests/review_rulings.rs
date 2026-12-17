@@ -757,6 +757,13 @@ fn datetime_takes_no_operand() {
             "{q}: {e}"
         );
     }
+    // a text keeps that pointer after a pipe, where one operand more
+    // than a command takes is its input from 0.79 (the count rule):
+    // the text read as the input would answer null in silence. A
+    // value that is no text is the input
+    let e = refused(&d, &[r#"= 1 | datetime("2024-01-01")"#]);
+    assert!(e.contains("strptime(fmt; LOCALE)"), "{e}");
+    assert_eq!(ok(&d, &["= 1 | datetime(2024-01-01)"]), "2024-01-01");
     // the parser that reads a locale's words still does
     assert_eq!(
         ok(&d, &[r#"= "15 февраля 2024" | strptime("%d %B %Y"; ru)"#]),

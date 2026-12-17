@@ -435,8 +435,10 @@ fn rank_on_both_pipes() {
 }
 
 /// A topic that is neither a list nor null with no operand, an operand
-/// that is no list, a null among them, and an operand after the
-/// aggregation pipe.
+/// that is no list, a null among them, an operand after the aggregation
+/// pipe, and two operands over the one it takes. (One over is the nested
+/// form since 0.79, the first operand the input: the count rule, held in
+/// structured_command.rs.)
 #[test]
 fn rank_refuses_what_has_no_list() {
     let d = fixture("rank-refuses-what-has-no-list");
@@ -470,9 +472,9 @@ fn rank_refuses_what_has_no_list() {
     );
     held(
         &d,
-        &["= 3 | rank(@(1); @(2))"],
+        &["= 3 | rank(@(1); @(2); @(3))"],
         "",
-        "error SYNTAX (query): parse error: 'rank' takes 1 operand at most, 2 given; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average)",
+        "error SYNTAX (query): parse error: 'rank' takes 1 operand at most, 3 given; the signature: rank{value}(list?; -d|--desc --average) / rank{stream}(-d|--desc --average)",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);
@@ -558,33 +560,53 @@ fn the_minus_item_leaves_a_column_or_a_field_out() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A cell that is a list or a record is refused with its row and its
-/// column, wherever a table is built: in a literal, in an item of the
-/// shape, under `map` and where a default fills a null. Until 0.78 the
-/// builder wrote such a cell as a text. A null among the records a
-/// table is read from is a row of nulls.
+/// A cell that is a record, or a list that holds a structure, is
+/// refused with its row and its column, wherever a table is built: in
+/// a literal, in an item of the shape, under `map`. Until 0.78 the
+/// builder wrote such a cell as a text. A list of scalars is a list
+/// column's cell from 0.79 (spec: The Table, "List columns"; it was
+/// refused with the rest), its items typed together, and a column of
+/// lists and single values is refused, where a default fills a null
+/// with a list. A null among the records a table is read from is a row
+/// of nulls.
 #[test]
 fn a_table_is_flat_and_a_null_is_a_row_of_nulls() {
     let d = fixture("a-table-is-flat-and-a-null-is-a-row-of-nulls");
     held(
         &d,
         &["= #(%(a = 1; b = @(1; 2)))"],
+        r#"#(@(a; b);
+  %(1; @(1; 2)))"#,
         "",
-        "error REFUSED (query): refused: row 1, column 2: a table is flat, its cell a scalar or null, not a list",
-        false,
+        true,
     );
     held(
         &d,
         &["/row/* @| # | #(:Sex; l = @(:Class; :Fare))", "rows.json"],
+        r#"#(@(Sex; l);
+  %("male"; @(1.0; 7.25));
+  %("female"; @(1.0; 71.5));
+  %("male"; @(2.0; 8.75));
+  %("female"; @(2.0; 53.1));
+  %("male"; @(1.0; 8.05)))"#,
         "",
-        "error REFUSED (query): refused: row 1, column 'l': a table is flat, its cell a scalar or null, not a list",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "/row/* @| # | #(:Sex; l = @(:Class; @(:Fare)))",
+            "rows.json",
+        ],
+        "",
+        "error REFUSED (query): refused: row 1, column 'l': a table is flat, its cell a scalar, a list of scalars or null, not a list that holds a list",
         false,
     );
     held(
         &d,
         &["/row/* @| # | #(:Sex; r = %(c = :Class))", "rows.json"],
         "",
-        "error REFUSED (query): refused: row 1, column 'r': a table is flat, its cell a scalar or null, not a record",
+        "error REFUSED (query): refused: row 1, column 'r': a table is flat, its cell a scalar, a list of scalars or null, not a record",
         false,
     );
     held(
@@ -593,15 +615,20 @@ fn a_table_is_flat_and_a_null_is_a_row_of_nulls() {
             r#"/row/* @| # | #(:Sex; who = (:Sex | split("a")))"#,
             "rows.json",
         ],
+        r#"#(@(Sex; who);
+  %("male"; @("m"; "le"));
+  %("female"; @("fem"; "le"));
+  %("male"; @("m"; "le"));
+  %("female"; @("fem"; "le"));
+  %("male"; @("m"; "le")))"#,
         "",
-        "error REFUSED (query): refused: row 1, column 'who': a table is flat, its cell a scalar or null, not a list",
-        false,
+        true,
     );
     held(
         &d,
         &["/row/* @| # | #(:Sex; a = :Age ?? @(0; 0))", "rows.json"],
         "",
-        "error REFUSED (query): refused: row 5, column 'a': a table is flat, its cell a scalar or null, not a list",
+        "error REFUSED (query): refused: column 'a': row 5 holds a list and row 1 a single value (22); a column is of lists or of single values, and the declaration of a list column takes a single value for a list of one, ':@a<type>'",
         false,
     );
     held(
@@ -610,9 +637,14 @@ fn a_table_is_flat_and_a_null_is_a_row_of_nulls() {
             "/row/* @| # | map(@(:Class; :Fare); --to=:pair)",
             "rows.json",
         ],
+        r#"#(@(Sex; Class; Age; Fare; pair);
+  %("male"; 1; 22; 7.25; @(1.0; 7.25));
+  %("female"; 1; 38; 71.5; @(1.0; 71.5));
+  %("male"; 2; 26; 8.75; @(2.0; 8.75));
+  %("female"; 2; 35; 53.1; @(2.0; 53.1));
+  %("male"; 1; null; 8.05; @(1.0; 8.05)))"#,
         "",
-        "error REFUSED (query): refused: map: row 1, column 'pair': a table is flat, its cell a scalar or null, not a list",
-        false,
+        true,
     );
     held(
         &d,
@@ -630,9 +662,10 @@ fn a_table_is_flat_and_a_null_is_a_row_of_nulls() {
 /// The one exception to the flat table is declared: a column the header
 /// declares as a tuple holds lists of that arity and those types, in a
 /// literal as under a shape, and sorts as a tuple. A list of another
-/// arity or another type does not cast, and a list under a column that
-/// declares none is refused as before. (The literal refused the
-/// declared column too, 0.77.0 included.)
+/// arity or another type does not cast. A list of scalars under a
+/// column that declares none is a list column's cell from 0.79, and a
+/// list that holds a structure is refused there as before. (The
+/// literal refused the declared column too, 0.77.0 included.)
 #[test]
 fn a_declared_tuple_column_holds_lists() {
     let d = fixture("a-declared-tuple-column-holds-lists");
@@ -684,8 +717,23 @@ fn a_declared_tuple_column_holds_lists() {
     held(
         &d,
         &[r#"= #(@(key<(int; text)>; v); %(@(1; "x"); @(2; 3)))"#],
+        r#"#(@(key; v);
+  %(@(1; "x"); @(2; 3)))"#,
         "",
-        "error REFUSED (query): refused: row 1, column 2: a table is flat, its cell a scalar or null, not a list",
+        true,
+    );
+    held(
+        &d,
+        &[r#"= #(@(key<(int; text)>; v); %(@(1; "x"); @(2; 3))) | header"#],
+        "@(:key<(int; text)>; :@v<*; int>)",
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[r#"= #(@(key<(int; text)>; v); %(@(1; "x"); @(2; @(3))))"#],
+        "",
+        "error REFUSED (query): refused: row 1, column 2: a table is flat, its cell a scalar, a list of scalars or null, not a list that holds a list",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);

@@ -1603,6 +1603,44 @@ mod tests {
         assert!(always_spreads("words") && !always_spreads("count"));
     }
 
+    /// A null topic is no lone value (the user's ruling AS233 of
+    /// 2026-12-10, (c)): every command whose input is a list answers
+    /// null to it after the plain pipe, and the inventory's on-null
+    /// cell says so for each of them. (The column was written by
+    /// hand and never held to the build: it said `1` for `count`,
+    /// `false` for `any` and `all`, and no thread for twenty-two
+    /// commands that answered a list or null. lang rewrote it from a
+    /// run of every command on 2026-12-10.) The answers themselves
+    /// are held by qua/tests/review_1209.rs.
+    #[test]
+    fn every_list_command_says_null_for_a_null_topic() {
+        let mut held = 0;
+        for spec in crate::syntax::registry::SPECS {
+            if !crate::pipeline::takes_a_list(spec.name) {
+                continue;
+            }
+            let Some(e) = entry(spec.name) else { continue };
+            assert_eq!(e.onnull, "null", "the on-null cell of '{}'", spec.name);
+            held += 1;
+        }
+        assert!(held >= 50, "{held} list commands have a row");
+    }
+
+    /// The same for a table or a record (the user's ruling AS244 of
+    /// 2026-12-10): each command the dispatcher lets a null topic
+    /// pass has a cell of null in the inventory, and the list is in
+    /// the order its search wants. (That every cell of null is held
+    /// by the build is qua/tests/rulings_1210.rs.)
+    #[test]
+    fn every_table_or_record_command_of_the_rule_says_null() {
+        let names = crate::pipeline::NULL_FOR_NULL;
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "{names:?}");
+        for name in names.iter().chain(&["%"]) {
+            let e = entry(name).unwrap_or_else(|| panic!("'{name}' has no row"));
+            assert_eq!(e.onnull, "null", "the on-null cell of '{name}'");
+        }
+    }
+
     #[test]
     fn every_built_in_row_writes_the_notation() {
         // Under the notation every built-in cell parses (the syntax

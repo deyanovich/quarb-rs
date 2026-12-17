@@ -1,0 +1,6 @@
+{
+  "services": [
+    {"name": "web", "port": 8080},
+    {"name": "db",  "port": {"num": 5432, "proto": "tcp"}}
+  ]
+}

@@ -811,7 +811,13 @@ fn report_top_error(r: anyhow::Result<()>) -> anyhow::Result<()> {
             eprintln!("\nStack backtrace:\n{b}");
         }
     } else {
-        eprintln!("{pre}Error{post}: {e:?}");
+        // (a target quoted by an error that did not know it for
+        // one keeps no password)
+        let said = format!("{e:?}");
+        eprintln!(
+            "{pre}Error{post}: {}",
+            quarb::target::passwords_masked(&said)
+        );
     }
     std::process::exit(1)
 }
@@ -3553,7 +3559,11 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
-        return run_sql_source(&DuckdbSource(p), cli, query, ctx, oc);
+        let source = DuckdbSource {
+            path: p,
+            schema: ctx.schema(),
+        };
+        return run_sql_source(&source, cli, query, ctx, oc);
     }
 
     // SQLite databases are binary: dispatch before the text read
@@ -3561,6 +3571,10 @@ fn execute(cli: &Cli, query: &str, oc: &OutputCtx) -> anyhow::Result<()> {
     if let Some(p) = &path
         && is_sqlite(p)
     {
+        // (a SQLite file is one schema)
+        if ctx.schema_untaken() {
+            return Err(SourceCtx::refuse_untaken_schema(&p.display().to_string()));
+        }
         return run_sql_source(
             &SqliteSource {
                 path: p,
@@ -4951,7 +4965,12 @@ impl SqlSource for PostgresSource<'_> {
 /// A DuckDB file: as PostgreSQL. No dialect: the conditions are the
 /// portable ones, and a regex narrows by `strpos`.
 #[cfg(feature = "adapters")]
-struct DuckdbSource<'a>(&'a Path);
+struct DuckdbSource<'a> {
+    path: &'a Path,
+    /// The schema the mount names (`?schema=`), the adapter's and a
+    /// plan's alike.
+    schema: Option<String>,
+}
 
 #[cfg(feature = "adapters")]
 impl SqlSource for DuckdbSource<'_> {
@@ -4961,20 +4980,24 @@ impl SqlSource for DuckdbSource<'_> {
     const DIALECT: Option<quarb_sql::Dialect> = None;
     const KEYED: bool = true;
     fn shown(&self) -> String {
-        self.0.display().to_string()
+        self.path.display().to_string()
     }
     fn target(&self) -> String {
-        self.0.display().to_string()
+        self.path.display().to_string()
     }
     fn connect(&self) -> anyhow::Result<Self::Adapter> {
-        DuckdbAdapter::open(self.0).context("opening DuckDB database")
+        DuckdbAdapter::open_in(self.path, self.schema.as_deref()).context("opening DuckDB database")
     }
     fn connect_filtered(&self, table: &str, where_sql: &str) -> anyhow::Result<Self::Adapter> {
-        DuckdbAdapter::open_filtered(self.0, table, where_sql).context("opening DuckDB database")
+        DuckdbAdapter::open_filtered_in(self.path, self.schema.as_deref(), table, where_sql)
+            .context("opening DuckDB database")
     }
     sql_adapter_methods!();
     fn open_plan(&self) -> anyhow::Result<Self::Plan> {
-        Ok(quarb_duckdb::PlanDoor::open(self.0)?)
+        Ok(quarb_duckdb::PlanDoor::open_in(
+            self.path,
+            self.schema.as_deref(),
+        )?)
     }
     fn column_catalog(
         door: &Self::Plan,

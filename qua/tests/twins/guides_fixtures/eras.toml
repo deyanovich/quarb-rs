@@ -1,0 +1,4 @@
+eras = [
+    { artist = "Holst", era = "romantic" },
+    { artist = "Satie", era = "modern" },
+]

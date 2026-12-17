@@ -1876,6 +1876,172 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{pretty}).
     Tests: \texttt{qua/tests/row\_fold.rs},
     \texttt{qua/tests/empty\_table.rs} \\
+\texttt{:@marks}, \texttt{:@marks<int>},
+\texttt{explode(:@marks)}, \texttt{rename(a = :b)},
+\texttt{captures((/…/))}
+  & \live the list column of 0.79 (rulings AS163, AS220, AS221,
+    IM26 to IM28; spec: The Table, ``List columns''). The type is
+    \texttt{ColumnType::List(item)}, its items a scalar type, and
+    \texttt{@(int)} is the word \texttt{| type} answers, no
+    spelling of a header. A list of scalars is a cell
+    (\texttt{stdlib::may\_be\_cell}); the builder keeps such
+    cells raw (\texttt{ColumnBuilder::lists}) and types the items
+    of all of them together when the column ends
+    (\texttt{type\_list\_column}; all empty is text), and
+    \texttt{type\_raw} does the same for a rebuild.
+    \texttt{unflat\_cell\_refusal} refuses a column of lists and
+    single values, naming the declaration. \texttt{Table::types}
+    answers the list type from the cells, and
+    \texttt{Table::list\_column} says which a column is, with
+    \texttt{None} for one with no value in any row, which answers
+    either read. The read \texttt{:@name} needed no parser of its
+    own: an unquoted key that begins with the sign after one colon
+    was a value's layer already (\texttt{Operand::ValueMeta}), so
+    \texttt{:"@type"} quoted stays a field so named, and
+    \texttt{ast::list\_read\_key} takes every such key but the
+    two layers. The evaluator's arm for it stands before the
+    layers': on a row the cell, held to the column's kind by
+    \texttt{run::row\_kind} (the kinds are put in reach by
+    \texttt{with\_row\_kinds} at the six readers of a table's
+    rows); else \texttt{commands::list\_field}, a table by its
+    column's kind, a record by what its field holds. The plain
+    read of a list column is refused where each read ends:
+    \texttt{record\_field}'s table arm, the two row arms, a table
+    shape's bare item, \texttt{row\_fold}'s keys, and
+    \texttt{bare\_column} leaves such a key to the row. The
+    projector is \texttt{Typing::List}, over what the brackets
+    after it say of the items (\texttt{Typing::of\_list}):
+    \texttt{declared} answers the list of the declared items, and
+    \texttt{projector\_spelling} prints the sigil. The parser
+    takes a list read as a bare projection
+    (\texttt{is\_list\_read}), a table literal's header reader
+    takes it as an item (\texttt{header\_names}; the columns
+    written so are \texttt{Operand::Table::lists}), and a header
+    that writes the sigil with no declared type over single values
+    is refused (\texttt{sigiled\_over\_single\_values}).
+    \texttt{explode} and \texttt{rename} are structure commands
+    (\texttt{explode\_reading}, \texttt{rename\_reading}), their
+    operands kept as written (\texttt{names\_columns});
+    \texttt{rename}'s items are read as a constructor's are
+    (\texttt{record\_item}) and printed so. \texttt{captures} is
+    a scalar command whose regex literal the parser hands over as
+    \texttt{Arg::Named} under \texttt{regex}, so that a quoted
+    string is told from it and refused, and a call with that
+    operand reads the topic wherever it stands; a pattern read
+    from the data is compiled by the comparison's memo
+    (\texttt{text::compiled\_regex}). Two codes are new, each
+    tallied for one line (\texttt{ambient::pattern\_fault}):
+    NOT\_A\_PATTERN, which the pattern comparison raises too
+    (\texttt{text::regex\_test}, where it dropped the thread with
+    no word), and NO\_NAMED\_GROUP. A list column is no index
+    (\texttt{indexed\_by\_levels}), \texttt{transpose} refuses
+    one by name, and \texttt{flatten} opens its cells with the
+    rest. After the sigil a name stands bare where it is letters,
+    digits, \texttt{\_} and \texttt{-} and does not begin with a
+    hyphen, an ordinal included (\texttt{:@2} on a headerless
+    table), and is quoted otherwise, \texttt{:@"my tags"}: the
+    lexer hands both on as the one token, and
+    \texttt{ast::bare\_after\_list\_sigil} with
+    \texttt{unparse::list\_name\_text} is the rule every printed
+    spelling follows. A held projector of a list column makes the
+    list read (\texttt{operand::LIST\_READ} marks the ladder its
+    read is asked by), and a table shape reads a list item's
+    column whole, as it reads a bare name's. The star's exclusion
+    is \texttt{Operand::MinusItem} with \texttt{list}
+    (\texttt{-:@marks}); it and \texttt{map}'s \texttt{--to=}
+    are held to the column's kind as its reads are
+    (\texttt{minus\_item\_kind}), and so are the shape's cast
+    option, \texttt{-c=} (\texttt{cast\_option\_kind}), and the
+    commands that name columns bare, \texttt{melt}'s
+    identifiers, \texttt{autocast} and \texttt{clean}
+    (\texttt{named\_column\_kind}; \texttt{field\_name} names a
+    list read's column). With the same round, lang's
+    finds of 2026-12-09: a range as a field's value is read as a
+    value (\texttt{Parser::value\_arg} from
+    \texttt{field\_value}; it was the slicing range of a
+    command's operand, for which the record's build had null), and
+    an open one is refused there, as a list's item and at a head,
+    with the evaluator's text
+    (\texttt{ast::OPEN\_RANGE\_AS\_VALUE}); a row of a headerless
+    table answers a read in its reach by the column's ordinal
+    (\texttt{run::row\_field}), so a computed item of a table's
+    shape reads there as its bare items do. Tests:
+    \texttt{qua/tests/list\_column.rs},
+    \texttt{qua/tests/rename\_command.rs},
+    \texttt{qua/tests/captures\_command.rs},
+    \texttt{qua/tests/review\_1209.rs} \\
+\texttt{null | count}, \texttt{(/x/i)},
+\texttt{@marks<int>}, \texttt{<<}
+  & \live four rulings of 2026-12-10 and the CBOR reader's mends.
+    A null topic is no lone value (AS233): for a command that
+    takes a list (\texttt{takes\_a\_list}), after the plain pipe,
+    in the call form and under the map pipe,
+    \texttt{apply\_command\_inner} lets the threads that hold null
+    pass as they are, each in its place, and runs the command on
+    the others, so the rule stands before every command's own
+    arm; the aggregation pipe hands a null over with the rest. The
+    inventory's on-null cell of every such command is held to
+    null by a unit test in \texttt{syntax/man.rs}. A regex literal
+    is a pattern and no value (AS235, AS228): the general
+    operand's arm takes one only where the token before it is
+    \texttt{==} or \texttt{!==} (\texttt{regex\_as\_value}), and
+    \texttt{func\_args} refuses one as an operand
+    (\texttt{regex\_as\_operand}, the operand named from the
+    synopsis, which has names and no types); the name position,
+    the switch's arm and \texttt{captures} read the literal
+    themselves. A literal's header writes a list column as its
+    name behind the sigil (AS234, \texttt{header\_names}), the
+    projector refused there; a name that reads as a number is a
+    name under a trait or behind the sigil, and a plain number
+    beside such a name (\texttt{plain}, \texttt{header}), a
+    list of plain numbers and words alone staying the caller's.
+    YAML is read by one reader, \texttt{quarb::yaml::document}
+    (\texttt{value/yaml.rs}, behind \texttt{decode-formats}), in
+    place of three routes: a serde visitor into the JSON value
+    with each key named by the text it is written as, a tag of
+    the file's own dropped, the merge keys applied after (AS237,
+    \texttt{merge\_keys}, a source applying its own first: an
+    alias is a copy of what its anchor was written as), a stream
+    the list of its documents. A key written twice in one mapping
+    refuses the file (AS245, \texttt{Failure::Twice}, the key, the
+    mapping's path and its first line): the parser hands a key as
+    its text or as its type and never both, so keys that resolve
+    alike as plain scalars are noted (\texttt{Alike}, by the
+    mapping's ordinal) and a second pass with the keys by their
+    type says whether they are one key to YAML, \texttt{0x1F}
+    beside \texttt{31}, or two under one name, a text beside the
+    number it spells (refused in its own words, AS247 awaited). A
+    file with a key that is a list or a mapping goes to the
+    parser's own value as before. \texttt{decode(yaml)} reads
+    through it, and \texttt{quarb\_yaml::front\_matter} raises
+    \texttt{YAML\_HEADER\_UNREAD} for a header that writes a key
+    twice (AS246). The CBOR reader refuses a map with two keys of
+    one name, the same data item twice (AS248) or two different
+    items that are named alike (AS247), by one walk of the decoded
+    value before the nodes are built
+    (\texttt{key\_written\_twice}); JSON keeps both nodes. A
+    float key of a CBOR map is named by the core's text of that
+    float (\texttt{Value::Float}'s \texttt{Display}, AS251), so
+    the whole number 80 and the float 80.0 are two names and a text
+    beside the float it spells is the pair refused. A
+    record literal's key that is no text is compared by its value
+    for a field named twice
+    (\texttt{validate\_record\_convention}). A null topic is the
+    missing table or record
+    too (AS244): \texttt{null\_for\_a\_null\_topic} in the
+    dispatcher lets the null threads pass for the commands of
+    \texttt{NULL\_FOR\_NULL} and the bare \texttt{\%} as for the
+    list commands, the topics asked before the command's row;
+    \texttt{qua/tests/rulings\_1210.rs} holds every plain-pipe
+    built-in whose on-null cell is null to it.
+    The CBOR reader answers a list-valued property in the node
+    reading and resolves \texttt{\$ref} as the JSON adapter does
+    (its own \texttt{walk\_pointer}), and refuses in words an
+    empty or truncated file, an unassigned simple value and a
+    second data item. Tests: \texttt{qua/tests/review\_1209.rs},
+    \texttt{qua/tests/adapter\_twins.rs} (lang's transcripts on
+    the JSON file and on its YAML, TOML and CBOR twins), the CBOR
+    crate's own \\
 \texttt{"\$\{::name\} (\$\{::age\})"},
 \texttt{macro \&m(\$p, @rest): body;}
   & \live string interpolation (double-quoted \texttt{\$\{expr\}}
@@ -2018,15 +2184,22 @@ root-anchored sequence of steps, each an axis followed by a name:
     others and \texttt{!} where the path enters a grafted document
     (\texttt{quarb-compose}). The siblings are listed only where the
     adapter opens its arbor to a walk
-    (\texttt{walks\_for\_references}), once a parent
+    (\texttt{walks\_for\_references}), or says of the parent that
+    its children are at hand (\texttt{siblings\_held}, 0.79: a Kafka
+    topic's messages and a DynamoDB table's items, whose names
+    repeat, and a document mounted or grafted beside a store, which
+    lost its ordinals there), once a parent
     (\texttt{SiblingOrdinals}: the run holds them for a bare adapter,
     the mount and the graft layer hold their own, cleared at
     \texttt{refresh}). What a datum's own record declares of its
     source (a kaiv line, a stored page's address) is
     \texttt{Provenance::claim}, which the kaiv export declares and
     no key reads yet. A node has one entry
-    (\texttt{ProvenanceList::own}), and the line is
+    (\texttt{ProvenanceList::own}), and the provenance string is
     \texttt{?LOCATOR@instant\#dpid} (\texttt{Provenance::canonical}).
+    (``The provenance string'' is the user's term of 2026-12-09
+    for what \texttt{:provenance} answers and \texttt{--prov}
+    prints under a value. It was ``the line'' until then.)
     A file at the apex takes its modification time from the run
     (\texttt{Run::apex\_modified}, which the host says).
     An origin records the property a read was of
@@ -2098,7 +2271,28 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{Layer}, the lists of entries in the answer's shape: a
     record has one for each field, a list one for each item, a table
     whose cells were each read one for each cell, and a scalar and a
-    value that a command computed as a whole have one list. A host
+    value that a command computed as a whole have one list.
+    A part of a table keeps its own origins (AS158, 0.79): a
+    table's parts are its rows, and a column read
+    (\texttt{Prov::column}), \texttt{cell} (\texttt{cell\_prov}), a
+    condition and a range in the brackets (\texttt{Prov::picked},
+    by the places \texttt{rows\_that\_hold} and the index answer)
+    and the table's projector answer the parts of what they pick.
+    The projector keeps a tree for each column beside its cells
+    (\texttt{trees} in the \texttt{ProjShape::Columns} arm): a
+    column named is the base's own, and an item evaluated a row at
+    a time has what it read for the row, the table's tree standing
+    in reach of the row's reads (\texttt{RunState::table\_prov},
+    \texttt{cell\_part}; tracked runs only). A command that orders
+    or cuts a list or a table's rows keeps the part of each item it
+    answers (AS115 (b), 0.79): \texttt{stdlib::ordered\_places} for
+    \texttt{sort}, \texttt{reverse}, \texttt{unique},
+    \texttt{first} and \texttt{last} under a count, held against
+    the command's own answer item by item, and
+    \texttt{keyed\_over\_value}, where each item or row stands as a
+    thread with its part. A draw, \texttt{sample} and
+    \texttt{shuffle}, is made once and still answers the whole's.
+    A host
     shows it as lines (\texttt{Layer::lines}) or hands it as data
     (\texttt{Layer::value}). \texttt{qua --prov} prints the lines
     under each result, and with \texttt{--json} one document of
@@ -2157,7 +2351,21 @@ root-anchored sequence of steps, each an axis followed by a name:
     a reference held in a value are one by construction; what a
     source knows of a node beside its path is a key's to answer
     (LDAP's \texttt{:::dn}, a document store's \texttt{:::path} of
-    the names as the source has them). An adapter that knows a
+    the names as the source has them). The identifier a source
+    gives a datum is \texttt{Provenance::dpid}, which every store
+    answers from 0.79 (AS138, IM11, IM33): the levels between the
+    mount and the datum and no more (the mount string holds what
+    is above them), with no promise that the source keeps it. A
+    keyed row is \texttt{table/key}; a Kafka message its topic,
+    partition and offset; a DynamoDB item its table and primary
+    key; a document its collection and id (Cosmos its
+    \texttt{\_rid}, an \texttt{id} being one of a partition); an
+    LDAP entry its names below the base; a graph store's node the
+    store's internal id (Neo4j the whole \texttt{elementId});
+    an object its key below the mounted prefix; a mail its
+    \texttt{Message-ID} or, over IMAP, its UID; a log entry the id
+    the service gives it. What stands inside a record answers the
+    record's. An adapter that knows a
     place the names do not give says it in
     \texttt{Provenance::path}: the log adapters, whose entries are
     all named \texttt{entry}, say \texttt{/entry[3]}, and
@@ -2642,6 +2850,246 @@ root-anchored sequence of steps, each an axis followed by a name:
     \texttt{at\_head} for every thread. A head whose expression is
     left out, \texttt{= .f(0) | \ldots}, opens the root's thread
     (AS169 is open). Tests: \texttt{qua/tests/head\_on\_no\_node.rs}. \\
+\texttt{Token::SlashSpace}
+  & \live the division's slash (0.79; ruling AS174 of 2026-12-08,
+    ``a slash followed by white space after a value is div'',
+    ``glued forms after a value stay refused naming the spaced
+    one'', ``a path's slash before white space refused naming the
+    glued form'', ``div stays and stays the printed form''; and
+    AS210 of 12-09, ``any arithmetic operator must be
+    space-separated on each side''). The lexer gives a slash
+    before white space this token, with \texttt{before} where
+    white space stands before it too, and reads what follows as
+    an operand, where the word after a glued slash is a step's
+    name. \texttt{multiplicative\_from} reads
+    \texttt{before: true} as \texttt{ArithOp::Div}, so the
+    printer writes \texttt{div} with no work of its own. Where a
+    glued slash is a step the path's lookaheads take the token
+    too and \texttt{axis} refuses it, naming \texttt{/name}:
+    \texttt{/books / 1} was read as the path, and would divide a
+    node in silence. A slash glued on either side after a value
+    (\texttt{6/2}, \texttt{6 /2}, \texttt{6/ 2}) is
+    \texttt{foreign\_arithmetic}'s refusal, which names the
+    spaced form beside the word. It opens a stage as the word
+    does, the topic its left side (\texttt{pipe\_item}; IM24,
+    the user's ruling of 12-09, ``I would allow | / 2 but make
+    | div 2 canonical''), glued to the pipe or to a body's
+    parenthesis as the other operators may be. The printer writes
+    an operator that opens a stage as the opener it is, with no
+    topic before it (\texttt{opener\_text} in the printer; IM25,
+    the user's ruling of 12-09, ``drop the \$\_''):
+    \texttt{| div 2}, \texttt{| * 2 + 1}, \texttt{| ?? 0},
+    \texttt{| ++ "b"}, and a comparison of the topic without its
+    parentheses, \texttt{| > 3}, \texttt{| > 3 ? "a" : "b"},
+    after the map pipe and in a mapped body too
+    (\texttt{\$| div 2}, \texttt{map(> 6)}); a quarq prints its
+    body so (\texttt{q(+ 3)}). Through 0.78 it wrote the topic
+    back (\texttt{| \$\_ div 2}, \texttt{| (\$\_ > 3)}). What is
+    no whole stage keeps its topic (a push's body, a field, an
+    item, a predicate), and so does a stage whose left end is no
+    bare topic (\texttt{| (\$\_ + 1 > 3)}). A spaced comparison
+    opens the map pipe's command as it opens a stage
+    (\texttt{map\_pipe\_command}; \texttt{\$| > 6} was refused
+    as a navigation). Until 0.79 the slash read a
+    step there, and it still names the step where the stage has
+    no value to divide: in navigation mode
+    (\texttt{/books | / 1}) the opener is not taken and
+    \texttt{axis} refuses with the glued form. A unit's
+    slash may be spaced as it could (\texttt{unit\_operand},
+    \texttt{convert(km / h)}). \texttt{//} and \texttt{\%} are
+    no arithmetic still. A sign glued to the number before it
+    (\texttt{6+ 2}, read as the word \texttt{6+}) gets the
+    operator's refusal of \texttt{6 +2} where the parser reports
+    what was left over. Tests: the parser's
+    \texttt{a\_sign\_written\_for\_arithmetic\_names\_the\_word},
+    \texttt{qua/tests/division\_slash.rs}; the round trip of
+    \texttt{scripts/roundtrip.py} over thirty-six dividing queries. \\
+\texttt{head\_at}, \texttt{one\_over}, \texttt{stage\_at}
+  & \live head position (0.79; the user's rulings of 2026-12-08
+    and 12-09: ``head position (immediately following the pipe) is
+    stdin, otherwise it is op0 \ldots{} Structured commands fall
+    under this rule, with the interpretation that the entire
+    structured command is either in head position or not''; the
+    count rule, AS180, ``yes, every value''; of
+    \texttt{| round(1) + 1}, ``it's just | round(1) | + 1''; and
+    the four of 12-09 named below, AS200, AS201, AS204 and IM23).
+    \texttt{head\_at} is the token at which a value in head
+    position starts: the expression of a stage, and the value of a
+    field of a record or of an item of a list that stands right
+    after a pipe (the plain one, the aggregation pipe, the map
+    pipe), to any depth, a record glued to a path among them,
+    which is the record after the pipe. \texttt{in\_head} and
+    \texttt{field\_value} set it and put it back, and
+    \texttt{head\_here} reads it in three arms of
+    \texttt{operand}: the call's, the record's and the list's. It
+    is a position, so that a second read of the same tokens after
+    a rewind answers the same and nothing further inside the value
+    is taken for it. A call in head position is the stage it would
+    be after the pipe, \texttt{Piped \{ Seed,
+    [func\_command\_at(call, false)] \}}: held to what the command
+    takes after a pipe, and handed the thread as the pipe hands
+    it. The exception is the count rule, \texttt{one\_over}: a
+    call written with exactly one operand over the most its
+    command takes (\texttt{man::operand\_bound}, known for a
+    built-in whose synopsis closes) is the nested form as before,
+    its first operand its input. In \texttt{pipe\_item} a command
+    that an operator follows, bare or with its operands, and a
+    call that is one over (\texttt{nested\_at\_a\_stage}) are read
+    again by the expression's grammar (\texttt{expr\_head}) with
+    the call in head position. ANY operator may follow
+    (\texttt{head\_expr\_continues}; AS200, ``make it consistent,
+    stage and fields alike''): a comparison, the null default, a
+    logical operator, the conditional and the switch, each refused
+    as trailing input until 0.79, so
+    \texttt{| round > 3} is \texttt{| round | > 3}. After the
+    command's brackets too (\texttt{command\_brackets}), and after
+    the aggregation pipe, where \texttt{agg\_call\_command} makes
+    the stage the expression over the context
+    (\texttt{Command::AggExpr}) that a field of a record after
+    \texttt{@|} is. A REDUCER has the count (AS201). After the
+    plain pipe it is the nested form like any call,
+    \texttt{| sum(:x)} being \texttt{| :x | sum}. After the
+    aggregation pipe \texttt{of\_by\_the\_count} makes the call
+    its own \texttt{--of} form, the operand read on each member:
+    \texttt{@| sum(::pages)} is \texttt{@| sum(--of=::pages)},
+    which is its canonical text, and
+    \texttt{@| first(::title; 1)} is
+    \texttt{@| first(1; --of=::title)}. A literal written there is
+    no key and keeps its refusal with the signature (AS205,
+    ``ok''): a constant read on each member is never meant, and
+    \texttt{@| sort(ru-RU; sv-SE)} names the one locale. The two
+    readings differ for a
+    reducer that selects, where the nested form answers a list
+    (\texttt{@| (::title | first(1))}). The dispersion measures
+    refused every operand in every position
+    (\texttt{validate\_stat\_args}) and are counted as the rest.
+    A refusal that says what the written word was meant for stays
+    (\texttt{points}): a text handed to \texttt{datetime}, which
+    names \texttt{strptime} (ruling 2026-11-10), and the words
+    that became flags (\texttt{scale(binary)},
+    \texttt{std(sample)}, \texttt{sort(atergo)}). Read as an
+    input they would answer null, or the word itself, in silence.
+    The call's arm asks \texttt{nested\_at\_a\_stage} of a call at
+    the head of a stage's expression, so a call that an operator
+    follows is read as it is alone, and asks \texttt{one\_over}
+    alone at the head of a field. Two operands over are refused
+    with the signature alone: the remedies that
+    \texttt{check\_operand\_bound} names, the input before the
+    pipe and the call without its \texttt{\$\_}, are given where
+    the call they name is one the command takes. A RECORD GLUED TO
+    A VALUE by the colon is the record after the pipe
+    (\texttt{record\_after}; AS204), as the record glued to a path
+    is, which is read by the same function:
+    \texttt{\$.r:\%(g = round(1))} is
+    \texttt{\$.r | \%(g = round(1))}. One look-ahead
+    (\texttt{projector\_items\_ahead}) decides for the three
+    spellings whether the record is the projector applied
+    (\texttt{Projected}, each item of a list of records) or the
+    constructor on the value as a whole (\texttt{Piped} on the
+    value, on the topic the headless body). NOT head position,
+    read as before: a push's body, a bracket's condition, a
+    parenthesis (AS196), a shape written in one
+    (\texttt{v:(\%(\ldots))}), a list glued to a path or to a
+    value and the table shape, whose canonical text is the
+    projection operator on the topic, and a table literal. A
+    library's or an environment's
+    command (a name with a colon) has no count where it is parsed.
+    In head position \texttt{headless\_body} makes it the stage it
+    would be after the pipe (\texttt{headless} false; the user's
+    ruling of 2026-12-09, IM23, ``agreed, a''), at the head of a
+    stage's expression, of a field and of an item alike:
+    \texttt{| \%(up = sh:tr(a-z; A-Z))} hands the program the
+    topic, and \texttt{| sh:tr(a-z; A-Z) ++ "!"} is the stage and
+    then the operator. A program has no signature, so every
+    written operand is a word there, and the spelling of 0.78,
+    \texttt{up = sh:tr(\$\_; a-z; A-Z)}, hands it three. In an
+    operand position, a parenthesis among them, it reads as
+    before, its first operand its input. A library's command has
+    the count at the call, where its signature is known
+    (\texttt{library::operands\_fill\_the\_slot}): after the plain
+    pipe and in head position a call written with every parameter
+    of a signature that closes, whose input is an operand's, has
+    its first operand for its input (\texttt{| m:pow(3; 2)},
+    refused until 0.79). A function of any number of operands
+    takes the pipe's value with what is written, where at a
+    field's head its first operand was its input until 0.79
+    (\texttt{b:max(3; 4)}). After the aggregation pipe the same,
+    the context's stream in the pipe's place.
+    \texttt{stage\_at} marks the head of a stage's
+    expression for a built-in call, which is held there to the
+    stage's own count. The
+    printer writes a head call that is a whole body as written,
+    \texttt{r = round(1)}, and inside an expression with its
+    input, \texttt{(\$\_ | round(1)) + 1}: its parentheses alone
+    would read back as the nested form. So it does on a side of
+    the null default and under a bracket
+    (\texttt{chain\_base}), which printed it bare, and a whole
+    command or field with brackets prints it bare again
+    (\texttt{bare\_head\_chain}). A library's or a
+    program's call with operands that was read in an operand
+    position keeps a parenthesis where it is the value of a field
+    or an item (\texttt{field\_body}), and a record with no
+    projection among its items keeps the one its shape was
+    written in, \texttt{v:(\%(n = count))}: bare, each would read
+    back in head position. The faults of the printer were found by
+    running each canonical text and comparing the answers
+    (\texttt{scripts/roundtrip.py}): do that again when a reading
+    moves. Until 0.79 a call in a
+    field took its first item for its input whatever their number
+    (\texttt{r = round(1)} answered 1 in silence,
+    \texttt{p90 = percentile(90)} was refused), and a call one
+    over after a pipe was refused with the nested spelling for its
+    remedy. Tests: \texttt{qua/tests/structured\_command.rs}, a
+    program in \texttt{qua/tests/environments.rs}, and a library's
+    count in \texttt{qua/tests/library\_count.rs}, held with a
+    library written there, which answers what it was handed. \\
+\texttt{stdlib::refuses\_a\_quarq}
+  & \live a quarq that was not dereferenced is no input for a
+    value command (0.79; the user's ruling of 2026-12-09, AS202).
+    \texttt{apply\_scalar} asks it of the input, and of each item
+    where the command reads a structure item by item, before
+    anything else: the run is refused, the refusal naming the
+    dereferenced spelling, \texttt{\&\$.f}, whichever way the
+    quarq arrived (the pipe, \texttt{| \$.f | upper}; the count,
+    \texttt{| upper(\$.f)}; a field, \texttt{r = round(\$.f; 1)}).
+    Until 0.79 a text command read the quarq's own text
+    (\texttt{Q(UPPER)}), a numeric one answered null with
+    \texttt{NOT\_NUMERIC}, and an instant's answered null and said
+    nothing. A value command is one of the inventory's kind
+    \texttt{scalar}, 132 of them. Eleven read any value and read a
+    quarq as one: \texttt{default} hands it on, \texttt{not} reads
+    its truth, \texttt{rnd} reads no input, the writers
+    (\texttt{xml}, \texttt{html}, \texttt{markdown},
+    \texttt{atrep}, \texttt{conllu}) print its text and the record
+    constructors hold it. \texttt{type}, the serializations and
+    the commands over a list are of another kind and are not
+    asked. Tests: \texttt{qua/tests/structured\_command.rs}. \\
+\texttt{walk\_projections\_tree}
+  & \live the parts of a shape applied on a node (0.79, found on
+    the candidates of 0.78; spec: Provenance of a Value, ``a record
+    keeps one part per field and a list one per item''). A shape
+    after the colon has its typed items folded to projectors
+    (\texttt{fold\_typed}), which the projection operator reads on
+    the value it has built: the record's build read nothing for
+    such a field, its part was empty, and what the walk read fell
+    into the whole's origins, so
+    \texttt{\$\_:\%(::title; ::lines<float>)} printed the typed
+    field with no origin under \texttt{--prov}. In a run that
+    tracks, the record branch of \texttt{ProjShape::Value} now
+    walks the built record with its tree: a projector in a field or
+    an item is read under a frame of its own and its part takes
+    what it read, to any depth where the tree has parts, and the
+    value is rebuilt as \texttt{walk\_projections} rebuilds it. A
+    list shape on the node the thread stands on is handed on the
+    same way. The list constructor hands its tree over under its
+    own mark, which the one that asks of the projection did not
+    take, and the origins of all its items were one line
+    (\texttt{/row:@(::a; ::b)}). The branch takes that tree, walks
+    it and hands it on under the projection's mark, so the list
+    keeps a part an item as the list after a pipe does, and
+    \texttt{\$\_[2]} after it answers its own origin. A table shape
+    is a row read whole, as before. A run that does not track takes
+    neither path. Tests: \texttt{qua/tests/glued\_projector.rs}. \\
 \texttt{projector\_alone}
   & \live the ampersand among a call's operands.
     \texttt{projector\_alone} says what a projector alone is: one
@@ -2658,7 +3106,9 @@ root-anchored sequence of steps, each an axis followed by a name:
     (\texttt{| offset(::tz)}), so the ampersand there answers what
     the bare projector answers. In a value position's call form the
     ampersand as the first item is refused: that item is the call's
-    input and is written bare. The candidates of 2026-12-08 held a
+    input and is written bare. From 0.79 the same holds after a
+    pipe for a call one operand over, whose first item is its input
+    by the count rule. The candidates of 2026-12-08 held a
     notice under the code \texttt{PROJECTOR\_OPERAND\_DEPRECATED},
     for a reading of 0.79 in which a projector written first in a
     call after a pipe was the call's input
@@ -2693,7 +3143,8 @@ root-anchored sequence of steps, each an axis followed by a name:
     each standing at the root: a read after the shape read the
     root, and a union was refused. A record glued to a path is
     parsed as the record after the pipe item for item
-    (\texttt{project\_shape\_folding}): its typed items stay the
+    (\texttt{project\_shape\_at}, which from 0.79 also reads it in
+    head position, as that record stands): its typed items stay the
     typed reads they are written as, which the record's build reads,
     casts and gives an origin. Every other shape after a colon has
     its typed items folded to typed projectors
@@ -3588,6 +4039,9 @@ pub trait AstAdapter {
     /// Whether an unscoped `<--` may walk the whole arbor here
     /// (the in-memory formats say yes; a catalog says no).
     fn walks_for_references(&self) -> bool { false }
+    /// Whether `parent`'s children are at hand, so that a node's
+    /// path may tell two of one name apart by their ordinal.
+    fn siblings_held(&self, _parent: NodeId) -> bool { false }
     /// `index SCOPE::prop;` (a model statement): the scoped nodes
     /// holding `value`, and those whose property resolves to a
     /// target, from an index the model keeps. Cost only: the
@@ -3931,6 +4385,83 @@ Three observations that the filesystem work has already forced:
   default disposition \texttt{qua} restores for its own stdout
   would kill the whole process silently (exit 141). Found by
   feeding \texttt{@| u:head(-n=3)} a novel.
+
+\item \textbf{A served adapter's request is written with SIGPIPE
+  blocked on the writing thread.} The client writes a request and
+  reads its answer in turn on one thread, so there is no thread of
+  its own to block the signal on for good:
+  \texttt{env::sigpipe\_blocked} blocks it around the one write,
+  takes the signal that write raised off the thread
+  (\texttt{sigpending}, \texttt{sigwait}) and puts the mask back.
+  A broken pipe is then a request the program did not read, no
+  error of its own: what the program left on its standard output
+  is read as its answer (\texttt{exchange} in
+  \texttt{quarb-serve}). So \texttt{serve:echo hello} says ``bad
+  message'' on every run, a program that says nothing ``server
+  closed the stream'', and one that dies after the handshake
+  leaves each operation's default, as the guide has it. Before,
+  the write to a program that had exited killed \texttt{qua}
+  (exit 141, no word): on every run after a handshake, and in a
+  race with the program's exit before one, 13 of 400 runs sixteen
+  at a time. Found by lang's corpus run of 2026-12-10.
+
+\item \textbf{An operation written as one word is refused.} The
+  signs are name characters, so \texttt{5-3} is one word and a
+  text: \texttt{= 5-3} printed itself and \texttt{= 5-3 * 2}
+  answered null. \texttt{Parser::refuse\_glued\_arith} refuses a
+  bare word that is a number, one of \texttt{- * +} and a number,
+  naming the spaced form, in two places (IM17 under AS253): the
+  whole expression after \texttt{=}, and an operand of an
+  arithmetic operator or of the sign, a group that holds the word
+  alone counting as the word. The parser's tree drops the quotes,
+  so the question is asked of the token just read. Everywhere else
+  the word is the text it was (a comparison's side, an item, a
+  call's operand or option), and a literal of the language is that
+  literal (\texttt{2025-10}, \texttt{2.5e-3}). Tests:
+  \texttt{qua/tests/rulings\_1216.rs}, with the key glued to a
+  held node (AS175); \texttt{quai/tests/run\_no\_cell.rs} for
+  \texttt{NO\_CELL}.
+\item \textbf{PostgreSQL and AGE under TLS.}
+  \texttt{quarb-postgres/src/tls.rs} is the connection of both
+  adapters (\texttt{quarb-age} depends on \texttt{quarb-postgres}
+  for it). \texttt{sslmode} and \texttt{sslrootcert} are taken out
+  of the connection string (\texttt{split}) and mean what they
+  mean in libpq, read in its source on 2026-12-16 (IM34): the six
+  modes, a root file checked wherever it exists whatever the mode,
+  \texttt{sslrootcert=system}, and the other transport met by
+  \texttt{prefer} and \texttt{allow} after a failed handshake or
+  the server's refusal while it authenticates
+  (\texttt{tells\_of\_the\_transport}). \texttt{tokio-postgres}
+  knows three of the modes and hands the handshake to its caller
+  (\texttt{Connector}, over \texttt{tokio-rustls}); the
+  certificate's check is \texttt{Checked}, which also takes a
+  server that shows the root file's own certificate. Where a check
+  was asked for and not made the client is silent, and
+  \texttt{SERVER\_UNVERIFIED} is raised (AS257, AS258). A
+  handshake's cause is told (\texttt{sentence}), which the client
+  library keeps behind its own two words.
+\item \textbf{A served program that stops answering is told once
+  per mount.} After the handshake every request goes through
+  \texttt{call\_ok}, which reads no answer as null and so as the
+  operation's default. \texttt{exchange} says why there is none
+  (\texttt{Unanswered}): the stream closed, what the program wrote
+  is no message, the program answered with an error, or the
+  request could not be written. The first two raise
+  \texttt{SERVE\_UNANSWERED} (AS252), naming the program as the
+  mount wrote it and the first request left unanswered. An error
+  answered stays silent: an older server errs on an operation it
+  does not know. The handshake's two requests refuse in the same
+  words as before. The sink is the core's
+  \texttt{warn\_once\_from\_source}: a second warning of the code
+  whose message opens as the first does is dropped, so the first
+  failure is the one told. In a run the warning is the run's.
+  Outside one, a host reading the source to print an answer, it
+  waits with what the mounts raised (\texttt{AT\_MOUNT}) and is
+  told with the next run reported. What the sources told since the
+  outermost run began is kept (\texttt{SOURCES\_TOLD}), so a host
+  that reads the source again after the run, to print its answer,
+  is not told a second time. Tests:
+  \texttt{qua/tests/served\_program\_gone.rs} and the crate's own.
 
 \item \textbf{What a run is given is the run's, never the
   adapter's.} The invocation instant \texttt{now()} denotes, the

@@ -214,7 +214,7 @@ impl MongodbAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -425,7 +425,29 @@ impl AstAdapter for MongodbAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
-    /// `<collection>`, `<document>`, `<map>`, `<array>`,
+    /// The document the node is, or stands in: its collection and its
+    /// `_id` as the node is named by it, `tracks/mars`. (The adapter's
+    /// own key for a document writes the `_id` in BSON's debug form.)
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Doc { path } = &n.kind {
+                let collection = path.split_once('/').map_or(path.as_str(), |(c, _)| c);
+                return quarb::Provenance {
+                    dpid: n.name.as_ref().map(|id| {
+                        format!("{}/{}", quarb::step_name(collection), quarb::step_name(id))
+                    }),
+                    ..quarb::Provenance::default()
+                };
+            }
+            at = n.parent;
+        }
+        quarb::Provenance::default()
+    }
+
+    /// `<collection>`, `<document>`, `<map>`, `<list>`,
     /// `<reference>`, or the scalar's kind (`<instant>` for BSON
     /// dates).
     fn traits(&self, node: NodeId) -> Vec<String> {
@@ -435,7 +457,7 @@ impl AstAdapter for MongodbAdapter {
             Kind::Doc { .. } => "document",
             Kind::Field { value } => match value {
                 Field::Map(_) => "map",
-                Field::Array(_) => "array",
+                Field::Array(_) => "list",
                 Field::Reference { .. } => "reference",
                 Field::Scalar(Value::Str(_)) => "string",
                 Field::Scalar(Value::Int(_) | Value::Float(_)) => "number",
@@ -490,6 +512,11 @@ impl AstAdapter for MongodbAdapter {
     /// count), and `:::length` (element count for an array or
     /// embedded document, character count for a string).
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match key {
             "path" => Some(Value::Str(self.name_path(node))),
             "n-fields" => match &self.nodes.borrow()[node.0 as usize].kind {

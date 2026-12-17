@@ -470,7 +470,15 @@ Pylos"#,
 
 /// Under `--prov` each field of a record glued to a path has the origin
 /// its item read, a typed item as an untyped one and in a nested record
-/// too: the lines the record after the pipe prints.
+/// too: the lines the record after the pipe prints. The record on the
+/// explicit topic prints them as well, a record or a list nested in it
+/// too (a typed field there had no origin until 0.79). A list shape
+/// applied on a node, glued to the path or on the topic, keeps a part
+/// an item as the list after the pipe does, so an item read back
+/// answers its own origin (the origins of all its items were one line).
+/// A table shape keeps a part a cell, as the record keeps one a field
+/// (the user's ruling AS158, built 2026-12-16: a column read on the
+/// table then answers its own cell's origin; the row was one line).
 #[test]
 fn a_typed_item_keeps_what_it_was_read_from() {
     let d = fixture("a-typed-item-keeps-what-it-was-read-from");
@@ -529,6 +537,107 @@ fn a_typed_item_keeps_what_it_was_read_from() {
     t:title  /books/1::title
     t:lines  /books/1::lines
     lines    /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1] | $_:%(::title; ::lines<float>)",
+            "doc.json",
+        ],
+        r#"%(title = "Telemachus"; lines = 444.0)
+    title  /books/1::title
+    lines  /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1] | $_:%(::title; n = %(::lines<float>; ::title<text>); l = @(::lines<float>; ::title))",
+            "doc.json",
+        ],
+        r#"%(title = "Telemachus"; n = %(lines = 444.0; title = "Telemachus"); l = @(444.0; "Telemachus"))
+    title    /books/1::title
+    n:lines  /books/1::lines
+    n:title  /books/1::title
+    l[1]     /books/1::lines
+    l[2]     /books/1::title"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1]:@(::title; ::lines<float>)",
+            "doc.json",
+        ],
+        r#"@("Telemachus"; 444.0)
+    [1]  /books/1::title
+    [2]  /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1] | $_:@(::title; ::lines)",
+            "doc.json",
+        ],
+        r#"@("Telemachus"; 444)
+    [1]  /books/1::title
+    [2]  /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1] | @(::title; ::lines<float>)",
+            "doc.json",
+        ],
+        r#"@("Telemachus"; 444.0)
+    [1]  /books/1::title
+    [2]  /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1]:@(::title; %(::lines<float>)) | $_[2]",
+            "doc.json",
+        ],
+        r#"%(lines = 444.0)
+    lines  /books/1::lines"#,
+        "",
+        true,
+    );
+    held(
+        &d,
+        &[
+            "--reproducible",
+            "--prov",
+            "/books/*[1]:#(::title; ::lines<float>)",
+            "doc.json",
+        ],
+        r#"#(@(title; lines);
+  %("Telemachus"; 444.0))
+    [1]:title  /books/1::title
+    [1]:lines  /books/1::lines"#,
         "",
         true,
     );

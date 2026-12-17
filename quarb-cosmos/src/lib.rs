@@ -39,9 +39,19 @@ pub enum CosmosError {
 
 enum Kind {
     Root,
-    Container { name: String },
-    Doc { body: serde_json::Value },
-    Field { value: serde_json::Value },
+    /// A container, with the paths of its partition key as its own
+    /// description gives them (`/customerId`; none where it gives
+    /// none).
+    Container {
+        name: String,
+        key: Vec<String>,
+    },
+    Doc {
+        body: serde_json::Value,
+    },
+    Field {
+        value: serde_json::Value,
+    },
 }
 
 struct Node {
@@ -112,22 +122,37 @@ impl CosmosAdapter {
             &format!("dbs/{db}"),
             &[],
         )?;
-        let mut names: Vec<String> = resp
+        let mut names: Vec<(String, Vec<String>)> = resp
             .pointer("/DocumentCollections")
             .and_then(|v| v.as_array())
             .map(|cs| {
                 cs.iter()
-                    .filter_map(|c| c.pointer("/id").and_then(|v| v.as_str()))
-                    .map(str::to_string)
+                    .filter_map(|c| {
+                        let name = c.pointer("/id")?.as_str()?.to_string();
+                        let key = c
+                            .pointer("/partitionKey/paths")
+                            .and_then(|paths| paths.as_array())
+                            .map(|paths| {
+                                paths
+                                    .iter()
+                                    .filter_map(|path| path.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some((name, key))
+                    })
                     .collect()
             })
             .unwrap_or_default();
         names.sort();
         let ids: Vec<NodeId> = names
             .into_iter()
-            .map(|name| {
+            .map(|(name, key)| {
                 adapter.push(Node {
-                    kind: Kind::Container { name: name.clone() },
+                    kind: Kind::Container {
+                        name: name.clone(),
+                        key,
+                    },
                     name: Some(name),
                     parent: Some(NodeId(0)),
                     children: RefCell::new(None),
@@ -144,7 +169,7 @@ impl CosmosAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -261,7 +286,7 @@ impl CosmosAdapter {
             } else {
                 match &n.kind {
                     Kind::Root => Plan::Leaf,
-                    Kind::Container { name } => Plan::Container(name.clone()),
+                    Kind::Container { name, .. } => Plan::Container(name.clone()),
                     Kind::Doc { body, .. } => Plan::Doc(body.clone()),
                     Kind::Field { value } => Plan::Field(value.clone()),
                 }
@@ -392,10 +417,22 @@ impl CosmosAdapter {
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
+        // (the document stands under its container, as one reached
+        // by steps does: with no parent its path left the container
+        // out)
+        let parent = {
+            let nodes = self.nodes.borrow();
+            let containers = nodes[0].children.borrow();
+            containers
+                .iter()
+                .flatten()
+                .copied()
+                .find(|id| nodes[id.0 as usize].name.as_deref() == Some(container))
+        };
         Some(self.push(Node {
             kind: Kind::Doc { body: doc },
             name: Some(id),
-            parent: None,
+            parent,
             children: RefCell::new(None),
         }))
     }
@@ -405,7 +442,7 @@ impl CosmosAdapter {
 fn json_kind(v: &serde_json::Value) -> &'static str {
     match v {
         serde_json::Value::Object(_) => "map",
-        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Array(_) => "list",
         v => scalar(v)
             .map(|s| quarb::adapter::value_kind(&s))
             .unwrap_or("null"),
@@ -441,6 +478,63 @@ impl AstAdapter for CosmosAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The siblings of a node were read with it, so the names that
+    /// repeat among them are told apart for nothing.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.nodes.borrow()[parent.0 as usize]
+            .children
+            .borrow()
+            .is_some()
+    }
+
+    /// The document the node is, or stands in: its container and its
+    /// `id`, `orders/o-1`, the levels between the mount and the datum
+    /// (the mount names the account and the database). An `id` is one
+    /// of a partition alone: where the container's partition key is
+    /// another field, its value stands before the `id`,
+    /// `orders/ada/o-1`, as a DynamoDB item's sort key stands after
+    /// its partition key. The `_rid` is at `:::rid`.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let text = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Null => None,
+            other => Some(other.to_string()),
+        };
+        let mut at = Some(node);
+        let mut dpid = None;
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Doc { body } = &n.kind {
+                let container = n.parent.and_then(|p| match &nodes[p.0 as usize].kind {
+                    Kind::Container { name, key } => Some((name, key)),
+                    _ => None,
+                });
+                dpid = container.and_then(|(name, key)| {
+                    let id = body.pointer("/id").and_then(text)?;
+                    let partition = key
+                        .iter()
+                        .filter(|path| path.as_str() != "/id")
+                        .filter_map(|path| body.pointer(path).and_then(text));
+                    Some(
+                        std::iter::once(name.clone())
+                            .chain(partition)
+                            .chain(std::iter::once(id))
+                            .map(|step| quarb::step_name(&step))
+                            .collect::<Vec<_>>()
+                            .join("/"),
+                    )
+                });
+                break;
+            }
+            at = n.parent;
+        }
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     fn traits(&self, node: NodeId) -> Vec<String> {
@@ -481,6 +575,11 @@ impl AstAdapter for CosmosAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Doc { body, .. } => match key {
                 "ts" => body.pointer("/_ts").and_then(scalar),

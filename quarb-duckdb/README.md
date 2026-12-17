@@ -2,11 +2,12 @@
 
 The DuckDB adapter of [Quarb](https://quarb.org), one path
 language over everything tree-shaped. A database file is read as a
-tree two levels deep: the tables and views of the `main` schema
-are the children of the root, the rows are the children of a
-table, and a column is a property of its row. A foreign key of one
-column is a crosslink from row to row. The target is a file whose
-name ends in `.duckdb` or `.ddb`.
+tree two levels deep: the tables and views of one schema are the
+children of the root, the rows are the children of a table, and a
+column is a property of its row. The schema is `main` unless the
+mount names another. A foreign key of one column is a crosslink
+from row to row. The target is a file whose name ends in `.duckdb`
+or `.ddb`.
 
 A row is named by its primary key, so one row is a path of two
 steps, `/TABLE/KEY`, and `::COLUMN` reads a column of it. A
@@ -33,6 +34,9 @@ Written after the file's name, `FILE?crosslinks=LABEL,LABEL`:
 - `crosslinks=` changes no answer. It holds the foreign keys of
   the named labels in memory, at the price of one whole read of
   their tables, and a reverse step along one is then a lookup.
+- `schema=NAME` reads the tables and views of that schema in place
+  of `main`: `shop.duckdb?schema=archive`. A schema the file does
+  not have is refused, with the ones it has.
 
 ## Where it is used
 

@@ -25,6 +25,48 @@ pub enum DuckdbError {
     Duckdb(#[from] duckdb::Error),
     #[error("{0}")]
     Plan(String),
+    #[error("duckdb: {0}")]
+    Schema(String),
+}
+
+/// The database open read-only, in the schema the mount names
+/// (`shop.duckdb?schema=archive`; the user's ruling AS140 (iii) of
+/// 2026-12-16) or in `main`. The catalogue statements read the
+/// connection's current schema, and a statement's bare table names
+/// are found there, so the adapter's questions and a plan's are one
+/// schema's. A schema the database does not have is refused, naming
+/// the ones it has. (Four of the statements asked for a table by its
+/// name in any schema: a table of another schema that bore the name
+/// lent its key and its estimate.)
+fn connection(path: &std::path::Path, schema: Option<&str>) -> Result<Connection, DuckdbError> {
+    let conn = Connection::open_with_flags(
+        path,
+        duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
+    )?;
+    let Some(schema) = schema else {
+        return Ok(conn);
+    };
+    let mut there: Vec<String> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT schema_name FROM information_schema.schemata \
+             WHERE catalog_name = current_database() \
+               AND schema_name NOT IN ('information_schema', 'pg_catalog') \
+             ORDER BY schema_name",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            there.push(r.get::<_, String>(0)?);
+        }
+    }
+    if !there.iter().any(|s| s == schema) {
+        return Err(DuckdbError::Schema(format!(
+            "schema={schema}: the database has no such schema (its schemas: {})",
+            there.join(", ")
+        )));
+    }
+    conn.execute_batch(&format!("SET schema = '{}'", schema.replace('\'', "''")))?;
+    Ok(conn)
 }
 
 /// A DuckDB database, exposed as an arbor.
@@ -182,7 +224,28 @@ impl DuckdbAdapter {
     /// Open a `.duckdb` file read-only; the catalog now, each
     /// table's rows on first touch.
     pub fn open(path: &std::path::Path) -> Result<Self, DuckdbError> {
-        Self::open_impl(path, None)
+        Self::open_impl(path, None, None)
+    }
+
+    /// [`open`](Self::open) in the schema the mount names, `main`
+    /// where it names none.
+    pub fn open_in(path: &std::path::Path, schema: Option<&str>) -> Result<Self, DuckdbError> {
+        Self::open_impl(path, schema, None)
+    }
+
+    /// [`open_filtered`](Self::open_filtered) in the schema the mount
+    /// names.
+    pub fn open_filtered_in(
+        path: &std::path::Path,
+        schema: Option<&str>,
+        table: &str,
+        where_sql: &str,
+    ) -> Result<Self, DuckdbError> {
+        Self::open_impl(
+            path,
+            schema,
+            Some((table.to_string(), where_sql.to_string())),
+        )
     }
 
     /// [`open`], with one table's listing filtered by a WHERE clause
@@ -195,7 +258,7 @@ impl DuckdbAdapter {
         table: &str,
         where_sql: &str,
     ) -> Result<Self, DuckdbError> {
-        Self::open_impl(path, Some((table.to_string(), where_sql.to_string())))
+        Self::open_impl(path, None, Some((table.to_string(), where_sql.to_string())))
     }
 
     /// Surface a filtered fetch's error now (see
@@ -213,12 +276,10 @@ impl DuckdbAdapter {
 
     fn open_impl(
         path: &std::path::Path,
+        schema: Option<&str>,
         filter: Option<(String, String)>,
     ) -> Result<Self, DuckdbError> {
-        let conn = Connection::open_with_flags(
-            path,
-            duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
-        )?;
+        let conn = connection(path, schema)?;
         let specs = introspect(&conn)?;
         // One row source with an optional WHERE: the whole read and
         // the keyed read a step makes (`WHERE key IN (…)`).
@@ -250,7 +311,8 @@ impl DuckdbAdapter {
         .with_estimator(std::rc::Rc::new(move |_, spec, equals| {
             let n: i64 = conn2
                 .query_row(
-                    "SELECT estimated_size FROM duckdb_tables() WHERE table_name = ?",
+                    "SELECT estimated_size FROM duckdb_tables() \
+                     WHERE schema_name = current_schema() AND table_name = ?",
                     [spec.name.as_str()],
                     |r| r.get(0),
                 )
@@ -276,13 +338,14 @@ impl DuckdbAdapter {
     }
 }
 
-/// The catalog: base tables and views of the main schema.
+/// The catalog: base tables and views of the connection's schema,
+/// `main` unless the mount names another ([`connection`]).
 fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
     let mut names = Vec::new();
     {
         let mut stmt = conn.prepare(
             "SELECT table_name FROM information_schema.tables \
-             WHERE table_schema = 'main' ORDER BY table_name",
+             WHERE table_schema = current_schema() ORDER BY table_name",
         )?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
@@ -297,7 +360,7 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
         {
             let mut stmt = conn.prepare(
                 "SELECT column_name, data_type FROM information_schema.columns \
-                 WHERE table_schema = 'main' AND table_name = ? \
+                 WHERE table_schema = current_schema() AND table_name = ? \
                  ORDER BY ordinal_position",
             )?;
             let mut rows = stmt.query([&name])?;
@@ -333,7 +396,7 @@ fn introspect(conn: &Connection) -> Result<Vec<TableSpec>, DuckdbError> {
                 "SELECT constraint_type, constraint_column_names, \
                         referenced_table, referenced_column_names \
                  FROM duckdb_constraints() \
-                 WHERE table_name = ? \
+                 WHERE schema_name = current_schema() AND table_name = ? \
                    AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')",
             )?;
             let mut rows = stmt.query([&name])?;
@@ -449,7 +512,7 @@ fn column_catalog_on(
     for table in tables {
         let mut stmt = conn.prepare(
             "SELECT column_name, data_type FROM information_schema.columns \
-             WHERE table_schema = 'main' AND table_name = ? \
+             WHERE table_schema = current_schema() AND table_name = ? \
              ORDER BY ordinal_position",
         )?;
         let mut rows = stmt.query([table])?;
@@ -515,7 +578,7 @@ fn float_sum_forms_on(
         let data_type: Option<String> = conn
             .query_row(
                 "SELECT data_type FROM information_schema.columns \
-                 WHERE table_name = ? AND column_name = ?",
+                 WHERE table_schema = current_schema() AND table_name = ? AND column_name = ?",
                 [s.table, s.column],
                 |r| r.get(0),
             )
@@ -575,7 +638,8 @@ fn raw_query_on(
     if let Some((table, cols)) = join_left {
         let mut stmt = conn.prepare(
             "SELECT array_to_string(constraint_column_names, chr(31)) FROM duckdb_constraints() \
-             WHERE table_name = ? AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
+             WHERE schema_name = current_schema() AND table_name = ? \
+               AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')",
         )?;
         let mut rows = stmt.query([table])?;
         let mut keys: Vec<Vec<String>> = Vec::new();
@@ -644,11 +708,13 @@ pub struct PlanDoor {
 impl PlanDoor {
     /// Open the database, read-only.
     pub fn open(path: &std::path::Path) -> Result<Self, DuckdbError> {
+        Self::open_in(path, None)
+    }
+
+    /// [`open`](Self::open) in the schema the mount names.
+    pub fn open_in(path: &std::path::Path, schema: Option<&str>) -> Result<Self, DuckdbError> {
         Ok(PlanDoor {
-            conn: Connection::open_with_flags(
-                path,
-                duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
-            )?,
+            conn: connection(path, schema)?,
             specs: std::cell::OnceCell::new(),
         })
     }

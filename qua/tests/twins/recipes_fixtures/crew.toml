@@ -1,0 +1,6 @@
+crew = [
+    { name = "ada", shift = "night", badge = 17 },
+    { name = "bo", badge = 4 },
+    { name = "cy", shift = "day" },
+    { name = "dee", badge = 21 },
+]

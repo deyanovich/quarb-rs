@@ -46,7 +46,7 @@ fn api<E: std::fmt::Display>(e: E) -> ArangoError {
 fn json_kind(v: &Json) -> &'static str {
     match v {
         Json::Object(_) => "map",
-        Json::Array(_) => "array",
+        Json::Array(_) => "list",
         v => quarb::adapter::value_kind(&cell_value(v)),
     }
 }
@@ -196,7 +196,7 @@ impl ArangoAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -470,6 +470,24 @@ impl AstAdapter for ArangoAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// The document the node is, or stands in: its `_id`,
+    /// `collection/key`, the form the store itself gives it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Doc { id, .. } = &n.kind {
+                return quarb::Provenance {
+                    dpid: Some(id.clone()),
+                    ..quarb::Provenance::default()
+                };
+            }
+            at = n.parent;
+        }
+        quarb::Provenance::default()
+    }
+
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["database".to_string()],
@@ -509,6 +527,11 @@ impl AstAdapter for ArangoAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let nodes = self.nodes.borrow();
         match (&nodes[node.0 as usize].kind, key) {
             (Kind::Root, "collections") => Some(Value::list(

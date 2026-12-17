@@ -142,7 +142,8 @@ impl Layer {
 
     /// [`in_shape_of`](Self::in_shape_of) for a format whose cells
     /// are texts (CSV, a drawn table): every place of `value` holds
-    /// the LINE of the value at that place, what `:%provenance:text`
+    /// the PROVENANCE STRING of the value at that place, what
+    /// `:%provenance:text`
     /// of it answers, `?/lib/books/2::title#books/2`, and null where
     /// the value has no origin. The answer's file and this one then
     /// have one header and one row for one row.

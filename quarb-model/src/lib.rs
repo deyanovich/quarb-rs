@@ -2243,6 +2243,9 @@ impl<A: AstAdapter> AstAdapter for PriorView<'_, A> {
     fn walks_for_references(&self) -> bool {
         self.base.walks_for_references()
     }
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        parent.0 & MODEL_TAG == 0 && self.base.siblings_held(parent)
+    }
     fn properties(&self, node: NodeId) -> Vec<(String, Value)> {
         if node.0 & MODEL_TAG != 0 {
             // an aliased node holds everything its source holds, as
@@ -2475,6 +2478,9 @@ impl<A: AstAdapter> AstAdapter for ModelAdapter<A> {
     }
     fn walks_for_references(&self) -> bool {
         self.base.walks_for_references()
+    }
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.decode(parent).is_none() && self.base.siblings_held(parent)
     }
     /// A `ref` declared over the source whose target is the
     /// container the target node stands in (a derived container, or

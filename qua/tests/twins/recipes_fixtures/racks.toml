@@ -1,0 +1,5 @@
+racks = [
+    { name = "r1", cooling = "24000 BTU/h", draw = "6.4 kW", ups = "12 kW*h", height = "42 U" },
+    { name = "r2", cooling = "17000 BTU/h", draw = "5.1 kW", ups = "8 kW*h", height = "42 U" },
+    { name = "r3", cooling = "9000 BTU/h", draw = "1.9 kW", ups = "4 kW*h", height = "24 U" },
+]

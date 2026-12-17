@@ -75,7 +75,7 @@ fn a_comment_is_whitespace_in_query_text() {
         "2"
     );
     // the comment is not part of a quarq's text
-    assert_eq!(ok(&d, &["= q(= 1 (!! c ) + 2) | :unq"]), "($_ = 1 + 2)");
+    assert_eq!(ok(&d, &["= q(= 1 (!! c ) + 2) | :unq"]), "= 1 + 2");
 }
 
 #[test]

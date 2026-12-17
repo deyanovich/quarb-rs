@@ -468,9 +468,16 @@ fn a_parameter_is_reachable_as_an_operand_and_by_name() {
         e.contains("needs 1 operand") && e.contains("repeats unfilled"),
         "{e}"
     );
-    // a surplus operand is still refused with the synopsis
+    // one operand over the most it takes is the nested form, its
+    // first operand the input (the count): `np.repeat(a, repeats,
+    // axis=None)` takes two after the input
+    assert_eq!(
+        run("= 0 | np:repeat(@(1; 2); 2; 0) | dim").unwrap(),
+        vec!["@(4; 1)"]
+    );
+    // two over are still refused with the synopsis
     // (`np.round(a, decimals=0, out=None)`: two after the input)
-    let e = refuse("= 3.14159 | np:round(2; 3; 4)");
+    let e = refuse("= 3.14159 | np:round(2; 3; 4; 5)");
     assert!(
         e.contains("takes 2 operands") && e.contains("np:round{"),
         "{e}"

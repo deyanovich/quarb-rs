@@ -55,7 +55,7 @@ fn the_inspection_fields_list_the_three_ladders_as_projections() {
     // the kind: the first trait, the word that says what the node
     // is in its adapter's model (spec: Traits); never null
     assert_eq!(rows("/a:kind"), ["object"]);
-    assert_eq!(rows("/b:kind"), ["array"]);
+    assert_eq!(rows("/b:kind"), ["list"]);
     assert_eq!(rows("/a/*:kind"), rows("/a/* | :traits | first"));
     assert_eq!(
         rows("/a/*[:kind = \"number\"] | :name"),

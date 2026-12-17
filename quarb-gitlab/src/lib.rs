@@ -267,7 +267,7 @@ impl GitlabAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -884,6 +884,44 @@ impl AstAdapter for GitlabAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// What GitLab itself calls the datum: the full path of a group and
+    /// of a project, a user's name, the full reference of an issue
+    /// (`library/shelf#12`) and of a merge request (`library/shelf!3`),
+    /// a release by its tag (`library/shelf@v1.0`), a pipeline and a job
+    /// by their numbers under the project. Nothing is asked of the
+    /// service for it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let n = &nodes[node.0 as usize];
+        let above = n.parent.map(|p| &nodes[p.0 as usize].kind);
+        let data = n.data.borrow();
+        let dpid = match &n.kind {
+            Kind::Group { path } | Kind::Project { path } => Some(path.clone()),
+            Kind::User { username } => Some(username.clone()),
+            Kind::Pipeline { proj, id } => Some(format!("{proj}/pipelines/{id}")),
+            Kind::Job => match (above, data.as_ref().and_then(|d| d.get("id")?.as_i64())) {
+                (Some(Kind::Pipeline { proj, .. }), Some(id)) => Some(format!("{proj}/jobs/{id}")),
+                _ => None,
+            },
+            Kind::Item => data
+                .as_ref()
+                .and_then(|d| d.pointer("/references/full")?.as_str())
+                .map(str::to_string)
+                .or_else(|| match above {
+                    Some(Kind::Section {
+                        proj,
+                        sec: Sec::Releases,
+                    }) => n.name.as_ref().map(|tag| format!("{proj}@{tag}")),
+                    _ => None,
+                }),
+            _ => None,
+        };
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// The kind first (spec: Traits; `<forge>` at the root), then

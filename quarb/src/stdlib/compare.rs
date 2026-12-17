@@ -313,6 +313,8 @@ pub(crate) fn compare_noting(
         // wherever the containment is false, a null side among them
         CmpOp::NotWithin => return !within(a, b, scale),
         CmpOp::NotEncloses => return !within(b, a, scale),
+        CmpOp::Meets => return meets(a, b, scale),
+        CmpOp::NotMeets => return !meets(a, b, scale),
         _ => {}
     }
     match (a, b) {
@@ -427,6 +429,8 @@ fn scalar(a: &Value, op: CmpOp, b: &Value, scale: UnitScale) -> bool {
         | CmpOp::Encloses
         | CmpOp::NotWithin
         | CmpOp::NotEncloses
+        | CmpOp::Meets
+        | CmpOp::NotMeets
         | CmpOp::NotContains
         | CmpOp::NotLt
         | CmpOp::NotLe
@@ -521,6 +525,36 @@ pub(crate) fn compare_value(
     })
 }
 
+/// `a ><= b`, the two overlap (the user's ruling of 2026-12-09,
+/// AS222, by lang's relay: "intersection means overlap. if there is
+/// a single value that is contained on both sides, that is true"). A
+/// list is read by its items, one value standing as a list of one:
+/// two lists overlap where they share an item. Two periods, or a
+/// period and an instant, overlap where their spans share an
+/// instant, each read through the calendar coercion as [`within`]
+/// reads it (text as a period only beside a typed instant or
+/// period). Any other two scalars overlap where one lies within the
+/// other, which is equality. Null meets nothing, and so does the
+/// empty list.
+pub(crate) fn meets(a: &Value, b: &Value, scale: UnitScale) -> bool {
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => false,
+        (Value::List(xs), _) => xs.iter().any(|x| meets(x, b, scale)),
+        (_, Value::List(ys)) => ys.iter().any(|y| meets(a, y, scale)),
+        _ => {
+            let typed = |v: &Value| matches!(v, Value::Period { .. } | Value::Instant { .. });
+            if (typed(a) || typed(b))
+                && let (Some(p), Some(q)) = (a.calendar_reading(), b.calendar_reading())
+            {
+                // the spans are half open: a month and the next
+                // share no instant
+                return p.start < q.end() && q.start < p.end();
+            }
+            within(a, b, scale) || within(b, a, scale)
+        }
+    }
+}
+
 /// `a <<= b`, a within b (spec: Containment), by the container's
 /// kind. A list holds a value equal to one of its items (a range is
 /// the list it spreads to before it gets here; a large list of
@@ -532,9 +566,24 @@ pub(crate) fn compare_value(
 /// other scalar the comparison is equality (`3 <<= 3`), so a
 /// property that is a scalar for one value and a list for several
 /// reads alike. Null holds nothing and lies in nothing.
+///
+/// Containment in the general sense (the user's ruling of
+/// 2026-12-09, by lang's relay: "<<= is containment in a general
+/// sense, "subset of" or "element of", depending on whether the left
+/// side is a scalar or a list"; for 0.79, AS223): a LIST lies within
+/// what every one of its items lies within, so two lists are subset
+/// and superset, a list beside a period has each item inside it,
+/// and the empty list lies within everything but null. A list with a
+/// null among its items lies within nothing. Until then a list on
+/// this side was looked for among the container's items as one
+/// value, and a list as an ITEM of a list of lists has no spelling
+/// of its own now.
 pub(crate) fn within(a: &Value, b: &Value, scale: UnitScale) -> bool {
     if matches!(a, Value::Null) {
         return false;
+    }
+    if let Value::List(xs) = a {
+        return !matches!(b, Value::Null) && xs.iter().all(|x| within(x, b, scale));
     }
     match b {
         Value::Null => false,

@@ -40,8 +40,12 @@ fn a_value_lies_within_a_list_when_it_equals_an_item() {
     assert_eq!(ids(r#"::tags >>= "c""#), "2");
     assert_eq!(ids(r#"!("a" <<= ::tags)"#), "2 3");
     assert_eq!(ids("::n <<= @(7; 25)"), "2 3");
-    // a list within a list is an item, never a sub-sequence
-    assert_eq!(ids(r#"::tags >>= @("a")"#), "");
+    // a list on the item side is read by its items: the subset's
+    // question (the user's ruling of 2026-12-09, containment in the
+    // general sense; until 0.79 the list was looked for as one item,
+    // and this answered nothing)
+    assert_eq!(ids(r#"::tags >>= @("a")"#), "1 4");
+    assert_eq!(ids(r#"::tags >>= @("a"; "b")"#), "1");
     // a value that is no container contains itself: equality
     assert_eq!(ids(r#""a" <<= "abc""#), "");
     assert_eq!(one(r#"= ("e5152" <<= "e5152")"#), "true");

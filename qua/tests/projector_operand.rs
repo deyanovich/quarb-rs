@@ -231,21 +231,23 @@ null"#,
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A call handed more operands than its command takes is refused, with
-/// its remedy. A value position's call takes its first item as its
-/// input: in a field, in parentheses, in a condition. A key and a body
-/// are operands of their own kind: a keyed command and `map`. A regula,
-/// an expression, a path that walks and a structure are operands as a
-/// projector is.
+/// A call handed one operand more than its command takes is the nested
+/// form since 0.79, the first operand its input (the count rule, held in
+/// structured_command.rs): after a pipe and at the head of a field. In
+/// parentheses and in a condition a call takes its first item as its
+/// input whatever their number. A key and a body are operands of their
+/// own kind: a keyed command and `map`. A regula, an expression, a path
+/// that walks and a structure are operands as a projector is.
 #[test]
 fn a_call_that_takes_no_more_and_a_value_position() {
     let d = fixture("a-call-that-takes-no-more-and-a-value-position");
     held(
         &d,
         &["/books/row[1..2] | upper(::title)", "books=books.csv"],
+        r#"WAR AND PEACE
+ANNA KARENINA"#,
         "",
-        "error SYNTAX (query): parse error: 'upper' takes no operand, 1 given: after a pipe its input is the pipe's, so the read stands before the pipe, '::title | upper', and inside an expression the call takes it first, '(upper(::title))'; the signature: upper{value}() (at character 33)",
-        false,
+        true,
     );
     held(
         &d,
@@ -339,9 +341,11 @@ Anna Karenina"#,
 
 /// In a record's field and in a condition the form is refused, and
 /// the refusal names the two places where it is read. A typed read and
-/// a held key are not dereferenced in 0.78. As the first item of a call
-/// in a value position it is refused too: there the first item is the
-/// call's input, which is written bare.
+/// a held key are not dereferenced. As the first item of a call in a
+/// value position it is refused too: there the first item is the call's
+/// input, which is written bare. At the head of a field after a pipe the
+/// call's input is the pipe's since 0.79, and the dereferenced read is
+/// the operand it marks.
 #[test]
 fn where_the_ampersand_does_not_stand() {
     let d = fixture("where-the-ampersand-does-not-stand");
@@ -369,7 +373,7 @@ fn where_the_ampersand_does_not_stand() {
             "books=books.csv",
         ],
         "",
-        "error SYNTAX (query): parse error: '<' glued to what follows is the sibling step; the comparison is spaced: '::x < 3' (at character 39)",
+        "error SYNTAX (query): parse error: '&::year<…>': the ampersand dereferences a projection written with no trait. A typed read stands bare among a call's operands, 'round(::year<int>)', or is pushed before the call, '| .n(::year<int>)', and read as '$.n' (at character 32)",
         false,
     );
     held(
@@ -388,9 +392,10 @@ fn where_the_ampersand_does_not_stand() {
             "/books/row[1..2] | %(d = levenshtein(&::title))",
             "books=books.csv",
         ],
-        "",
-        "error SYNTAX (query): parse error: 'levenshtein(&::title)': the ampersand marks a value among a call's operands, and the first item of a call in a value position is its input, which is written bare: 'levenshtein(::title)'. After a pipe the input is the pipe's and the value stands, '| levenshtein(&::title)' (at character 47)",
-        false,
+        r#"%(d = null)
+%(d = null)"#,
+        r#"warning NOT_A_VALUE (pipeline): 'levenshtein("War and Peace")' reads a value: 2 threads stand on a node with nothing projected (the first: /books/row) and answer null; project the value first: ':: | levenshtein("War and Peace")'. Spell it another way: qua man NOT_A_VALUE"#,
+        true,
     );
     held(
         &d,
@@ -399,7 +404,7 @@ fn where_the_ampersand_does_not_stand() {
             "books=books.csv",
         ],
         "",
-        "error SYNTAX (query): parse error: 'levenshtein(&::title)': the ampersand marks a value among a call's operands, and the first item of a call in a value position is its input, which is written bare: 'levenshtein(::title)'. After a pipe the input is the pipe's and the value stands, '| levenshtein(&::title)' (at character 52)",
+        "error SYNTAX (query): parse error: 'levenshtein(&::title; ::author)': the ampersand marks a value among a call's operands, and the first item of this call is its input, which is written bare: 'levenshtein(::title; ::author)', or before a pipe, '::title | levenshtein(::author)' (at character 52)",
         false,
     );
     let _ = std::fs::remove_dir_all(&d);

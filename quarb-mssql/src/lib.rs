@@ -43,10 +43,12 @@ type Conn = Client<Compat<tokio::net::TcpStream>>;
 pub enum MssqlError {
     #[error("mssql: {0}")]
     Mssql(#[from] tiberius::error::Error),
-    #[error("mssql target: {0} (expected mssql://USER:PASS@HOST[:PORT]/DATABASE)")]
+    #[error("mssql target: {0} (expected mssql://USER:PASS@HOST[:PORT]/DATABASE[?schema=NAME])")]
     Target(quarb::target::Quoted),
     #[error("{0}")]
     Plan(String),
+    #[error("mssql: {0}")]
+    Schema(String),
     #[error("mssql runtime: {0}")]
     Runtime(#[from] std::io::Error),
 }
@@ -145,9 +147,28 @@ fn raw_cell(row: &Row, i: usize) -> Result<Value, MssqlError> {
     }
 }
 
-/// Parse the target into a tiberius `Config`.
-fn parse_target(target: &str) -> Result<Config, MssqlError> {
+/// The schema a mount reads where it names none.
+const DBO: &str = "dbo";
+
+/// Parse the target into a tiberius `Config` and the schema it reads:
+/// `dbo`, or the one the URL names (`?schema=archive`; the user's
+/// ruling AS140 (iii) of 2026-12-16).
+fn parse_target(target: &str) -> Result<(Config, String), MssqlError> {
     if let Some(rest) = target.strip_prefix("mssql://") {
+        let (rest, query) = match rest.split_once('?') {
+            Some((rest, query)) => (rest, Some(query)),
+            None => (rest, None),
+        };
+        // an option the scheme does not take is refused, naming the
+        // one it takes (it was read into the database's name)
+        if let Some(why) = quarb::target::unknown_option(query, &["schema"]) {
+            return Err(MssqlError::Target(quarb::target::Quoted::of(&why)));
+        }
+        let schema = query
+            .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("schema=")))
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DBO)
+            .to_string();
         let (auth, hostpart) = rest
             .split_once('@')
             .ok_or_else(|| MssqlError::Target(quarb::target::Quoted::of(target)))?;
@@ -171,13 +192,46 @@ fn parse_target(target: &str) -> Result<Config, MssqlError> {
         config.database(db);
         config.authentication(AuthMethod::sql_server(user, pass));
         config.trust_cert();
-        Ok(config)
+        Ok((config, schema))
     } else if target.contains('=') {
         let mut config = Config::from_ado_string(target).map_err(MssqlError::Mssql)?;
         config.trust_cert();
-        Ok(config)
+        Ok((config, DBO.to_string()))
     } else {
         Err(MssqlError::Target(quarb::target::Quoted::of(target)))
+    }
+}
+
+/// The schema as a text literal of a statement.
+fn literal(schema: &str) -> String {
+    format!("N'{}'", schema.replace('\'', "''"))
+}
+
+/// A schema the mount names is one the database has tables in, else
+/// it is refused, naming the ones it has: its tables would be none,
+/// and the arbor empty without a word.
+async fn schema_is_there(conn: &mut Conn, schema: &str) -> Result<(), MssqlError> {
+    if schema == DBO {
+        return Ok(());
+    }
+    let there: Vec<String> = conn
+        .query(
+            "SELECT DISTINCT table_schema FROM INFORMATION_SCHEMA.TABLES \
+             WHERE table_type = 'BASE TABLE' ORDER BY table_schema",
+            &[],
+        )
+        .await?
+        .into_first_result()
+        .await?
+        .iter()
+        .filter_map(|r| r.get::<&str, _>(0).map(str::to_string))
+        .collect();
+    match there.iter().any(|s| s == schema) {
+        true => Ok(()),
+        false => Err(MssqlError::Schema(format!(
+            "schema={schema}: the database has no table in such a schema (its schemas: {})",
+            there.join(", ")
+        ))),
     }
 }
 
@@ -218,15 +272,19 @@ impl MssqlAdapter {
     }
 
     fn connect_impl(target: &str, filter: Option<(String, String)>) -> Result<Self, MssqlError> {
-        let config = parse_target(target)?;
+        let (config, schema) = parse_target(target)?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let (conn, specs, decodes) = rt.block_on(async {
             let mut conn = open(config).await?;
-            let (specs, decodes) = introspect(&mut conn).await?;
+            schema_is_there(&mut conn, &schema).await?;
+            let (specs, decodes) = introspect(&mut conn, &schema).await?;
             Ok::<_, MssqlError>((conn, specs, decodes))
         })?;
+        // (the tables of the mount's schema, by name in each statement)
+        let from = Rc::new(quote(&schema));
+        let from2 = from.clone();
         let conn = Rc::new(RefCell::new(conn));
         // One row source with an optional WHERE: the whole read, the
         // listing under a pushed-down filter, and the keyed read a
@@ -239,7 +297,7 @@ impl MssqlAdapter {
             std::rc::Rc::new(
                 move |t: usize, spec: &TableSpec, w: Option<&str>, k: Option<usize>| {
                     let mut conn = conn.borrow_mut();
-                    rt.block_on(fetch_rows(&mut conn, spec, &decodes[t], w, k))
+                    rt.block_on(fetch_rows(&mut conn, &from, spec, &decodes[t], w, k))
                         .map_err(|e| e.to_string())
                 },
             ),
@@ -249,7 +307,7 @@ impl MssqlAdapter {
         // the exact count of a table not read (the pushdown scanning
         // round, 2026-11-06)
         .with_counter(Box::new(move |_, spec| {
-            let sql = format!("SELECT COUNT_BIG(*) FROM [dbo].{}", quote(&spec.name));
+            let sql = format!("SELECT COUNT_BIG(*) FROM {from2}.{}", quote(&spec.name));
             let mut conn = conn3.borrow_mut();
             let rows = rt3
                 .block_on(async {
@@ -314,14 +372,20 @@ impl MssqlAdapter {
     }
 }
 
-/// The catalog: every `dbo` table's spec plus each column's
-/// decode kind.
-async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>), MssqlError> {
+/// The catalog: the spec of every table of the mount's schema, plus
+/// each column's decode kind.
+async fn introspect(
+    conn: &mut Conn,
+    schema: &str,
+) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>), MssqlError> {
+    let schema = literal(schema);
     let names: Vec<String> = conn
         .query(
-            "SELECT table_name FROM INFORMATION_SCHEMA.TABLES \
-             WHERE table_schema = 'dbo' AND table_type = 'BASE TABLE' \
-             ORDER BY table_name",
+            format!(
+                "SELECT table_name FROM INFORMATION_SCHEMA.TABLES \
+             WHERE table_schema = {schema} AND table_type = 'BASE TABLE' \
+             ORDER BY table_name"
+            ),
             &[],
         )
         .await?
@@ -336,10 +400,12 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
     for name in names {
         let cols = conn
             .query(
-                "SELECT column_name, data_type \
+                format!(
+                    "SELECT column_name, data_type \
                  FROM INFORMATION_SCHEMA.COLUMNS \
-                 WHERE table_schema = 'dbo' AND table_name = @P1 \
-                 ORDER BY ordinal_position",
+                 WHERE table_schema = {schema} AND table_name = @P1 \
+                 ORDER BY ordinal_position"
+                ),
                 &[&name.as_str()],
             )
             .await?
@@ -367,15 +433,17 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
         // The primary key (single-column keys name the rows).
         let pk_rows = conn
             .query(
-                "SELECT kcu.column_name \
+                format!(
+                    "SELECT kcu.column_name \
                  FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS tc \
                  JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
                    ON tc.constraint_name = kcu.constraint_name \
                   AND tc.table_schema = kcu.table_schema \
                   AND tc.table_name = kcu.table_name \
-                 WHERE tc.table_schema = 'dbo' AND tc.table_name = @P1 \
+                 WHERE tc.table_schema = {schema} AND tc.table_name = @P1 \
                    AND tc.constraint_type = 'PRIMARY KEY' \
-                 ORDER BY kcu.ordinal_position",
+                 ORDER BY kcu.ordinal_position"
+                ),
                 &[&name.as_str()],
             )
             .await?
@@ -403,7 +471,8 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
         // in the query: the key's rows counted by its object id).
         let fk_rows = conn
             .query(
-                "SELECT cp.name, tr.name, cr.name \
+                format!(
+                    "SELECT cp.name, tr.name, cr.name \
                  FROM sys.foreign_key_columns fkc \
                  JOIN sys.tables tp ON tp.object_id = fkc.parent_object_id \
                  JOIN sys.columns cp ON cp.object_id = fkc.parent_object_id \
@@ -411,10 +480,11 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
                  JOIN sys.tables tr ON tr.object_id = fkc.referenced_object_id \
                  JOIN sys.columns cr ON cr.object_id = fkc.referenced_object_id \
                   AND cr.column_id = fkc.referenced_column_id \
-                 WHERE tp.name = @P1 AND schema_name(tp.schema_id) = 'dbo' \
+                 WHERE tp.name = @P1 AND schema_name(tp.schema_id) = {schema} \
                    AND (SELECT COUNT(*) FROM sys.foreign_key_columns k2 \
                         WHERE k2.constraint_object_id = fkc.constraint_object_id) = 1 \
-                 ORDER BY fkc.constraint_object_id, fkc.constraint_column_id",
+                 ORDER BY fkc.constraint_object_id, fkc.constraint_column_id"
+                ),
                 &[&name.as_str()],
             )
             .await?
@@ -452,6 +522,7 @@ async fn introspect(conn: &mut Conn) -> Result<(Vec<TableSpec>, Vec<Vec<Decode>>
 /// to NVARCHAR; row order follows the key when one names rows.
 async fn fetch_rows(
     conn: &mut Conn,
+    from: &str,
     spec: &TableSpec,
     decodes: &[Decode],
     where_sql: Option<&str>,
@@ -482,7 +553,7 @@ async fn fetch_rows(
     let rows = conn
         .query(
             format!(
-                "SELECT {top}{} FROM [dbo].{}{filter}{order}",
+                "SELECT {top}{} FROM {from}.{}{filter}{order}",
                 select.join(", "),
                 quote(&spec.name)
             ),
@@ -520,7 +591,15 @@ pub fn raw_query(
             "witness-JOIN uniqueness not verified by this driver".into(),
         ));
     }
-    let config = parse_target(target)?;
+    let (config, schema) = parse_target(target)?;
+    // A plan names its tables bare, and the server finds a bare name
+    // in the login's default schema: under another schema the
+    // statement would read other tables, so the scan answers.
+    if schema != DBO {
+        return Err(MssqlError::Plan(format!(
+            "the statement names its tables bare, and the mount reads the schema {schema}"
+        )));
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -528,7 +607,7 @@ pub fn raw_query(
         let mut conn = open(config).await?;
         let sql = match order_table {
             Some(t) => {
-                let (specs, _) = introspect(&mut conn).await?;
+                let (specs, _) = introspect(&mut conn, &schema).await?;
                 let key = specs
                     .into_iter()
                     .find(|s| s.name == t)
@@ -576,6 +655,31 @@ mod tests {
     #[test]
     fn targets_parse() {
         assert!(parse_target("mssql://sa:Passw0rd@localhost/music").is_ok());
+        // the schema the mount reads: `dbo`, or the one it names
+        let schema = |target: &str| parse_target(target).map(|(_, schema)| schema).ok();
+        assert_eq!(
+            schema("mssql://sa:Passw0rd@localhost/music").as_deref(),
+            Some("dbo")
+        );
+        assert_eq!(
+            schema("mssql://sa:Passw0rd@localhost/music?schema=archive").as_deref(),
+            Some("archive")
+        );
+        assert_eq!(
+            schema("Server=tcp:h,1433;User Id=sa;Password=x;Database=d").as_deref(),
+            Some("dbo")
+        );
+        // an option the scheme does not take was read into the
+        // database's name
+        let refused = match parse_target("mssql://sa:Passw0rd@localhost/music?shema=archive") {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("taken"),
+        };
+        assert!(
+            refused.contains("unknown option 'shema=': the target takes schema="),
+            "{refused}"
+        );
+        assert_eq!(literal("o'brien"), "N'o''brien'");
         assert!(parse_target("mssql://sa:Passw0rd@db:14330/music").is_ok());
         assert!(parse_target("Server=tcp:h,1433;User Id=sa;Password=x;Database=d").is_ok());
         assert!(matches!(

@@ -18,8 +18,14 @@
 //! **Naming.** Messages are named by their record *key* — the
 //! entity id in keyed topics — and names repeat, exactly as
 //! `/row` repeats in CSV: `/users/'42'` is the history of entity
-//! 42 in the topic, `/users/'42'[-1]` its latest state. Keyless
-//! messages are unnamed (positional access still works).
+//! 42 in the topic, `/users/'42'[-1]` its latest state. A message
+//! with no key is named by its place among the topic's messages as
+//! they are read, `/logs/3`, as a list's item is. A node's path tells
+//! two messages of one name apart by their ordinal, `/users/42[2]`.
+//!
+//! **Identifier.** A message's `:dpid` is its topic, partition and
+//! offset, `users/0/17`, the coordinate Kafka itself gives it and
+//! never gives another; what stands in its payload answers the same.
 //!
 //! **References.** Kafka's table-stream duality makes resolve a
 //! stream-table join: `::user_id-->users` finds the *latest*
@@ -281,25 +287,13 @@ impl KafkaAdapter {
         Ok(adapter)
     }
 
-    /// A human-readable locator: `topic/key…`, with unnamed
-    /// (keyless) messages shown by coordinate.
+    /// The node's path (spec: Provenance of a Value, "a node prints
+    /// as this locator on every mount"). Until 0.79 a message with no
+    /// key printed its coordinate, `/logs/@p0:2`, which no query
+    /// reads back; the coordinate is the message's `:dpid` (the
+    /// user's ruling of 2026-12-07, IM11).
     pub fn locator(&self, node: NodeId) -> String {
-        let mut parts = Vec::new();
-        let mut cur = Some(node);
-        while let Some(id) = cur {
-            let nodes = self.nodes.borrow();
-            let n = &nodes[id.0 as usize];
-            match (&n.name, &n.kind) {
-                (Some(name), _) => parts.push(name.clone()),
-                (None, Kind::Message { msg, .. }) => {
-                    parts.push(format!("@p{}:{}", msg.partition, msg.offset));
-                }
-                _ => {}
-            }
-            cur = n.parent;
-        }
-        parts.reverse();
-        format!("/{}", parts.join("/"))
+        quarb::locator_path(self, node)
     }
 
     fn push(&self, node: Node) -> NodeId {
@@ -356,9 +350,11 @@ impl KafkaAdapter {
                 }
             }
             .into_iter()
-            .map(|msg| {
+            .enumerate()
+            .map(|(i, msg)| {
                 self.push(Node {
-                    name: msg.key.clone(),
+                    // (with no key, its place in the topic)
+                    name: Some(msg.key.clone().unwrap_or_else(|| quarb::item_name(i))),
                     kind: Kind::Message {
                         topic: name.clone(),
                         msg,
@@ -520,6 +516,37 @@ impl AstAdapter for KafkaAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// A topic's messages are read whole before one of them is a
+    /// node, so their repeated keys are told apart for nothing.
+    fn siblings_held(&self, parent: NodeId) -> bool {
+        self.nodes.borrow()[parent.0 as usize]
+            .children
+            .borrow()
+            .is_some()
+    }
+
+    /// The message the node is, or stands in: `topic/partition/offset`.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Message { topic, msg } = &n.kind {
+                return quarb::Provenance {
+                    dpid: Some(format!(
+                        "{}/{}/{}",
+                        quarb::step_name(topic),
+                        msg.partition,
+                        msg.offset
+                    )),
+                    ..quarb::Provenance::default()
+                };
+            }
+            at = n.parent;
+        }
+        quarb::Provenance::default()
+    }
+
     fn traits(&self, node: NodeId) -> Vec<String> {
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Root => vec!["cluster".into()],
@@ -528,7 +555,7 @@ impl AstAdapter for KafkaAdapter {
             Kind::Field { value } => vec![
                 match value {
                     Field::Map(_) => "map",
-                    Field::List(_) => "array",
+                    Field::List(_) => "list",
                     Field::Scalar(v) => quarb::adapter::value_kind(v),
                 }
                 .into(),
@@ -570,6 +597,11 @@ impl AstAdapter for KafkaAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match &self.nodes.borrow()[node.0 as usize].kind {
             Kind::Topic { partitions, .. } => match key {
                 "partitions" => Some(Value::Int(partitions.len() as i64)),
@@ -632,7 +664,14 @@ impl AstAdapter for KafkaAdapter {
             if let Some(hit) = kids
                 .iter()
                 .rev()
-                .find(|id| nodes[id.0 as usize].name.as_deref() == Some(&value))
+                // (by the key: a message with none is named by its
+                // place, which is no key)
+                .find(|id| {
+                    matches!(
+                        &nodes[id.0 as usize].kind,
+                        Kind::Message { msg, .. } if msg.key.as_deref() == Some(&value)
+                    )
+                })
             {
                 return Some(*hit);
             }

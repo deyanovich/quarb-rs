@@ -434,24 +434,36 @@ fn the_table_literal_its_laws_and_its_readings() {
     );
 }
 
-/// The table is flat: a cell holds a scalar or null, never a
-/// structure. The literal, the table reading of records and of
-/// lists refuse, naming the cell; the records keep their shape.
+/// The table is flat: a cell holds a scalar or null, or the list of
+/// scalars that is a list column's cell (0.79; spec: The Table, "List
+/// columns"), never a deeper structure. The literal, the table
+/// reading of records and of lists refuse such a one, naming the
+/// cell; the records keep their shape.
 #[test]
 fn a_table_is_flat() {
-    let e = run(r#"= #(@(a; b); %(1; @(2; 3)))"#)
+    assert_eq!(
+        one(r#"= #(@(a; b); %(1; @(2; 3))) | header"#),
+        "@(:a<*; int>; :@b<*; int>)"
+    );
+    assert_eq!(
+        one(r#"= @(%(a = 1; b = @(2; 3))) | # | header"#),
+        "@(:a<*; int>; :@b<*; int>)"
+    );
+    let e = run(r#"= #(@(a; b); %(1; @(2; @(3))))"#)
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("row 1, column 2") && e.contains("a table is flat") && e.contains("list"),
+        e.contains("row 1, column 2")
+            && e.contains("a table is flat")
+            && e.contains("a list that holds a list"),
         "{e}"
     );
-    let e = run(r#"= @(%(a = 1; b = @(2; 3))) | #"#)
+    let e = run(r#"= @(%(a = 1; b = @(2; %(k = 3)))) | #"#)
         .unwrap_err()
         .to_string();
     assert!(
         e.contains("a table is flat")
-            && e.contains("'b' holds a list in row 1")
+            && e.contains("'b' holds a list that holds a record in row 1")
             && e.contains("keep their shape"),
         "{e}"
     );

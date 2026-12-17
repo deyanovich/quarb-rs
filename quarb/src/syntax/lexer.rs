@@ -27,6 +27,14 @@ use crate::error::{QuarbError, Result};
 pub enum Token {
     /// `/`
     Slash,
+    /// `/` with white space after it. With white space before it
+    /// too (`before`) it is the division where a value stands
+    /// before it (`::lines / 2`, the word `div`'s other spelling):
+    /// a binary operator of the value grammar stands between white
+    /// space on both sides (spec: Spacing). A path's child step is
+    /// glued to its name, and written with white space after its
+    /// slash it is refused (ruling AS174, 2026-12-08).
+    SlashSpace { before: bool },
     /// `//`
     SlashSlash,
     /// `\`
@@ -143,6 +151,10 @@ pub enum Token {
     NotWithin,
     /// `!>>=` — the negated containment, does not enclose.
     NotEncloses,
+    /// `><=` — the overlap comparison (ruling AS222, 2026-12-09).
+    Meets,
+    /// `!><=` — the negated overlap.
+    NotMeets,
     /// `!<` — a negated ordering (the user's ruling of 2026-11-29:
     /// "all comparison operators should have a negative form as
     /// well"; `a !op b` is `!(a op b)`), as `!<=`, `!>` and `!>=`.
@@ -577,7 +589,7 @@ impl Token {
     pub fn written(&self) -> String {
         let spelled = |s: &str| format!("'{s}'");
         match self {
-            Token::Slash => spelled("/"),
+            Token::Slash | Token::SlashSpace { .. } => spelled("/"),
             Token::SlashSlash => spelled("//"),
             Token::Backslash => spelled("\\"),
             Token::BackslashBackslash => spelled("\\\\"),
@@ -618,6 +630,8 @@ impl Token {
             Token::Encloses => spelled(">>="),
             Token::NotWithin => spelled("!<<="),
             Token::NotEncloses => spelled("!>>="),
+            Token::Meets => spelled("><="),
+            Token::NotMeets => spelled("!><="),
             Token::NotLt => spelled("!<"),
             Token::NotLe => spelled("!<="),
             Token::NotGt => spelled("!>"),
@@ -1432,6 +1446,13 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                 tokens.push(Token::Backslash);
                 i += 3;
             }
+            // (a slash before white space is the division's, and
+            // what follows it is read as an operand, no step's name)
+            '/' if at(i + 1).is_some_and(char::is_whitespace) => {
+                let before = i > 0 && at(i - 1).is_some_and(char::is_whitespace);
+                tokens.push(Token::SlashSpace { before });
+                i += 1;
+            }
             '/' => {
                 tokens.push(Token::Slash);
                 i += 1;
@@ -1816,6 +1837,14 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                 tokens.push(Token::Encloses);
                 i += 3;
             }
+            // `><=` — the overlap comparison (ruling AS222,
+            // 2026-12-09): one operator beside `<<=` and `>>=`. The
+            // three characters lexed as nothing before it.
+            '>' if at(i + 1) == Some('<') && at(i + 2) == Some('=') => {
+                binary("><=", glued && !opens, at(i + 3))?;
+                tokens.push(Token::Meets);
+                i += 3;
+            }
             '>' if at(i + 1) == Some('>') => {
                 let mark = match at(i + 2) {
                     Some(m @ ('?' | '!')) => {
@@ -1875,6 +1904,12 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             // 2026-11-21: "a !>>= b should be supported, it's a
             // natural variant of !(a >>= b) however long that operator
             // is"), each one operator, as `!=` stands beside `=`
+            // `!><=` — the negated overlap, one operator likewise
+            '!' if at(i + 1) == Some('>') && at(i + 2) == Some('<') && at(i + 3) == Some('=') => {
+                binary("!><=", glued && !opens, at(i + 4))?;
+                tokens.push(Token::NotMeets);
+                i += 4;
+            }
             '!' if matches!(at(i + 1), Some('<' | '>'))
                 && at(i + 2) == at(i + 1)
                 && at(i + 3) == Some('=') =>
@@ -2126,8 +2161,17 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
             // `:%provenance`, `:@origin` — the shaped reads of a
             // value's or a node's provenance (spec: Record Fields,
             // draft 157): the sigil rides in the field's name.
-            ':' if matches!(at(i + 1), Some('%' | '@'))
-                && at(i + 2).is_some_and(|c| c.is_alphabetic()) =>
+            // The list sigil takes a field's name as well (spec: The
+            // Table, "List columns", `:@marks`), and a column is not
+            // always named by a word: a headerless table's are its
+            // ordinals, `:@2`, and a name may begin with an
+            // underscore. (Neither was read, so a list column so
+            // named had no read at all: its plain read is refused,
+            // naming this one.)
+            ':' if (matches!(at(i + 1), Some('%' | '@'))
+                && at(i + 2).is_some_and(|c| c.is_alphabetic()))
+                || (at(i + 1) == Some('@')
+                    && at(i + 2).is_some_and(|c| c.is_alphanumeric() || c == '_')) =>
             {
                 tokens.push(Token::Field);
                 let start = i + 1;
@@ -2140,6 +2184,38 @@ fn lex_spanned_in(input: &str, scope: &[String]) -> Result<(Vec<Token>, Vec<(usi
                     quoted: false,
                     glued: true,
                 });
+            }
+            // `:@"my tags"`, `:@'my tags'` — the list read of a field
+            // whose name is quoted: the sigil stands before the
+            // quotes as it stands before a bare name, and the name
+            // is handed on as the bare form hands it, the sigil in
+            // the token's text. (The sign inside the quotes,
+            // `:"@type"`, is a field so named, as it was.)
+            ':' if at(i + 1) == Some('@') && matches!(at(i + 2), Some('"' | '\'')) => {
+                let (text, next) = match chars[i + 2] {
+                    '\'' => read_quoted(&chars, i + 3, '\'')?,
+                    _ => {
+                        let (parts, next) = read_interpolated(&chars, i + 3)?;
+                        let parts = settle_words(parts, &tokens, scope);
+                        match parts.as_slice() {
+                            [] => (String::new(), next),
+                            [InterpPart::Text(text)] => (text.clone(), next),
+                            _ => {
+                                return Err(QuarbError::lex(
+                                    "a list column is named by a plain text after its sigil, \
+                                     ':@\"my tags\"': an interpolated name is no column's",
+                                ));
+                            }
+                        }
+                    }
+                };
+                tokens.push(Token::Field);
+                tokens.push(Token::Name {
+                    text: format!("@{text}"),
+                    quoted: false,
+                    glued: true,
+                });
+                i = next;
             }
             // `:*` — the rest item of a projector (ruling 2026-11-05:
             // the columns or fields the projector neither keeps nor

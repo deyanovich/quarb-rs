@@ -1,0 +1,13 @@
+{
+  "library": "Papers",
+  "books": [
+    {"title": "The Iliad", "author": "Homer", "year": null, "tags": ["epic", "verse", "greek"]},
+    {"title": "The Odyssey", "author": "Homer", "year": null, "tags": ["epic", "verse", "greek"]},
+    {"title": "The Histories", "author": "Herodotus", "year": null, "tags": ["history", "greek"]},
+    {"title": "Vita nuova", "author": "Dante Alighieri", "year": 1294, "tags": ["verse", "italian"]},
+    {"title": "La divina commedia", "author": "Dante Alighieri", "year": 1320, "tags": ["verse", "italian"]},
+    {"title": "Hamlet", "author": "William Shakespeare", "year": 1603, "tags": ["tragedy", "verse", "play"]},
+    {"title": "The Tempest", "author": "William Shakespeare", "year": 1611, "tags": ["romance", "verse", "play"]},
+    {"title": "The Adventures of Tom Sawyer", "author": "Mark Twain", "year": 1876, "tags": ["novel", "boyhood"]}
+  ]
+}

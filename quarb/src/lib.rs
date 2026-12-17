@@ -94,6 +94,8 @@ pub use value::pretty_float;
 // a translator writes a literal with
 pub use value::split_seconds_pub;
 pub use value::table::{TABLE_CSS, table_cells, table_columns, table_html, table_html_plain};
+#[cfg(feature = "decode-formats")]
+pub use value::yaml;
 pub use value::{bibref, encoding, locale, number, quantity, table, translit};
 pub use value::{quarb_string, quote_name, quote_text};
 
@@ -140,6 +142,7 @@ pub use value::ambient::{
     SentenceBonds, fetched, fetched_opt, invocation_instant, now_secs, raise_at_mount, record_info,
     record_refusal, record_uncast, record_warning, retract_diagnostics, sentence_bonds,
     set_invocation_instant, set_sentence_bonds, take_at_mount, take_refusal_diagnostic,
+    warn_once_from_source,
 };
 pub use value::{
     ColumnType, Foreign, ForeignValue, NodeRef, Table, TableBuilder, Typing, Value,

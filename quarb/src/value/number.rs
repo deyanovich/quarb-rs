@@ -45,6 +45,66 @@ impl Decimal {
 /// when the text has integer form, a finite `Float` otherwise,
 /// `None` when it has no reading.
 pub fn read(text: &str, decimal: Decimal) -> Option<Value> {
+    // Plain decimal digits, with a point between them or with none,
+    // are the common numeric text (a cell of a CSV, a JSON number's
+    // text) and are read where they stand: the canonical form below
+    // is the text itself for them, and making it cost three or four
+    // allocations a number.
+    if let Some(value) = plain(text, decimal) {
+        return Some(value);
+    }
+    read_any(text, decimal)
+}
+
+/// The number a text of plain decimal digits spells, and nothing
+/// around it: a whole number, `-?[0-9]{1,18}` (eighteen digits are
+/// under the integer bound whatever they are, so no step can
+/// overflow), or digits on both sides of a point, `-?[0-9]+\.[0-9]+`,
+/// where the point is the convention's decimal mark (under the
+/// comma's convention it parts groups). Anything else (a sign `+`,
+/// a space, a group separator, an exponent, a nineteenth digit of a
+/// whole number) is `None` and is read the long way.
+#[inline]
+fn plain(text: &str, decimal: Decimal) -> Option<Value> {
+    let bytes = text.as_bytes();
+    let (negative, digits) = match bytes.split_first() {
+        Some((b'-', rest)) => (true, rest),
+        _ => (false, bytes),
+    };
+    let mut n: i64 = 0;
+    let mut whole = 0;
+    while whole < digits.len() {
+        let d = digits[whole].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        if whole < 18 {
+            n = n * 10 + i64::from(d);
+        }
+        whole += 1;
+    }
+    if whole == 0 {
+        return None;
+    }
+    if whole == digits.len() {
+        return (whole <= 18).then(|| Value::Int(if negative { -n } else { n }));
+    }
+    let fraction = &digits[whole + 1..];
+    if digits[whole] != b'.'
+        || decimal == Decimal::Comma
+        || fraction.is_empty()
+        || !fraction.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    text.parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .map(Value::Float)
+}
+
+/// [`read`] for every form: the reading that `plain` shortens.
+fn read_any(text: &str, decimal: Decimal) -> Option<Value> {
     // The three floats Python spells by name read back by it.
     match text.trim() {
         "nan" => return Some(Value::Float(f64::NAN)),
@@ -262,6 +322,111 @@ pub fn locale_convention(locale: &str) -> Option<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The short reading of plain digits answers what the long one
+    /// does, for every text: each text of up to four characters over
+    /// the characters a number is written with, and whole numbers of
+    /// every length to twenty digits with the bounds among them,
+    /// under the three conventions.
+    #[test]
+    fn plain_digits_read_as_the_long_reading_reads_them() {
+        let same = |text: &str| {
+            for d in [Decimal::Canonical, Decimal::Point, Decimal::Comma] {
+                assert_eq!(
+                    format!("{:?}", read(text, d)),
+                    format!("{:?}", read_any(text, d)),
+                    "{text:?} under {d:?}"
+                );
+            }
+        };
+        let alphabet = ["0", "1", "7", "9", "-", "+", " ", "_", ".", ",", "e", "'"];
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            let longer: Vec<String> = texts
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            for t in &longer {
+                same(t);
+            }
+            texts = longer;
+        }
+        same("");
+        for len in 1..=20 {
+            for digit in ["0", "1", "9"] {
+                let n = digit.repeat(len);
+                same(&n);
+                same(&format!("-{n}"));
+                same(&format!("+{n}"));
+                same(&format!("0{n}"));
+                same(&format!("{n} "));
+            }
+        }
+        for n in [
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "-9223372036854775809",
+            "999999999999999999",
+            "-999999999999999999",
+            "1000000000000000000",
+            "-0",
+            "00",
+            "-",
+            "٣",
+            "１２",
+        ] {
+            same(n);
+        }
+        for len in [1, 2, 17, 18, 19, 25] {
+            for digit in ["0", "1", "9"] {
+                let n = digit.repeat(len);
+                for fraction in ["0", "5", "425", "000001", "99999999999999999999"] {
+                    same(&format!("{n}.{fraction}"));
+                    same(&format!("-{n}.{fraction}"));
+                    same(&format!("+{n}.{fraction}"));
+                    same(&format!("{n}.{fraction}e3"));
+                    same(&format!("{n}.{fraction} "));
+                    same(&format!("{n},{fraction}"));
+                }
+                same(&format!("{n}."));
+                same(&format!(".{n}"));
+                same(&format!("{n}.{n}.{n}"));
+            }
+        }
+        // and the short reading is taken where it should be
+        let p = |text: &str| plain(text, Decimal::Canonical);
+        assert_eq!(p("42"), Some(Value::Int(42)));
+        assert_eq!(p("-7"), Some(Value::Int(-7)));
+        assert_eq!(p("007"), Some(Value::Int(7)));
+        assert_eq!(
+            p("999999999999999999"),
+            Some(Value::Int(999_999_999_999_999_999))
+        );
+        assert_eq!(p("14.4542"), Some(Value::Float(14.4542)));
+        assert_eq!(p("-0.5"), Some(Value::Float(-0.5)));
+        assert_eq!(
+            plain("14.4542", Decimal::Point),
+            Some(Value::Float(14.4542))
+        );
+        for long_way in [
+            "1000000000000000000",
+            "+3",
+            " 3",
+            "1_000",
+            "3.",
+            ".5",
+            "1.5e3",
+            "1.2.3",
+            "-",
+            "",
+        ] {
+            assert_eq!(p(long_way), None, "{long_way:?}");
+        }
+        // under the comma's convention the point parts groups
+        assert_eq!(plain("1.234", Decimal::Comma), None);
+        assert_eq!(read("1.234", Decimal::Comma), Some(Value::Int(1234)));
+    }
 
     #[test]
     fn canonical_and_grouped_under_point() {

@@ -116,6 +116,13 @@ pub struct SourceCtx {
     /// Whether a database took them: another source has no
     /// reference to hold, and its `?crosslinks=` is refused.
     crosslinks_taken: std::cell::Cell<bool>,
+    /// The `?schema=NAME` of a database file: the schema it is read
+    /// in (a DuckDB file's; the user's ruling AS140 (iii) of
+    /// 2026-12-16).
+    schema: std::cell::RefCell<Option<String>>,
+    /// Whether a database took it: on another source it would do
+    /// nothing and is refused.
+    schema_taken: std::cell::Cell<bool>,
     /// The `?include=PATTERN` of a directory mount: the files the
     /// directory lists (the user's ruling of 2026-11-28).
     include: std::cell::RefCell<Option<String>>,
@@ -167,6 +174,27 @@ impl SourceCtx {
     /// Whether a `?crosslinks=` was given and no database took it.
     pub fn crosslinks_untaken(&self) -> bool {
         !self.crosslinks.borrow().is_empty() && !self.crosslinks_taken.get()
+    }
+
+    /// The `?schema=` in force for a database file: the schema it is
+    /// read in (none named: the database's own first).
+    pub fn schema(&self) -> Option<String> {
+        self.schema_taken.set(true);
+        self.schema.borrow().clone()
+    }
+
+    /// Whether a `?schema=` was given and no database took it.
+    pub fn schema_untaken(&self) -> bool {
+        self.schema.borrow().is_some() && !self.schema_taken.get()
+    }
+
+    /// What a `?schema=` that no database took is told: which sources
+    /// take one.
+    pub fn refuse_untaken_schema(shown: &str) -> anyhow::Error {
+        anyhow::anyhow!(
+            "{shown}: schema= names the schema a database is read in (a DuckDB file's, and \
+             in the URL of PostgreSQL and SQL Server); this source has none"
+        )
     }
 
     /// The `?include=PATTERN` in force for a directory mount: the files
@@ -1983,6 +2011,8 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
     ctx.grafted.set(false);
     ctx.crosslinks.borrow_mut().clear();
     ctx.crosslinks_taken.set(false);
+    *ctx.schema.borrow_mut() = None;
+    ctx.schema_taken.set(false);
     ctx.set_include(None);
     ctx.set_csv(quarb_csv::CsvOptions::default());
     let Some(s) = p.to_str() else {
@@ -2069,6 +2099,16 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             Some(("crosslinks", labels)) => {
                 set_crosslinks_option(labels, &p.display().to_string(), ctx)?
             }
+            // `?schema=archive`: the schema a database file is read
+            // in (the user's ruling AS140 (iii) of 2026-12-16)
+            Some(("schema", name)) => {
+                anyhow::ensure!(
+                    !name.is_empty(),
+                    "{}: schema= names a schema, as in ?schema=archive",
+                    p.display()
+                );
+                *ctx.schema.borrow_mut() = Some(name.to_string());
+            }
             // `?include=PATTERN`: the files a directory mount lists
             // (ruling 2026-11-28). Refused here on what is no
             // directory: a file opens through a door that asks nothing
@@ -2088,8 +2128,8 @@ pub fn take_encoding_option(p: &Path, ctx: &SourceCtx) -> anyhow::Result<PathBuf
             Some(("null", label)) => set_csv_option(|c| c.with_null_label(label), ctx)?,
             _ => anyhow::bail!(
                 "unknown option {pair:?} on {path} — a file or directory takes encoding=, \
-                 format=, graft=, crosslinks=, delimiter=, decimal=, null=, and a directory \
-                 graft and include="
+                 format=, graft=, crosslinks=, schema=, delimiter=, decimal=, null=, and a \
+                 directory graft and include="
             ),
         }
     }
@@ -3115,6 +3155,9 @@ fn open_mount_as_written(p: &Path, cli: &OpenOpts) -> anyhow::Result<Mounted> {
              source declares none",
             p.display()
         );
+    }
+    if ctx.schema_untaken() {
+        return Err(SourceCtx::refuse_untaken_schema(&p.display().to_string()));
     }
     if ctx.include_untaken() {
         return Err(refuse_untaken_include(&p.display().to_string()));
@@ -4262,7 +4305,8 @@ pub fn open_mount_inner(p: &Path, cli: &OpenOpts, ctx: &SourceCtx) -> anyhow::Re
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("duckdb") || e.eq_ignore_ascii_case("ddb"))
     {
-        let mut a = DuckdbAdapter::open(p).context("opening DuckDB database")?;
+        let mut a = DuckdbAdapter::open_in(p, ctx.schema().as_deref())
+            .context("opening DuckDB database")?;
         a.hold_crosslinks(&ctx.crosslinks())
             .map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))?;
         return Ok(mounted_relational(

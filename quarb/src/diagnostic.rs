@@ -531,6 +531,39 @@ codes! {
     /// renamed column, at the mount: the place, the header as written
     /// and the name given.
     COLUMN_RENAMED,
+    /// Warning: the YAML header of a text (a Markdown note's front
+    /// matter) writes a key twice, which YAML does not allow, and
+    /// the header is left unread: the text is read with no header,
+    /// its lines standing in the body (the user's ruling AS246 of
+    /// 2026-12-10, as lang read it: the block is no YAML, so it is no
+    /// header, and that is told). Raised at the mount, naming the
+    /// key and its two values.
+    YAML_HEADER_UNREAD,
+    /// Warning: the program of a served source stopped answering
+    /// after the handshake: its stream closed, or what it wrote is no
+    /// message (the user's ruling AS252 of 2026-12-11, after his of
+    /// 2026-11-20 on quiet failures: "a warning diagnostic should be
+    /// returned"). Each request left unanswered takes what its
+    /// operation answers by default, as it did in silence, so the
+    /// answer can be short or empty. One warning per mount in a run,
+    /// naming the program and the first request it left unanswered.
+    /// An answer that is an error stays silent: an older server errs
+    /// on an operation it does not know, and the default is the
+    /// protocol at work.
+    SERVE_UNANSWERED,
+    /// Warning: the file given to `quai --run` holds no cell, so
+    /// nothing ran (the user's ruling of 2026-12-16, IM19 under
+    /// AS253). It ended well without a word, and a file whose code
+    /// stands in a fence looked as if it had run.
+    NO_CELL,
+    /// Warning: a server's certificate was to be checked and was not
+    /// (the user's rulings AS257 and AS258 of 2026-12-16): the root
+    /// certificate file named does not exist, and the connection is
+    /// encrypted and unchecked; or under `sslmode=prefer` the
+    /// certificate failed its check or could not be checked, and the
+    /// connection went on without TLS. PostgreSQL's own client does
+    /// the same and says nothing. The message says which.
+    SERVER_UNVERIFIED,
     /// Warning: an ordinal word (`$ord`, `$THREAD`, `$thread`) was
     /// compared for equality with zero or a negative number (ruling
     /// 2026-11-24: "$ord can never be negative or zero"). An ordinal
@@ -606,6 +639,22 @@ codes! {
     /// record. The answer is unchanged. One line for a capture as
     /// written when the run ends, with the count of those reads.
     UNBOUND_CAPTURE,
+    /// Warning: a text read from the data as a pattern, the right
+    /// operand of the pattern comparison or the operand of
+    /// `captures`, is no regular expression (lang's naming of
+    /// 2026-12-09, with the user's rationale of 11-20 for a quiet
+    /// failure: "a warning diagnostic should be returned"). The
+    /// comparison is false there and the command answers null, as
+    /// before: the comparison dropped the thread with no word. One
+    /// line per spelling when the run ends, with the count of such
+    /// texts and the first.
+    NOT_A_PATTERN,
+    /// Warning: a pattern read from the data and handed to
+    /// `captures` names no group, and the command answers the empty
+    /// record there (lang's naming of 2026-12-09). One line per
+    /// command when the run ends, with the count and the first. A
+    /// literal that names none is refused where the query is read.
+    NO_NAMED_GROUP,
     /// Warning: an arrow step inside an expression was evaluated
     /// where the thread stands on no node, where it matches nothing
     /// (spec: A value where a step is taken; the user's ruling AS149

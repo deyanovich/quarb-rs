@@ -72,6 +72,8 @@ pub struct ImapAdapter {
     /// so `user:password` never appears in the process's argv.
     auth_config: Option<String>,
     nodes: RefCell<Vec<Node>>,
+    /// Whether the mount names its one folder.
+    scoped: bool,
     /// (folder, uid) → parsed headers (lowercased, unfolded).
     #[allow(clippy::type_complexity)]
     headers: RefCell<HashMap<(String, u64), Vec<(String, String)>>>,
@@ -241,6 +243,7 @@ impl ImapAdapter {
             headers: RefCell::new(HashMap::new()),
             bodies: RefCell::new(HashMap::new()),
             decoding,
+            scoped: folder.is_some(),
         };
         let folders = adapter.folders()?;
         // Scope to one folder when the target names it.
@@ -267,7 +270,7 @@ impl ImapAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -481,6 +484,19 @@ impl AstAdapter for ImapAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// A message's UID, the number the server gives it in its folder,
+    /// after the folder's name where the mount does not name the folder.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = self.msg_ctx(node).map(|(folder, uid)| match self.scoped {
+            true => uid.to_string(),
+            false => format!("{}/{uid}", quarb::step_name(&folder)),
+        });
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// The kind (spec: Traits): `<mailbox>` at the root, `<folder>`,

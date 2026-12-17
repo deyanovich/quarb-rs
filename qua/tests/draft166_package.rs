@@ -123,16 +123,26 @@ fn nulls_counts_the_null_fields() {
 fn a_list_of_one_item_is_a_list() {
     // spec: List Construction (draft 166): `@(1)` is the list holding
     // 1; the record-array sugar of one row is a list; a one-item list
-    // under `| #` is rows (a one-row frame, a list cell refusing), the
-    // column view being a bare record topic's
+    // under `| #` is rows (a one-row frame; a list of scalars in a
+    // cell is a list column's from 0.79, a list that holds a
+    // structure refused as before), the column view being a bare
+    // record topic's
     assert_eq!(one("@(1) | type"), "list");
     assert_eq!(one("@(@(1; 2)) | count"), "1");
     assert_eq!(one("@(%(a = 1)) | type"), "list");
     assert_eq!(one("@%(@(a); %(1)) | type"), "list");
     assert_eq!(one("@%(@(a); %(1)) | json"), r#"[{"a": 1}]"#);
     assert_eq!(one("@(%(a = 1; b = 2)) | # | dim"), "@(1; 2)");
-    let e = refuse("@(%(a = 1; b = @(2; 3))) | #");
-    assert!(e.contains("a table is flat"), "{e}");
+    assert_eq!(one("@(%(a = 1; b = @(2; 3))) | # | dim"), "@(1; 2)");
+    assert_eq!(
+        one("@(%(a = 1; b = @(2; 3))) | # | header"),
+        "@(:a<*; int>; :@b<*; int>)"
+    );
+    let e = refuse("@(%(a = 1; b = @(2; @(3)))) | #");
+    assert!(
+        e.contains("a table is flat") && e.contains("'b' holds a list that holds a list in row 1"),
+        "{e}"
+    );
     assert_eq!(one("%(a = 1; b = @(2; 3)) | # | dim"), "@(2; 2)");
     // the one collapse runs the other way: a value where a list is
     // expected is a list of one

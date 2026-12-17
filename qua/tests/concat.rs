@@ -130,8 +130,17 @@ fn a_table_takes_rows_and_retypes() {
     // the columns re-type after
     assert_eq!(one("= #(@(a); %(1)) ++ %(a = \"x\") | type"), "text");
     assert_eq!(one("= #(@(a); %(\"1\")) ++ %(a = 2) | type"), "int");
-    // a cell holds a scalar or null
-    assert!(refuse("= #(@(a); %(1)) ++ %(a = @(1; 2))").contains("flat"));
+    // a column is of single values or of lists, never of both (0.79:
+    // a list of scalars is a list column's cell, and was refused as
+    // no cell of a flat table)
+    assert!(
+        refuse("= #(@(a); %(1)) ++ %(a = @(1; 2))")
+            .contains("column 'a': row 2 holds a list and row 1 a single value (1)")
+    );
+    assert_eq!(
+        one("= #(@(a); %(@(1))) ++ %(a = @(1; 2))"),
+        "#(@(a);\n  %(@(1));\n  %(@(1; 2)))"
+    );
     // not a list
     assert!(refuse("= #(@(a); %(1)) ++ @(2)").contains("a record as a row"));
 }

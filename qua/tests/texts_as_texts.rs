@@ -212,7 +212,10 @@ fn a_bare_date_at_reduced_precision_is_a_period() {
     assert_eq!(answer("= 2025- | type"), "period");
     assert_eq!(answer("= 2025-10-31T10 | type"), "period");
     assert_eq!(answer("= 2025-10-31 | type"), "instant");
-    assert_eq!(answer("= 2025-1234 | type"), "text");
+    // (a word that is no period is a text: as an item here, for
+    // after `=` it is refused as an operation written without its
+    // spaces, the user's ruling of 2026-12-16)
+    assert_eq!(answer("= @(2025-1234) | $_[1] | type"), "text");
     assert_eq!(answer("= 2025-10"), "2025-10");
     // a text beside the typed period is read as what it writes
     assert_eq!(answer(r#"= "2025-10-31" <<= 2025-10"#), "true");

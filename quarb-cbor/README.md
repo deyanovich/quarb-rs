@@ -14,8 +14,10 @@ holds a scalar is also a property of the map. The metadata are
 `:::type`, `:::length`, `:::size` and `:::tag`.
 
 A key that is no text, an integer or a boolean, names its node by
-the text it renders as. A byte string's value is its bytes in
-lowercase hex, and `:::size` is their number, a quantity of bytes.
+the text it renders as. A float key is named as Quarb writes the
+float, `2.0`, `1e+16` or `nan`, so the whole number 2 and the float
+2.0 are two names. A byte string's value is its bytes in lowercase
+hex, and `:::size` is their number, a quantity of bytes.
 The time tags 0 and 1 are read as instants, which compare on the
 timeline. Any other tag leaves the node as its content, with the
 tag's number at `:::tag`.

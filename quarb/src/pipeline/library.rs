@@ -284,15 +284,43 @@ pub trait CommandLibrary: Send + Sync {
 }
 
 /// Whether the written call takes the input at all: `$_` places it
-/// by hand, and a headless call whose operands reach the synopsis's
-/// parameters has filled the slot with its first operand (spec: The
-/// stdin slot).
+/// by hand, and a call whose operands fill the slot themselves
+/// ([`operands_fill_the_slot`]) has its first operand for its input
+/// (spec: The stdin slot).
 pub fn takes_input(syn: &Synopsis, call: &FnCall, operands_written: usize) -> bool {
     if places_input(call) {
         return false;
     }
+    !(operands_fill_the_slot(syn, call, operands_written)
+        && !matches!(syn.input, InputSlot::Context))
+}
+
+/// Whether the written operands fill the input's slot themselves, the
+/// first of them the input, so that the pipe's value, or the seed, is
+/// left out (spec: The stdin slot).
+///
+/// In an operand position (`headless`: the head of an expression that
+/// no pipe precedes, a push's body, a parenthesis) they do when they
+/// reach the parameters (ruling 2026-11-02).
+///
+/// After a pipe, and in head position, the pipe fills the slot. The one exception is the count rule (0.79; the user's
+/// rulings of 2026-12-08, AS180, and of 12-09, IM23: "agreed, a"): a
+/// call written with exactly as many operands as its function has
+/// parameters is one operand over what it takes after a pipe, and its
+/// first operand is its input, `| m:pow(3; 2)`. Until 0.79 it was
+/// refused there. The count needs a signature that closes and an
+/// input that is an operand's: a function that takes any number of
+/// operands (`max(*args)`), and one whose input goes to an option or
+/// to the receiver, read the pipe's value. After the aggregation pipe
+/// the same holds, the context's stream left out, since a reducer has
+/// the count there (AS201).
+pub fn operands_fill_the_slot(syn: &Synopsis, call: &FnCall, written: usize) -> bool {
     let fixed = syn.operands.len() - usize::from(syn.variadic());
-    !(call.headless && operands_written >= fixed && !matches!(syn.input, InputSlot::Context))
+    if call.headless {
+        written >= fixed
+    } else {
+        !syn.variadic() && written == fixed && matches!(syn.input, InputSlot::Operand(_))
+    }
 }
 
 /// Whether an operand or option value is the topic variable `$_`,
@@ -355,13 +383,14 @@ pub fn check(lib: &dyn CommandLibrary, name: &str, call: &FnCall, agg: bool) -> 
     // by hand, or every operand is written and the input may stand
     // as the receiver instead.
     let fixed = syn.operands.len() - usize::from(syn.variadic());
-    // After a pipe the pipe fills the slot; headless (the head of an
-    // expression, a subcontext body) the first operand does when the
-    // operands reach the parameters, the seed otherwise (spec: The
-    // stdin slot, ruling 2026-11-02).
+    // After a pipe the pipe fills the slot, but for a call written
+    // with every parameter of a closed signature (the count rule);
+    // headless (the head of an expression, a subcontext body) the
+    // first operand does when the operands reach the parameters, the
+    // seed otherwise (spec: The stdin slot, ruling 2026-11-02).
     let slot_takes = match syn.input {
         InputSlot::Operand(_) => {
-            !places_input(call) && !(call.headless && written_operands >= fixed)
+            !places_input(call) && !operands_fill_the_slot(&syn, call, written_operands)
         }
         InputSlot::OperandOrSelf(_) => !places_input(call) && written_operands < fixed,
         InputSlot::Option(_) | InputSlot::Context => false,

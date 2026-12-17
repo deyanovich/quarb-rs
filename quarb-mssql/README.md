@@ -2,10 +2,11 @@
 
 The Microsoft SQL Server adapter of [Quarb](https://quarb.org),
 one path language over everything tree-shaped. A database is read
-as a tree two levels deep: the tables of the `dbo` schema are the
+as a tree two levels deep: the tables of one schema are the
 children of the root, the rows are the children of a table, and a
-column is a property of its row. A foreign key of one column is a
-crosslink from row to row. The target is
+column is a property of its row. The schema is `dbo` unless the
+mount names another. A foreign key of one column is a crosslink
+from row to row. The target is
 `mssql://USER:PASS@HOST[:PORT]/DATABASE`.
 
 A row is named by its primary key, so one row is a path of two
@@ -38,6 +39,10 @@ In the URL's query string:
   keys of the named labels in memory, at the price of one whole
   read of their tables, and a reverse step along one is then a
   lookup.
+- `schema=NAME` reads the tables of that schema in place of `dbo`.
+  A schema with no table in the database is refused, with the ones
+  that have. Under another schema than `dbo` the server answers no
+  whole query: the adapter reads the rows and the engine answers.
 
 ## Where it is used
 

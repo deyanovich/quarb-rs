@@ -395,6 +395,20 @@ impl DdlAdapter {
         id
     }
 
+    /// The id the service gives the entry the node is, or stands in.
+    fn entry_id(&self, node: NodeId) -> Option<String> {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Entry(i) = &n.kind {
+                return self.events[*i].id.clone();
+            }
+            at = n.parent;
+        }
+        None
+    }
+
     /// A human-readable locator: `/entry[N]/…`.
     pub fn locator(&self, node: NodeId) -> String {
         let mut parts = Vec::new();
@@ -522,13 +536,14 @@ impl AstAdapter for DdlAdapter {
     /// of a Value, the path "with its ordinal among the siblings of
     /// that name wherever the name repeats"). Every entry is named
     /// `entry`, and the engine lists a node's siblings for a walked
-    /// document only: until 0.78 the provenance line and a reference
+    /// document only: until 0.78 the provenance string and a reference
     /// of the third entry said `/entry`, where it prints `/entry[3]`.
     /// The place is the entry's among those this reading fetched,
     /// which another reading may give to another entry.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         quarb::Provenance {
             path: Some(self.locator(node)),
+            dpid: self.entry_id(node),
             ..Default::default()
         }
     }
@@ -548,7 +563,7 @@ impl AstAdapter for DdlAdapter {
             Kind::Field(f) => vec![
                 match f {
                     Field::Map(_) => "map",
-                    Field::List(_) => "array",
+                    Field::List(_) => "list",
                     Field::Scalar(v) => quarb::adapter::value_kind(v),
                 }
                 .into(),
@@ -616,6 +631,11 @@ impl AstAdapter for DdlAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         let i = self.entry_of(node)?;
         let e = &self.events[i];
         match key {

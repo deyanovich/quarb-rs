@@ -1,0 +1,6 @@
+rows = [
+    { name = "ambrose", fare = 700, class = 1 },
+    { name = "beatrix", fare = 120, class = 3 },
+    { name = "cosima", fare = 910, class = 1 },
+    { name = "dmitri", fare = 310, class = 2 },
+]

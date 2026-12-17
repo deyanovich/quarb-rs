@@ -1,8 +1,11 @@
 //! `--of=expr` / `-o=expr` on every reducing aggregate (spec:
 //! Aggregating Pipe, draft 164): the expression is read on each
 //! item of the input in turn, as a key is, and the reduction runs
-//! over the results; a key written as an operand is refused with
-//! the synopsis (`sum(:n)` inside an expression stays `(:n | sum)`).
+//! over the results. A key written as the one operand more than the
+//! reducer takes is read as the option from 0.79 (the count, AS201:
+//! `@| sum(::x)` is `@| sum(--of=::x)`), where it was refused with
+//! the synopsis, and `sum(:n)` inside an expression stays `(:n |
+//! sum)`.
 
 use quarb::{QueryResult, Value};
 
@@ -120,17 +123,26 @@ fn a_reducer_in_a_body_over_a_group_takes_the_members_together() {
 }
 
 #[test]
-fn a_key_written_as_an_operand_is_refused_with_the_signature() {
-    let e = refuse("/rows/* @| sum(::x)");
+fn a_key_written_as_the_one_operand_is_read_as_the_option() {
+    // The count (0.79; the user's ruling of 2026-12-09, AS201): a
+    // reducer written with one operand over the most it takes reads
+    // that operand on each member, as `--of` reads its key. Until
+    // then it was refused with the signature.
+    assert_eq!(one("/rows/* @| sum(::x)"), "9");
+    assert_eq!(
+        run("/rows/* | %(::k; ::x) | .k(::k) @|{.k} sum(:x)").unwrap(),
+        vec!["6", "3"]
+    );
+    assert_eq!(one("/rows/* @| percentile(::x; 50)"), "3");
+    assert_eq!(one("/rows/* @| variance(::x; --sample)"), "4.0");
+    // two operands, and one beside the option, are refused
+    let e = refuse("/rows/* @| sum(::x; ::p)");
     assert!(
-        e.contains("'sum' takes no operand, 1 given") && e.contains("signature"),
+        e.contains("'sum' takes no operand, 2 given") && e.contains("signature"),
         "{e}"
     );
-    let e = refuse("/rows/* | %(::k; ::x) | .k(::k) @|{.k} sum(:x)");
+    let e = refuse("/rows/* @| sum(::x; --of=::p)");
     assert!(e.contains("'sum' takes no operand, 1 given"), "{e}");
-    // (an alias is spelled canonical at parse: the refusal names `var`)
-    let e = refuse("/rows/* @| variance(::x; --sample)");
-    assert!(e.contains("var takes no operand"), "{e}");
     // the positional word is retired with the pointer to the switch
     let e = refuse("/rows/* @| variance(sample)");
     assert!(

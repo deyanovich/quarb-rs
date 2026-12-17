@@ -530,7 +530,7 @@ fn defs_file_comments() {
     // was a text and printed quoted)
     assert_eq!(
         expand("/x | &gregorian", &defs).unwrap(),
-        "/x | strptime(\"%Y-%m-%d\") | $_ + 12d"
+        "/x | strptime(\"%Y-%m-%d\") | + 12d"
     );
     // only a line-leading `#` comments; `#` has no meaning inside a
     // definition body, so a mid-line `#` still errors as query text

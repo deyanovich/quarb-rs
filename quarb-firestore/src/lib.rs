@@ -222,7 +222,7 @@ impl FirestoreAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -505,7 +505,25 @@ impl AstAdapter for FirestoreAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
-    /// `<collection>`, `<document>`, `<map>`, `<array>`,
+    /// The document the node is, or stands in: its path below the
+    /// database's root, the form the store itself gives it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Doc { path } = &n.kind {
+                return quarb::Provenance {
+                    dpid: Some(path.clone()),
+                    ..quarb::Provenance::default()
+                };
+            }
+            at = n.parent;
+        }
+        quarb::Provenance::default()
+    }
+
+    /// `<collection>`, `<document>`, `<map>`, `<list>`,
     /// `<reference>`, or the scalar's JSON kind.
     fn traits(&self, node: NodeId) -> Vec<String> {
         let t = match &self.nodes.borrow()[node.0 as usize].kind {
@@ -514,7 +532,7 @@ impl AstAdapter for FirestoreAdapter {
             Kind::Doc { .. } => "document",
             Kind::Field { value } => match value {
                 Field::Map(_) => "map",
-                Field::Array(_) => "array",
+                Field::Array(_) => "list",
                 Field::Reference(_) => "reference",
                 Field::Scalar(Value::Str(_)) => "string",
                 Field::Scalar(Value::Int(_) | Value::Float(_)) => "number",
@@ -568,6 +586,11 @@ impl AstAdapter for FirestoreAdapter {
     }
 
     fn metadata(&self, node: NodeId, key: &str) -> Option<Value> {
+        // (the trait a list node carried until 0.79, for the
+        // engine's note: KIND_RENAMED)
+        if key == quarb::adapter::KINDS_RENAMED {
+            return (node == self.root()).then(quarb::adapter::list_trait_renamed);
+        }
         match key {
             "path" => Some(Value::Str(self.name_path(node))),
             "n-fields" => match &self.nodes.borrow()[node.0 as usize].kind {

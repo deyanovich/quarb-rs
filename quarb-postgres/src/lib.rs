@@ -3,7 +3,8 @@
 //! A thin catalog driver over the shared relational model
 //! (`quarb-relational`): it connects with `tokio-postgres` (on an
 //! internal current-thread runtime, so the public surface stays
-//! synchronous), introspects the `public` schema through the
+//! synchronous), introspects one schema (`public`, or the one the
+//! mount names, `?schema=archive`) through the
 //! system catalogs (tables, columns, primary keys, foreign
 //! keys), supplies rows lazily (a table whole only when a query
 //! asks for all of it, else the rows a step lands on, by key), and
@@ -25,27 +26,85 @@
 use quarb::{AstAdapter, NodeId, Value};
 use quarb_relational::{RelationalModel, RowSpec, TableSpec};
 use tokio_postgres::types::Type;
-use tokio_postgres::{Client, NoTls, Row};
+use tokio_postgres::{Client, Row};
+
+pub mod tls;
 
 /// An error connecting to or loading a database.
 #[derive(Debug, thiserror::Error)]
 pub enum PostgresError {
-    #[error("postgres: {}", server_sentence(.0))]
+    #[error("postgres: {}", tls::sentence(.0))]
     Postgres(#[from] tokio_postgres::Error),
+    #[error("postgres: {0}")]
+    Tls(String),
+    #[error("postgres: {0}")]
+    Schema(String),
     #[error("{0}")]
     Plan(String),
     #[error("postgres runtime: {0}")]
     Runtime(#[from] std::io::Error),
 }
 
-/// A client error in the server's own words: for an error the server
-/// sent, the client displays the two words "db error" and keeps the
-/// sentence behind them (as the AGE adapter found, 2026-11-29).
-fn server_sentence(e: &tokio_postgres::Error) -> String {
-    match e.as_db_error() {
-        Some(said) => said.message().to_string(),
-        None => e.to_string(),
+impl From<tls::ConnectError> for PostgresError {
+    fn from(e: tls::ConnectError) -> Self {
+        match e {
+            // (a failed handshake in one line, its cause in words:
+            // under the client's error the chain printed the
+            // library's debug form of it)
+            tls::ConnectError::Server(e) if tls::failed_handshake(&e) => {
+                PostgresError::Tls(tls::sentence(&e))
+            }
+            tls::ConnectError::Server(e) => PostgresError::Postgres(e),
+            tls::ConnectError::Options(why) => PostgresError::Tls(why),
+        }
     }
+}
+
+/// The schema a connection reads, in a catalogue statement: the one
+/// the mount names (`?schema=archive`), which [`open`] keeps on the
+/// connection, else `public`. Asked of the connection, so that every
+/// question over it, the adapter's and a plan's alike, reads one
+/// schema. (The seven statements said `'public'`: the user's ruling
+/// AS140 (iii) of 2026-12-16.)
+const SCHEMA: &str = "coalesce(nullif(current_setting('quarb.schema', true), ''), 'public')";
+
+/// Connect by a connection string: the adapter's own `schema`,
+/// `sslmode` and `sslrootcert` are taken out of it ([`tls`]) and the
+/// rest is the client's. Under `schema=NAME` the connection reads
+/// that schema and no other: its tables are the arbor's, and a
+/// statement's bare table names are found there. A schema the
+/// database does not have is refused, naming the ones it has.
+async fn open(config: &str) -> Result<Client, PostgresError> {
+    let (rest, taken) = tls::take_options(config, &["schema"]);
+    let client = tls::connect_by(&rest).await?;
+    let Some(schema) = taken.into_iter().next().flatten() else {
+        return Ok(client);
+    };
+    let there = client
+        .query(
+            "SELECT schema_name::text FROM information_schema.schemata \
+             WHERE schema_name !~ '^pg_' AND schema_name <> 'information_schema' \
+             ORDER BY schema_name",
+            &[],
+        )
+        .await?;
+    let there: Vec<String> = there.iter().map(|r| r.get(0)).collect();
+    if !there.contains(&schema) {
+        return Err(PostgresError::Schema(format!(
+            "schema={schema}: the database has no such schema (its schemas: {})",
+            there.join(", ")
+        )));
+    }
+    client
+        .batch_execute(&format!(
+            "SET search_path TO {}",
+            quarb_relational::quote_double(&schema)
+        ))
+        .await?;
+    client
+        .query("SELECT set_config('quarb.schema', $1, false)", &[&schema])
+        .await?;
+    Ok(client)
 }
 
 /// A PostgreSQL database, materialized as an arbor.
@@ -122,7 +181,9 @@ impl PostgresAdapter {
     /// Connect and materialize the `public` schema. `config` is a
     /// `tokio-postgres` connection string — URL form
     /// (`postgres://user@host:port/db`) or keyword form
-    /// (`host=/run/postgresql user=me dbname=db`).
+    /// (`host=/run/postgresql user=me dbname=db`), with `sslmode`
+    /// and `sslrootcert` as PostgreSQL's own client reads them
+    /// ([`tls`]), and `schema=NAME` for a schema other than `public`.
     pub fn connect(config: &str) -> Result<Self, PostgresError> {
         Self::connect_impl(config, None)
     }
@@ -146,10 +207,9 @@ impl PostgresAdapter {
         // connection driver alive inside the fetcher so each table's
         // rows can stream on first touch.
         let (client, specs, types) = rt.block_on(async {
-            let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
-            tokio::spawn(connection);
+            let client = open(config).await?;
             let (specs, types) = Self::introspect(&client).await?;
-            Ok::<_, tokio_postgres::Error>((client, specs, types))
+            Ok::<_, PostgresError>((client, specs, types))
         })?;
         // One row source with an optional WHERE: the whole read, the
         // listing under a pushed-down filter, and the keyed read a
@@ -215,9 +275,11 @@ impl PostgresAdapter {
     ) -> Result<(Vec<TableSpec>, Vec<Vec<String>>), tokio_postgres::Error> {
         let names: Vec<String> = client
             .query(
-                "SELECT table_name FROM information_schema.tables \
-                 WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \
-                 ORDER BY table_name",
+                &format!(
+                    "SELECT table_name FROM information_schema.tables \
+                 WHERE table_schema = {SCHEMA} AND table_type = 'BASE TABLE' \
+                 ORDER BY table_name"
+                ),
                 &[],
             )
             .await?
@@ -231,10 +293,12 @@ impl PostgresAdapter {
             // Columns, in ordinal order, with their catalog types.
             let cols = client
                 .query(
-                    "SELECT column_name, data_type, udt_name \
+                    &format!(
+                        "SELECT column_name, data_type, udt_name \
                      FROM information_schema.columns \
-                     WHERE table_schema = 'public' AND table_name = $1 \
-                     ORDER BY ordinal_position",
+                     WHERE table_schema = {SCHEMA} AND table_name = $1 \
+                     ORDER BY ordinal_position"
+                    ),
                     &[&name],
                 )
                 .await?;
@@ -259,15 +323,17 @@ impl PostgresAdapter {
             // The primary key (single-column keys name the rows).
             let pk_rows = client
                 .query(
-                    "SELECT kcu.column_name \
+                    &format!(
+                        "SELECT kcu.column_name \
                      FROM information_schema.table_constraints tc \
                      JOIN information_schema.key_column_usage kcu \
                        ON tc.constraint_name = kcu.constraint_name \
                       AND tc.table_schema = kcu.table_schema \
                       AND tc.table_name = kcu.table_name \
-                     WHERE tc.table_schema = 'public' AND tc.table_name = $1 \
+                     WHERE tc.table_schema = {SCHEMA} AND tc.table_name = $1 \
                        AND tc.constraint_type = 'PRIMARY KEY' \
-                     ORDER BY kcu.ordinal_position",
+                     ORDER BY kcu.ordinal_position"
+                    ),
                     &[&name],
                 )
                 .await?;
@@ -298,7 +364,8 @@ impl PostgresAdapter {
             // query: `conkey` of length one).
             let fk_rows = client
                 .query(
-                    "SELECT a.attname, cf.relname, af.attname \
+                    &format!(
+                        "SELECT a.attname, cf.relname, af.attname \
                      FROM pg_catalog.pg_constraint con \
                      JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
                      JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -309,10 +376,11 @@ impl PostgresAdapter {
                        ON a.attrelid = con.conrelid AND a.attnum = k.conkey \
                      JOIN pg_catalog.pg_attribute af \
                        ON af.attrelid = con.confrelid AND af.attnum = k.confkey \
-                     WHERE con.contype = 'f' AND n.nspname = 'public' \
+                     WHERE con.contype = 'f' AND n.nspname = {SCHEMA} \
                        AND c.relname = $1 \
                        AND array_length(con.conkey, 1) = 1 \
-                     ORDER BY con.oid, k.ord",
+                     ORDER BY con.oid, k.ord"
+                    ),
                     &[&name],
                 )
                 .await?;
@@ -447,9 +515,11 @@ async fn column_catalog_on(
     for table in tables {
         let cols = client
             .query(
-                "SELECT column_name, data_type, udt_name FROM information_schema.columns \
-                     WHERE table_schema = 'public' AND table_name = $1 \
-                     ORDER BY ordinal_position",
+                &format!(
+                    "SELECT column_name, data_type, udt_name FROM information_schema.columns \
+                     WHERE table_schema = {SCHEMA} AND table_name = $1 \
+                     ORDER BY ordinal_position"
+                ),
                 &[table],
             )
             .await?;
@@ -505,8 +575,10 @@ async fn float_sum_forms_on(
     for s in sums {
         let row = client
             .query_opt(
-                "SELECT data_type FROM information_schema.columns \
-                     WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2",
+                &format!(
+                    "SELECT data_type FROM information_schema.columns \
+                     WHERE table_schema = {SCHEMA} AND table_name = $1 AND column_name = $2"
+                ),
                 &[&s.table, &s.column],
             )
             .await?;
@@ -559,17 +631,19 @@ async fn joined_by_a_unique_key(
     if let Some((table, cols)) = join_left {
         let rows = client
             .query(
-                "SELECT i.indexrelid::bigint, a.attname::text \
+                &format!(
+                    "SELECT i.indexrelid::bigint, a.attname::text \
                      FROM pg_index i \
                      JOIN pg_class c ON c.oid = i.indrelid \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
                      CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
                      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
-                     WHERE n.nspname = 'public' AND c.relname = $1 \
+                     WHERE n.nspname = {SCHEMA} AND c.relname = $1 \
                        AND i.indisunique AND i.indisvalid \
                        AND i.indpred IS NULL AND i.indexprs IS NULL \
                        AND k.ord <= i.indnkeyatts \
-                     ORDER BY 1, k.ord",
+                     ORDER BY 1, k.ord"
+                ),
                 &[&table],
             )
             .await?;
@@ -661,11 +735,7 @@ impl PlanDoor {
             .build()?;
         // (the connection's driver is a task of this runtime: it
         // runs while a question is asked, as the adapter's does)
-        let client = rt.block_on(async {
-            let (client, connection) = tokio_postgres::connect(config, NoTls).await?;
-            tokio::spawn(connection);
-            Ok::<_, tokio_postgres::Error>(client)
-        })?;
+        let client = rt.block_on(open(config))?;
         Ok(PlanDoor {
             rt,
             client,

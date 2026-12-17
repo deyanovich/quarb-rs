@@ -449,6 +449,14 @@ pub(crate) struct RunState {
     /// table and that row's place in it (0-based). `None` is a frame
     /// with no row, as [`RunState::row_in_reach`] has them.
     pub(crate) row_window: Vec<Option<(RowWindow, usize)>>,
+    /// The provenance of the tables whose rows are being read,
+    /// innermost last, in a run that tracks origins and in no other
+    /// ([`with_table_prov`]): each with the count of the row windows
+    /// that stood when it was pushed, so that the row it goes with
+    /// is the next window's and no outer one's. A cell read on the
+    /// row in reach and a windowed read note the parts of the rows
+    /// they read ([`note_cell`]).
+    pub(crate) table_prov: Vec<(usize, crate::thread::prov::Prov)>,
     /// The headers of the tables whose rows stand as the topic's
     /// record, innermost last (ruling 2026-11-11): a row predicate
     /// on a table, a keyed command over one, `--of=` read on its
@@ -456,6 +464,14 @@ pub(crate) struct RunState {
     /// refused ([`missing_row_column`]); the flag is whether the
     /// table has a header (else its columns go by ordinal).
     pub(crate) row_headers: Vec<(Vec<String>, bool)>,
+    /// The kinds of the columns of the tables whose rows are being
+    /// read, innermost last (spec: The Table, "List columns"): a
+    /// list column's cell is read with the list sigil, `:@tags`,
+    /// and a column of single values without it, the two never
+    /// taken for one another on a row ([`row_kind`]). Pushed beside
+    /// [`RunState::row_in_reach`] and [`RunState::row_headers`] by
+    /// what reads a table's rows.
+    pub(crate) row_kinds: Vec<std::sync::Arc<Vec<(String, Option<bool>)>>>,
     /// The quantifiers at work that no scope carries, innermost last
     /// ([`QFrame`]): a quantified push making a round, a step inside
     /// a quantified group being tried.
@@ -858,6 +874,10 @@ pub(crate) struct RunGuard {
     /// Whether a row or a row window was in reach in the enclosing
     /// run ([`IN_REACH`]), put back when this one ends.
     reach: bool,
+    /// Whether a list column was in reach of the enclosing run's row
+    /// reads ([`LISTS_IN_REACH`]), put back when this one ends: a
+    /// run begun inside another reads no row of the outer's table.
+    lists: bool,
 }
 
 /// Begin a run with `options`, or — for a run begun from inside
@@ -905,6 +925,7 @@ pub(crate) fn begin_run(options: Option<RunOptions>) -> RunGuard {
             tracked: crate::thread::prov::set_tracking(runs.last().and_then(|r| r.options.track)),
             // (a run begins with no row and no window in reach)
             reach: IN_REACH.replace(false),
+            lists: LISTS_IN_REACH.replace(false),
         }
     })
 }
@@ -1029,6 +1050,7 @@ impl Drop for RunGuard {
         crate::thread::prov::restore_origin_bound(self.bound);
         crate::thread::prov::restore_tracking(self.tracked);
         IN_REACH.set(self.reach);
+        LISTS_IN_REACH.set(self.lists);
         let (items, base, handed) = self.beside;
         ITEMS_OF.with(|c| c.set(items));
         ORDINAL_BASE.with(|c| c.set(base));
@@ -1146,6 +1168,11 @@ impl RowWindow {
                 }
                 None => at,
             };
+            if crate::thread::prov::tracking()
+                && let Some(part) = cell_part_at(column, i)
+            {
+                note_all(&part.origins);
+            }
             t.cell(i, col)
         };
         Ok(match span {
@@ -1161,6 +1188,52 @@ impl RowWindow {
             None => Value::list((0..n).map(cell).collect()),
         })
     }
+}
+
+/// Run `f`, the reads of a table's rows one after another, with the
+/// table's provenance in reach of them, so that a cell read there
+/// notes its own row's origins for its own column (the user's ruling
+/// of 2026-11-28, "what is picked carries its own origins"; AS158).
+/// `None`, which is every run that does not track, is `f` alone.
+pub(crate) fn with_table_prov<R>(
+    whole: Option<&crate::thread::prov::Prov>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let Some(whole) = whole else {
+        return f();
+    };
+    with_run(|s| s.table_prov.push((s.row_window.len(), whole.clone())));
+    let out = f();
+    with_run(|s| s.table_prov.pop());
+    out
+}
+
+/// Note the cell of `column` in the row in reach as read: the origins
+/// of the row's part for that column, where the table whose row it is
+/// has its provenance in reach.
+pub(crate) fn note_cell(column: &str) {
+    if let Some(part) = cell_part(column) {
+        note_all(&part.origins);
+    }
+}
+
+/// The provenance of the cell of `column` in the row in reach, where
+/// the table whose row it is has its own in reach.
+pub(crate) fn cell_part(column: &str) -> Option<crate::thread::prov::Prov> {
+    if !crate::thread::prov::tracking() {
+        return None;
+    }
+    let (_, row) = window_row()?;
+    cell_part_at(column, row)
+}
+
+/// [`cell_part`] for the row at `row` (0-based) of that table: what a
+/// windowed read takes from each of the rows around its own.
+fn cell_part_at(column: &str, row: usize) -> Option<crate::thread::prov::Prov> {
+    with_run(|s| {
+        let (depth, whole) = s.table_prov.last()?;
+        (s.row_window.len() == depth + 1).then(|| whole.item(row).field(column))
+    })
 }
 
 /// Run `f` for the row at `row` (0-based) of the window's table: a
@@ -1218,6 +1291,94 @@ thread_local! {
 fn reach_now(s: &RunState) -> bool {
     !s.row_in_reach.last().is_none_or(Option::is_none)
         || !s.row_window.last().is_none_or(Option::is_none)
+}
+
+/// Run `f` while the rows of a table whose columns are of `kinds`
+/// ([`crate::Table::column_kinds`]) are read: what the reads of a
+/// row's cell hold the two spellings to ([`row_kind`]).
+pub(crate) fn with_row_kinds<R>(
+    kinds: std::sync::Arc<Vec<(String, Option<bool>)>>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let lists = |s: &RunState| {
+        s.row_kinds
+            .last()
+            .is_some_and(|k| k.iter().any(|(_, kind)| *kind == Some(true)))
+    };
+    with_run(|s| {
+        s.row_kinds.push(kinds);
+        LISTS_IN_REACH.set(lists(s));
+    });
+    let out = f();
+    with_run(|s| {
+        s.row_kinds.pop();
+        LISTS_IN_REACH.set(lists(s));
+    });
+    out
+}
+
+thread_local! {
+    /// Whether the table whose rows are being read has a list
+    /// column: the one question a plain read of a row's cell asks
+    /// before it looks at the kinds ([`lists_in_reach`]). A table
+    /// that holds none, which is nearly every table, costs its row
+    /// reads this cell and nothing more.
+    static LISTS_IN_REACH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The kinds of a table that holds no list and no tuple: none
+    /// need telling apart, and one list serves them all.
+    static NO_KINDS: std::sync::Arc<Vec<(String, Option<bool>)>> =
+        std::sync::Arc::new(Vec::new());
+}
+
+/// Whether a list column is in reach of the row reads
+/// ([`LISTS_IN_REACH`]).
+pub(crate) fn lists_in_reach() -> bool {
+    LISTS_IN_REACH.get()
+}
+
+/// Run `f` while the rows of `t` are read, the kinds of its columns
+/// in reach of the reads of a row's cell ([`with_row_kinds`]). A
+/// table that holds no structure has no kinds to tell, and they are
+/// not computed: its frame says so, so that an outer table's kinds
+/// are not taken for its own.
+pub(crate) fn with_table_kinds<R>(t: &crate::Table, f: impl FnOnce() -> R) -> R {
+    let kinds = match t.holds_structures() {
+        true => std::sync::Arc::new(t.column_kinds()),
+        false => NO_KINDS.with(std::sync::Arc::clone),
+    };
+    with_row_kinds(kinds, f)
+}
+
+/// The kind of the column `name` of the row being read: a list
+/// column (`Some(true)`), a column of single values
+/// (`Some(false)`), or one with no value in any row (`None`, which
+/// answers either read). `None` outside where no table's row is
+/// read, or the table has no such column.
+pub(crate) fn row_kind(name: &str) -> Option<Option<bool>> {
+    with_run(|s| {
+        s.row_kinds
+            .last()
+            .and_then(|kinds| kinds.iter().find(|(n, _)| n == name).map(|(_, kind)| *kind))
+    })
+}
+
+/// The refusal of a list column read without the list sigil (spec:
+/// The Table, "List columns": "the two reads are never taken for one
+/// another").
+pub(crate) fn list_column_read_plain(name: &str) -> String {
+    let n = crate::syntax::unparse::name_text(name);
+    let l = crate::syntax::unparse::list_name_text(name);
+    format!(
+        "':{n}' reads a column of single values, and '{name}' is a list column: its read \
+         takes the list sigil, ':@{l}'"
+    )
+}
+
+/// The refusal of a column of single values read with the list sigil.
+pub(crate) fn single_column_read_as_list(name: &str) -> String {
+    let n = crate::syntax::unparse::name_text(name);
+    let l = crate::syntax::unparse::list_name_text(name);
+    format!("':@{l}' reads a list column, and '{name}' holds single values: its read is ':{n}'")
 }
 
 /// Run `f` while the rows of a table stand as the topic's record,
@@ -1632,6 +1793,16 @@ pub(crate) fn row_field(name: &str) -> Option<Result<Value, Vec<String>>> {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| f.iter().map(|(k, _)| k.clone()).collect()),
+                // a row of a headerless table: its cells by their
+                // ordinals, as a bare and a typed item of a table's
+                // shape read them (a computed item, `x = :2 * 2`, was
+                // refused there with "no column '2' (the columns: )")
+                Value::List(cells) => name
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&j| j >= 1 && j <= cells.len())
+                    .map(|j| cells[j - 1].clone())
+                    .ok_or_else(|| (1..=cells.len()).map(|j| j.to_string()).collect()),
                 _ => Err(Vec::new()),
             })
     })

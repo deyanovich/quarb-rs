@@ -1,0 +1,8 @@
+users = [
+    { id = 1, limit = 100 },
+    { id = 2, limit = 500 },
+]
+orders = [
+    { uid = 1, amount = 200 },
+    { uid = 2, amount = 300 },
+]

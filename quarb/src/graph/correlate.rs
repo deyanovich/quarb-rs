@@ -1693,7 +1693,8 @@ fn plain_key_pair(e: &PredExpr) -> Option<(String, String, &'static str, bool)> 
         | CmpOp::NotGt
         | CmpOp::NotGe
         | CmpOp::NotWithin
-        | CmpOp::NotEncloses => op.symbol(),
+        | CmpOp::NotEncloses
+        | CmpOp::NotMeets => op.symbol(),
         // (a positive test is here only negated: the test after the
         // correlation is written with the operator that holds where
         // it does not, `!=` for an equality, `!<` for `<`)

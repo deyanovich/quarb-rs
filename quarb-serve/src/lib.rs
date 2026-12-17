@@ -588,6 +588,65 @@ pub struct ServeAdapter {
     /// The negotiated wire (daiv when the server offers it).
     wire: RefCell<Wire>,
     cache: RefCell<HashMap<String, Json>>,
+    /// The program as the mount wrote it, for SERVE_UNANSWERED.
+    command: String,
+}
+
+/// Why a request has no answer.
+#[derive(Debug)]
+enum Unanswered {
+    /// The program's stream closed before an answer.
+    Closed,
+    /// What the program wrote is no message, in the reader's words.
+    NoMessage(String),
+    /// The program answered with an error, in its words.
+    Refused(String),
+    /// The request could not be written. A broken pipe is no such
+    /// failure ([`exchange`]), and a pipe knows no other.
+    Unwritten(std::io::Error),
+}
+
+/// The handshake refuses in these words, as it did.
+impl From<Unanswered> for ServeError {
+    fn from(unanswered: Unanswered) -> ServeError {
+        match unanswered {
+            Unanswered::Closed => ServeError::Protocol("server closed the stream".into()),
+            Unanswered::NoMessage(why) | Unanswered::Refused(why) => ServeError::Protocol(why),
+            Unanswered::Unwritten(e) => ServeError::Io(e),
+        }
+    }
+}
+
+/// One request and its answer. The request is written with SIGPIPE
+/// blocked on this thread ([`quarb::env::sigpipe_blocked`]):
+/// under the default disposition `qua` restores for its own stdout,
+/// a write to a program that had exited killed `qua`, exit 141 and no
+/// message: 42 of lang's 400 runs of `serve:echo hello` four at a
+/// time on 2026-12-10, and none of nine run one at a time.
+///
+/// A program that has gone is one that did not read the request: the
+/// broken pipe is no error of its own, and what the program left on
+/// its standard output is read as its answer. So the run says the
+/// same whether the program outlived the write or not: a first line
+/// that is no message is "bad message", and nothing at all is
+/// "server closed the stream".
+fn exchange(
+    out: &mut impl Write,
+    inp: &mut impl BufRead,
+    wire: Wire,
+    req: &Json,
+) -> Result<Json, Unanswered> {
+    match quarb::env::sigpipe_blocked(|| write_msg(out, wire, req)) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        written => written.map_err(Unanswered::Unwritten)?,
+    }
+    let resp = read_msg(inp, wire)
+        .map_err(Unanswered::NoMessage)?
+        .ok_or(Unanswered::Closed)?;
+    if let Some(err) = resp.pointer("/error").and_then(|v| v.as_str()) {
+        return Err(Unanswered::Refused(err.to_string()));
+    }
+    Ok(resp)
 }
 
 impl ServeAdapter {
@@ -608,11 +667,12 @@ impl ServeAdapter {
             name: String::new(),
             wire: RefCell::new(Wire::Json),
             cache: RefCell::new(HashMap::new()),
+            command: command.to_string(),
         };
         // `typed: true` asks for structured instant/duration/quantity
         // encodings; old servers ignore the unknown field and answer
         // with string fallbacks — graceful both ways.
-        let hello = adapter.call(json!({"op": "hello", "typed": true}))?;
+        let hello = adapter.call(&json!({"op": "hello", "typed": true}))?;
         if hello.pointer("/serve").and_then(|v| v.as_u64()) != Some(1) {
             return Err(ServeError::Protocol(
                 "handshake failed (no {\"serve\":1})".into(),
@@ -630,7 +690,7 @@ impl ServeAdapter {
             .and_then(|v| v.as_array())
             .is_some_and(|a| a.iter().any(|f| f.as_str() == Some("daiv")));
         if daiv_offered {
-            let ack = adapter.call(json!({"op": "format", "format": "daiv"}))?;
+            let ack = adapter.call(&json!({"op": "format", "format": "daiv"}))?;
             if ack.pointer("/ok").and_then(|v| v.as_bool()) == Some(true) {
                 *adapter.wire.borrow_mut() = Wire::Daiv;
             }
@@ -638,25 +698,68 @@ impl ServeAdapter {
         Ok(adapter)
     }
 
-    fn call(&self, req: Json) -> Result<Json, ServeError> {
+    fn call(&self, req: &Json) -> Result<Json, Unanswered> {
         let key = req.to_string();
         if let Some(c) = self.cache.borrow().get(&key) {
             return Ok(c.clone());
         }
         let wire = *self.wire.borrow();
-        write_msg(&mut *self.stdin.borrow_mut(), wire, &req)?;
-        let resp = read_msg(&mut *self.stdout.borrow_mut(), wire)
-            .map_err(ServeError::Protocol)?
-            .ok_or_else(|| ServeError::Protocol("server closed the stream".into()))?;
-        if let Some(err) = resp.pointer("/error").and_then(|v| v.as_str()) {
-            return Err(ServeError::Protocol(err.to_string()));
-        }
+        let resp = exchange(
+            &mut *self.stdin.borrow_mut(),
+            &mut *self.stdout.borrow_mut(),
+            wire,
+            req,
+        )?;
         self.cache.borrow_mut().insert(key, resp.clone());
         Ok(resp)
     }
 
+    /// A request after the handshake: its answer, or null where it
+    /// has none, which every operation reads as its default. A
+    /// program that answers with an error is the protocol at work
+    /// (an older server errs on an operation it does not know) and
+    /// stays silent. A program that left the request unanswered is
+    /// told ([`Self::unanswered`]).
     fn call_ok(&self, req: Json) -> Json {
-        self.call(req).unwrap_or(Json::Null)
+        match self.call(&req) {
+            Ok(resp) => resp,
+            Err(unanswered) => {
+                self.unanswered(&req, &unanswered);
+                Json::Null
+            }
+        }
+    }
+
+    /// SERVE_UNANSWERED (the user's ruling AS252 of 2026-12-11): the
+    /// program stopped answering after the handshake, its stream
+    /// closed or what it wrote no message. The request took its
+    /// default in silence, and so did every one after it: a query
+    /// over a program that had exited answered nothing, with no word
+    /// and exit 0. Told once per mount in a run, naming the program
+    /// as the mount wrote it and the first request left unanswered.
+    fn unanswered(&self, req: &Json, why: &Unanswered) {
+        let op = req.pointer("/op").and_then(|v| v.as_str()).unwrap_or("");
+        let what = match why {
+            Unanswered::Refused(_) | Unanswered::Unwritten(_) => return,
+            Unanswered::Closed => {
+                format!("its stream closed before it answered a '{op}' request")
+            }
+            Unanswered::NoMessage(reader) => {
+                format!("what it wrote for a '{op}' request is no message ({reader})")
+            }
+        };
+        quarb::warn_once_from_source(
+            quarb::diagnostic::SERVE_UNANSWERED,
+            "source",
+            &format!(
+                "the program of serve:{} stopped answering after the handshake: ",
+                self.command
+            ),
+            &format!(
+                "{what}; a request left unanswered takes what its operation answers by \
+                 default, so the answer can be short or empty"
+            ),
+        );
     }
 
     /// The served locator (`/jots/41`, whatever the tool says).
@@ -1087,5 +1190,86 @@ mod tests {
         let mut typed = false;
         let resp = ask(json!({"op": "mutate"}), &mut typed);
         assert!(resp.pointer("/error").is_some());
+    }
+
+    /// A writer whose every write fails as `kind`: the pipe of a
+    /// program that has exited (`BrokenPipe`), or another failure.
+    struct Fails(std::io::ErrorKind);
+
+    impl Write for Fails {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(self.0.into())
+        }
+    }
+
+    /// What one exchange answers, in words, where the program left
+    /// `left` on its standard output.
+    fn exchanged(out: &mut impl Write, left: &str) -> String {
+        let mut inp = std::io::Cursor::new(left.as_bytes().to_vec());
+        match exchange(out, &mut inp, Wire::Json, &json!({"op": "hello"})) {
+            Ok(resp) => resp.to_string(),
+            Err(unanswered) => ServeError::from(unanswered).to_string(),
+        }
+    }
+
+    /// A program that has gone answers as one that stayed and did not
+    /// read: the broken pipe is no error of its own, and what the
+    /// program left is its answer.
+    #[test]
+    fn a_program_that_has_gone_answers_as_one_that_stayed() {
+        let gone = || Fails(std::io::ErrorKind::BrokenPipe);
+        let mut stayed: Vec<u8> = Vec::new();
+        for left in ["hello\n", "", "{\"serve\":1}\n", "{\"error\":\"no\"}\n"] {
+            assert_eq!(
+                exchanged(&mut gone(), left),
+                exchanged(&mut stayed, left),
+                "left {left:?}"
+            );
+        }
+        assert_eq!(
+            exchanged(&mut gone(), "hello\n"),
+            "serve: bad message: expected value at line 1 column 1"
+        );
+        assert_eq!(
+            exchanged(&mut gone(), ""),
+            "serve: server closed the stream"
+        );
+        assert_eq!(exchanged(&mut gone(), "{\"serve\":1}\n"), "{\"serve\":1}");
+        assert_eq!(exchanged(&mut gone(), "{\"error\":\"no\"}\n"), "serve: no");
+        // a failure of another kind is reported as it is
+        let mut denied = Fails(std::io::ErrorKind::PermissionDenied);
+        assert!(
+            exchanged(&mut denied, "hello\n").starts_with("serve: permission denied"),
+            "{}",
+            exchanged(&mut denied, "hello\n")
+        );
+        // what each is to the warning after the handshake: the closed
+        // stream and the line that is no message are told, a half
+        // line among them, and an error answered is the protocol
+        let unanswered = |out: &mut dyn Write, left: &str| {
+            let mut out = out;
+            let mut inp = std::io::Cursor::new(left.as_bytes().to_vec());
+            exchange(&mut out, &mut inp, Wire::Json, &json!({"op": "root"})).unwrap_err()
+        };
+        assert!(matches!(unanswered(&mut gone(), ""), Unanswered::Closed));
+        assert!(matches!(
+            unanswered(&mut gone(), "hello\n"),
+            Unanswered::NoMessage(_)
+        ));
+        assert!(matches!(
+            unanswered(&mut gone(), "{\"node\":"),
+            Unanswered::NoMessage(_)
+        ));
+        assert!(matches!(
+            unanswered(&mut gone(), "{\"error\":\"no\"}\n"),
+            Unanswered::Refused(_)
+        ));
+        assert!(matches!(
+            unanswered(&mut denied, "hello\n"),
+            Unanswered::Unwritten(_)
+        ));
     }
 }

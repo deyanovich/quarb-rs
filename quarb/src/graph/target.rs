@@ -140,6 +140,18 @@ pub fn without_credentials(target: &str) -> String {
     out
 }
 
+/// A text a host is about to print, with the value of every
+/// `password=` word in it replaced: the last net under an error that
+/// quotes a target it did not know for one. (A PostgreSQL target in
+/// the keyword form that no opener took was read as a file, and the
+/// refusal of the file quoted it whole, password and all.)
+pub fn passwords_masked(text: &str) -> std::borrow::Cow<'_, str> {
+    match keyword_password_masked(text) {
+        Some(masked) => std::borrow::Cow::Owned(masked),
+        None => std::borrow::Cow::Borrowed(text),
+    }
+}
+
 /// `target` with the value of every `password=` word replaced, where
 /// it has one: `None` for a target with no such word.
 fn keyword_password_masked(target: &str) -> Option<String> {
@@ -235,7 +247,28 @@ impl std::fmt::Display for Quoted {
 
 #[cfg(test)]
 mod tests {
-    use super::{Quoted, redact, unknown_option};
+    use super::{Quoted, passwords_masked, redact, unknown_option};
+
+    #[test]
+    fn a_password_in_a_printed_text_is_masked() {
+        assert_eq!(
+            passwords_masked(
+                "reading localhost port=5432 user=ada password='o d e' dbname=shop\n\n\
+                 Caused by:\n    No such file or directory (os error 2)"
+            ),
+            "reading localhost port=5432 user=ada password=*** dbname=shop\n\n\
+             Caused by:\n    No such file or directory (os error 2)"
+        );
+        assert_eq!(
+            passwords_masked("db=host=h password=iliad"),
+            "db=host=h password=***"
+        );
+        // (a text with no such word is itself, and no copy is made)
+        assert!(matches!(
+            passwords_masked("no column 'password' (the columns: id, title)"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
 
     /// An option the scheme does not take is named, with the ones it
     /// takes; every option of the list passes, a bare name too.

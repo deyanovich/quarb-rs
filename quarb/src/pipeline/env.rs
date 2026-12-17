@@ -346,6 +346,50 @@ pub(crate) fn feed_stdin(mut pipe: std::process::ChildStdin, text: String) {
     });
 }
 
+/// Run `write`, a write to a child's standard input, with SIGPIPE
+/// blocked on this thread, for a caller that writes and reads in
+/// turn on its own thread (a served adapter's requests). A child
+/// that has exited closes the pipe under the writer: the write then
+/// fails with EPIPE, which the caller reads, where the default
+/// disposition a Unix filter host restores (qua's, for its own
+/// stdout) killed the whole process, exit 141 and not a word. The
+/// signal the write raised is taken off this thread before the mask
+/// is put back, or it would be delivered then. The mask is the
+/// thread's own: no other thread's writes are touched, and the
+/// host's stdout still ends the run quietly under `| head`.
+pub fn sigpipe_blocked<T>(write: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(unix)]
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGPIPE);
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut before);
+        let was_pending = sigpipe_pending();
+        let result = write();
+        // only the signal this write raised is taken: one that was
+        // pending before the call is left to whoever blocked it
+        if !was_pending && sigpipe_pending() {
+            let mut taken: libc::c_int = 0;
+            libc::sigwait(&set, &mut taken);
+        }
+        libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        result
+    }
+    #[cfg(not(unix))]
+    write()
+}
+
+/// Whether a SIGPIPE is pending on this thread.
+#[cfg(unix)]
+fn sigpipe_pending() -> bool {
+    unsafe {
+        let mut pending: libc::sigset_t = std::mem::zeroed();
+        libc::sigpending(&mut pending);
+        libc::sigismember(&pending, libc::SIGPIPE) == 1
+    }
+}
+
 /// What a name resolved to.
 enum Program {
     Path(std::path::PathBuf),

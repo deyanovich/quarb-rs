@@ -287,8 +287,10 @@ impl Provenance {
         Some(format!("?{}", parts.join(";")))
     }
 
-    /// The line, made for a reader (spec: Data Provenance): `?` and
-    /// the node's locator, then the instant after `@` and the
+    /// The provenance string, made for a reader (spec: Data
+    /// Provenance; the term is the user's of 2026-12-09, "a
+    /// ?-prefixed compact representation of the provenance fields"):
+    /// `?` and the node's locator, then the instant after `@` and the
     /// identifier after `#`, a component the node cannot answer
     /// absent from it, `?/lib/books/2@2026-07-28T14:00:00Z#books/2`.
     /// The instant is in Quarb's dashed-extended display form.
@@ -341,11 +343,11 @@ impl Provenance {
     }
 }
 
-/// The marks of a provenance line: `@` before the instant, `#` before
+/// The marks of a provenance string: `@` before the instant, `#` before
 /// the identifier, `;` between two entries, `×` before a count.
 const LINE_MARKS: [char; 4] = ['@', '#', ';', '×'];
 
-/// A locator or an identifier as the provenance line writes it (the
+/// A locator or an identifier as the provenance string writes it (the
 /// user's ruling of 2026-12-07, AS125): a name that holds one of the
 /// line's own marks stands in quotes, as a path writes a name that a
 /// bare step would not spell, so a mark outside quotes is the line's
@@ -1184,6 +1186,25 @@ pub fn arena_estimate<A: AstAdapter + ?Sized>(
 /// reading that answers it.
 pub const KINDS_RENAMED: &str = "kinds-renamed";
 
+/// What a source of lists answers under [`KINDS_RENAMED`]: the trait
+/// its list nodes carried until 0.79, `array` (the user's ruling of
+/// 2026-12-09, AS224, by lang's relay: "we should use list
+/// consistently"). A query that still filters by `<array>` matches
+/// nothing there, and the engine's note names `<list>`. Answered by
+/// each reader that has list nodes, since a source of another kind
+/// may bear a kind of that name rightly (an array literal of a code
+/// arbor).
+pub fn list_trait_renamed() -> crate::Value {
+    crate::Value::record(vec![(
+        "<array>".to_string(),
+        crate::Value::Str(
+            "no node of this source carries the trait 'array': a list node carries 'list' \
+             since 0.79 ('<list>', and ':kind' answers \"list\")"
+                .to_string(),
+        ),
+    )])
+}
+
 /// The metadata key under which a table node of a text reading
 /// answers its grid as its producer laid it out, for `| #` (spec:
 /// The Table, the constructor on a node; the Readings, "Tables
@@ -1277,7 +1298,7 @@ pub fn value_kind(v: &crate::Value) -> &'static str {
     use crate::Value;
     match v {
         Value::Record(_) => "map",
-        Value::List(_) => "array",
+        Value::List(_) => "list",
         Value::Str(_) => "string",
         Value::Bytes(_) => "bytes",
         Value::Int(_) | Value::Float(_) => "number",
@@ -1411,6 +1432,20 @@ pub trait AstAdapter {
     /// model `ref`) answers through [`reverse_resolve`](Self::reverse_resolve)
     /// and needs no walk.
     fn walks_for_references(&self) -> bool {
+        false
+    }
+
+    /// Whether the children of `parent` are at hand, so that asking
+    /// for them reads nothing of the source: what a store whose names
+    /// repeat answers (two messages of a topic under one key, two
+    /// items of a table under one partition key), so that a node's
+    /// path can tell the two apart by their ordinal
+    /// ([`locator_path`](crate::locator_path); the user's ruling of
+    /// 2026-12-07, IM12). The default is no: a store's rows are named
+    /// by their keys, which do not repeat, and to list a table for
+    /// one row's path would read the table. Over an arbor that may be
+    /// walked the question is not asked.
+    fn siblings_held(&self, _parent: NodeId) -> bool {
         false
     }
 
@@ -2357,7 +2392,7 @@ macro_rules! forward_ast_adapter {
             // Every method of `AstAdapter`, in the trait's order; the
             // coverage test reads this list from the source.
             root children name parent traits property properties
-            walks_for_references can_refer_to reference_properties
+            walks_for_references siblings_held can_refer_to reference_properties
             resolve_needs_label reverse_label tree_identities
             property_names resolves_references index_lookup
             index_referrers non_tree_nodes child_host children_named
@@ -2392,6 +2427,7 @@ macro_rules! forward_ast_adapter {
     (@unless [$i:tt] [property $($r:ident)*] property) => {};
     (@unless [$i:tt] [properties $($r:ident)*] properties) => {};
     (@unless [$i:tt] [walks_for_references $($r:ident)*] walks_for_references) => {};
+    (@unless [$i:tt] [siblings_held $($r:ident)*] siblings_held) => {};
     (@unless [$i:tt] [can_refer_to $($r:ident)*] can_refer_to) => {};
     (@unless [$i:tt] [reference_properties $($r:ident)*] reference_properties) => {};
     (@unless [$i:tt] [resolve_needs_label $($r:ident)*] resolve_needs_label) => {};
@@ -2530,6 +2566,11 @@ macro_rules! forward_ast_adapter {
     (@fwd [$i:tt] walks_for_references) => {
         fn walks_for_references(&self) -> bool {
             $crate::forward_ast_adapter!(@target self $i).walks_for_references()
+        }
+    };
+    (@fwd [$i:tt] siblings_held) => {
+        fn siblings_held(&self, parent: $crate::NodeId) -> bool {
+            $crate::forward_ast_adapter!(@target self $i).siblings_held(parent)
         }
     };
     (@fwd [$i:tt] can_refer_to) => {
@@ -3227,6 +3268,9 @@ mod forwarding {
         fn walks_for_references(&self) -> bool {
             true
         }
+        fn siblings_held(&self, parent: NodeId) -> bool {
+            parent.0 == 2
+        }
         fn can_refer_to(&self, source: NodeId, target: NodeId) -> Option<bool> {
             Some(source.0 < target.0)
         }
@@ -3505,6 +3549,8 @@ mod forwarding {
         same!(property, n(2), "k");
         same!(properties, n(2));
         same!(walks_for_references);
+        same!(siblings_held, n(2));
+        same!(siblings_held, n(3));
         same!(can_refer_to, n(2), n(3));
         same!(reference_properties, n(2), n(3));
         same!(resolve_needs_label, n(7), "x");

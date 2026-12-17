@@ -6,10 +6,12 @@
 //! again. The answers stay ("@(1;2) | count should give 2 … should
 //! only apply to plain pipes with a non-iterable topic"); the run
 //! warns once for the command. The call form whose first operand is
-//! a lone literal is the same slip, `join("+")` being `("+" |
+//! a lone literal is the same slip, `(join("+"))` being `("+" |
 //! join)`: its warning, and the refusal where the command is refused
 //! for what it was left with, name the spelling with the input
-//! first.
+//! first. (At the head of a field of a record that stands right
+//! after a pipe the call reads the pipe's value from 0.79, so the
+//! call form is written in a parenthesis here.)
 
 use std::path::{Path, PathBuf};
 
@@ -94,11 +96,10 @@ fn a_lone_value_under_a_list_command_is_told() {
         ),
         "{told}"
     );
-    // a text, a boolean and null are no lists
+    // a text and a boolean are no lists
     for (q, first) in [
         (r#"= "abc" | count"#, r#""abc""#),
         ("= true | count", "true"),
-        ("= null | count", "null"),
         ("= 5 | first", "5"),
     ] {
         let (_, told) = warned(&d, q);
@@ -127,6 +128,11 @@ fn what_a_list_command_reads_is_not_told() {
     assert_eq!(quiet(&d, "/books/* | ::tags $| count"), "@(1; 1) @(1) @(1)");
     // a command that reads a lone value as well as a structure
     assert_eq!(quiet(&d, "= 5 | type"), "int");
+    // a null topic is no lone value: every list command answers null
+    // for it, and nothing is told
+    assert_eq!(quiet(&d, "= null | count"), "null");
+    assert_eq!(quiet(&d, "= null | first"), "null");
+    assert_eq!(quiet(&d, "= null | sort"), "null");
     // a reducer of values on a node with nothing projected is told
     // as that, once
     let (out, err, ran) = qua(&d, "/books/* | sum");
@@ -213,10 +219,10 @@ fn a_lone_value_read_from_a_regula_is_pointed_at_its_push() {
 #[test]
 fn the_call_form_names_the_spelling_with_the_input_first() {
     let d = fixture("call");
-    // `join("+")` is `("+" | join)`: its answer stays, one warning
+    // `(join("+"))` is `("+" | join)`: its answer stays, one warning
     let (out, told) = warned(
         &d,
-        r#"/books/* | ::title @| %(n = count; names = join("+"))"#,
+        r#"/books/* | ::title @| %(n = count; names = (join("+")))"#,
     );
     assert_eq!(out, r#"%(n = 3; names = "+")"#);
     assert_eq!(
@@ -229,10 +235,25 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
     assert_eq!(
         quiet(
             &d,
-            r#"/books/* | ::title @| %(n = count; names = join($_; "+"))"#
+            r#"/books/* | ::title @| %(n = count; names = (join($_; "+")))"#
         ),
         r#"%(n = 3; names = "Anna Karenina+Iliad+Odyssey")"#
     );
+    // At the head of a field of a record that stands right after the
+    // pipe the call is the stage it would be alone (0.79, the
+    // structured command): `join("+")` joins what the pipe passes,
+    // and the spelling with the input first is one operand over,
+    // the nested form.
+    for names in [r#"join("+")"#, r#"join($_; "+")"#] {
+        assert_eq!(
+            quiet(
+                &d,
+                &format!("/books/* | ::title @| %(n = count; names = {names})")
+            ),
+            r#"%(n = 3; names = "Anna Karenina+Iliad+Odyssey")"#,
+            "{names}"
+        );
+    }
     // a first operand that is a path or a list is the input it was
     // written as
     assert_eq!(
@@ -242,7 +263,7 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
     // a refusal of what the command was left with names it too
     let (_, err, ran) = qua(
         &d,
-        "/books/* | .long(::pages > 250) | ::pages @|{.long} %($.long; p = percentile(50))",
+        "/books/* | .long(::pages > 250) | ::pages @|{.long} %($.long; p = (percentile(50)))",
     );
     assert!(!ran);
     assert!(
@@ -252,14 +273,24 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
         ),
         "{err}"
     );
-    assert_eq!(
-        quiet(
-            &d,
-            "/books/* | .long(::pages > 250) | ::pages @|{.long} %($.long; p = percentile($_; 50))"
-        ),
-        "%(long = true; p = 400.0) %(long = false; p = 200)"
-    );
-    let (_, err, ran) = qua(&d, "/books/* | ::pages @| %(t = top(1))");
+    // the spelling it names, and the call at the field's head
+    for p in [
+        "(percentile($_; 50))",
+        "percentile($_; 50)",
+        "percentile(50)",
+    ] {
+        assert_eq!(
+            quiet(
+                &d,
+                &format!(
+                    "/books/* | .long(::pages > 250) | ::pages @|{{.long}} %($.long; p = {p})"
+                )
+            ),
+            "%(long = true; p = 400.0) %(long = false; p = 200)",
+            "{p}"
+        );
+    }
+    let (_, err, ran) = qua(&d, "/books/* | ::pages @| %(t = (top(1)))");
     assert!(!ran);
     assert!(
         err.contains(
@@ -269,9 +300,16 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
         ),
         "{err}"
     );
+    // at the field's head it is refused as `@| top(1)` is
+    let (_, err, ran) = qua(&d, "/books/* | ::pages @| %(t = top(1))");
+    assert!(!ran);
+    assert!(
+        err.contains("top needs value-expression keys, e.g. top(::age)"),
+        "{err}"
+    );
     let (_, err, ran) = qua(
         &d,
-        r#"/books/* | .t(::title) @| %(at = join(" "; --of=$.t))"#,
+        r#"/books/* | .t(::title) @| %(at = (join(" "; --of=$.t)))"#,
     );
     assert!(!ran);
     assert!(
@@ -282,5 +320,14 @@ fn the_call_form_names_the_spelling_with_the_input_first() {
              'join($_; \" \"; --of=$.t)'"
         ),
         "{err}"
+    );
+    // at the field's head the reducer reads each member's as it
+    // does after the aggregation pipe
+    assert_eq!(
+        quiet(
+            &d,
+            r#"/books/* | .t(::title) @| %(at = join(" "; --of=$.t))"#
+        ),
+        r#"%(at = "Anna Karenina Iliad Odyssey")"#
     );
 }

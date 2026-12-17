@@ -209,7 +209,7 @@ impl FirebaseAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -402,6 +402,22 @@ impl AstAdapter for FirebaseAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// The node's path below the base of the mount, which is how the
+    /// database names every value it holds.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = Some(
+            self.nodes.borrow()[node.0 as usize]
+                .path
+                .trim_matches('/')
+                .to_string(),
+        )
+        .filter(|path| !path.is_empty());
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     /// Name-addressed navigation — the path through opaque

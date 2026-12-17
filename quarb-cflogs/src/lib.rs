@@ -310,6 +310,25 @@ impl CflAdapter {
         id
     }
 
+    /// The ray of the request the node is: the identifier the service
+    /// gives every request.
+    fn entry_id(&self, node: NodeId) -> Option<String> {
+        let nodes = self.nodes.borrow();
+        let mut at = Some(node);
+        while let Some(id) = at {
+            let n = &nodes[id.0 as usize];
+            if let Kind::Entry(i) = &n.kind {
+                return self.recs[*i]
+                    .fields
+                    .iter()
+                    .find(|(k, _)| k == "RayID")
+                    .map(|(_, v)| v.to_string());
+            }
+            at = n.parent;
+        }
+        None
+    }
+
     /// A human-readable locator: `/entry[N]`.
     pub fn locator(&self, node: NodeId) -> String {
         match self.nodes.borrow()[node.0 as usize].kind {
@@ -351,13 +370,14 @@ impl AstAdapter for CflAdapter {
     /// of a Value, the path "with its ordinal among the siblings of
     /// that name wherever the name repeats"). Every entry is named
     /// `entry`, and the engine lists a node's siblings for a walked
-    /// document only: until 0.78 the provenance line and a reference
+    /// document only: until 0.78 the provenance string and a reference
     /// of the third entry said `/entry`, where it prints `/entry[3]`.
     /// The place is the entry's among those this reading fetched,
     /// which another reading may give to another entry.
     fn provenance(&self, node: NodeId) -> quarb::Provenance {
         quarb::Provenance {
             path: Some(self.locator(node)),
+            dpid: self.entry_id(node),
             ..Default::default()
         }
     }

@@ -54,6 +54,20 @@ const DN_ATTRS: &[&str] = &[
     "memberof",
 ];
 
+/// The part of a distinguished name that stands before the base's, the
+/// comma between them left out: names compare without regard to case.
+/// `None` for the base itself and for a name of another tree.
+fn below_base<'a>(dn: &'a str, base: &str) -> Option<&'a str> {
+    let at = dn.len().checked_sub(base.len())?;
+    if base.is_empty() {
+        return (!dn.is_empty()).then_some(dn);
+    }
+    let (names, tail) = dn.split_at_checked(at)?;
+    tail.eq_ignore_ascii_case(base)
+        .then(|| names.strip_suffix(','))?
+        .filter(|names| !names.is_empty())
+}
+
 /// A decoded entry: its DN and attributes (lowercased keys,
 /// original-case preserved in values), in server order.
 struct Entry {
@@ -209,7 +223,7 @@ impl LdapAdapter {
         // what a source knows of a node beside its path … is read by
         // a key"). Until 0.78 an entry printed as its DN,
         // `cn=engineers,ou=groups,dc=tesslab,dc=org`, where its
-        // provenance line and a reference say
+        // provenance string and a reference say
         // `/"ou=groups"/"cn=engineers"`, and under a mount's name the
         // DN stood against the name with nothing between. The DN is
         // read at `:::dn`.
@@ -371,6 +385,17 @@ impl AstAdapter for LdapAdapter {
         self.nodes.borrow()[node.0 as usize].parent
     }
 
+    /// An entry's names below the base of the mount, as its
+    /// distinguished name writes them, `cn=homer,ou=authors`: the
+    /// mount string holds the base (spec: Data Provenance). The base
+    /// itself has no name below it.
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        quarb::Provenance {
+            dpid: below_base(&self.dn(node), &self.base).map(str::to_string),
+            ..quarb::Provenance::default()
+        }
+    }
+
     /// `objectClass` values, each a trait (`<person>`,
     /// `<groupOfNames>`), lowercased.
     fn traits(&self, node: NodeId) -> Vec<String> {
@@ -523,6 +548,19 @@ impl AstAdapter for LdapAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_below_the_base() {
+        let base = "dc=library,dc=example";
+        assert_eq!(
+            below_base("cn=homer,ou=authors,DC=Library,dc=example", base),
+            Some("cn=homer,ou=authors")
+        );
+        assert_eq!(below_base(base, base), None);
+        assert_eq!(below_base("dc=example", base), None);
+        assert_eq!(below_base("ou=authors,dc=other,dc=example", base), None);
+        assert_eq!(below_base("cn=homer", ""), Some("cn=homer"));
+    }
 
     #[test]
     fn targets_parse() {

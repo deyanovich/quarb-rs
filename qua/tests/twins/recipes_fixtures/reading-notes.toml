@@ -1,0 +1,20 @@
+[reading]
+"$ref" = "library.toml#/twain1876"
+
+[author]
+"$ref" = "library.toml#/twain1876/author"
+
+[next]
+"$ref" = "library.toml#/twain1884"
+
+[schema]
+"$ref" = "https://example.org/schema/book.json#/properties/title"
+
+[guide]
+"$ref" = "https://docs.example.org/guide/reading.html"
+
+[isbn]
+"$ref" = "urn:isbn:0140447938"
+
+[lost]
+"$ref" = "letters.json#/polly"

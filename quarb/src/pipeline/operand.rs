@@ -186,8 +186,34 @@ pub(crate) fn held_prov<X: Attachment>(operand: &Operand, scope: &Scope<'_, X>) 
     match operand {
         Operand::Topic | Operand::Seed => scope.topic.and(scope.prov).cloned(),
         Operand::Recall(r) => Some(recall_prov(scope.register, r)),
+        // The bare `:name` under a row in reach is that row's cell,
+        // whatever the topic, as the evaluator's arm reads it.
+        Operand::Field {
+            base,
+            name,
+            bare: true,
+        } if matches!(**base, Operand::Topic)
+            && !matches!(scope.topic, Some(Value::Record(_) | Value::List(_)))
+            && let Some(part) = crate::pipeline::run::cell_part(name) =>
+        {
+            Some(part)
+        }
         Operand::Field { base, name, .. } => {
             let whole = held_prov(base, scope)?;
+            // A field read on a table, or on a list of records, is
+            // the column: a list with a part a row, the row's own
+            // part for the field. (It answered every row of the
+            // table, whole; the user's ruling of 2026-11-28, "a pick
+            // keeps its own origins", lang's finding P2.) The topic
+            // is asked where it is at hand: a record may name a
+            // field as an item's index is written.
+            if whole.parts.is_list()
+                && !(matches!(**base, Operand::Topic)
+                    && matches!(scope.topic, Some(Value::Record(_))))
+                && let Some(column) = whole.column(name)
+            {
+                return Some(column);
+            }
             if let Some(part) = whole.parts.get(name) {
                 return Some(part);
             }
@@ -460,12 +486,11 @@ fn eval_operand_in<H: Host>(
                 // :path` and `$.m::title` read it. It answered null
                 // without a word (the finding IM18 of 2026-12-08,
                 // a defect by the spec's text). A key that is no
-                // core field stays the null it was: what that read
-                // answers on a node is refused, and is the user's to
-                // rule here.
+                // core field is refused as `$.m | :nokey` is (the
+                // user's ruling AS175 of 2026-12-16; it answered null
+                // without a word).
                 v @ (Value::Node(_) | Value::List(_))
-                    if crate::graph::navigate::CORE_FIELDS.contains(&name.as_str())
-                        && !crate::graph::navigate::ref_nodes(&v).is_empty() =>
+                    if !crate::graph::navigate::ref_nodes(&v).is_empty() =>
                 {
                     through(host, &v, &Projection::CoreMeta(name.clone()))
                 }
@@ -491,6 +516,74 @@ fn eval_operand_in<H: Host>(
         {
             note(host.origin_at(ext).position);
             vec![host.project(ext, &Projection::CoreMeta(key.clone()))]
+        }
+        // `:@name`, `base:@name` — the LIST read of a field (spec:
+        // The Table, "List columns"): a list column's cell on a row
+        // of a table, the column on the table, the list a record's
+        // field holds. The key is written as a value's layers are
+        // (`:@provenance`, `:@origin`), which keep their own reading:
+        // no list column bears either name. On a row the cell is
+        // the row's, under a row in reach or the row itself the
+        // topic, and a column of single values is refused, naming
+        // the read without the sigil.
+        Operand::ValueMeta { base, key }
+            if let Some(name) = crate::syntax::ast::list_read_key(key) =>
+        {
+            if matches!(**base, Operand::Topic | Operand::Seed) {
+                let in_reach = match scope.topic {
+                    Some(Value::Record(_) | Value::List(_)) => None,
+                    _ => row_field(name),
+                };
+                let cell = match in_reach {
+                    Some(Ok(v)) => {
+                        crate::pipeline::run::note_cell(name);
+                        Some(v)
+                    }
+                    Some(Err(columns)) => {
+                        record_refusal(format!(
+                            "no column '{name}' (the columns: {})",
+                            columns.join(", ")
+                        ));
+                        return vec![Value::Null];
+                    }
+                    None => match scope.topic {
+                        Some(Value::Record(r))
+                            if crate::pipeline::run::row_column(scope.topic, name) =>
+                        {
+                            r.get(name).cloned()
+                        }
+                        Some(Value::Record(r))
+                            if r.get(name).is_none()
+                                && let Some(why) =
+                                    crate::pipeline::run::missing_row_column(r, name) =>
+                        {
+                            record_refusal(why);
+                            return vec![Value::Null];
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(cell) = cell {
+                    // (a table that holds no structure tells no
+                    // kinds: there a cell that is not null is a
+                    // single value)
+                    let single = match crate::pipeline::run::row_kind(name) {
+                        Some(kind) => kind == Some(false),
+                        None => !matches!(cell, Value::List(_) | Value::Null),
+                    };
+                    return vec![match single {
+                        true => {
+                            record_refusal(crate::pipeline::run::single_column_read_as_list(name));
+                            Value::Null
+                        }
+                        false => cell,
+                    }];
+                }
+            }
+            eval_operand(host, ext, base, trace, scope)
+                .into_iter()
+                .map(|v| crate::pipeline::commands::list_field(v, name))
+                .collect()
         }
         // `value:key` — the value's provenance over the origins it
         // was read from; the answer's own origins are those.
@@ -529,6 +622,14 @@ fn eval_operand_in<H: Host>(
             && let Some(read) = row_field(name) =>
         {
             vec![match read {
+                // a list column's cell is read with the list sigil
+                Ok(_)
+                    if crate::pipeline::run::lists_in_reach()
+                        && crate::pipeline::run::row_kind(name) == Some(Some(true)) =>
+                {
+                    record_refusal(crate::pipeline::run::list_column_read_plain(name));
+                    Value::Null
+                }
                 Ok(v) => v,
                 Err(columns) => {
                     record_refusal(format!(
@@ -551,6 +652,18 @@ fn eval_operand_in<H: Host>(
                 && let Some(why) = crate::pipeline::run::missing_row_column(r, name) =>
         {
             record_refusal(why);
+            vec![Value::Null]
+        }
+        // ... and a list column's cell is read with the list sigil
+        // (spec: The Table, "List columns")
+        Operand::Field { base, name, .. }
+            if crate::pipeline::run::lists_in_reach()
+                && matches!(**base, Operand::Topic)
+                && matches!(scope.topic, Some(Value::Record(_)))
+                && crate::pipeline::run::row_column(scope.topic, name)
+                && crate::pipeline::run::row_kind(name) == Some(Some(true)) =>
+        {
+            record_refusal(crate::pipeline::run::list_column_read_plain(name));
             vec![Value::Null]
         }
         // `:name` with a node reference as the topic reads the node the
@@ -788,11 +901,22 @@ fn eval_operand_in<H: Host>(
                         .collect()
                 }
             };
+            // The tree of the base where it is one value the thread
+            // holds (the topic, a regula, a field or an item of one):
+            // a projector over it keeps each field's own part, where
+            // every field answered the whole record's origins (lang's
+            // finding P3 of 2026-12-07). A path's nodes have none,
+            // and the items read on them note their own reads.
+            let base_tree: Option<Prov> = (crate::thread::prov::tracking()
+                && probes.len() == 1
+                && !matches!(base.as_ref(), Operand::Rel { .. }))
+            .then(|| held_prov(base, &scope))
+            .flatten();
             let mut out = Vec::new();
             for (x, topic) in &probes {
                 let pscope = Scope {
                     topic: topic.as_ref(),
-                    prov: None,
+                    prov: base_tree.as_ref(),
                     members: &[],
                     ..scope
                 };
@@ -859,21 +983,55 @@ fn eval_operand_in<H: Host>(
                                                 .iter()
                                                 .all(|i| matches!(i, Value::Record(_))) =>
                                     {
-                                        vec![Value::list(
-                                            items
-                                                .iter()
-                                                .map(|item| {
-                                                    build(Scope {
-                                                        topic: Some(item),
-                                                        ..pscope
-                                                    })
-                                                    .0
-                                                })
-                                                .collect(),
-                                        )]
+                                        // (each item under its own
+                                        // part of the list's tree, and
+                                        // the list of the records built
+                                        // a part an item)
+                                        let mut trees: Vec<Prov> = Vec::new();
+                                        let built: Vec<Value> = items
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, item)| {
+                                                let part = base_tree.as_ref().map(|t| t.item(i));
+                                                let (value, tree) = build(Scope {
+                                                    topic: Some(item),
+                                                    prov: part.as_ref(),
+                                                    ..pscope
+                                                });
+                                                if let Some(tree) = tree {
+                                                    trees.push(tree);
+                                                }
+                                                value
+                                            })
+                                            .collect();
+                                        if probes.len() == 1 && trees.len() == built.len() {
+                                            hand_tree(operand, Prov::list(trees));
+                                        }
+                                        vec![Value::list(built)]
                                     }
                                     _ => {
                                         let (value, tree) = build(pscope);
+                                        // A typed item of a shape
+                                        // after the colon is a
+                                        // projector in the record
+                                        // until the walk reads it
+                                        // (`$_:%(::title;
+                                        // ::lines<float>)`: the
+                                        // shape is folded): the
+                                        // build read nothing for it
+                                        // and its part was empty.
+                                        // In a run that tracks it is
+                                        // read here, under a frame
+                                        // of its own, and the part
+                                        // takes what it read.
+                                        let (value, tree) = match tree {
+                                            Some(tree) => {
+                                                let (value, tree) =
+                                                    walk_projections_tree(value, tree, &read);
+                                                (value, Some(tree))
+                                            }
+                                            None => (value, None),
+                                        };
                                         // The record built on the node
                                         // the thread stands on, which
                                         // holds no value, hands over a
@@ -885,14 +1043,49 @@ fn eval_operand_in<H: Host>(
                                         // ::year) ++ %(::shelf)` gave
                                         // each of the left's fields
                                         // both cells).
-                                        if topic.is_none()
-                                            && probes.len() == 1
+                                        // A record the thread holds
+                                        // hands its projection's tree
+                                        // the same way.
+                                        if probes.len() == 1
                                             && let Some(tree) = tree
                                         {
                                             hand_tree(operand, tree);
                                         }
                                         vec![value]
                                     }
+                                }
+                            }
+                            // A list shape on the node the thread
+                            // stands on keeps a part an item, as the
+                            // list after a pipe does (spec:
+                            // Provenance of a Value, "a list one per
+                            // item"): the constructor hands its tree
+                            // over under its own mark, and it is
+                            // handed on here for the one that asks
+                            // of this operand. A typed item is a
+                            // projector until the walk, which reads
+                            // it for its part. (`/row:@(::a; ::b)`
+                            // printed the origins of both items in
+                            // one line.)
+                            other @ Operand::List(_)
+                                if crate::thread::prov::tracking()
+                                    && topic.is_none()
+                                    && probes.len() == 1 =>
+                            {
+                                let before = with_run(|s| s.built.take());
+                                let mut values = eval_operand(host, x, other, trace, pscope);
+                                let built = with_run(|s| std::mem::replace(&mut s.built, before));
+                                match built {
+                                    Some((of, tree))
+                                        if of == built_by(other) && values.len() == 1 =>
+                                    {
+                                        let value = values.pop().expect("one value");
+                                        let (value, tree) =
+                                            walk_projections_tree(value, tree, &read);
+                                        hand_tree(operand, tree);
+                                        vec![value]
+                                    }
+                                    _ => values,
                                 }
                             }
                             other => eval_operand(host, x, other, trace, pscope),
@@ -956,6 +1149,27 @@ fn eval_operand_in<H: Host>(
                         let mut header: Vec<(String, Option<crate::ColumnType>)> =
                             Vec::with_capacity(items.len());
                         let mut columns = Vec::with_capacity(items.len());
+                        // Beside the columns, in a run that tracks,
+                        // the tree of each, so that the table built
+                        // keeps a part a cell (the user's ruling of
+                        // 2026-11-28, "what is picked carries its own
+                        // origins"; AS158). A column named is the
+                        // base's own; an item evaluated a row at a
+                        // time has what it read for the row. A base
+                        // that keeps no tree of its own hands none.
+                        let base_table = match topic {
+                            Some(Value::Table(_)) => base_tree.as_ref(),
+                            _ => None,
+                        };
+                        let keeps = crate::thread::prov::tracking()
+                            && probes.len() == 1
+                            && (base_table.is_some() || !matches!(topic, Some(Value::Table(_))));
+                        let mut trees: Vec<Prov> = Vec::new();
+                        let column_tree = |name: &str| -> Prov {
+                            base_table.map_or_else(Prov::default, |whole| {
+                                whole.column(name).unwrap_or_else(|| whole.flat())
+                            })
+                        };
                         let mut refused = false;
                         // a table projector on an indexed table KEEPS
                         // the index (the labels are the rows'
@@ -997,6 +1211,9 @@ fn eval_operand_in<H: Host>(
                                 if wanted && !named(items, &k) {
                                     header.push((k.clone(), t.declaration(j)));
                                     columns.push(t.column(&k).unwrap_or(Value::Null));
+                                    if keeps {
+                                        trees.push(column_tree(&k));
+                                    }
                                 }
                             }
                         }
@@ -1024,7 +1241,7 @@ fn eval_operand_in<H: Host>(
                                 }
                                 // `-:Cabin` — the star leaves it out
                                 // (ruling AS144)
-                                if let Operand::MinusItem(k) = o {
+                                if let Operand::MinusItem { name: k, .. } = o {
                                     v.push(k.clone());
                                 }
                                 v
@@ -1036,7 +1253,7 @@ fn eval_operand_in<H: Host>(
                             // column bears is refused as wherever a
                             // column is read (spec: Projection by the
                             // Glued Colon)
-                            if let Operand::MinusItem(k) = item {
+                            if let Operand::MinusItem { name: k, list } = item {
                                 if let Some(Value::Table(t)) = topic
                                     && t.column(k).is_none()
                                 {
@@ -1047,6 +1264,22 @@ fn eval_operand_in<H: Host>(
                                             .collect::<Vec<_>>()
                                             .join(", ")
                                     ));
+                                    refused = true;
+                                    break;
+                                }
+                                // The item names its column by the
+                                // column's projector, and the two
+                                // spellings are held to the column's
+                                // kind as its reads are (spec: The
+                                // Table, "List columns"; lang's
+                                // reading of 2026-12-09, "one rule for
+                                // every place a projector names a
+                                // column").
+                                if let Some(Value::Table(t)) = topic
+                                    && let Some(j) = t.column_position(k)
+                                    && let Some(why) = minus_item_kind(k, *list, t.list_column(j))
+                                {
+                                    crate::pipeline::record_refusal(why);
                                     refused = true;
                                     break;
                                 }
@@ -1111,7 +1344,17 @@ fn eval_operand_in<H: Host>(
                                         key.clone(),
                                         typing.as_ref().and_then(crate::Typing::declared),
                                     ));
-                                    columns.push(read(ladder, &key));
+                                    let (column, noted) = capture(|| {
+                                        read(read_ladder(ladder, typing.as_ref()), &key)
+                                    });
+                                    note_all(&noted);
+                                    if keeps {
+                                        trees.push(match base_table {
+                                            Some(_) => column_tree(&key),
+                                            None => Prov::leaf(noted),
+                                        });
+                                    }
+                                    columns.push(column);
                                 }
                                 if refused {
                                     break;
@@ -1130,6 +1373,9 @@ fn eval_operand_in<H: Host>(
                                             if !taken.contains(&k) {
                                                 header.push((k.clone(), t.declaration(j)));
                                                 columns.push(t.column(&k).unwrap_or(Value::Null));
+                                                if keeps {
+                                                    trees.push(column_tree(&k));
+                                                }
                                             }
                                         }
                                     }
@@ -1161,6 +1407,10 @@ fn eval_operand_in<H: Host>(
                                 break;
                             };
                             header.push((key, declared));
+                            // (what an item evaluated here read: a
+                            // part a row, or the one value's)
+                            let mut by_row: Vec<Prov> = Vec::new();
+                            let mut whole_read: Option<Prov> = None;
                             // on a table a bare `:name` is the column
                             // as a list, whatever record the indexed
                             // table answers for it elsewhere; any other
@@ -1175,8 +1425,59 @@ fn eval_operand_in<H: Host>(
                                     // and the columns, as map refuses (lang's finding
                                     // 2026-11-06), never a fold of the table
                                     match t.column(name) {
+                                        // a list column's projector takes the
+                                        // list sigil, `:@tags` (spec: The
+                                        // Table, "List columns")
+                                        Some(_)
+                                            if t.holds_structures()
+                                                && t.column_position(name).is_some_and(|j| {
+                                                    t.list_column(j) == Some(true)
+                                                }) =>
+                                        {
+                                            crate::pipeline::record_refusal(
+                                                crate::pipeline::run::list_column_read_plain(name),
+                                            );
+                                            refused = true;
+                                            break;
+                                        }
                                         Some(c) => c,
                                         None => {
+                                            crate::pipeline::record_refusal(format!(
+                                                "no column '{name}' (the columns: {})",
+                                                (0..t.width())
+                                                    .map(|j| t.column_name(j))
+                                                    .collect::<Vec<_>>()
+                                                    .join(", ")
+                                            ));
+                                            refused = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                // a list column by its projector,
+                                // `:@tags`, is the column as the bare
+                                // name is: read whole, so on a
+                                // headerless table too, by its ordinal
+                                // (`:@2`; a row there has no names for
+                                // a read in its reach to ask)
+                                (Some(Value::Table(t)), Operand::ValueMeta { base, key })
+                                    if matches!(**base, Operand::Topic)
+                                        && crate::syntax::ast::list_read_key(key).is_some() =>
+                                {
+                                    let name = crate::syntax::ast::list_read_key(key)
+                                        .expect("a list read");
+                                    match (t.column(name), t.column_position(name)) {
+                                        (Some(_), Some(j)) if t.list_column(j) == Some(false) => {
+                                            crate::pipeline::record_refusal(
+                                                crate::pipeline::run::single_column_read_as_list(
+                                                    name,
+                                                ),
+                                            );
+                                            refused = true;
+                                            break;
+                                        }
+                                        (Some(c), _) => c,
+                                        (None, _) => {
                                             crate::pipeline::record_refusal(format!(
                                                 "no column '{name}' (the columns: {})",
                                                 (0..t.width())
@@ -1193,33 +1494,62 @@ fn eval_operand_in<H: Host>(
                                     // (the rows a windowed read in
                                     // the item reads around)
                                     let window = crate::pipeline::run::RowWindow::over(t);
-                                    Value::list(
-                                        (1..=t.n_rows())
-                                            .map(|i| {
-                                                let row = t.row(i).unwrap_or(Value::Null);
-                                                crate::pipeline::run::at_window_row(
-                                                    &window,
-                                                    i - 1,
-                                                    || {
-                                                        with_row_in_reach(row, || {
-                                                            walk_projections(
-                                                                operand_value(
-                                                                    host, x, item, trace, pscope,
-                                                                ),
-                                                                &read,
-                                                            )
-                                                        })
-                                                    },
+                                    // (and the kinds of its columns,
+                                    // which hold a cell's read to the
+                                    // right spelling)
+                                    let at_row = |i: usize| {
+                                        let row = t.row(i).unwrap_or(Value::Null);
+                                        crate::pipeline::run::at_window_row(&window, i - 1, || {
+                                            with_row_in_reach(row, || {
+                                                walk_projections(
+                                                    operand_value(host, x, item, trace, pscope),
+                                                    &read,
                                                 )
                                             })
-                                            .collect(),
-                                    )
+                                        })
+                                    };
+                                    let held = base_table.filter(|_| keeps);
+                                    crate::pipeline::run::with_table_prov(held, || {
+                                        crate::pipeline::run::with_table_kinds(t, || {
+                                            Value::list(
+                                                (1..=t.n_rows())
+                                                    .map(|i| {
+                                                        if !keeps {
+                                                            return at_row(i);
+                                                        }
+                                                        let (v, noted) = capture(|| at_row(i));
+                                                        note_all(&noted);
+                                                        by_row.push(Prov::leaf(noted));
+                                                        v
+                                                    })
+                                                    .collect(),
+                                            )
+                                        })
+                                    })
+                                }
+                                _ if keeps => {
+                                    let (v, tree) = operand_tree(host, x, item, trace, pscope);
+                                    note_all(&tree.origins);
+                                    whole_read = Some(tree);
+                                    walk_projections(v, &read)
                                 }
                                 _ => walk_projections(
                                     operand_value(host, x, item, trace, pscope),
                                     &read,
                                 ),
                             };
+                            if keeps {
+                                trees.push(match (whole_read, by_row.is_empty(), item) {
+                                    (Some(tree), _, _) => tree,
+                                    (None, false, _) => Prov::list(by_row),
+                                    (None, true, Operand::Field { name, .. }) => column_tree(name),
+                                    (None, true, Operand::ValueMeta { key, .. }) => column_tree(
+                                        crate::syntax::ast::list_read_key(key).unwrap_or(key),
+                                    ),
+                                    // (an item over a table of no rows)
+                                    (None, true, _) => Prov::default(),
+                                });
+                            }
                             columns.push(column);
                         }
                         // a name twice in the header — an item beside what
@@ -1259,6 +1589,26 @@ fn eval_operand_in<H: Host>(
                         } else {
                             vec![columns]
                         };
+                        // the tree of the table built: its rows, each a
+                        // record of the columns' parts for the row (the
+                        // ordinals `-a` prepends are read of nothing)
+                        let tree = keeps.then(|| {
+                            let row = |i: usize| {
+                                let ordinal =
+                                    autoindex.then(|| ("index".to_string(), Prov::default()));
+                                let cells = header.iter().zip(&trees).map(|((k, _), tree)| {
+                                    (
+                                        k.clone(),
+                                        match all_lists {
+                                            true => tree.item(i),
+                                            false => tree.clone(),
+                                        },
+                                    )
+                                });
+                                Prov::record(ordinal.into_iter().chain(cells).collect())
+                            };
+                            Prov::list((0..rows.len()).map(row).collect())
+                        });
                         let kept = matches!(topic, Some(Value::Table(t)) if t.index > 0)
                             && index.is_none();
                         // the columns of a table whose names are paths of
@@ -1298,7 +1648,23 @@ fn eval_operand_in<H: Host>(
                                     v @ (Value::Projection { .. } | Value::List(_)) => {
                                         for (name, ty) in crate::stdlib::index_levels(&v) {
                                             match ty {
-                                                Some(ty) => list.push((name, ty)),
+                                                Some(ty) => {
+                                                    // the option names a column that
+                                                    // exists, by its projector: the
+                                                    // spelling of the other kind is
+                                                    // refused, as `--to=` refuses it
+                                                    // (lang's reading of 2026-12-09;
+                                                    // the sigil on single values made
+                                                    // lists of one, by an accident of
+                                                    // the cast)
+                                                    if let Some(j) = t.column_position(&name)
+                                                        && let Some(why) =
+                                                            cast_option_kind(&name, &ty, t.list_column(j))
+                                                    {
+                                                        return Err(why);
+                                                    }
+                                                    list.push((name, ty))
+                                                }
                                                 None => return Err(format!("-c=:{name} names no type: -c=:{name}<int>")),
                                             }
                                         }
@@ -1309,7 +1675,14 @@ fn eval_operand_in<H: Host>(
                             t.cast_columns(&list)
                         });
                         out.push(match built {
-                            Ok(t) => Value::table(t),
+                            Ok(t) => {
+                                // (last, after every operand the shape
+                                // evaluates: each may hand its own)
+                                if let Some(tree) = tree {
+                                    hand_tree(operand, tree);
+                                }
+                                Value::table(t)
+                            }
                             Err(why) => {
                                 crate::pipeline::record_refusal(why);
                                 Value::Null
@@ -1325,7 +1698,7 @@ fn eval_operand_in<H: Host>(
         // `-:Cabin` narrows the star of the projector it stands in,
         // whose loop reads it; it is no value anywhere else, and
         // the parser puts it nowhere else
-        Operand::MinusItem(_) => Vec::new(),
+        Operand::MinusItem { .. } => Vec::new(),
         // `:Fare@{:Pclass}[-1]` — the windowed read: the column over
         // the rows around the row whose cell is being read. Where no
         // row's cell is read (a record's field, a value after a
@@ -1381,7 +1754,7 @@ fn eval_operand_in<H: Host>(
                             let key = crate::syntax::ast::auto_field_name(inner)
                                 .unwrap_or_default()
                                 .to_string();
-                            cast_reading(v, &key, Some(typing.clone()))
+                            cast_value(v, &key, Some(typing.clone()))
                         }
                         None => v,
                     });
@@ -1590,8 +1963,17 @@ fn eval_operand_in<H: Host>(
                     // property read meant for a cell are refused)
                     Value::Table(t) => match cond {
                         Err(e) => {
-                            crate::pipeline::commands::rows_that_hold(&t, e, host, ext, holds)
-                                .unwrap_or(Value::Null)
+                            match crate::pipeline::commands::rows_that_hold(&t, e, host, ext, holds)
+                            {
+                                Some((kept, places)) => {
+                                    keep_items(
+                                        rows,
+                                        crate::pipeline::run::KeptItems::Several(places),
+                                    );
+                                    kept
+                                }
+                                None => Value::Null,
+                            }
                         }
                         Ok(constant) => match constant {
                             true => Value::Table(t),
@@ -1673,10 +2055,17 @@ fn eval_operand_in<H: Host>(
             }
             // which items of a list the ordinals keep: the same
             // index asked of the items' places
+            // (a table's rows as a list's items, in a run that tracks:
+            // a range of them answered the whole table's origins)
+            let n_items = match &v {
+                Value::List(items) => Some(items.len()),
+                Value::Table(t) if crate::thread::prov::tracking() => Some(t.n_rows()),
+                _ => None,
+            };
             if cols.is_none()
-                && let Value::List(items) = &v
+                && let Some(n_items) = n_items
             {
-                let places = Value::list((0..items.len() as i64).map(Value::Int).collect());
+                let places = Value::list((0..n_items as i64).map(Value::Int).collect());
                 match crate::stdlib::index_value(places, &rows, None) {
                     Ok(Value::Int(at)) => {
                         keep_items(written, crate::pipeline::run::KeptItems::One(at as usize))
@@ -1722,11 +2111,7 @@ fn eval_operand_in<H: Host>(
                 // (open on one side it names a side of what brackets
                 // pick from, and lists no numbers of its own)
                 let (Some(from), Some(to)) = (from, to) else {
-                    return Err(
-                        "a range open on one side stands in brackets, where it names a side of \
-                         what they pick from ('[..3]', '[2..]'); a range of values has both bounds"
-                            .into(),
-                    );
+                    return Err(crate::syntax::ast::OPEN_RANGE_AS_VALUE.into());
                 };
                 let a = int(from, "start")?;
                 let b = int(to, "end")?;
@@ -1790,6 +2175,7 @@ fn eval_operand_in<H: Host>(
             declared,
             rows,
             levels,
+            lists,
         } => {
             // a projector literal stays the projector, as a list item
             // or a record field does (a held projector table)
@@ -1813,7 +2199,9 @@ fn eval_operand_in<H: Host>(
                 None
             };
             let rows = by_columns.as_deref().unwrap_or(rows);
-            match table_literal(header.clone(), declared, rows, cell) {
+            match table_literal(header.clone(), declared, rows, cell)
+                .and_then(|t| sigiled_columns_hold(t, header.as_deref(), declared, lists))
+            {
                 Ok(t) => vec![Value::table(t.with_levels(*levels))],
                 Err(why) => {
                     crate::pipeline::record_refusal(why);
@@ -2031,9 +2419,12 @@ fn eval_operand_in<H: Host>(
             // ok." of 2026-11-26 to the warning reaching the call
             // form): the answer stays, and the warning names the
             // spelling with the input first, `join($_; "+")`.
+            // (A null there is no lone value: the call answers
+            // null and nothing is told, ruling AS233.)
             if let Operand::Gathered(inner) = expr.as_ref()
                 && let Operand::Lit(first) = inner.as_ref()
                 && !crate::pipeline::iterable(first)
+                && !matches!(first, Value::Null)
                 && let [Command::Func(call)] = commands.as_slice()
                 && crate::pipeline::takes_a_list(&call.name)
             {
@@ -2826,7 +3217,7 @@ fn eval_operand_in<H: Host>(
                         Operand::Typed { inner, typing } => {
                             let v = gathered(item(inner));
                             let key = name.as_ref().map(|k| k.text.as_str()).unwrap_or_default();
-                            row.push((name.clone(), cast_reading(v, key, Some(typing.clone()))));
+                            row.push((name.clone(), cast_value(v, key, Some(typing.clone()))));
                         }
                         // A node as an item of the row (ruling
                         // 2026-11-18: "any record on the right of
@@ -3104,10 +3495,33 @@ fn eval_operand_in<H: Host>(
                     Value::Null
                 })
             };
+            // A tuple and a list type read a list as ONE value. In a
+            // body fed its context as a whole a bare projection is the
+            // list of the members' values, one a member, and the type
+            // reads each member's: `/books/* @| #(::title;
+            // ::tags<@(text)>)`. (A tuple there took the whole stream
+            // for one tuple, and every row answered null with
+            // NOT_OF_TYPE.)
+            let one_value = matches!(t, crate::ColumnType::Tuple(_) | crate::ColumnType::List(_));
+            let each_member = scope.whole
+                && match inner.as_ref() {
+                    Operand::Rel {
+                        steps,
+                        projection: Some(_),
+                        anchor: crate::syntax::ast::Anchor::Current,
+                    } => steps.is_empty(),
+                    // (`:marks` on the members' records)
+                    Operand::Field {
+                        base, bare: true, ..
+                    } => matches!(base.as_ref(), Operand::Topic | Operand::Seed),
+                    _ => false,
+                };
             forking(eval_operand(host, ext, inner, trace, scope))
                 .into_iter()
                 .map(|v| match v {
-                    Value::List(items) if !matches!(t, crate::ColumnType::Tuple(_)) => {
+                    Value::List(items)
+                        if !one_value || (each_member && items.len() == scope.members.len()) =>
+                    {
                         Value::list(items.iter().cloned().map(&read).collect())
                     }
                     v => read(v),
@@ -3350,6 +3764,11 @@ pub(crate) fn read_projection<H: Host>(
 ) -> Value {
     use crate::syntax::ast::{Anchor, Projection};
     let op = match ladder {
+        // a list column's projector, `:@marks`: the list read
+        l if l & LIST_READ != 0 => Operand::ValueMeta {
+            base: Box::new(Operand::Topic),
+            key: format!("@{key}"),
+        },
         1 => Operand::Field {
             base: Box::new(Operand::Topic),
             name: key.to_string(),
@@ -3382,6 +3801,72 @@ fn held_key(v: &Value) -> Option<String> {
 /// Every projector in `v`, at any depth of lists, records
 /// and tables, replaced by `read`'s reading of it; every other
 /// value kept (spec: The Projection Operator).
+/// The refusal of a cast option, `-c=:col<type>`, written in the
+/// spelling of the other kind of column (spec: The Table, "List
+/// columns": "Wherever a projector names the column the sigil goes
+/// with it"): `-c=:tags<float>` on a list column, `-c=:@year<float>`
+/// on a column of single values. `ty` is what the option declares,
+/// a list type where it wrote the sigil.
+fn cast_option_kind(name: &str, ty: &crate::ColumnType, kind: Option<bool>) -> Option<String> {
+    let n = crate::syntax::unparse::name_text(name);
+    let l = crate::syntax::unparse::list_name_text(name);
+    match (kind, ty) {
+        (Some(false), crate::ColumnType::List(item)) => {
+            let w = item.trait_word();
+            Some(format!(
+                "'-c=:@{l}<{w}>' names a list column, and '{name}' holds single values: it is \
+                 written '-c=:{n}<{w}>'"
+            ))
+        }
+        (Some(true), ty) if !matches!(ty, crate::ColumnType::List(_)) => {
+            let w = ty.trait_word();
+            Some(format!(
+                "'-c=:{n}<{w}>' names a column of single values, and '{name}' is a list column: \
+                 it is written with the list sigil, '-c=:@{l}<{w}>'"
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The refusal of a star's exclusion written in the spelling of the
+/// other kind of column (spec: The Table, "List columns"): `-:tags`
+/// on a list column, `-:@year` on a column of single values. `kind`
+/// is the column's ([`crate::Table::list_column`]); a column with no
+/// value in any row is left out under either.
+fn minus_item_kind(name: &str, list: bool, kind: Option<bool>) -> Option<String> {
+    let n = crate::syntax::unparse::name_text(name);
+    let l = crate::syntax::unparse::list_name_text(name);
+    match (kind, list) {
+        (Some(true), false) => Some(format!(
+            "'-:{n}' leaves out a column of single values, and '{name}' is a list column: it is \
+             written with the list sigil, '-:@{l}'"
+        )),
+        (Some(false), true) => Some(format!(
+            "'-:@{l}' leaves out a list column, and '{name}' holds single values: it is written \
+             '-:{n}'"
+        )),
+        _ => None,
+    }
+}
+
+/// The mark on the ladder a projector's read is asked by, for a list
+/// column's projector (`:@marks`, [`crate::Typing::List`]): the read
+/// is the LIST read of the key, where the same key under one colon
+/// is the plain read. (A held projector for a list column, what
+/// `header` and `fields` answer, read its column by the plain read
+/// and was refused on the very table that answered it.)
+pub(crate) const LIST_READ: u8 = 0x40;
+
+/// The ladder a projector's read is asked by: its colons, marked
+/// for a list column's projector.
+fn read_ladder(ladder: u8, typing: Option<&crate::Typing>) -> u8 {
+    match typing.is_some_and(crate::Typing::is_list) {
+        true => ladder | LIST_READ,
+        false => ladder,
+    }
+}
+
 pub(crate) fn walk_projections(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Value {
     match v {
         // a projector that holds a level (`:bar:@(:A; :B)`, a
@@ -3396,6 +3881,8 @@ pub(crate) fn walk_projections(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Va
             let base = read(ladder, &key);
             let under = |l: u8, k: &str| match l {
                 1 => crate::pipeline::commands::record_field(base.clone(), k),
+                // (a list column under the level, `:bar:@(:@A)`)
+                l if l == 1 | LIST_READ => crate::pipeline::commands::list_field(base.clone(), k),
                 _ => Value::Null,
             };
             Value::list(
@@ -3411,7 +3898,11 @@ pub(crate) fn walk_projections(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Va
             ladder,
             key,
             typing,
-        } => cast_reading(read(ladder, &key), &key, typing),
+        } => cast_reading(
+            read(read_ladder(ladder, typing.as_ref()), &key),
+            &key,
+            typing,
+        ),
         Value::List(items) => Value::list(
             items
                 .iter()
@@ -3433,6 +3924,68 @@ pub(crate) fn walk_projections(v: Value, read: &dyn Fn(u8, &str) -> Value) -> Va
             Value::table(t.with_rows(rows))
         }
         other => other,
+    }
+}
+
+/// [`walk_projections`] over a value that was built with its
+/// provenance tree, in a run that tracks: what a projector in a
+/// field or an item reads is caught under a frame of its own and
+/// becomes that part's origins, where the walk alone lets it fall
+/// into the whole's. A record on the explicit topic with a typed
+/// item, `$_:%(::title; ::lines<float>)`, holds the item as a
+/// projector until this walk, and its part was empty (found on the
+/// candidates of 0.78: the record after the pipe and the record
+/// glued to a path print the field's origin). The value is the one
+/// [`walk_projections`] answers, each level rebuilt as there. A
+/// level whose tree has no parts is read as one value, and keeps
+/// none.
+fn walk_projections_tree(v: Value, tree: Prov, read: &dyn Fn(u8, &str) -> Value) -> (Value, Prov) {
+    fn holds(v: &Value) -> bool {
+        match v {
+            Value::Projection { .. } => true,
+            Value::List(items) => items.iter().any(holds),
+            Value::Record(fields) => fields.iter().any(|(_, x)| holds(x)),
+            Value::Table(t) => t.rows().any(|r| r.iter().any(|c| holds(&c))),
+            _ => false,
+        }
+    }
+    if !holds(&v) {
+        return (v, tree);
+    }
+    match v {
+        Value::Record(fields) if !tree.parts.is_empty() => {
+            let mut parts = Vec::with_capacity(tree.parts.len());
+            let fields = fields
+                .into_iter()
+                .map(|(k, x)| {
+                    let (x, part) = walk_projections_tree(x, tree.part(&k), read);
+                    parts.push((k.clone(), part));
+                    (k, x)
+                })
+                .collect();
+            (Value::Record(fields), Prov::record(parts))
+        }
+        Value::List(items) if !tree.parts.is_empty() => {
+            let mut parts = Vec::with_capacity(items.len());
+            let items = items
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, x)| {
+                    let (x, part) = walk_projections_tree(x, tree.item(i), read);
+                    parts.push(part);
+                    x
+                })
+                .collect();
+            (Value::list(items), Prov::list(parts))
+        }
+        other => {
+            let (value, read_now) = capture(|| walk_projections(other, read));
+            note_all(&read_now);
+            let mut origins = tree.origins.clone();
+            origins.union(&read_now);
+            (value, Prov::leaf(origins))
+        }
     }
 }
 
@@ -3648,6 +4201,32 @@ pub(crate) fn cast_reading(v: Value, key: &str, typing: Option<crate::Typing>) -
             }
         },
     }
+}
+
+/// [`cast_reading`] of ONE value, as a record's item or a declared
+/// field holds it: under a tuple or a list type the value is read
+/// whole, where [`cast_reading`] reads a list as a column's cells.
+/// (A typed item of a record went through the column's reading: a
+/// list-valued property under a tuple type was refused, "item 1
+/// holds 3", and under a list type each of its items became a list
+/// of one.) A scalar type reads a list item by item either way.
+pub(crate) fn cast_value(v: Value, key: &str, typing: Option<crate::Typing>) -> Value {
+    let Some(ty) = typing.as_ref().and_then(crate::Typing::declared) else {
+        return v;
+    };
+    if matches!(v, Value::Null)
+        || !matches!(ty, crate::ColumnType::Tuple(_) | crate::ColumnType::List(_))
+    {
+        return cast_reading(v, key, typing);
+    }
+    crate::value::cast_cell(&v, &ty).unwrap_or_else(|| {
+        crate::pipeline::record_refusal(format!(
+            "'{key}' is declared {}, and holds {}, which does not cast to it",
+            ty.word(),
+            crate::value::held_text(&v)
+        ));
+        Value::Null
+    })
 }
 
 /// A quarq run on the thread (spec: Quarqs): its body as the tail of
@@ -4030,7 +4609,7 @@ pub(crate) fn record_build<H: Host>(
                     }
                 }
                 // `-:b` — the star leaves it out (ruling AS144)
-                Arg::Expr(Operand::MinusItem(name)) => v.push(name.clone()),
+                Arg::Expr(Operand::MinusItem { name, .. }) => v.push(name.clone()),
                 _ => {}
             }
         }
@@ -4055,7 +4634,7 @@ pub(crate) fn record_build<H: Host>(
                     Some(Arg::Expr(Operand::Typed { inner, typing })) => {
                         let (v, o) = capture(|| operand_value(host, ext, inner, trace, scope));
                         decl = typing.declared();
-                        (cast_reading(v, &name, Some(typing.clone())), Prov::leaf(o))
+                        (cast_value(v, &name, Some(typing.clone())), Prov::leaf(o))
                     }
                     Some(Arg::Expr(e)) => operand_tree(host, ext, e, trace, scope),
                     Some(Arg::Lit(v)) => (v.clone(), Prov::default()),
@@ -4117,8 +4696,15 @@ pub(crate) fn record_build<H: Host>(
                             Value::projection_spelling(ladder, &key)
                         ));
                     }
-                    let value = read_projection(host, ext, ladder, &key, trace, scope);
-                    let value = cast_reading(value, &key, typing);
+                    let value = read_projection(
+                        host,
+                        ext,
+                        read_ladder(ladder, typing.as_ref()),
+                        &key,
+                        trace,
+                        scope,
+                    );
+                    let value = cast_value(value, &key, typing);
                     fields.push((key, value, Prov::leaf(o.clone())));
                 }
             }
@@ -4129,10 +4715,14 @@ pub(crate) fn record_build<H: Host>(
                     .unwrap_or_default()
                     .to_string();
                 let (v, o) = capture(|| operand_value(host, ext, inner, trace, scope));
+                let held = match crate::thread::prov::tracking() {
+                    true => held_prov(inner, &scope),
+                    false => None,
+                };
                 fields.push((
                     name.clone(),
                     cast_reading(v, &name, Some(typing.clone())),
-                    Prov::leaf(o),
+                    held.unwrap_or_else(|| Prov::leaf(o)),
                 ));
                 keys.push(None);
                 declared.push(typing.declared());
@@ -4143,9 +4733,20 @@ pub(crate) fn record_build<H: Host>(
             // field is (UNKNOWN_FIELD). Until 0.78 the item was read
             // as the reverse arrow, which gave no node on a record,
             // and the record came back whole with nothing said.
-            Arg::Expr(Operand::MinusItem(name)) => {
+            Arg::Expr(Operand::MinusItem { name, list }) => {
                 if let Some(Value::Record(r)) = scope.topic {
                     crate::value::ambient::field_read(r, name, r.get(name).is_some());
+                    // (a field that holds a list is left out under
+                    // either spelling, as it is read; its single
+                    // value under the sigil is refused, as its read)
+                    if *list && !matches!(r.get(name), None | Some(Value::List(_) | Value::Null)) {
+                        let n = crate::syntax::unparse::name_text(name);
+                        let l = crate::syntax::unparse::list_name_text(name);
+                        return Err(format!(
+                            "'-:@{l}' leaves out a list, and the field '{name}' holds a single \
+                             value: it is written '-:{n}'"
+                        ));
+                    }
                 }
             }
             // `%(:*; …)` — the rest: the topic record's fields the
@@ -4164,10 +4765,12 @@ pub(crate) fn record_build<H: Host>(
                         if fields.iter().any(|(f, _, _)| f == k) {
                             return Err(format!("'{k}' is already a field of the record"));
                         }
+                        // (the field's own part of the record's
+                        // tree: every rest field took the whole's)
                         fields.push((
                             k.clone(),
                             v.clone(),
-                            scope.prov.cloned().unwrap_or_default(),
+                            scope.prov.map(|p| p.field(k)).unwrap_or_default(),
                         ));
                     }
                 }
@@ -4203,7 +4806,14 @@ pub(crate) fn record_build<H: Host>(
                     .unwrap_or_default()
                     .to_string();
                 let (v, o) = capture(|| operand_value(host, ext, e, trace, scope));
-                fields.push((name, v, Prov::leaf(o)));
+                // (a read of a value the thread holds keeps that
+                // value's own part, `r:%(:title)`, as the keyed field
+                // does through `operand_tree`)
+                let held = match crate::thread::prov::tracking() {
+                    true => held_prov(e, &scope),
+                    false => None,
+                };
+                fields.push((name, v, held.unwrap_or_else(|| Prov::leaf(o))));
             }
             Arg::Lit(v) => fields.push((String::new(), v.clone(), Prov::default())),
             // The pairwise fields: the names, then the values, in
@@ -4868,7 +5478,8 @@ fn join_condition<'a, H: Host>(
                 | CmpOp::NotGt
                 | CmpOp::NotGe
                 | CmpOp::NotWithin
-                | CmpOp::NotEncloses => negated.is_none(),
+                | CmpOp::NotEncloses
+                | CmpOp::NotMeets => negated.is_none(),
                 // a positive test is told where it is negated
                 _ => negated.is_some(),
             };
@@ -5171,27 +5782,64 @@ pub(crate) fn table_literal(
             ));
         }
         values.resize(w, Value::Null);
-        // The table is flat: a cell holds a scalar or null. The one
-        // exception is declared (spec: The Table): a list under a
-        // column the header declares as a tuple, `key<(int; text)>`,
-        // which the cast holds to the tuple's arity and types. (The
-        // literal refused it, 0.77.0 too, where the shape and the
-        // reshape took the same declaration.)
-        let tuple = |j: usize| matches!(declared.get(j), Some(Some(crate::ColumnType::Tuple(_))));
-        if let Some((j, v)) = values
-            .iter()
-            .enumerate()
-            .find(|(j, v)| !flat_cell(v) && !(matches!(v, Value::List(_)) && tuple(*j)))
-        {
+        // The table is flat: a cell holds a scalar or null, or the
+        // list of scalars that is a list column's cell (spec: "List
+        // columns"). A list under a column the header declares as a
+        // tuple, `key<(int; text)>`, or as a list, `:@marks<int>`,
+        // is the declaration's to hold: its cast holds the cell to
+        // the tuple's arity and types, or the items to their type.
+        // (The literal refused a tuple's cell, 0.77.0 too, where the
+        // shape and the reshape took the same declaration.) Which
+        // of the two an undeclared column holds, lists or single
+        // values, the builder settles over all its rows.
+        let declared_structure = |j: usize| {
+            matches!(
+                declared.get(j),
+                Some(Some(
+                    crate::ColumnType::Tuple(_) | crate::ColumnType::List(_)
+                ))
+            )
+        };
+        if let Some((j, v)) = values.iter().enumerate().find(|(j, v)| {
+            !crate::stdlib::may_be_cell(v)
+                && !(matches!(v, Value::List(_)) && declared_structure(*j))
+        }) {
             return Err(format!(
-                "row {n}, column {}: a table is flat, its cell a scalar or null, not {}",
+                "row {n}, column {}: a table is flat, its cell a scalar, a list of scalars or null, not {}",
                 j + 1,
-                crate::stdlib::kind_of(v)
+                crate::stdlib::refused_cell_kind(v)
             ));
         }
         out.push(values);
     }
     Ok(crate::Table::typed(header, out, declared.to_vec())?)
+}
+
+/// A table literal as built, held to its header's list sigils (spec:
+/// The Table, "List columns"): a column the header writes as a list
+/// column with no declared type, `#(@(t; :@marks); …)`, is of lists,
+/// and refused over single values. `lists` marks the sigiled columns
+/// by ordinal, `declared` those that declare their items' type
+/// (which take a single value for a list of one).
+pub(crate) fn sigiled_columns_hold(
+    t: crate::Table,
+    header: Option<&[String]>,
+    declared: &[Option<crate::ColumnType>],
+    lists: &[bool],
+) -> Result<crate::Table, String> {
+    let sigiled: Vec<String> = header
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| {
+            lists.get(*j).copied().unwrap_or(false) && !matches!(declared.get(*j), Some(Some(_)))
+        })
+        .map(|(_, name)| name.clone())
+        .collect();
+    match crate::stdlib::sigiled_over_single_values(&t, &sigiled, "") {
+        Some(why) => Err(why),
+        None => Ok(t),
+    }
 }
 
 /// An expression's value for a push (the computed push lands a
@@ -5273,20 +5921,20 @@ fn holds(
         }
     };
     match op {
-        CmpOp::Within => {
-            let rs = spread(r, rhs);
-            lhs.iter()
-                .any(|a| rs.iter().any(|b| compare(a, op, b, scale)))
-        }
-        CmpOp::Encloses => {
-            let ls = spread(l, lhs);
+        // (a range on either side is the one list it spreads to:
+        // on the item side too since the containment is general,
+        // so `20..25 <<= 1..21` asks every number of the range,
+        // where it asked whether some one of them lay within)
+        CmpOp::Within | CmpOp::Encloses | CmpOp::Meets => {
+            let (ls, rs) = (spread(l, lhs), spread(r, rhs));
             ls.iter()
-                .any(|a| rhs.iter().any(|b| compare(a, op, b, scale)))
+                .any(|a| rs.iter().any(|b| compare(a, op, b, scale)))
         }
         // the negation of the containment as a whole (ruling
         // 2026-11-21), never "some value lies outside"
         CmpOp::NotWithin => !holds(l, lhs, CmpOp::Within, r, rhs, scale),
         CmpOp::NotEncloses => !holds(l, lhs, CmpOp::Encloses, r, rhs, scale),
+        CmpOp::NotMeets => !holds(l, lhs, CmpOp::Meets, r, rhs, scale),
         // and of the substring test (ruling 2026-11-23): `a !*= b`
         // is `!(a *= b)`, never "some value does not contain"
         CmpOp::NotContains => !holds(l, lhs, CmpOp::Contains, r, rhs, scale),

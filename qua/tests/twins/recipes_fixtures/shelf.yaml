@@ -1,0 +1,22 @@
+library: Papers
+open: true
+books:
+- title: The Iliad
+  author: Homer
+  year: null
+  tags:
+  - epic
+  - verse
+- title: Hamlet
+  author: William Shakespeare
+  year: 1603
+  tags:
+  - tragedy
+- title: Anna Karenina
+  author: Leo Tolstoy
+  year: 1877
+  tags:
+  - novel
+keeper:
+  name: Polly
+  since: 1870

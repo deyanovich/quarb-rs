@@ -330,8 +330,19 @@ fn the_offset_command() {
     assert!(e.contains("offset: '+19' names no offset"), "{e}");
     let e = refused(&d, &["= 2024-02-15T10:00:00 | offset(east)"]);
     assert!(e.contains("offset: 'east' names no offset from UTC"), "{e}");
-    let e = refused(&d, &["= 2024-02-15T10:00:00 | offset(+2; +3)"]);
-    assert!(e.contains("'offset' takes 1 operand at most"), "{e}");
+    // One operand more is the nested form, the first of them the
+    // instant (the count rule, 0.79; refused until then), so a
+    // number written first is the topic that is no instant.
+    assert_eq!(
+        q("= 1 | offset(2024-02-15T10:00:00; +2)"),
+        "2024-02-15T10:00:00+02:00"
+    );
+    assert_eq!(q("= 2024-02-15T10:00:00 | offset(+2; +3)"), "null");
+    let e = refused(&d, &["= 2024-02-15T10:00:00 | offset(+2; +3; +4)"]);
+    assert!(
+        e.contains("'offset' takes 1 operand at most, 3 given"),
+        "{e}"
+    );
 }
 
 /// A column of instants is converted to another offset as a unit

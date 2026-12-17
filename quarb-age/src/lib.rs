@@ -22,7 +22,9 @@
 //! **Target**:
 //! `age://[USER[:PASS]@]HOST[:PORT]/DB/GRAPH[?key=PROP]` — the
 //! user defaults to `postgres`, the port to 5432; a password may
-//! also come from `QUARB_AGE_PASS` or `PGPASSWORD`.
+//! also come from `QUARB_AGE_PASS` or `PGPASSWORD`. `sslmode` and
+//! `sslrootcert` are among the options, as the PostgreSQL adapter
+//! takes them ([`quarb_postgres::tls`]).
 
 use quarb::{AstAdapter, NodeId, Value};
 use quarb_cypher::{bt, literal as cypher_literal};
@@ -49,10 +51,7 @@ fn api<E: std::fmt::Display>(e: E) -> AgeError {
 /// label Person: age: db error", with nothing of what PostgreSQL
 /// said (lang's finding of 2026-11-29, on AGE 1.8.0).
 fn server(e: tokio_postgres::Error) -> AgeError {
-    AgeError::Api(match e.as_db_error() {
-        Some(said) => said.message().to_string(),
-        None => e.to_string(),
-    })
+    AgeError::Api(quarb_postgres::tls::sentence(&e))
 }
 
 /// The order a label's vertices are listed in: by the key's first
@@ -79,6 +78,7 @@ struct Target {
     user: String,
     pass: Option<String>,
     key: Option<String>,
+    tls: quarb_postgres::tls::Options,
 }
 
 fn parse_target(target: &str) -> Result<Target, AgeError> {
@@ -91,7 +91,7 @@ fn parse_target(target: &str) -> Result<Target, AgeError> {
     // an option the scheme does not take is refused, naming the
     // ones it takes (ruling 2026-11-29, decision 10): it was read
     // as absent, a misspelt option with it
-    if let Some(why) = quarb::target::unknown_option(query, &["key"]) {
+    if let Some(why) = quarb::target::unknown_option(query, &["key", "sslmode", "sslrootcert"]) {
         return Err(AgeError::Target(quarb::target::Quoted::of(&why)));
     }
     let (creds, rest) = match rest.rsplit_once('@') {
@@ -113,10 +113,20 @@ fn parse_target(target: &str) -> Result<Target, AgeError> {
         Some((h, p)) => (h.to_string(), p.parse().map_err(|_| bad())?),
         None => (hostport.to_string(), 5432),
     };
-    let key = query.and_then(|q| {
-        q.split('&')
-            .find_map(|kv| kv.strip_prefix("key=").map(str::to_string))
-    });
+    let option = |name: &str| {
+        query.and_then(|q| {
+            q.split('&')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+        })
+    };
+    let key = option("key").map(str::to_string);
+    let tls = quarb_postgres::tls::Options::read(
+        option("sslmode"),
+        option("sslrootcert")
+            .map(quarb_postgres::tls::percent_decoded)
+            .as_deref(),
+    )
+    .map_err(|why| AgeError::Target(quarb::target::Quoted::of(&why)))?;
     let pass = pass
         .or_else(|| {
             std::env::var("QUARB_AGE_PASS")
@@ -132,6 +142,7 @@ fn parse_target(target: &str) -> Result<Target, AgeError> {
         user,
         pass,
         key,
+        tls,
     })
 }
 
@@ -233,16 +244,19 @@ impl AgeAdapter {
         if let Some(p) = &t.pass {
             config.password(p);
         }
-        let client = rt
-            .block_on(async {
-                let (client, connection) = config.connect(tokio_postgres::NoTls).await?;
-                tokio::spawn(connection);
-                client
-                    .batch_execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
-                    .await?;
-                Ok::<_, tokio_postgres::Error>(client)
-            })
-            .map_err(server)?;
+        let client = rt.block_on(async {
+            let client = quarb_postgres::tls::connect(&config, &t.tls)
+                .await
+                .map_err(|e| match e {
+                    quarb_postgres::tls::ConnectError::Server(e) => server(e),
+                    quarb_postgres::tls::ConnectError::Options(why) => AgeError::Api(why),
+                })?;
+            client
+                .batch_execute("LOAD 'age'; SET search_path = ag_catalog, \"$user\", public;")
+                .await
+                .map_err(server)?;
+            Ok::<_, AgeError>(client)
+        })?;
         let adapter = AgeAdapter {
             edge_cache: Default::default(),
             rt,
@@ -310,7 +324,7 @@ impl AgeAdapter {
         // quotes (spec: Provenance of a Value, "a node prints as this
         // locator on every mount"). Until 0.78 the print was made of
         // the names as the source has them, `/shelf name/a b`, where
-        // the node's path, its provenance line and a reference to it
+        // the node's path, its provenance string and a reference to it
         // say `/"shelf name"/"a b"`.
         quarb::locator_path(self, node)
     }
@@ -471,6 +485,20 @@ impl AstAdapter for AgeAdapter {
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
         self.nodes.borrow()[node.0 as usize].parent
+    }
+
+    /// A vertex's graph id, the store's own id (the
+    /// user's ruling of 2026-12-16, IM33: a store may give a deleted
+    /// node's id to another, so it is read with the instant).
+    fn provenance(&self, node: NodeId) -> quarb::Provenance {
+        let dpid = match &self.nodes.borrow()[node.0 as usize].kind {
+            Kind::Entity { gid, .. } => Some(gid.to_string()),
+            _ => None,
+        };
+        quarb::Provenance {
+            dpid,
+            ..quarb::Provenance::default()
+        }
     }
 
     fn traits(&self, node: NodeId) -> Vec<String> {

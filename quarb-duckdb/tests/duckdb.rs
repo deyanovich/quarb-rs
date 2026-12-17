@@ -671,3 +671,90 @@ fn one_door_answers_a_plans_questions() {
     drop(door);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `?schema=NAME` (the user's ruling AS140 (iii) of 2026-12-16): the
+/// database is read in the schema the mount names, its catalogue and
+/// a plan's statement alike. A table of one name in two schemas is
+/// the schema's own, with its own key. A schema the database does
+/// not have is refused, naming the ones it has.
+#[test]
+fn the_schema_the_mount_names_is_the_one_read() {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("quarb-duckdb-schema-{}-{n}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("shop.duckdb");
+    let _ = std::fs::remove_file(&path);
+    {
+        let conn = duckdb::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT);
+             INSERT INTO books VALUES (1,'Iliad'), (2,'Odyssey');
+             CREATE SCHEMA archive;
+             CREATE TABLE archive.shelves (id INTEGER PRIMARY KEY, room TEXT);
+             CREATE TABLE archive.scrolls (id INTEGER PRIMARY KEY, title TEXT,
+                                           shelf INTEGER REFERENCES archive.shelves(id));
+             CREATE TABLE archive.books (title TEXT PRIMARY KEY, lines INTEGER);
+             INSERT INTO archive.shelves VALUES (1,'east room'), (2,'north room');
+             INSERT INTO archive.scrolls VALUES (1,'Histories',1), (2,'Elements',2);
+             INSERT INTO archive.books VALUES ('Aeneid',9896), ('Metamorphoses',11995);",
+        )
+        .unwrap();
+    }
+    let read = |a: &DuckdbAdapter, q: &str| match quarb::run(q, a).unwrap() {
+        quarb::QueryResult::Values(vs) => vs.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+        quarb::QueryResult::Nodes(ns) => ns.iter().map(|&n| a.locator(n)).collect(),
+    };
+    // with no schema named, `main`, as before
+    let main = DuckdbAdapter::open(&path).unwrap();
+    assert_eq!(read(&main, "/* | :name"), ["books"]);
+    assert_eq!(read(&main, "/books/*::title"), ["Iliad", "Odyssey"]);
+    assert_eq!(read(&main, "/books/2"), ["/books/2"]);
+    drop(main);
+    let archive = DuckdbAdapter::open_in(&path, Some("archive")).unwrap();
+    assert_eq!(
+        read(&archive, "/* | :name"),
+        ["books", "scrolls", "shelves"]
+    );
+    // the table of that name there, by its own key
+    assert_eq!(read(&archive, "/books/*::lines"), ["9896", "11995"]);
+    assert_eq!(read(&archive, "/books/Aeneid::lines"), ["9896"]);
+    // a reference declared in the schema, both ways
+    assert_eq!(
+        read(&archive, "/scrolls/*::shelf-->::room"),
+        ["east room", "north room"]
+    );
+    assert_eq!(
+        read(&archive, "/shelves/1<--(::shelf)::title"),
+        ["Histories"]
+    );
+    drop(archive);
+    // a plan's statement names its tables bare and finds them there
+    let plan = quarb_sql::pushdown("/books/*[::lines > 10000] | %(::title)", None).unwrap();
+    let door = quarb_duckdb::PlanDoor::open_in(&path, Some("archive")).unwrap();
+    let (_, rows) = door
+        .raw_query(
+            &plan.sql,
+            &order_of(&plan),
+            plan.join_left
+                .as_ref()
+                .map(|(t, c)| (t.as_str(), c.as_slice())),
+        )
+        .unwrap();
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|r| r.iter().map(|v| v.to_string()).collect())
+        .collect();
+    assert_eq!(rows, [["Metamorphoses"]]);
+    drop(door);
+    // a schema the database does not have
+    let refused = match DuckdbAdapter::open_in(&path, Some("archiv")) {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("opened"),
+    };
+    assert_eq!(
+        refused,
+        "duckdb: schema=archiv: the database has no such schema (its schemas: archive, main)"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

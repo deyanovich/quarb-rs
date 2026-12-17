@@ -1,0 +1,30 @@
+library = "Alexandria"
+founded = -283
+open = true
+
+[keeper]
+name = "Callimachus"
+since = -260
+
+[[shelves]]
+id = 1
+subject = "epic"
+scrolls = [
+    "Iliad",
+    "Odyssey",
+]
+
+[[shelves]]
+id = 2
+subject = "history"
+scrolls = [
+    "Histories",
+]
+
+[shelves.keeper]
+"$ref" = "#/keeper"
+
+[[shelves]]
+id = 3
+subject = "lyric"
+scrolls = []

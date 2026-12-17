@@ -168,6 +168,115 @@ fn a_table_folded_from_records_keeps_a_part_for_each_cell() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A part of a table keeps its own origins (the user's ruling of
+/// 2026-11-28, "what is picked carries its own origins, and what
+/// decides the pick carries none", for tables: AS158, built for
+/// 0.79): a column read, `cell`, a condition and a range in the
+/// brackets, the table's projector and the record's. Each answered
+/// every row of the table (lang's finding P2 of 2026-12-07).
+#[test]
+fn a_part_of_a_table_keeps_its_own_origins() {
+    let d = fixture("table-parts");
+    let table = "/s/books/* | %(t = ::title; y = ::year) @| #";
+    for (read, answer) in [
+        // a column is a list with a part a row
+        ("| :t | $_[2]", "?/s/books/2::title"),
+        // (so a reduction that hands one cell back names that cell)
+        ("| :y | max", "?/s/books/3::year"),
+        // one cell
+        ("| cell(2; y)", "?/s/books/2::year"),
+        ("| cell(-1; 1)", "?/s/books/3::title"),
+        // the rows a condition keeps, and what is read of them: the
+        // condition's own reads are none of the origins
+        (
+            "| $_[:y > 0]",
+            "?/s/books/2::title;/s/books/2::year;/s/books/3::title;/s/books/3::year",
+        ),
+        ("| $_[:y > 0] | :t | $_[1]", "?/s/books/2::title"),
+        // a range of rows
+        ("| $_[2..3] | $_[1]:t", "?/s/books/2::title"),
+        // the projector: a column named, a column computed a row at
+        // a time, the rest, a read around the row, the ordinals
+        ("| #(:t; age = 2026 - :y) | $_[1]:age", "?/s/books/1::year"),
+        (
+            "| #(:t; age = 2026 - :y) | $_[3]",
+            "?/s/books/3::title;/s/books/3::year",
+        ),
+        (
+            "| #(:*; -:y)",
+            "?/s/books/1::title;/s/books/2::title;/s/books/3::title",
+        ),
+        ("| #(:t; prev = :y@[-1]) | $_[2]:prev", "?/s/books/1::year"),
+        ("| #(:y; -a) | $_[2]", "?/s/books/2::year"),
+    ] {
+        let query = format!("{table} {read} | :%provenance:text");
+        assert_eq!(qua(&d, &query), answer, "{query}");
+    }
+    for (query, answer) in [
+        // the record's projector
+        (
+            "/s/books/* | %(t = ::title; y = ::year) | %(:t) | :%provenance:text",
+            "?/s/books/1::title\n?/s/books/2::title\n?/s/books/3::title",
+        ),
+        (
+            "/s/books/*[2] | %(t = ::title; y = ::year) | %(:*; n = 1) | :y | :%provenance:text",
+            "?/s/books/2::year",
+        ),
+        // a table shape on a node reads each cell, as the record's
+        // shape reads each field
+        (
+            "/s/books/*[1]:#(::title; ::year) | :%provenance:text",
+            "?/s/books/1::title;/s/books/1::year",
+        ),
+        (
+            "/s/books/*[1]:#(::title; ::year) | :title | :%provenance:text",
+            "?/s/books/1::title",
+        ),
+    ] {
+        assert_eq!(qua(&d, query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A list or a table that a command orders or cuts keeps the part of
+/// each item it answers (the user's ruling of 2026-12-16, AS115 (b)):
+/// `sort`, `reverse`, `unique`, `first` and `last` under a count, and
+/// the keyed commands, `sort_by`, `top` and their kind. It had one
+/// list of origins for the whole, and an item read back answered all
+/// of them. A random draw still does: `sample` and `shuffle`.
+#[test]
+fn what_is_ordered_or_cut_keeps_its_items_origins() {
+    let d = fixture("ordered");
+    let list = "/s/books/*::year @| @";
+    let table = "/s/books/* | %(t = ::title; y = ::year) @| #";
+    let all = "?/s/books/1::year;/s/books/2::year;/s/books/3::year";
+    for (from, read, answer) in [
+        (list, "| sort | $_[1]", "?/s/books/1::year"),
+        (list, "| sort(--desc) | $_[1]", "?/s/books/3::year"),
+        (list, "| reverse | $_[1]", "?/s/books/3::year"),
+        (list, "| sort_by(-$_) | $_[1]", "?/s/books/3::year"),
+        (list, "| last(2) | $_[1]", "?/s/books/2::year"),
+        (list, "| first(2)", "?/s/books/1::year;/s/books/2::year"),
+        (list, "| unique | $_[3]", "?/s/books/3::year"),
+        // the whole is what it was
+        (list, "| sort", all),
+        // a table's rows
+        (table, "| sort_by(-:y) | $_[1]:t", "?/s/books/3::title"),
+        (table, "| top(1; :y) | :t", "?/s/books/3::title"),
+        (
+            table,
+            "| sort_by(:y div 2) | $_[1]",
+            "?/s/books/1::title;/s/books/1::year",
+        ),
+        // a draw answers the list's
+        (list, "| shuffle(--seed=3) | $_[1]", all),
+    ] {
+        let query = format!("{from} {read} | :%provenance:text");
+        assert_eq!(qua(&d, &query), answer, "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The export writes each field and each item under its own line, a
 /// field of a nested record too.
 #[test]

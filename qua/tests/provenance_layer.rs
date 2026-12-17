@@ -282,12 +282,14 @@ fn a_table_computed_whole_answers_its_list_at_every_cell() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// An item of a list that a command computed as a whole answers the
-/// list's entries at its own place (AS115 (a), AS129): a reversed
-/// list has one list of origins, and the document has it at each
-/// item.
+/// An item of a list that a command ordered or cut answers its own
+/// entry at its new place (the user's ruling of 2026-12-16, AS115
+/// (b); under AS115 (a) a reversed list had one list of origins, and
+/// the document had it at each item). A list that a draw computed as
+/// a whole, `shuffle` and `sample`, still answers the list's entries
+/// at each item (AS129).
 #[test]
-fn an_item_of_a_list_computed_whole_answers_the_lists_entries() {
+fn an_item_of_a_reordered_list_answers_its_own_entry() {
     let d = fixture("items");
     let entry = |row: u8| {
         format!(
@@ -296,10 +298,29 @@ fn an_item_of_a_list_computed_whole_answers_the_lists_entries() {
              \"count\": null, \"at-most\": null, \"query\": null}}"
         )
     };
-    let list = format!("[{}, {}, {}]", entry(1), entry(2), entry(3));
     let doc = plain(
         &d,
         &["--prov", "--json", "/row::pages @| @ | reverse", "lib.csv"],
+    );
+    assert!(
+        doc.contains(&format!(
+            "\"results\": [[\"130\", \"430\", \"560\"]], \"provenance\": [[[{}], [{}], [{}]]], \
+             \"mounts\"",
+            entry(3),
+            entry(2),
+            entry(1)
+        )),
+        "{doc}"
+    );
+    let list = format!("[{}, {}, {}]", entry(1), entry(2), entry(3));
+    let doc = plain(
+        &d,
+        &[
+            "--prov",
+            "--json",
+            "/row::pages @| @ | shuffle(--seed=3)",
+            "lib.csv",
+        ],
     );
     assert!(
         doc.contains(&format!(

@@ -35,6 +35,12 @@ for each node, so a walk does not ask twice, and a served source
 mounts beside any other: a correlation may relate it to a file or
 a database.
 
+A program that fails the greeting is refused at the mount. One
+that stops answering after it, its stream closed or a line that is
+no message, is told by a warning, `SERVE_UNANSWERED`: a question
+left unanswered takes what its kind answers by default (no
+children, no name, no property), so the answer may be short.
+
 ## Where it is used
 
 `qua`, the command-line tool, mounts a `serve:` target through

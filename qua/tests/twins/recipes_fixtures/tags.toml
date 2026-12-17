@@ -1,0 +1,74 @@
+library = "Papers"
+
+[[books]]
+title = "The Iliad"
+author = "Homer"
+tags = [
+    "epic",
+    "verse",
+    "greek",
+]
+
+[[books]]
+title = "The Odyssey"
+author = "Homer"
+tags = [
+    "epic",
+    "verse",
+    "greek",
+]
+
+[[books]]
+title = "The Histories"
+author = "Herodotus"
+tags = [
+    "history",
+    "greek",
+]
+
+[[books]]
+title = "Vita nuova"
+author = "Dante Alighieri"
+year = 1294
+tags = [
+    "verse",
+    "italian",
+]
+
+[[books]]
+title = "La divina commedia"
+author = "Dante Alighieri"
+year = 1320
+tags = [
+    "verse",
+    "italian",
+]
+
+[[books]]
+title = "Hamlet"
+author = "William Shakespeare"
+year = 1603
+tags = [
+    "tragedy",
+    "verse",
+    "play",
+]
+
+[[books]]
+title = "The Tempest"
+author = "William Shakespeare"
+year = 1611
+tags = [
+    "romance",
+    "verse",
+    "play",
+]
+
+[[books]]
+title = "The Adventures of Tom Sawyer"
+author = "Mark Twain"
+year = 1876
+tags = [
+    "novel",
+    "boyhood",
+]

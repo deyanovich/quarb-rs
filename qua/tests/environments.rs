@@ -299,6 +299,67 @@ fn headless_a_text_callee_reads_its_first_operand_on_stdin() {
         run_with("= sh:tr(abc; a-z; A-Z)", vec![shell()]).unwrap(),
         vec!["ABC"]
     );
+    // A program that an operator follows heads the stage's
+    // expression and is the stage it would be alone (0.79: an
+    // operator after a call takes its result), the pipe the slot
+    // and every written operand a word. The spelling was a parse
+    // error until then.
+    assert_eq!(
+        run_with("= \"abc\" | u:tr(a-z; A-Z) ++ \"!\"", vec![bin()]).unwrap(),
+        vec!["ABC!"]
+    );
+    assert_eq!(
+        run_with("/w/* | :: | u:tr(a-z; A-Z) ++ \"!\" ++ \"?\"", vec![bin()]).unwrap(),
+        vec!["PEAR!?", "APPLE!?", "FIG!?"]
+    );
+    // At the head of a field or of an item of a structure that
+    // stands right after a pipe the program is the stage it would
+    // be alone too (0.79; the user's ruling of 2026-12-09, IM23:
+    // "agreed, a"): the pipe the slot, every written operand a word.
+    // A program has no signature, so no count says otherwise.
+    assert_eq!(
+        run_with(
+            "= \"abc\" | %(up = u:tr(a-z; A-Z); back = u:rev; n = cc)",
+            vec![bin()]
+        )
+        .unwrap(),
+        vec!["%(up = \"ABC\"; back = \"cba\"; n = 3)"]
+    );
+    assert_eq!(
+        run_with(
+            "= \"abc\" | %(both = @(u:tr(a-z; A-Z); u:rev))",
+            vec![bin()]
+        )
+        .unwrap(),
+        vec!["%(both = @(\"ABC\"; \"cba\"))"]
+    );
+    // Until 0.79 the first operand there was the program's input, as
+    // it still is in an operand position: a parenthesis, a push's
+    // body. `echo` shows which: it prints its words and reads no
+    // input, so the topic written first is printed at the field's
+    // head and is lost in the parenthesis.
+    assert_eq!(
+        run_with(
+            "= \"abc\" | %(word = u:echo($_); input = (u:echo($_)))",
+            vec![bin()]
+        )
+        .unwrap(),
+        vec!["%(word = \"abc\"; input = \"\")"]
+    );
+    // the spellings of 0.78 that read the same in 0.79: the call in
+    // a parenthesis, and the topic piped into it
+    assert_eq!(
+        run_with(
+            "= \"abc\" | %(a = (u:tr($_; a-z; A-Z)); b = $_ | u:tr(a-z; A-Z))",
+            vec![bin()]
+        )
+        .unwrap(),
+        vec!["%(a = \"ABC\"; b = \"ABC\")"]
+    );
+    assert_eq!(
+        run_with("= \"abc\" | .u(u:tr($_; a-z; A-Z)) | $.u", vec![bin()]).unwrap(),
+        vec!["ABC"]
+    );
 }
 
 #[test]

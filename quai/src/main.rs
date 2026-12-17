@@ -228,6 +228,11 @@ fn set_color(mode: qua::ColorMode) {
     let _ = ERR_PAINT.set(qua::Paint::decide(mode, std::io::stderr().is_terminal()));
 }
 
+fn err_paint() -> qua::Paint {
+    *ERR_PAINT
+        .get_or_init(|| qua::Paint::decide(qua::ColorMode::Auto, std::io::stderr().is_terminal()))
+}
+
 fn out_paint() -> qua::Paint {
     *OUT_PAINT
         .get_or_init(|| qua::Paint::decide(qua::ColorMode::Auto, std::io::stdout().is_terminal()))
@@ -272,7 +277,10 @@ impl Refusal for anyhow::Error {
         // a line `qua` told already, code and all (the daemon's
         // executor hands it on): its first word is the session's
         // own, and was printed twice
+        // (a target quoted by an error that did not know it for
+        // one keeps no password)
         let text = format!("{self:#}");
+        let text = quarb::target::passwords_masked(&text);
         match text.strip_prefix("error") {
             Some(rest) if rest.starts_with(' ') => rest.to_string(),
             _ => format!(": {text}"),
@@ -281,7 +289,7 @@ impl Refusal for anyhow::Error {
     fn told_top(&self) -> String {
         match quarb::diagnostic::told(self.as_ref()) {
             Some(line) => after_error(line),
-            None => format!(": {self}"),
+            None => format!(": {}", quarb::target::passwords_masked(&self.to_string())),
         }
     }
 }
@@ -727,6 +735,24 @@ fn run_file(
             quarb::QuaiBlock::Prose(_) => None,
         })
         .collect();
+    // A file with no cell runs nothing, and says so beside the empty
+    // transcript (the user's ruling of 2026-12-16). The status stays
+    // what it is: nothing failed.
+    if cells.is_empty() {
+        let d = quarb::Diagnostic::warning(
+            quarb::diagnostic::NO_CELL,
+            "run",
+            format!(
+                "{} holds no cell, so nothing ran: a cell is a block of lines that are all \
+                 indented by four spaces or a tab, with a blank line between it and any prose; \
+                 a block in a ``` fence is prose",
+                file.display()
+            ),
+        );
+        if d.severity.shown_at(session.borrow().diagnostics_level()) {
+            eprintln!("{}", err_paint().line(&d));
+        }
+    }
     let base_dir = file.parent();
     let mut failed = false;
     for cell in cells {

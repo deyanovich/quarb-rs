@@ -161,7 +161,7 @@ fn empty_container(adapter: &impl AstAdapter, node: NodeId) -> Option<bool> {
     let traits = adapter.traits(node);
     if traits.iter().any(|t| t == "object" || t == "map") {
         Some(true)
-    } else if traits.iter().any(|t| t == "array") {
+    } else if traits.iter().any(|t| t == "list") {
         Some(false)
     } else {
         None

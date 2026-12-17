@@ -612,7 +612,7 @@ fn alike_subtrees_are_the_first_and_a_count() {
     // that differs from item to item keeps the lines apart
     assert_eq!(
         text("/books @| tree(-k -d=1)"),
-        "/ <object>\n└── books <array>\n    ├── 1 <object>\n    └── … ×3"
+        "/ <object>\n└── books <list>\n    ├── 1 <object>\n    └── … ×3"
     );
     assert_eq!(
         text("/books @| tree(-r -d=1)"),

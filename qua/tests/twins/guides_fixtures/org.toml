@@ -1,0 +1,55 @@
+[[teams]]
+name = "platform"
+
+[[teams.members]]
+name = "ada"
+level = "staff"
+langs = [
+    "Rust",
+    "Go",
+]
+
+[[teams.members]]
+name = "bo"
+level = "senior"
+langs = [
+    "Rust",
+]
+
+[[teams]]
+name = "data"
+
+[[teams.members]]
+name = "cy"
+level = "staff"
+langs = [
+    "Python",
+    "SQL",
+]
+
+[[teams.members]]
+name = "di"
+level = "junior"
+langs = [
+    "Python",
+]
+mentor = "cy"
+
+[[teams]]
+name = "web"
+
+[[teams.members]]
+name = "eu"
+level = "senior"
+langs = [
+    "TypeScript",
+    "Go",
+]
+
+[[teams.members]]
+name = "fi"
+level = "junior"
+langs = [
+    "TypeScript",
+]
+mentor = "ada"

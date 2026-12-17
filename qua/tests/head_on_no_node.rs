@@ -343,8 +343,9 @@ warning NOT_A_NODE (::lines): 1 value read for '::lines' is no node (a number 7)
 /// `$.m:path` and `$.m:name` read the node the regula holds, as `$.m |
 /// :path` does (spec: Node references; the finding IM18, a defect: the
 /// glued read answered null without a word). A key that is no core
-/// field stays null there, and a regula that holds a number is told as
-/// before.
+/// field is refused there as the piped read is (the user's ruling
+/// AS175 of 2026-12-16: it stayed the null it was), and a regula that
+/// holds a number is told as before.
 #[test]
 fn a_core_field_is_read_through_the_node_a_regula_holds() {
     let d = fixture("a-core-field-is-read-through-the-node-a-regula-holds");
@@ -371,13 +372,12 @@ fn a_core_field_is_read_through_the_node_a_regula_holds() {
         "",
         true,
     );
-    held(
-        &d,
-        &["/books/1 | .m | $.m:nokey", "doc.json"],
-        "null",
-        "",
-        true,
+    let piped = qua(&d, &["/books/1 | .m | $.m | :nokey", "doc.json"]);
+    assert!(
+        !piped.2 && piped.1.contains("':nokey' is no core field"),
+        "{piped:?}"
     );
+    assert_eq!(qua(&d, &["/books/1 | .m | $.m:nokey", "doc.json"]), piped);
     held(
         &d,
         &["/books/1 | .n(7) | $.n:path", "doc.json"],
